@@ -430,6 +430,20 @@ impl Game<'_> {
             && horizon_client::scoreboard::teams_allow_damage(victim, attacker)
     }
 
+    /// Capture the host's feet before lending the attack hook the guest's body.
+    pub(super) fn secondary_hit_on_host_allowed(&mut self, shooter: u32) -> bool {
+        let Some(p) = self.player.as_ref() else {
+            return true;
+        };
+        let at = p.position;
+        self.secondary_attack_allowed(
+            Some(shooter),
+            p.entity_id,
+            "minecraft:player",
+            [at.x, at.y, at.z],
+        )
+    }
+
     /// Reuse the victim's feet for claim boundaries, even when the projectile
     /// first overlaps a hitbox that straddles the boundary. Self-hits are not PvP.
     pub(super) fn player_projectile_allowed(&mut self, shooter: Option<u32>, conn: u32) -> bool {

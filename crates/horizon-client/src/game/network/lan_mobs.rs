@@ -548,6 +548,18 @@ impl Game<'_> {
         }
     }
 
+    /// Run a hit as each potential victim when no attacker-side veto is needed.
+    pub(super) fn each_guest_hit_meeting_except(
+        &mut self,
+        area: Aabb,
+        except: Option<u32>,
+        mut f: impl FnMut(&mut Self),
+    ) {
+        for conn in self.guests_meeting_except(area, except) {
+            self.guest_hit_by(conn, &mut f);
+        }
+    }
+
     /// Guests in hub order whose boxes may meet the area. Always include
     /// the acting guest, whose current body can differ from its indexed box.
     pub(super) fn guests_meeting_except(&self, area: Aabb, except: Option<u32>) -> Vec<u32> {

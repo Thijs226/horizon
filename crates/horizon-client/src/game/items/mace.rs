@@ -752,7 +752,13 @@ impl Game<'_> {
     fn smash_push_players(&mut self, push: &SmashPush) {
         // Timed as a span of its own, so a capture names it.
         let _span = horizon_client::spans::guard("smash_push");
-        if push.attacker.is_some() {
+        if let Some(conn) = push.attacker
+            && let Some(p) = self.player.as_ref()
+            && push.target != Spared::Player(p.entity_id)
+            && !self.spectator()
+            && p.position.distance_squared(push.center) < KNOCKBACK_RADIUS.powi(2)
+            && self.secondary_hit_on_host_allowed(conn)
+        {
             self.smash_push_player(push);
         }
         // `smash_push` moves a player only within `KNOCKBACK_RADIUS` of the centre, by the position of its feet,
@@ -761,6 +767,10 @@ impl Game<'_> {
         // move this tick), as the splash potion's reach does.
         let reach = KNOCKBACK_RADIUS + 2.0;
         let area = Aabb::new(push.center, push.center).inflate(Vec3::new(reach, reach, reach));
+        if !mod_api::__private::listened(mod_api::HookId::AttackEntity) {
+            self.each_guest_hit_meeting_except(area, push.attacker, |g| g.smash_push_player(push));
+            return;
+        }
         for conn in self.guests_meeting_except(area, push.attacker) {
             let Some(target) = self.lan.as_ref().and_then(|host| host.hub.guest(conn)) else {
                 continue;
@@ -1059,6 +1069,10 @@ mod tests {
                 event: &mut mod_api::AttackEntityEvent<'_>,
             ) -> mod_api::Flow {
                 assert_eq!(host.players().acting_player().unwrap().uuid(), 12);
+                if event.entity == 99 {
+                    assert_eq!(event.pos, [4.0, 64.0, 5.0]);
+                    return mod_api::Flow::Cancel;
+                }
                 assert_eq!(event.entity, 13);
                 assert_eq!(event.kind, "minecraft:player");
                 assert_eq!(event.pos[0], 3.0);
@@ -1137,6 +1151,26 @@ mod tests {
                     .unwrap();
                 game.flush_sweeps();
                 assert!(game.as_guest(13, state).unwrap().0 < before.0);
+
+                // A local host is a body in play, not a row in the guest index.
+                let mut body = horizon_client::motion::PlayerMotion::new(
+                    game.motion,
+                    Vec3::new(4.0, 64.0, 5.0),
+                )
+                .unwrap();
+                body.entity_id = 99;
+                game.player = Some(body);
+                game.level.player_uuid = Some([0, 0, 0, 99]);
+                let before = state(game);
+                game.smash_push_players(&SmashPush {
+                    center,
+                    heavy: 1.0,
+                    attacker: Some(12),
+                    target: Spared::Player(13),
+                    team: None,
+                });
+                assert_eq!(state(game), before);
+                assert!(!game.secondary_hit_on_host_allowed(12));
             });
         });
     }
