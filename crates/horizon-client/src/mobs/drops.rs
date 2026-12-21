@@ -953,6 +953,52 @@ mod death_loot_table_tests {
         assert!(items(0, false).iter().all(|i| i != "minecraft:diamond"));
     }
 
+    /// The death roll carries `Entity.get(CUSTOM_DATA)` captured on the
+    /// death (as `mob_loot_entity` projects a live mob), so a
+    /// `custom_data` partial predicate gates the dying mob's own table:
+    /// present and matching rolls, mismatched or unprojected does not.
+    #[test]
+    fn a_death_roll_reads_custom_data_predicates() {
+        let root = std::env::temp_dir().join(format!("drops-custom-data-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("data/minecraft/loot_table");
+        std::fs::create_dir_all(&dir).unwrap();
+        let table = r#"{"type":"minecraft:entity","pools":[{"rolls":1,
+            "condition":{"type":"minecraft:entity_properties","entity":"this",
+                "predicate":{"minecraft:predicates":{"minecraft:custom_data":"{h:1b}"}}},
+            "entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]}"#;
+        std::fs::write(dir.join("test.json"), table).unwrap();
+        std::fs::write(root.join("items.json"), "{}").unwrap();
+        let defaults = horizon_world::item_defaults::read(&root).unwrap();
+        let loot = LootData::load(&root, &PackOverlay::NONE, &defaults).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let rolls_diamond = |custom_data: Option<horizon_core::nbt::Tag>| {
+            let death = Death {
+                loot: &loot,
+                damage: None,
+                player: None,
+                player_killed: false,
+                luck: 0.0,
+                vehicle: None,
+                mob_drops: true,
+                world_seed: 0,
+                raid_at: false,
+                custom_data,
+            };
+            let kind = crate::mobs::sensor_scan_tests::kind();
+            let mut m = Mob::new(1, kind, horizon_core::geometry::Vec3::ZERO, 0.0);
+            m.extra.death_loot_table = Some("minecraft:test".into());
+            let mut sequences = RandomSequences::default();
+            let (out, _) = die(&mut m, &death, &mut sequences, &mut level_random(7));
+            out.iter()
+                .any(|d| matches!(d, Drop::Item(s) if s.item == "minecraft:diamond"))
+        };
+        let tag = |snbt: &str| Some(horizon_core::nbt::parse_snbt(snbt).unwrap().0);
+        assert!(rolls_diamond(tag("{h:1b}")));
+        assert!(!rolls_diamond(tag("{h:2b}")));
+        assert!(!rolls_diamond(None));
+    }
+
     /// `LootTable.createStackSplitter` on a death, through `die`, with
     /// `table`'s ender pearls.
     fn death_pearls(name: &str, modifier: &str) -> Vec<i32> {
