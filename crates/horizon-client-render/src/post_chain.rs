@@ -10,7 +10,7 @@
 //! by `post_glsl` and bound as vanilla binds it (`SamplerInfo`, `Globals`, the pass's
 //! own uniform blocks, a sampler per input: a target's colour or depth, or a
 //! `textures/effect/` image). Horizon's own WGSL stand-ins (`post_chain.wgsl`) for the
-//! vanilla `core/screenquad`, `post/rotscale`, `post/invert`, `post/blit`, `post/bits`,
+//! vanilla `core/screentriangle`, `post/rotscale`, `post/invert`, `post/blit`, `post/bits`,
 //! `post/color_convolve`, `post/box_blur` and `post/spiderclip` are only the fallback
 //! for a pass whose GLSL is missing or does not translate. A chain that cannot load
 //! (an unknown shader without a stand-in, a target the frame has no equivalent of)
@@ -335,8 +335,9 @@ impl Config {
 }
 
 /// A stand-in for a vanilla vertex shader: its entry point and uniform block.
-const VERTEX: [(&str, &str, &str); 2] = [
+const VERTEX: [(&str, &str, &str); 3] = [
     ("minecraft:core/screenquad", "vs_quad_gl", ""),
+    ("minecraft:core/screentriangle", "vs_quad_gl", ""),
     ("minecraft:post/rotscale", "vs_rotscale", "RotScaleConfig"),
 ];
 // The stand-ins are the fallback for a pass whose GLSL is missing or does not translate.
@@ -1234,6 +1235,7 @@ impl PostEffects {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         queue.write_texture(
             texture.as_image_copy(),
@@ -1273,6 +1275,7 @@ impl PostEffects {
                 | wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&Default::default());
         (texture, view)
@@ -1517,6 +1520,7 @@ impl PostEffects {
                 usage: wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let view = texture.create_view(&Default::default());
             self.gl_depth_target = Some((texture, view));
@@ -1614,6 +1618,7 @@ impl PostEffects {
                             usage: wgpu::TextureUsages::TEXTURE_BINDING
                                 | wgpu::TextureUsages::RENDER_ATTACHMENT,
                             view_formats: &[],
+                            texture_binding_view_dimension: None,
                         });
                         let view = texture.create_view(&Default::default());
                         (texture, view)
@@ -1936,12 +1941,12 @@ mod tests {
     const INVERT_THEN_BLIT: &str = r#"{
         "targets": { "swap": {} },
         "passes": [
-            { "vertex_shader": "minecraft:core/screenquad",
+            { "vertex_shader": "minecraft:core/screentriangle",
               "fragment_shader": "minecraft:post/invert",
               "inputs": [ { "sampler_name": "In", "target": "minecraft:main" } ],
               "output": "swap",
               "uniforms": { "InvertConfig": [ { "name": "InverseAmount", "type": "float", "value": 1.0 } ] } },
-            { "vertex_shader": "minecraft:core/screenquad",
+            { "vertex_shader": "minecraft:core/screentriangle",
               "fragment_shader": "minecraft:post/blit",
               "inputs": [ { "sampler_name": "In", "target": "swap", "bilinear": true } ],
               "output": "minecraft:main",
@@ -2087,31 +2092,34 @@ mod tests {
     }
 
     fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        device_where(|_| true)
+        device_where(|_| true, "")
     }
 
     /// A device for a chain that reads the frame's depth. On GL the depth is copied into an
     /// `R32Float` target first, which an adapter without `EXT_color_buffer_float` (Mesa's llvmpipe)
     /// cannot render to: skip there, as the other GPU tests skip a missing capability.
     fn depth_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        device_where(|adapter| {
-            crate::gfx::test_gpu::supports_texture_usage(
-                adapter,
-                wgpu::TextureFormat::R32Float,
-                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            )
-        })
+        device_where(
+            |adapter| {
+                crate::gfx::test_gpu::supports_texture_usage(
+                    adapter,
+                    wgpu::TextureFormat::R32Float,
+                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                )
+            },
+            "adapter lacks R32Float RENDER_ATTACHMENT | TEXTURE_BINDING",
+        )
     }
 
     fn device_where(
         supported: impl Fn(&wgpu::Adapter) -> bool,
+        missing_reason: &str,
     ) -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = crate::gfx::test_gpu::instance();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-        if !supported(&adapter) {
+        let adapter = crate::gfx::test_gpu::adapter()?;
+        if !crate::gfx::test_gpu::require_support(supported(&adapter), missing_reason) {
             return None;
         }
-        let pair = pollster::block_on(adapter.request_device(&Default::default())).ok()?;
+        let pair = crate::gfx::test_gpu::request_device(&adapter, &Default::default())?;
         eprintln!("post-effect GPU: {:?}", adapter.get_info());
         Some(pair)
     }
@@ -2156,6 +2164,7 @@ mod tests {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = frame.create_view(&Default::default());
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -2254,7 +2263,7 @@ mod tests {
         };
         let root = scratch(
             "unknown",
-            r#"{"passes":[{"vertex_shader":"minecraft:core/screenquad","fragment_shader":"minecraft:post/nope",
+            r#"{"passes":[{"vertex_shader":"minecraft:core/screentriangle","fragment_shader":"minecraft:post/nope",
                 "inputs":[{"sampler_name":"In","target":"minecraft:main"}],"output":"minecraft:main"}]}"#,
         );
         let source = ResourceSource::directory(root.clone());
@@ -2291,6 +2300,7 @@ mod tests {
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let mut pixels = Vec::new();
         for y in 0..4 {
@@ -2357,10 +2367,10 @@ mod tests {
         let root = scratch(
             "upright",
             r#"{"targets":{"swap":{}},"passes":[
-            {"vertex_shader":"minecraft:core/screenquad","fragment_shader":"minecraft:post/blit",
+            {"vertex_shader":"minecraft:core/screentriangle","fragment_shader":"minecraft:post/blit",
              "inputs":[{"sampler_name":"In","target":"minecraft:main"}],"output":"swap",
              "uniforms":{"BlitConfig":[{"name":"ColorModulate","type":"vec4","value":[1.0,1.0,1.0,1.0]}]}},
-            {"vertex_shader":"minecraft:core/screenquad","fragment_shader":"minecraft:post/blit",
+            {"vertex_shader":"minecraft:core/screentriangle","fragment_shader":"minecraft:post/blit",
              "inputs":[{"sampler_name":"In","target":"swap"}],"output":"minecraft:main",
              "uniforms":{"BlitConfig":[{"name":"ColorModulate","type":"vec4","value":[1.0,1.0,1.0,1.0]}]}}]}"#,
         );
@@ -2458,6 +2468,7 @@ mod tests {
                 format,
                 usage,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let frame = texture(
@@ -2689,7 +2700,7 @@ mod tests {
         let Some((device, queue)) = device() else {
             return;
         };
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.4.1");
         let source = ResourceSource::directory(root.clone());
         if !root
             .join("assets/minecraft/post_effect/invert.json")
@@ -2724,7 +2735,7 @@ mod tests {
         let Some((device, queue)) = device() else {
             return;
         };
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.4.1");
         let source = ResourceSource::directory(root.clone());
         if !root
             .join("assets/minecraft/post_effect/invert.json")

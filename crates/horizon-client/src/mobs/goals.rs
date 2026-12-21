@@ -127,6 +127,12 @@ impl GoalSelector {
             running: false,
         });
     }
+    /// Room for `additional` more goals in one allocation, for a selector a
+    /// registration is about to fill (a mob's construction): the pushes that
+    /// follow then neither reallocate nor copy what is already there.
+    pub fn reserve(&mut self, additional: usize) {
+        self.goals.reserve(additional);
+    }
     /// `Goal::set_start_delay` of the goal of this name.
     pub fn set_start_delay(&mut self, name: &str, ticks: i32) {
         for g in &mut self.goals {
@@ -377,26 +383,50 @@ impl Mob {
         near && !within_home(c, r, p)
     }
     fn default_check(&self, w: &MobWorld, h: f64, p: [i32; 3]) -> bool {
-        p[1] >= w.world.bottom_y()
-            && p[1] < w.world.top_y()
-            && !self.restricted(h, p)
-            && self.stable_destination(w, p)
-            && self.malus(w.path_type_static(p[0], p[1], p[2])) == 0.0
+        if p[1] < w.world.bottom_y()
+            || p[1] >= w.world.top_y()
+            || self.restricted(h, p)
+            || !self.stable_destination(w, p)
+        {
+            return false;
+        }
+        let state = w.world.block(p[0], p[1], p[2]);
+        self.malus(w.path_type_static_with_state(p[0], p[1], p[2], state)) == 0.0
     }
+    /// Ten attempts at a random spot, the best walk-target value winning.
+    /// `generate` makes each attempt (its RNG draws, in vanilla's order);
+    /// `validate` reads the blocks for it. Once a candidate reaches the
+    /// mob's walk-target ceiling no later candidate can beat it — a tie
+    /// keeps the earlier spot — so when `skip_after_ceiling` holds the
+    /// remaining attempts only generate: the same draws, no block reads.
+    /// A `validate` that draws between its checks (the hover height) must
+    /// pass `false`, so its attempts still draw as vanilla's do.
     fn pick_best(
         &mut self,
         w: &MobWorld,
-        mut supplier: impl FnMut(&mut Self) -> Option<[i32; 3]>,
+        mut generate: impl FnMut(&mut Self) -> Option<[i32; 3]>,
+        mut validate: impl FnMut(&mut Self, &MobWorld, [i32; 3]) -> Option<[i32; 3]>,
+        skip_after_ceiling: bool,
     ) -> Option<[f64; 3]> {
+        let ceiling = if skip_after_ceiling {
+            f64::from(super::ai::walk_target_ceiling(self, w).unwrap_or(f32::INFINITY))
+        } else {
+            f64::INFINITY
+        };
         let mut best: Option<[i32; 3]> = None;
         let mut best_weight = f64::NEG_INFINITY;
         for _ in 0..10 {
-            if let Some(p) = supplier(self) {
-                let v = f64::from(self.walk_target_value(w, p));
-                if v > best_weight {
-                    best_weight = v;
-                    best = Some(p);
-                }
+            let raw = generate(self);
+            if best_weight >= ceiling {
+                continue;
+            }
+            let Some(p) = raw.and_then(|r| validate(self, w, r)) else {
+                continue;
+            };
+            let v = f64::from(self.walk_target_value(w, p));
+            if v > best_weight {
+                best_weight = v;
+                best = Some(p);
             }
         }
         best.map(|p| {
@@ -409,11 +439,15 @@ impl Mob {
     }
     /// DefaultRandomPos.getPos
     pub fn default_random_pos(&mut self, w: &MobWorld, h: i32, v: i32) -> Option<[f64; 3]> {
-        self.pick_best(w, |m| {
-            let d = m.random_direction(h, v);
-            let p = m.toward(f64::from(h), d);
-            m.default_check(w, f64::from(h), p).then_some(p)
-        })
+        self.pick_best(
+            w,
+            |m| {
+                let d = m.random_direction(h, v);
+                Some(m.toward(f64::from(h), d))
+            },
+            |m, w, p| m.default_check(w, f64::from(h), p).then_some(p),
+            true,
+        )
     }
     /// DefaultRandomPos.getPosAway
     pub fn default_random_pos_away(
@@ -424,19 +458,23 @@ impl Mob {
         away: [f64; 3],
     ) -> Option<[f64; 3]> {
         let (xd, zd) = (self.position.x - away[0], self.position.z - away[2]);
-        self.pick_best(w, |m| {
-            let d = m.random_direction_within(
-                0.0,
-                f64::from(h),
-                v,
-                0,
-                xd,
-                zd,
-                std::f64::consts::FRAC_PI_2,
-            )?;
-            let p = m.toward(f64::from(h), d);
-            m.default_check(w, f64::from(h), p).then_some(p)
-        })
+        self.pick_best(
+            w,
+            |m| {
+                let d = m.random_direction_within(
+                    0.0,
+                    f64::from(h),
+                    v,
+                    0,
+                    xd,
+                    zd,
+                    std::f64::consts::FRAC_PI_2,
+                )?;
+                Some(m.toward(f64::from(h), d))
+            },
+            |m, w, p| m.default_check(w, f64::from(h), p).then_some(p),
+            true,
+        )
     }
     /// DefaultRandomPos.getPosTowards
     pub fn default_random_pos_towards(
@@ -448,21 +486,31 @@ impl Mob {
         max_rad: f64,
     ) -> Option<[f64; 3]> {
         let (xd, zd) = (to[0] - self.position.x, to[2] - self.position.z);
-        self.pick_best(w, |m| {
-            let d = m.random_direction_within(0.0, f64::from(h), v, 0, xd, zd, max_rad)?;
-            let p = m.toward(f64::from(h), d);
-            m.default_check(w, f64::from(h), p).then_some(p)
-        })
+        self.pick_best(
+            w,
+            |m| {
+                let d = m.random_direction_within(0.0, f64::from(h), v, 0, xd, zd, max_rad)?;
+                Some(m.toward(f64::from(h), d))
+            },
+            |m, w, p| m.default_check(w, f64::from(h), p).then_some(p),
+            true,
+        )
     }
     fn land_up_out_of_solid(&self, w: &MobWorld, mut p: [i32; 3]) -> Option<[i32; 3]> {
-        if w.solid(p[0], p[1], p[2]) {
+        // The state at each stepped cell is fetched once and kept: the cell
+        // the climb stops on answers the water and malus checks below.
+        let mut state = w.world.block(p[0], p[1], p[2]);
+        if w.data.state(state).flags & super::data::SOLID != 0 {
             p[1] += 1;
-            while p[1] < w.world.top_y() && w.solid(p[0], p[1], p[2]) {
+            state = w.world.block(p[0], p[1], p[2]);
+            while p[1] < w.world.top_y() && w.data.state(state).flags & super::data::SOLID != 0 {
                 p[1] += 1;
+                state = w.world.block(p[0], p[1], p[2]);
             }
         }
-        let water = w.fluid(p[0], p[1], p[2]) == crate::blocks::Fluid::Water;
-        (!water && self.malus(w.path_type_static(p[0], p[1], p[2])) == 0.0).then_some(p)
+        let water = w.facts.get(state).fluid == crate::blocks::Fluid::Water;
+        (!water && self.malus(w.path_type_static_with_state(p[0], p[1], p[2], state)) == 0.0)
+            .then_some(p)
     }
     /// Where the mob stands and looks (`getViewVector(1)`: its head's pitch and yaw), as a
     /// hit's [`crate::health::Victim`].
@@ -514,36 +562,42 @@ impl Mob {
     ) -> Option<[f64; 3]> {
         // Every caller passes `(float) (Math.PI / 2)`.
         let max_rad = f64::from(std::f32::consts::FRAC_PI_2);
-        self.pick_best(w, |m| {
-            m.air_and_water_pos(w, h, v, fly_height, xd, zd, max_rad)
-        })
+        self.pick_best(
+            w,
+            |m| {
+                let d =
+                    m.random_direction_within(0.0, f64::from(h), v, fly_height, xd, zd, max_rad)?;
+                Some(m.toward(f64::from(h), d))
+            },
+            |m, w, p| m.air_and_water_validate(w, h, p),
+            true,
+        )
     }
-    /// AirAndWaterRandomPos.generateRandomPos.
-    #[allow(clippy::too_many_arguments)]
-    fn air_and_water_pos(
+    /// AirAndWaterRandomPos.generateRandomPos's checks on a generated spot:
+    /// inside the build height, within home, moved up out of solid blocks
+    /// and free of path maluses. The state of the cell the climb stops on
+    /// answers the malus check, fetched once.
+    fn air_and_water_validate(
         &mut self,
         w: &MobWorld,
         h: i32,
-        v: i32,
-        fly_height: i32,
-        xd: f64,
-        zd: f64,
-        max_rad: f64,
+        mut p: [i32; 3],
     ) -> Option<[i32; 3]> {
-        let d = self.random_direction_within(0.0, f64::from(h), v, fly_height, xd, zd, max_rad)?;
-        let mut p = self.toward(f64::from(h), d);
         if p[1] < w.world.bottom_y() || p[1] >= w.world.top_y() || self.restricted(f64::from(h), p)
         {
             return None;
         }
         // RandomPos.moveUpOutOfSolid
-        if w.solid(p[0], p[1], p[2]) {
+        let mut state = w.world.block(p[0], p[1], p[2]);
+        if w.data.state(state).flags & super::data::SOLID != 0 {
             p[1] += 1;
-            while p[1] < w.world.top_y() && w.solid(p[0], p[1], p[2]) {
+            state = w.world.block(p[0], p[1], p[2]);
+            while p[1] < w.world.top_y() && w.data.state(state).flags & super::data::SOLID != 0 {
                 p[1] += 1;
+                state = w.world.block(p[0], p[1], p[2]);
             }
         }
-        (self.malus(w.path_type_static(p[0], p[1], p[2])) == 0.0).then_some(p)
+        (self.malus(w.path_type_static_with_state(p[0], p[1], p[2], state)) == 0.0).then_some(p)
     }
     /// AirRandomPos.getPosTowards: an AirAndWaterRandomPos towards a point,
     /// out of water.
@@ -557,10 +611,19 @@ impl Mob {
         max_rad: f64,
     ) -> Option<[f64; 3]> {
         let (xd, zd) = (to[0] - self.position.x, to[2] - self.position.z);
-        self.pick_best(w, |m| {
-            let p = m.air_and_water_pos(w, h, v, fly_height, xd, zd, max_rad)?;
-            (w.fluid(p[0], p[1], p[2]) != crate::blocks::Fluid::Water).then_some(p)
-        })
+        self.pick_best(
+            w,
+            |m| {
+                let d =
+                    m.random_direction_within(0.0, f64::from(h), v, fly_height, xd, zd, max_rad)?;
+                Some(m.toward(f64::from(h), d))
+            },
+            |m, w, p| {
+                let p = m.air_and_water_validate(w, h, p)?;
+                (w.fluid(p[0], p[1], p[2]) != crate::blocks::Fluid::Water).then_some(p)
+            },
+            true,
+        )
     }
     /// HoverRandomPos.getPos: a stable spot within the radians of a
     /// direction, raised a random `hover_min..=hover_max` blocks above the
@@ -577,26 +640,34 @@ impl Mob {
         hover_max: i32,
         hover_min: i32,
     ) -> Option<[f64; 3]> {
-        self.pick_best(w, |m| {
-            let d = m.random_direction_within(0.0, f64::from(h), v, 0, xd, zd, max_rad)?;
-            // LandRandomPos.generateRandomPosTowardDirection
-            let p = m.toward(f64::from(h), d);
-            if p[1] < w.world.bottom_y()
-                || p[1] >= w.world.top_y()
-                || m.restricted(f64::from(h), p)
-                || !m.stable_destination(w, p)
-            {
-                return None;
-            }
-            let above = m
-                .random
-                .next_int_bound(hover_max - hover_min + 1)
-                .unwrap_or(0)
-                + hover_min;
-            let p = move_up_to_above_solid(w, p, above);
-            let water = w.fluid(p[0], p[1], p[2]) == crate::blocks::Fluid::Water;
-            (!water && m.malus(w.path_type_static(p[0], p[1], p[2])) == 0.0).then_some(p)
-        })
+        // No ceiling skip: the height draw sits between this validate's
+        // checks, so every attempt must validate — and draw — as vanilla's.
+        self.pick_best(
+            w,
+            |m| {
+                let d = m.random_direction_within(0.0, f64::from(h), v, 0, xd, zd, max_rad)?;
+                // LandRandomPos.generateRandomPosTowardDirection
+                Some(m.toward(f64::from(h), d))
+            },
+            |m, w, p| {
+                if p[1] < w.world.bottom_y()
+                    || p[1] >= w.world.top_y()
+                    || m.restricted(f64::from(h), p)
+                    || !m.stable_destination(w, p)
+                {
+                    return None;
+                }
+                let above = m
+                    .random
+                    .next_int_bound(hover_max - hover_min + 1)
+                    .unwrap_or(0)
+                    + hover_min;
+                let p = move_up_to_above_solid(w, p, above);
+                let water = w.fluid(p[0], p[1], p[2]) == crate::blocks::Fluid::Water;
+                (!water && m.malus(w.path_type_static(p[0], p[1], p[2])) == 0.0).then_some(p)
+            },
+            false,
+        )
     }
     /// `WaterAvoidingRandomFlyingGoal.getPosition`: a hover spot ahead, else
     /// any air or water spot ahead.
@@ -608,18 +679,24 @@ impl Mob {
     }
     /// LandRandomPos.getPos
     pub fn land_random_pos(&mut self, w: &MobWorld, h: i32, v: i32) -> Option<[f64; 3]> {
-        self.pick_best(w, |m| {
-            let d = m.random_direction(h, v);
-            let p = m.toward(f64::from(h), d);
-            if p[1] < w.world.bottom_y()
-                || p[1] >= w.world.top_y()
-                || m.restricted(f64::from(h), p)
-                || !m.stable_destination(w, p)
-            {
-                return None;
-            }
-            m.land_up_out_of_solid(w, p)
-        })
+        self.pick_best(
+            w,
+            |m| {
+                let d = m.random_direction(h, v);
+                Some(m.toward(f64::from(h), d))
+            },
+            |m, w, p| {
+                if p[1] < w.world.bottom_y()
+                    || p[1] >= w.world.top_y()
+                    || m.restricted(f64::from(h), p)
+                    || !m.stable_destination(w, p)
+                {
+                    return None;
+                }
+                m.land_up_out_of_solid(w, p)
+            },
+            true,
+        )
     }
     /// LandRandomPos.getPos(mob, h, v, scorer): the best of ten by `score`.
     pub fn land_random_pos_scored(
@@ -706,26 +783,32 @@ impl Mob {
         xd: f64,
         zd: f64,
     ) -> Option<[f64; 3]> {
-        self.pick_best(w, |m| {
-            let d = m.random_direction_within(
-                min_h,
-                max_h,
-                v,
-                0,
-                xd,
-                zd,
-                f64::from(std::f32::consts::FRAC_PI_2),
-            )?;
-            let p = m.toward(max_h, d);
-            if p[1] < w.world.bottom_y()
-                || p[1] >= w.world.top_y()
-                || m.restricted(max_h, p)
-                || !m.stable_destination(w, p)
-            {
-                return None;
-            }
-            m.land_up_out_of_solid(w, p)
-        })
+        self.pick_best(
+            w,
+            |m| {
+                let d = m.random_direction_within(
+                    min_h,
+                    max_h,
+                    v,
+                    0,
+                    xd,
+                    zd,
+                    f64::from(std::f32::consts::FRAC_PI_2),
+                )?;
+                Some(m.toward(max_h, d))
+            },
+            |m, w, p| {
+                if p[1] < w.world.bottom_y()
+                    || p[1] >= w.world.top_y()
+                    || m.restricted(max_h, p)
+                    || !m.stable_destination(w, p)
+                {
+                    return None;
+                }
+                m.land_up_out_of_solid(w, p)
+            },
+            true,
+        )
     }
     pub fn target_info(&self, w: &MobWorld) -> Option<TargetInfo> {
         self.ai.target.and_then(|t| w.target_info(t))
@@ -1187,6 +1270,9 @@ impl Goal for Panic {
         m.ai.panicking = false;
     }
 }
+#[cfg(test)]
+#[path = "melee_timing_tests.rs"]
+mod melee_timing_tests;
 #[path = "goals/stroll.rs"]
 mod stroll;
 pub use stroll::Stroll;
@@ -1396,6 +1482,54 @@ pub struct MeleeAttack {
     pub baby_interval: Option<i32>,
     /// The sound played after each strike (a fox's bite).
     pub bite: Option<&'static str>,
+    /// A strike counter with a delay and a hit tick instead of a cooldown
+    /// (`AnimationAttackGoal`); see [`MeleeTiming`].
+    pub timing: Option<MeleeTiming>,
+    /// `AnimationAttackGoal.counter`: 0 idle, else the tick of the swing.
+    counter: i32,
+    /// `AnimationAttackGoal.timeout`: ticks the target has been out of reach.
+    timeout: i32,
+}
+/// A melee strike that lands at a tick of an attack animation, as a mod's
+/// `AnimationAttackGoal(mob, speed, followUnseen, attackDelay, attackTick)`:
+/// a target within `reach_sqr` starts a counter at 1, the counter runs
+/// until it reaches `delay` and then goes back to 0, and the hit is dealt on
+/// the tick the counter equals `hit_tick` (while the target is in reach). A
+/// `hit_tick` of `delay` or more never hits, as in the original.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeleeTiming {
+    /// `attackDelay`: ticks of one swing.
+    pub delay: i32,
+    /// `attackTick`: the tick of the swing that deals the hit.
+    pub hit_tick: i32,
+    /// Squared distance between the two positions that counts as in reach
+    /// (`getMeleeAttackRangeSqr`).
+    pub reach_sqr: f64,
+}
+/// The goal stops continuing after this many ticks out of reach.
+const TIMED_MELEE_GIVE_UP: i32 = 60;
+impl MeleeTiming {
+    /// One tick of `AnimationAttackGoal`'s counter. `near` is whether the
+    /// target is within reach. Returns whether the hit lands this tick.
+    pub fn step(&self, counter: &mut i32, timeout: &mut i32, near: bool) -> bool {
+        let mut hit = false;
+        if near {
+            if *counter == 0 {
+                *counter += 1;
+            }
+            hit = *counter == self.hit_tick && self.hit_tick < self.delay;
+            *timeout = 0;
+        } else {
+            *timeout += 1;
+        }
+        if *counter != 0 {
+            *counter += 1;
+        }
+        if *counter >= self.delay {
+            *counter = 0;
+        }
+        hit
+    }
 }
 impl MeleeAttack {
     pub fn new(speed: f64, follow_unseen: bool) -> Self {
@@ -1412,7 +1546,16 @@ impl MeleeAttack {
             interval: 20,
             baby_interval: None,
             bite: None,
+            timing: None,
+            counter: 0,
+            timeout: 0,
         }
+    }
+    /// `AnimationAttackGoal`: the hit comes at `timing.hit_tick` of a swing
+    /// that lasts `timing.delay` ticks, not from a cooldown.
+    pub fn timed(mut self, timing: MeleeTiming) -> Self {
+        self.timing = Some(timing);
+        self
     }
     pub fn zombie(mut self) -> Self {
         self.zombie = true;
@@ -1466,6 +1609,9 @@ impl Goal for MeleeAttack {
         if !t.alive {
             return false;
         }
+        if self.timing.is_some() && self.timeout >= TIMED_MELEE_GIVE_UP {
+            return false;
+        }
         if !self.follow_unseen {
             return !m.ai.nav.is_done();
         }
@@ -1494,6 +1640,7 @@ impl Goal for MeleeAttack {
         self.recalc = 0;
         self.until_attack = 0;
         self.raise_arm = 0;
+        self.timeout = 0;
     }
     fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
         if let Some(t) = m.target_info(cx.w)
@@ -1540,7 +1687,12 @@ impl Goal for MeleeAttack {
             self.recalc = adjusted(true, self.recalc);
         }
         self.until_attack = (self.until_attack - 1).max(0);
-        if self.polar_bear {
+        if let Some(timing) = self.timing {
+            let near = m.distance_sqr(t.position) < timing.reach_sqr;
+            if timing.step(&mut self.counter, &mut self.timeout, near) {
+                super::ai::do_hurt_target(m, who, cx);
+            }
+        } else if self.polar_bear {
             let cooldown = adjusted(true, self.interval);
             super::polar_bear::check_and_perform_attack(
                 &mut self.until_attack,
@@ -1869,30 +2021,28 @@ impl Goal for NearestTarget {
                             Prey::Player => false,
                         }
                 };
-                let mut nearest = None;
-                let mut check = |s: &Seen| -> bool {
-                    let (cid, cpos) = (s.id, s.position);
-                    if m.distance_sqr(cpos) > w.reach_sqr(cid, m, range) {
-                        return false;
-                    }
-                    if self.beyond_sqr.is_some_and(|d| m.distance_sqr(cpos) <= d) {
-                        return false;
-                    }
-                    if !m.sees(w, Who::Mob(cid)) {
-                        return false;
-                    }
-                    self.found = Some(Who::Mob(cid));
-                    nearest = Some(cpos.distance_squared(pos));
-                    true
-                };
-                match prey {
+                let found = match prey {
                     Prey::Species(list) | Prey::PlayerOrSpecies(list) => {
-                        let _ = w.nearby_species(pos, range, list, accepts).any(&mut check);
+                        w.nearest_species(pos, range, list, |s| {
+                            let cpos = s.position;
+                            accepts(s)
+                                && m.distance_sqr(cpos) <= w.reach_sqr(s.id, m, range)
+                                && !self.beyond_sqr.is_some_and(|d| m.distance_sqr(cpos) <= d)
+                                && m.sees(w, Who::Mob(s.id))
+                        })
                     }
-                    _ => {
-                        let _ = w.nearby(pos, range, accepts).any(&mut check);
-                    }
-                }
+                    _ => w.nearest(pos, range, |s| {
+                        let cpos = s.position;
+                        accepts(s)
+                            && m.distance_sqr(cpos) <= w.reach_sqr(s.id, m, range)
+                            && !self.beyond_sqr.is_some_and(|d| m.distance_sqr(cpos) <= d)
+                            && m.sees(w, Who::Mob(s.id))
+                    }),
+                };
+                let nearest = found.map(|s| {
+                    self.found = Some(Who::Mob(s.id));
+                    s.position.distance_squared(pos)
+                });
                 // `getNearestEntity` over one list of players and mobs: the
                 // player wins only when it is nearer to the eyes than the
                 // nearest mob that passed.
@@ -2180,27 +2330,16 @@ impl AvoidEntity {
         let id = m.id;
         let y = m.position.y;
         let seen_when = self.seen_when;
-        let mut hit = None;
-        // `nearby_species` reads the species' slots (nearest first) when the
-        // loop keeps them; its grid fallback still applies `pred`, which keeps
-        // the species filter. Candidates come nearest first, so the first one
-        // past `max` ends the search before any further line-of-sight test.
-        for s in cx.w.nearby_species(m.position, max, list, move |s| {
+        let hit = cx.w.nearest_species(m.position, max, list, move |s| {
             s.id != id
                 && list.contains(&s.species)
                 && seen_when.is_none_or(|f| f(s))
                 && (s.position.y - y).abs() <= 3.0 + max
-        }) {
-            if m.distance_sqr(s.position) > max * max {
-                break;
-            }
-            if m.sees(cx.w, Who::Mob(s.id)) {
-                hit = Some((s.id, s.position));
-                break;
-            }
-        }
-        self.found = hit.map(|h| h.0);
-        hit.map(|h| h.1)
+                && m.distance_sqr(s.position) <= max * max
+                && m.sees(cx.w, Who::Mob(s.id))
+        });
+        self.found = hit.map(|s| s.id);
+        hit.map(|s| s.position)
     }
 }
 impl Goal for AvoidEntity {
@@ -2430,6 +2569,13 @@ impl Goal for Breed {
             return false;
         }
         let species = m.species();
+        // `AnimalMakeLove` only starts while `BREED_TARGET` is absent (a
+        // hoglin already walking to a remembered partner does not restart
+        // for another, and a hit erasing the memory is what lets it start
+        // again).
+        if species == Species::Hoglin && m.extra.piglin.breed_target.is_some() {
+            return false;
+        }
         // Wolf.canMate and Cat.canMate: both tame. The sitting pose sits on the
         // partner side only, and only for a wolf (`wolf.isInSittingPose()`), so
         // a tamed mob ordered to sit still walks off to breed.
@@ -2470,7 +2616,7 @@ impl Goal for Breed {
             return false;
         }
         self.partner =
-            cx.w.nearby(m.position, 8.0, move |s| {
+            cx.w.nearest(m.position, 8.0, move |s| {
                 let same = s.species == species
                     || llama && super::llama::is_llama(s.species)
                     || !llama && equine && matches!(s.species, Species::Horse | Species::Donkey);
@@ -2486,19 +2632,36 @@ impl Goal for Breed {
                     && (!sniffer || super::sniffer::can_mate_state(s.variant))
                     // BreedGoal.getFreePartner: `!potentialPartner.isPanicking()`.
                     && !s.panicking
+                    && m.distance_sqr(s.position) <= 64.0
             })
-            .find(|s| m.distance_sqr(s.position) <= 64.0)
             .map(|s| s.id);
         self.partner.is_some()
     }
-    fn can_continue(&mut self, _: &mut Mob, cx: &mut Cx) -> bool {
+    fn start(&mut self, m: &mut Mob, _: &mut Cx) {
+        // `AnimalMakeLove.start`: the partner becomes the hoglin's
+        // `BREED_TARGET`, the memory its walk then keys on.
+        if m.species() == Species::Hoglin {
+            m.extra.piglin.breed_target = self.partner;
+        }
+    }
+    fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         self.partner
             .and_then(|p| cx.w.seen(p))
             // BreedGoal.canContinueToUse: `!this.partner.isPanicking()`.
             .is_some_and(|s| s.alive && s.in_love && !s.panicking)
             && self.love_time < 60
+            // `AnimalMakeLove.canStillUse`: a hoglin's `BREED_TARGET` must
+            // still name this partner, so a hit erasing it stops the walk
+            // here even though the love timer runs on.
+            && (m.species() != Species::Hoglin
+                || m.extra.piglin.breed_target == self.partner)
     }
-    fn stop(&mut self, _: &mut Mob, _: &mut Cx) {
+    fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
+        // `AnimalMakeLove.stop` erases its own `BREED_TARGET` and its walk.
+        if m.species() == Species::Hoglin {
+            m.extra.piglin.breed_target = None;
+            m.nav_stop();
+        }
         self.partner = None;
         self.love_time = 0;
     }
@@ -2839,7 +3002,8 @@ impl Goal for EatBlock {
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         let chance = reduced(if m.is_baby() { 50 } else { 1000 });
-        if m.random.next_int_bound(chance).unwrap_or(1) != 0 {
+        let delta = super::dab::ai_step_ticks(m);
+        if m.random.next_int_bound(chance).unwrap_or(chance) >= delta {
             return false;
         }
         let (x, y, z) = (
@@ -3049,6 +3213,18 @@ impl MoveToBlock {
             ..Default::default()
         }
     }
+    /// Count down `next_start` by the elapsed AI ticks (1 when DAB is off).
+    /// Returns `true` while the cooldown is still waiting.
+    pub fn cooling_down(&mut self, m: &Mob) -> bool {
+        if self.next_start > 0 {
+            self.next_start -= super::dab::ai_step_ticks(m);
+            if self.next_start >= 0 {
+                return true;
+            }
+            self.next_start = 0;
+        }
+        false
+    }
     /// `canUse` with a custom `nextStartTick` delay.
     pub fn can_use(
         &mut self,
@@ -3057,8 +3233,7 @@ impl MoveToBlock {
         next: i32,
         valid: impl Fn(&MobWorld, [i32; 3]) -> bool,
     ) -> bool {
-        if self.next_start > 0 {
-            self.next_start -= 1;
+        if self.cooling_down(m) {
             return false;
         }
         self.next_start = next;
@@ -3178,15 +3353,17 @@ impl MoveToBlock {
         let d2 = (m.position.x - t[0]).powi(2)
             + (m.position.y - t[1]).powi(2)
             + (m.position.z - t[2]).powi(2);
+        let delta = super::dab::ai_step_ticks(m);
         if d2 >= accepted * accepted {
             self.reached = false;
-            self.try_ticks += 1;
-            if self.try_ticks % 40 == 0 {
+            let prev = self.try_ticks;
+            self.try_ticks += delta;
+            if self.try_ticks.div_euclid(40) > prev.div_euclid(40) {
                 m.nav_move_to(w, [t[0], t[1] - 0.5, t[2]], self.speed);
             }
         } else {
             self.reached = true;
-            self.try_ticks -= 1;
+            self.try_ticks -= delta;
         }
     }
 }
@@ -4678,5 +4855,152 @@ mod breed_continue_tests {
             (Some(true), Some(true)),
             "the breed goal starts for a calm partner and stops when it panics"
         );
+    }
+
+    /// `HoglinAi.wasHurtBy` / `setAttackTarget` erase `BREED_TARGET`: a
+    /// running hoglin breed walk cannot continue at the erasure even though
+    /// the hoglin (and its partner) stay in love. (The goal runner may start
+    /// the walk again once the hoglin is idle again, as `AnimalMakeLove`
+    /// does in vanilla; what the erasure guarantees is the stop.)
+    #[test]
+    #[ignore = "daily"]
+    fn a_hoglin_breed_goal_stops_when_its_breed_target_is_erased() {
+        let mut kind = None;
+        if !with_test_world(&[], |_, types| {
+            kind = Some(Arc::new(types.types["minecraft:hoglin"].clone()));
+        }) {
+            return;
+        }
+        let Some(kind) = kind else { return };
+        let mut partner = Mob::new(2, kind.clone(), Vec3::new(2.5, 64.0, 0.5), 0.0);
+        partner.extra.in_love = 600;
+        let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+        m.extra.in_love = 600;
+        let seen = [partner.seen(None, &crate::items::Items::empty())];
+        let mut continued = None;
+        if !with_test_world(&seen, |w, _| {
+            let mut damage = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            let mut cx = Cx {
+                w,
+                level: &mut damage.level(),
+                events: &mut events,
+            };
+            let mut goal = Breed {
+                speed: 1.0,
+                partner: Some(2),
+                love_time: 0,
+            };
+            goal.start(&mut m, &mut cx);
+            let walking = goal.can_continue(&mut m, &mut cx);
+            crate::mobs::piglin::forget_breed_target(&mut m);
+            let erased = goal.can_continue(&mut m, &mut cx);
+            goal.stop(&mut m, &mut cx);
+            continued = Some((walking, erased));
+        }) {
+            return;
+        }
+        assert_eq!(
+            continued,
+            Some((true, false)),
+            "the walk continues while its breed target stands and stops at the erasure"
+        );
+        assert_eq!(m.extra.in_love, 600, "the love timer survives the erasure");
+        assert_eq!(m.extra.piglin.breed_target, None);
+    }
+}
+
+#[cfg(test)]
+mod random_pos_tests {
+    use super::*;
+    use horizon_core::{
+        geometry::Vec3,
+        random::{EntityRandom, LegacyRandom, RandomSource},
+    };
+    use std::sync::Arc;
+
+    /// A grass shelf: grass at y63 over the chunks around the origin, air
+    /// above and below, so the only standable cells near the origin are the
+    /// grass tops at y64.
+    fn grass_shelf(
+        world: &mut crate::world::World,
+        registry: &horizon_world::registry::BlockRegistry,
+    ) {
+        for (cx, cz) in [
+            (-1, -1),
+            (-1, 0),
+            (-1, 1),
+            (0, -1),
+            (0, 0),
+            (0, 1),
+            (1, -1),
+            (1, 0),
+            (1, 1),
+        ] {
+            world
+                .chunks
+                .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+        }
+        let grass = registry.default_state("minecraft:grass_block").unwrap();
+        for x in -16..16 {
+            for z in -16..16 {
+                world.set(x, 63, z, grass).unwrap();
+            }
+        }
+    }
+
+    /// `LandRandomPos.getPos` on grass: the first valid attempt scores the
+    /// animal ceiling (10.0 on grass), yet all ten attempts still draw
+    /// their three direction ints — the spot and the RNG stream after it
+    /// are vanilla's.
+    #[test]
+    #[ignore = "daily"]
+    fn land_stroll_on_grass_draws_all_ten_attempts() {
+        use crate::mobs::world::with_built_test_world;
+        let mut found = 0;
+        let mut ran = false;
+        with_built_test_world(&[], grass_shelf, |w, types| {
+            ran = true;
+            let kind = Arc::new(types.types["minecraft:cow"].clone());
+            for seed in 0..40_i64 {
+                let mut m = Mob::with_random(
+                    1,
+                    kind.clone(),
+                    Vec3::new(0.5, 64.0, 0.5),
+                    0.0,
+                    EntityRandom::own(LegacyRandom::new(seed)),
+                );
+                // LandRandomPos's ten attempts (2h+1 = 21, 2v+1 = 15); a
+                // homeless cow's `toward` draws nothing.
+                let mut expected = m.random.clone();
+                for _ in 0..10 {
+                    let _ = expected.next_int_bound(21);
+                    let _ = expected.next_int_bound(15);
+                    let _ = expected.next_int_bound(21);
+                }
+                let pos = m.land_random_pos(w, 10, 7);
+                let probe = |r: &mut LegacyRandom| {
+                    (0..4)
+                        .map(|_| r.next_int_bound(1 << 20).unwrap_or(0))
+                        .collect::<Vec<_>>()
+                };
+                let draws = (probe(&mut m.random), probe(&mut expected));
+                assert_eq!(
+                    draws.0, draws.1,
+                    "seed {seed}: the stroll must draw what vanilla's ten attempts draw"
+                );
+                if let Some(p) = pos {
+                    found += 1;
+                    assert_eq!(p[1], 64.0, "seed {seed}: a grass-top spot");
+                    assert_eq!(
+                        w.block_name(p[0].floor() as i32, 63, p[2].floor() as i32),
+                        "minecraft:grass_block",
+                        "seed {seed}: over grass"
+                    );
+                }
+            }
+        });
+        assert!(ran, "vanilla data is missing");
+        assert!(found > 0, "some seed must stroll onto the grass");
     }
 }

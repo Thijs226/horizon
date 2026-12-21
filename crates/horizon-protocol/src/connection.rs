@@ -48,6 +48,13 @@ impl Stream {
             Self::Detached => Ok(()),
         }
     }
+    fn read_timeout(&self) -> std::io::Result<Option<Duration>> {
+        match self {
+            Self::Tcp(s) => s.read_timeout(),
+            Self::Memory(p) => Ok(*p.timeout.lock().unwrap()),
+            Self::Detached => Ok(None),
+        }
+    }
     fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
         match self {
             Self::Tcp(s) => s.set_write_timeout(timeout),
@@ -167,7 +174,32 @@ pub trait ClientboundRewriter: Send + Sync {
     fn rewrite(&self, packet: &mut crate::packets::play::Clientbound) -> bool;
 }
 
+#[cfg(windows)]
+struct WriteLimit {
+    current: Box<dyn Fn() -> Duration + Send + Sync>,
+    original: Option<Duration>,
+    applied: Option<Duration>,
+}
+
+#[cfg(windows)]
+impl WriteLimit {
+    fn apply(&mut self, stream: &Stream) -> Result<()> {
+        let left = (self.current)();
+        if left.is_zero() {
+            return Err(Error::timed_out());
+        }
+        let timeout = Some(self.original.map_or(left, |t| t.min(left)));
+        if self.applied != timeout {
+            stream.set_write_timeout(timeout)?;
+            self.applied = timeout;
+        }
+        Ok(())
+    }
+}
+
 pub struct ConnWriter {
+    #[cfg(windows)]
+    write_limit: Option<WriteLimit>,
     memory: bool,
     stream: Stream,
     encrypt: Option<Cfb8>,
@@ -341,6 +373,8 @@ impl Connection {
                 deadline: None,
             },
             writer: ConnWriter {
+                #[cfg(windows)]
+                write_limit: None,
                 memory,
                 stream: write,
                 encrypt: None,
@@ -369,6 +403,10 @@ impl Connection {
         self.reader.older_client = session.clone();
         self.writer.older_client = session;
     }
+    /// The older release this connection's client speaks to ([`Self::adapt`]), `None` for the pinned one.
+    pub fn older_server(&self) -> Option<crate::adapter::ServerVersion> {
+        self.reader.adapter.as_ref().map(|s| s.version)
+    }
     /// The older release this connection's client is on ([`Self::serve_older`]), `None` for the pinned one.
     pub fn older_client(&self) -> Option<crate::adapter::ServerVersion> {
         self.reader.older_client.as_ref().map(|s| s.version)
@@ -383,14 +421,43 @@ impl Connection {
         self.reader.threshold = t;
         self.writer.threshold = t;
     }
+    /// Connection.setupInboundCompression: what arrives is read with `threshold` (negative disables).
+    pub fn set_compression_inbound(&mut self, threshold: i32) {
+        self.reader.threshold = usize::try_from(threshold).ok();
+    }
+    /// Connection.setupOutboundCompression: what is sent is written with `threshold`.
+    pub fn set_compression_outbound(&mut self, threshold: i32) {
+        self.writer.threshold = usize::try_from(threshold).ok();
+    }
     /// Connection.setEncryptionKey: both directions keyed with the shared secret.
     pub fn enable_encryption(&mut self, secret: &[u8; 16]) {
-        let mut decrypt = Cfb8::new(secret, secret);
+        self.enable_encryption_keys((secret, secret), (secret, secret));
+    }
+    /// Connection.setInboundEncryptionKey: only what arrives is decrypted from now on.
+    pub fn enable_inbound_encryption(&mut self, key: &[u8; 16], iv: &[u8; 16]) {
+        let mut decrypt = Cfb8::new(key, iv);
         // Bytes already read past the last packet were sent encrypted.
         let r = &mut self.reader;
         decrypt.decrypt(&mut r.buffer[r.start..r.end]);
         self.reader.decrypt = Some(decrypt);
-        self.writer.encrypt = Some(Cfb8::new(secret, secret));
+    }
+    /// Connection.setOutboundEncryptionKey: only what is sent is encrypted from now on.
+    pub fn enable_outbound_encryption(&mut self, key: &[u8; 16], iv: &[u8; 16]) {
+        self.writer.encrypt = Some(Cfb8::new(key, iv));
+    }
+    /// Connection.setEncryptionKey with 26.4's per-direction keys and IVs: `inbound` decrypts what
+    /// arrives, `outbound` encrypts what is sent, each as `(key, iv)`.
+    pub fn enable_encryption_keys(
+        &mut self,
+        inbound: (&[u8; 16], &[u8; 16]),
+        outbound: (&[u8; 16], &[u8; 16]),
+    ) {
+        let mut decrypt = Cfb8::new(inbound.0, inbound.1);
+        // Bytes already read past the last packet were sent encrypted.
+        let r = &mut self.reader;
+        decrypt.decrypt(&mut r.buffer[r.start..r.end]);
+        self.reader.decrypt = Some(decrypt);
+        self.writer.encrypt = Some(Cfb8::new(outbound.0, outbound.1));
     }
     pub fn send(&mut self, body: &[u8]) -> Result<()> {
         self.writer.send(body)
@@ -476,6 +543,11 @@ impl ConnReader {
     /// Whether this reader uses the engine's in-memory transport.
     pub fn is_memory(&self) -> bool {
         self.memory
+    }
+
+    /// No bytes remain from a partial frame when the peer closes.
+    pub fn at_frame_boundary(&self) -> bool {
+        self.start == self.end
     }
 
     /// Block until a whole packet arrives: (id, payload).
@@ -706,6 +778,9 @@ impl ConnReader {
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<()> {
         Ok(self.stream.set_read_timeout(timeout)?)
     }
+    pub fn read_timeout(&self) -> Result<Option<Duration>> {
+        Ok(self.stream.read_timeout()?)
+    }
     /// Reads give up at `deadline`, however slowly the bytes come: each read of the socket waits
     /// no longer than what is left of it (nor than `read`, the timeout outside it), and one that
     /// would start after it fails as a read timeout. A plain read timeout restarts with every
@@ -744,9 +819,16 @@ impl Framing {
     }
 }
 impl ConnWriter {
+    /// An offline wire fixture must never process encrypted frames.
+    pub fn encrypted(&self) -> bool {
+        self.encrypt.is_some()
+    }
+
     /// Remove this exact writer, leaving an explicitly disconnected placeholder.
     pub fn take(&mut self) -> Self {
         let placeholder = Self {
+            #[cfg(windows)]
+            write_limit: None,
             memory: self.memory,
             stream: Stream::Detached,
             encrypt: None,
@@ -790,6 +872,14 @@ impl ConnWriter {
         self.adapter
             .as_ref()
             .and_then(|a| a.legacy_secure_chat_enforcement())
+    }
+
+    /// The hashed biome seed an older server sent last ([`crate::adapter::Session::biome_seed`]), live
+    /// after the writer moved to another thread; `None` for the pinned release, whose chunks carry their
+    /// biomes zoomed.
+    pub fn biome_seed_observer(&self) -> impl Fn() -> Option<i64> + Send + Sync + 'static {
+        let adapter = self.adapter.clone();
+        move || adapter.as_ref().map(|a| a.biome_seed())
     }
 
     /// Observe live secure-chat metadata after moving the writer to another thread.
@@ -977,41 +1067,78 @@ impl ConnWriter {
                 n
             };
             self.count_frames(1, (head_len + contents.len()) as i64);
-            let (mut head_at, mut body_at) = (0, 0);
-            while head_at < head_len || body_at < contents.len() {
-                let bufs = [
-                    IoSlice::new(&head[head_at..head_len]),
-                    IoSlice::new(&contents[body_at..]),
-                ];
-                let n = match self.stream.write_vectored(&bufs) {
-                    Ok(n) => n,
-                    // As `write_all` does: an interrupted write wrote
-                    // nothing, so retry with the same offsets instead of
-                    // failing the send.
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e.into()),
-                };
-                if n == 0 {
+            return self
+                .write_frame(&mut [IoSlice::new(&head[..head_len]), IoSlice::new(contents)]);
+        }
+        let mut framed = Vec::with_capacity(contents.len() + 3);
+        self.frame_into(contents, &mut framed);
+        #[cfg(windows)]
+        if self.write_limit.is_some() {
+            return self.write_frame(&mut [IoSlice::new(&framed)]);
+        }
+        self.stream.write_all(&framed)?;
+        Ok(())
+    }
+
+    fn write_frame(&mut self, mut bufs: &mut [IoSlice<'_>]) -> Result<()> {
+        while !bufs.is_empty() {
+            #[cfg(windows)]
+            if let Some(limit) = &mut self.write_limit {
+                limit.apply(&self.stream)?;
+            }
+            match self.stream.write_vectored(bufs) {
+                Ok(0) => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::WriteZero,
                         "failed to write whole frame",
                     )
                     .into());
                 }
-                if n <= head_len - head_at {
-                    head_at += n;
-                } else {
-                    body_at += n - (head_len - head_at);
-                    head_at = head_len;
+                Ok(n) => IoSlice::advance_slices(&mut bufs, n),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    // A Winsock send timeout leaves the stream indeterminate. A
+                    // keep-alive writer may be the only one to see this error.
+                    #[cfg(windows)]
+                    if self.write_limit.is_some() && e.kind() == std::io::ErrorKind::TimedOut {
+                        self.shutdown();
+                    }
+                    return Err(e.into());
                 }
             }
-            return Ok(());
         }
-        let mut framed = Vec::with_capacity(contents.len() + 3);
-        self.frame_into(contents, &mut framed);
-        self.stream.write_all(&framed)?;
         Ok(())
     }
+
+    /// Winsock shutdown need not wake a pending send. Bound each blocking frame
+    /// write, including retries, without extending the ordinary socket timeout.
+    /// The limit travels with the writer when it is handed to a queue.
+    #[cfg(windows)]
+    pub fn limit_writes(
+        &mut self,
+        current: impl Fn() -> Duration + Send + Sync + 'static,
+    ) -> Result<()> {
+        self.clear_write_limit()?;
+        let original = self.write_timeout()?;
+        self.write_limit = Some(WriteLimit {
+            current: Box::new(current),
+            original,
+            applied: original,
+        });
+        Ok(())
+    }
+
+    /// Put back the timeout that was in force before [`Self::limit_writes`].
+    #[cfg(windows)]
+    pub fn clear_write_limit(&mut self) -> Result<()> {
+        if let Some(old) = self.write_limit.take()
+            && old.original != old.applied
+        {
+            self.stream.set_write_timeout(old.original)?;
+        }
+        Ok(())
+    }
+
     /// [`Self::frame_into`] of what `frame::contents` makes of a body shorter than the
     /// compression threshold (a zero for the uncompressed size, then the body), written at
     /// once: no vector of its own, one copy of the body instead of two. The caller checked
@@ -1237,8 +1364,8 @@ mod tests {
     }
 
     /// A published body for an older client is in that client's numbering: the rewriter reads it
-    /// under this release's id and what it makes goes back down. 1.21.4 numbers custom_payload one
-    /// up from 26.3.
+    /// under this release's id and what it makes goes back down. 1.21.5 numbers custom_payload
+    /// 26, one up from pinned 26.4's 25 (1.21.4's 25 is the pinned one now).
     #[test]
     fn a_rewriter_reads_an_older_clients_published_payload() {
         use crate::packets::custom_payload::CustomPayload;
@@ -1255,7 +1382,7 @@ mod tests {
                 true
             }
         }
-        let version = crate::adapter::ServerVersion::V1_21_4;
+        let version = crate::adapter::ServerVersion::V1_21_5;
         let body = Clientbound::CustomPayload(CustomPayload {
             channel: "test:small".into(),
             data: vec![1, 2],
@@ -1299,7 +1426,8 @@ mod tests {
             Clientbound::AddEntity(AddEntity {
                 id: 5,
                 uuid: 9,
-                kind: 100,
+                // Pinned 100 has no 1.21.4 counterpart (the spawn would be dropped); 1 maps to 1.
+                kind: 1,
                 position: [1.5, 64.0, -3.25],
                 velocity: [0.25, 0.5, -0.125],
                 pitch: 0,
@@ -1441,6 +1569,8 @@ mod tests {
     fn writer(encrypted: bool) -> ConnWriter {
         ConnWriter {
             memory: false,
+            #[cfg(windows)]
+            write_limit: None,
             stream: Stream::Detached,
             encrypt: encrypted.then(|| Cfb8::new(&[7; 16], &[9; 16])),
             threshold: Some(256),
