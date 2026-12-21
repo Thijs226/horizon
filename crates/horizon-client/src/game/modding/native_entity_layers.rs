@@ -497,6 +497,7 @@ impl Game<'_> {
                     self.guarded_entity_draw(
                         &layer.failed,
                         partial,
+                        Some(horizon_client::mobs::render::entity_transform(mob)),
                         block,
                         pose,
                         step,
@@ -510,10 +511,17 @@ impl Game<'_> {
             };
             let failed = &layer.failed;
             let mut recorder = StockLayerRecorder::new(mob, stock_context);
-            let ok =
-                self.guarded_entity_draw(failed, partial, block, pose, step, light, out, |draw| {
-                    layer.inner.submit(&entity, parts, draw, &mut recorder)
-                });
+            let ok = self.guarded_entity_draw(
+                failed,
+                partial,
+                Some(horizon_client::mobs::render::entity_transform(mob)),
+                block,
+                pose,
+                step,
+                light,
+                out,
+                |draw| layer.inner.submit(&entity, parts, draw, &mut recorder),
+            );
             if ok && !recorder.requested.is_empty() {
                 for stock_layer in recorder.requested {
                     let start = out.len();
@@ -707,6 +715,7 @@ mod tests {
             armor_toughness: 0.0,
             knockback_resistance: 0.0,
             jump_strength: 0.42,
+            spawn_reinforcements: 0.0,
             attributes: Default::default(),
             item_stack_limits: Default::default(),
             gravity: 0.08,

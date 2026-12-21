@@ -190,6 +190,19 @@ pub enum Input {
 }
 
 impl Input {
+    /// The `ClickType` name (`ClickType.name()` in a crash report).
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Pickup => "PICKUP",
+            Self::QuickMove => "QUICK_MOVE",
+            Self::Swap => "SWAP",
+            Self::Clone => "CLONE",
+            Self::Throw => "THROW",
+            Self::QuickCraft => "QUICK_CRAFT",
+            Self::PickupAll => "PICKUP_ALL",
+        }
+    }
+
     pub fn parse(name: &str) -> Option<Self> {
         Some(match name {
             "PICKUP" => Self::Pickup,
@@ -1113,11 +1126,12 @@ impl Menu {
     pub fn set_data(&mut self, id: usize, value: i32) {
         self.touch();
         if self.state.kind == Kind::Lectern && id == 0 {
-            // Mth.clamp(page, 0, pageCount - 1).
+            // LecternBlockEntity.getPageInRange: Math.clamp(page, 0,
+            // Math.max(pageCount - 1, 0)), so a book with no pages is page 0.
             let count = self.state.containers[MAIN][0]
                 .as_ref()
                 .map_or(0, book_pages) as i32;
-            self.state.data[0] = value.max(0).min(count - 1);
+            self.state.data[0] = value.max(0).min((count - 1).max(0));
             return;
         }
         self.state.data[id] = value;

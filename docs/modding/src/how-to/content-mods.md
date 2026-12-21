@@ -809,7 +809,9 @@ namespaced `attribute`, a unique namespaced modifier `id`, a finite `amount`, an
 It is the effect `<id>:<name>`: `/effect give @s ruby:glow 30` gives it, saves and mobs keep it, and it reaches LAN and
 dedicated server players who run the same mods (its network id follows vanilla's). Its name is the translation
 `effect.<id>.<name>` from the mod's `assets/<id>/lang/`, its icon `assets/<id>/textures/mob_effect/<name>.png` (18x18,
-as vanilla's; without one it draws as the missing texture). The declaration supplies no tick behaviour. A world opened without the mod drops the effect from its players and mobs. Clients join a server
+as vanilla's; without one it draws as the missing texture). The declaration supplies no tick behaviour: a code mod's
+`apply_effect_tick` hook gives it one. There `event.heal`, `hurt`, `add_exhaustion` and `eat` act on the holder, and on a
+mob `set_delta_movement`, `stop_navigation` and `set_target` do too, applied when the hook returns. A world opened without the mod drops the effect from its players and mobs. Clients join a server
 only with the same mods' effects, as with its blocks.
 
 Code mods read a registered type's classification with `effect_key.category(host)`,
@@ -1127,8 +1129,10 @@ The fence: files go in the mod's own namespaces (`assets/<id>/`,
 (`data/minecraft/tags/`), to the convention tags NeoForge and Fabric mods
 share (`data/c/tags/`), to the blocks villagers of each job also work at
 (`data/horizon/tags/block/villager_secondary_poi/<job>.json`), to the golem-head tag
-(`data/horizon/tags/block/golem_heads.json`), and sources added to vanilla's atlases
-(`assets/minecraft/atlases/`), which follow vanilla's own as a reload appends them.
+(`data/horizon/tags/block/golem_heads.json`), sources added to vanilla's atlases
+(`assets/minecraft/atlases/`), which follow vanilla's own as a reload appends them, and a vanilla item's model
+definition (`assets/minecraft/items/<item>.json`, flat, one file per vanilla item), which changes how that item is
+drawn; the models and textures it names may be the mod's own or vanilla's.
 Templates and `sounds` name vanilla blocks; unknown keys are refused.
 
 Some Java mods ship their files under other names than their mod id (Towns and Towers, mod id `t_and_t`, under
@@ -1167,7 +1171,7 @@ Tags merge as a data pack's do. Every mod's file for one tag (vanilla's `data/mi
 `"replace": true` first drops what came before it, vanilla's entries and the earlier mods', and the mods after it
 add theirs, as a higher data pack does. Since the result depends on load order, the game says so in the log:
 "mod towns replaces data/minecraft/tags/worldgen/biome/has_structure/village_plains.json: vanilla's entries and those
-of adds are left out, ...". Only tags and `assets/minecraft/atlases/` files may use the `minecraft` namespace; other content stays in owned namespaces.
+of adds are left out, ...". Only tags, `assets/minecraft/atlases/` files and `assets/minecraft/items/<item>.json` item definitions may use the `minecraft` namespace; other content stays in owned namespaces.
 
 **Connecting a block to fences, walls or panes**
 

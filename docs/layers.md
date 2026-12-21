@@ -120,7 +120,8 @@ exposes. Ports to consoles and handhelds need them, and other projects can build
 
 - **Controllers:** the pad backend (gilrs), bindings, deadzones and the look curve, button glyphs, the pad's menu
   navigation and cursor, the controller settings, DualSense, Xbox One and DualShock 4 output. Today in
-  `horizon-client-input/src/gamepad.rs`, `game/pad.rs`, `game/pad_*.rs` and `game/pad/`, `pad_cursor.rs`,
+  `horizon-client-input/src/gamepad.rs`, `game/pad.rs`, `game/pad_*.rs` and `game/pad/`,
+  `horizon-controllers` (`pad_cursor.rs`, re-exported as `horizon_client_render::pad_cursor`),
   `pad_glyph.rs`, `controller_ui.rs`, and `horizon-dualsense`. The engine's hooks:
   - **Actions.** Every input the game reads is an `Action`, vanilla's key mappings (`horizon-client-input/src/actions.rs`),
     and code asks whether an action is held (`held.rs`), never a key. A pad presses and holds actions like a
@@ -139,7 +140,8 @@ exposes. Ports to consoles and handhelds need them, and other projects can build
   in M6. Until then the pad code stays in its own modules, so that move is a pure file move.
 - **Splitscreen:** more local players, each its own `Game` joined to P1's server thread through memory; which
   device drives which player; the setup screen, window layouts and profiles. Today in `game/split.rs` and
-  `game/split/`, `split_layout.rs`, `split_map.rs`, `split_profiles.rs`, `split_ui.rs`. It draws through the
+  `game/split/`, `split_profiles.rs`, `split_ui.rs`, and `horizon-splitscreen` (`split_layout.rs`,
+  `split_map.rs`, still under the engine crates until the rest moves). It draws through the
   engine's compositor (see [Engine](#engine)), and its input comes through the input hooks above, one input
   source per player.
 
@@ -671,7 +673,9 @@ fails when:
   record rank), and the surface report checks that the bump's breaking change is noted. A new host call may add its own guest forwarder: a wasm guest links a call
   by its name and signature hash, so the import positions after it may move, as may the record numbers of the types
   after one it brings in, as long as they keep their order. A handler trait (a mod's object the game calls back,
-  `Arc<dyn Trait>`) that an added call takes may add its own view line and its methods' dispatch arms. A new
+  `Arc<dyn Trait>`) that an added call takes may add its own view line and its methods' dispatch arms; so may one
+  the vocabulary newly registers with `handler!` (a new capability's handler), with its provider-generic codec
+  lines, held impls and arms. A new
   method on an existing held object must add both its named import and the matching dispatch arm with a fresh
   id for that receiver and method. A global hook can add an `ItemPart` override under the same `HookId`
   (`part = "item"`): only the dispatch id and receiver of the new arm may differ from the global arm. The
