@@ -30,6 +30,8 @@ impl Game<'_> {
                 .as_ref()
                 .map(|p| [p.position.x, p.position.y, p.position.z]);
             e.vehicle = g.vehicle_loot_entity(g.riding).map(Box::new);
+            // `Entity.get(CUSTOM_DATA)` of the player, as `custom_data_of` answers it (empty without one).
+            e.custom_data = g.custom_data_of(super::super::commands::Target::Player);
             let slots = [
                 ("mainhand", g.stack_in(g.selected)),
                 ("offhand", g.stack_in(crate::game::shield::OFFHAND_SLOT)),
