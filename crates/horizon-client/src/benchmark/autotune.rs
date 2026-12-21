@@ -44,6 +44,7 @@ pub(super) fn build_world(
 ) -> Result<PathBuf, String> {
     let generated = |control: &Control| control.status()["generated_chunks"].as_u64().unwrap_or(0);
     let before = generated(control);
+    super::check_world_owned(&setup.game_dir)?;
     control.call(&format!("open {WORLD} {SEED} creative"))?;
     mark_world(&setup.game_dir)?;
     let begun = Instant::now();
@@ -51,6 +52,14 @@ pub(super) fn build_world(
     poll(control, super::LOAD_LIMIT, |status| {
         !status["player"]["position"].is_null() && status["screen"] != "title"
     })?;
+    // The game loads out to its own render distance: a world "of radius N" is only built when that is N.
+    let active = control.status()["render_distance"].as_u64();
+    if active != Some(u64::from(radius)) {
+        return Err(format!(
+            "the world was requested at radius {radius}, but the game's render distance is {}",
+            active.map_or_else(|| "unknown".to_owned(), |d| d.to_string())
+        ));
+    }
     let need = view_chunks(u64::from(radius)).max(1) as f64;
     let (_, start, end, pitch) = SCENES[1];
     let progress = setup.game_dir.join(WORLD_PROGRESS_FILE);

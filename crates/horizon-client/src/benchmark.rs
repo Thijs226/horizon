@@ -424,7 +424,10 @@ fn measure(
         _ => {}
     }
     // A settings trial opens the world its supervisor copied in; the others start from scratch.
-    if !matches!(scenario, Scenario::Autotune { .. }) {
+    if matches!(scenario, Scenario::Autotune { .. }) {
+        // Reusing the supervisor's copy must not adopt (and later delete) someone else's save.
+        check_world_owned(&setup.game_dir)?;
+    } else {
         replace_world(&setup.game_dir)?;
     }
     control.call(&format!("open {WORLD} {SEED} creative"))?;
@@ -749,17 +752,24 @@ fn mark_world(game_dir: &Path) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
-/// Removes the previous run's world, never one the benchmark didn't create.
-fn replace_world(game_dir: &Path) -> Result<(), String> {
+/// Refuses a world of the benchmark's name that it didn't create.
+fn check_world_owned(game_dir: &Path) -> Result<(), String> {
     let world = game_dir.join("saves").join(WORLD);
-    if !world.exists() {
-        return Ok(());
-    }
-    if !world.join(MARKER).exists() {
+    if world.exists() && !world.join(MARKER).exists() {
         return Err(format!(
             "{} exists and was not created by the benchmark: rename it",
             world.display()
         ));
+    }
+    Ok(())
+}
+
+/// Removes the previous run's world, never one the benchmark didn't create.
+fn replace_world(game_dir: &Path) -> Result<(), String> {
+    check_world_owned(game_dir)?;
+    let world = game_dir.join("saves").join(WORLD);
+    if !world.exists() {
+        return Ok(());
     }
     std::fs::remove_dir_all(&world).map_err(|e| e.to_string())
 }

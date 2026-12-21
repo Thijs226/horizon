@@ -455,11 +455,13 @@ impl Session {
             let profile = chosen.with(&chosen.graphics_api, second);
             return (!self.tried(&profile)).then_some(profile);
         }
+        // The first target whose next check is still untried: a tried Quality check must not hide
+        // Balanced's.
         [Target::Quality, Target::Balanced]
             .into_iter()
-            .find_map(|target| self.search(&chosen, target).check)
+            .filter_map(|target| self.search(&chosen, target).check)
             .map(|rd| chosen.with(&chosen.graphics_api, rd))
-            .filter(|profile| !self.tried(profile))
+            .find(|profile| !self.tried(profile))
     }
 
     fn second_distance(&self, probe: &Measurement) -> u32 {
@@ -543,9 +545,12 @@ impl Session {
                 }
             }
             (Some(l), Some(h)) if h - l <= STEP => done(Some(l), false),
+            // A slow trial lowered the cap to or below the last passing distance: nothing higher is
+            // measured, so the estimate stands.
+            (Some(l), Some(_)) if l >= cap => done(Some(l), false),
             (Some(l), Some(h)) => {
                 // Between two measured distances: the fit's guess, kept a step from both ends
-                // where there is room and else halfway.
+                // where there is room and else halfway, and never past the cap.
                 let guess = if h - l > 2 * STEP {
                     predicted.unwrap_or((l + h) / 2).clamp(l + STEP, h - STEP)
                 } else {
@@ -554,7 +559,7 @@ impl Session {
                 Search {
                     rd: Some(l),
                     estimated: false,
-                    check: Some(guess.clamp(l + 1, h - 1)),
+                    check: Some(guess.min(cap).clamp(l + 1, h - 1)),
                 }
             }
             (Some(l), None) => {
@@ -600,7 +605,7 @@ impl Session {
         let balanced = self.search(chosen, Target::Balanced);
         let (balanced_rd, balanced_basis, balanced_estimated) = match balanced.rd {
             Some(rd) => (
-                rd.clamp(performance_rd, quality_rd),
+                rd.min(quality_rd),
                 Basis::HoldsRefresh { hz },
                 balanced.estimated,
             ),
