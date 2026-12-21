@@ -1,7 +1,8 @@
 //! Engine-owned tag reads passed only while evaluating custom loot kinds.
 
 /// Authoritative tag reads without a game or registry borrow.
-/// Registry names are vanilla directory names (`item`, `block`, `fluid`).
+/// Registry names are vanilla directory names (`item`, `block`, `fluid`, `entity_type`,
+/// `block_entity_type`).
 pub trait LootTags {
     /// Members of one tag in its resolved order. Unknown tags are empty.
     fn members(&self, registry: &str, tag: &str) -> Vec<String>;

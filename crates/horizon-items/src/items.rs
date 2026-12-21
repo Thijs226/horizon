@@ -592,6 +592,9 @@ pub struct Items {
     /// Entity type tag name -> member type ids, a world's data packs' over the game's own
     /// (`TagLoader.loadTagsForExistingRegistries`): what `Entity.is(TagKey)` reads.
     pub entity_type_tags: Arc<HashMap<String, HashSet<String>>>,
+    /// Block entity type tag name -> member type ids, a world's data packs' over the game's
+    /// own: what a mod listing a block entity type's tags reads.
+    pub block_entity_type_tags: Arc<HashMap<String, HashSet<String>>>,
     loot: Arc<horizon_world::loot::LootTables>,
     /// `Registries.PREDICATE`: what a table's string condition names, which a
     /// pack replaces or adds to (`LootItemCondition.CODEC`).
@@ -609,15 +612,15 @@ pub struct Items {
     pub enchantments: Arc<crate::enchant::Enchantments>,
 }
 impl Items {
-    /// This table with a server's block, item and entity type tags in place
-    /// of its own (`ClientboundUpdateTagsPacket`): each tag's members in the
-    /// order sent, which is `TagLoader`'s. `None` keeps this table's tags of
-    /// that kind.
+    /// This table with a server's block, item, entity type and block entity type tags in
+    /// place of its own (`ClientboundUpdateTagsPacket`): each tag's members in the order
+    /// sent, which is `TagLoader`'s. `None` keeps this table's tags of that kind.
     pub fn with_tags(
         &self,
         block_tags: Option<HashMap<String, Vec<String>>>,
         item_tags: Option<HashMap<String, Vec<String>>>,
         entity_type_tags: Option<HashMap<String, Vec<String>>>,
+        block_entity_type_tags: Option<HashMap<String, Vec<String>>>,
     ) -> Self {
         let mut items = self.clone();
         if let Some(tags) = block_tags {
@@ -636,6 +639,13 @@ impl Items {
         }
         if let Some(tags) = entity_type_tags {
             items.entity_type_tags = Arc::new(
+                tags.into_iter()
+                    .map(|(name, members)| (name, members.into_iter().collect()))
+                    .collect(),
+            );
+        }
+        if let Some(tags) = block_entity_type_tags {
+            items.block_entity_type_tags = Arc::new(
                 tags.into_iter()
                     .map(|(name, members)| (name, members.into_iter().collect()))
                     .collect(),
@@ -1178,6 +1188,7 @@ impl Items {
         defaults: &ItemDefaults,
     ) -> Result<Self> {
         let entity_tags = load_tags(root, "entity_type", overlay)?;
+        let block_entity_tags = load_tags(root, "block_entity_type", overlay)?;
         let by_item = |name: &str| -> Result<HashMap<String, String>> {
             let path = root.join(name);
             match fs::read(&path) {
@@ -1447,6 +1458,7 @@ impl Items {
             structure_tag_order: load_tag_lists(root, "worldgen/structure", overlay)?,
             potion_tag_order: load_tag_lists(root, "potion", overlay)?,
             entity_type_tags: Arc::new(entity_tags),
+            block_entity_type_tags: Arc::new(block_entity_tags),
             loot,
             predicates: Arc::new(predicates),
             songs: load_songs(root, overlay),
@@ -1539,6 +1551,7 @@ impl Items {
             structure_tag_order: HashMap::new(),
             potion_tag_order: HashMap::new(),
             entity_type_tags: Default::default(),
+            block_entity_type_tags: Default::default(),
             loot: Default::default(),
             predicates: Default::default(),
             songs: HashMap::new(),

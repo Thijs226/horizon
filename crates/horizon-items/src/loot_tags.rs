@@ -7,6 +7,8 @@ impl horizon_world::loot::LootTags for Items {
             "item" => &self.item_tag_order,
             "block" => &self.block_tag_order,
             "fluid" => &self.fluid_tag_order,
+            "entity_type" => return sorted_members(&self.entity_type_tags, tag),
+            "block_entity_type" => return sorted_members(&self.block_entity_type_tags, tag),
             _ => return Vec::new(),
         }
         .get(tag)
@@ -18,6 +20,8 @@ impl horizon_world::loot::LootTags for Items {
             "item" => &self.item_tags,
             "block" => &self.block_tags,
             "fluid" => &self.fluid_tags,
+            "entity_type" => &self.entity_type_tags,
+            "block_entity_type" => &self.block_entity_type_tags,
             _ => return false,
         }
         .get(tag)
@@ -28,6 +32,8 @@ impl horizon_world::loot::LootTags for Items {
             "item" => &self.item_tags,
             "block" => &self.block_tags,
             "fluid" => &self.fluid_tags,
+            "entity_type" => &self.entity_type_tags,
+            "block_entity_type" => &self.block_entity_type_tags,
             _ => return Some(Vec::new()),
         };
         let mut names: Vec<String> = tags.keys().cloned().collect();
@@ -39,12 +45,24 @@ impl horizon_world::loot::LootTags for Items {
     }
 }
 
+/// Members of a registry tag the item table keeps only as a set: sorted for a
+/// deterministic order.
+fn sorted_members(
+    tags: &std::collections::HashMap<String, std::collections::HashSet<String>>,
+    tag: &str,
+) -> Vec<String> {
+    let mut members: Vec<String> = tags.get(tag).into_iter().flatten().cloned().collect();
+    members.sort_unstable();
+    members
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::items::TagRegistry;
     use horizon_world::loot::LootTags;
     use std::collections::HashMap;
+    use std::sync::Arc;
 
     #[test]
     fn loot_reads_use_current_registry_and_member_order() {
@@ -76,5 +94,48 @@ mod tests {
         items.set_tags(TagRegistry::Item, HashMap::new());
         assert!(!items.contains("item", "test:tag", "minecraft:stick"));
         assert_eq!(items.members("block", "test:tag"), ["minecraft:stone"]);
+    }
+
+    #[test]
+    fn entity_and_block_entity_type_tags_are_read_by_reverse_queries() {
+        let mut items = Items::for_tests(HashMap::new());
+        items.entity_type_tags = Arc::new(HashMap::from([(
+            "minecraft:undead".into(),
+            ["minecraft:zombie".into(), "minecraft:skeleton".into()]
+                .into_iter()
+                .collect(),
+        )]));
+        items.block_entity_type_tags = Arc::new(HashMap::from([
+            (
+                "test:containers".into(),
+                ["minecraft:chest".into()].into_iter().collect(),
+            ),
+            ("test:empty".into(), std::collections::HashSet::new()),
+        ]));
+
+        assert!(items.contains("entity_type", "minecraft:undead", "minecraft:zombie"));
+        assert!(!items.contains("entity_type", "minecraft:undead", "minecraft:cow"));
+        assert!(!items.contains("entity_type", "test:missing", "minecraft:zombie"));
+        assert_eq!(
+            items.members("entity_type", "minecraft:undead"),
+            ["minecraft:skeleton", "minecraft:zombie"]
+        );
+        assert!(items.members("entity_type", "test:missing").is_empty());
+        assert_eq!(
+            items.tag_names("entity_type"),
+            Some(vec!["minecraft:undead".to_owned()])
+        );
+
+        assert!(items.contains("block_entity_type", "test:containers", "minecraft:chest"));
+        assert!(!items.contains("block_entity_type", "test:containers", "minecraft:furnace"));
+        assert_eq!(
+            items.members("block_entity_type", "test:containers"),
+            ["minecraft:chest"]
+        );
+        assert!(items.members("block_entity_type", "test:empty").is_empty());
+        assert_eq!(
+            items.tag_names("block_entity_type"),
+            Some(vec!["test:containers".to_owned(), "test:empty".to_owned()])
+        );
     }
 }

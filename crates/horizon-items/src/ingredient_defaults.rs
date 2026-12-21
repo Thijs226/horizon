@@ -9,6 +9,7 @@ impl Items {
             root, overlay, defaults,
         )?);
         let entity_type_tags = load_tags(root, "entity_type", overlay)?;
+        let block_entity_type_tags = load_tags(root, "block_entity_type", overlay)?;
         let mut items = Self {
             items: Default::default(),
             block_items: Default::default(),
@@ -28,6 +29,7 @@ impl Items {
             structure_tag_order: load_tag_lists(root, "worldgen/structure", overlay)?,
             potion_tag_order: load_tag_lists(root, "potion", overlay)?,
             entity_type_tags: Arc::new(entity_type_tags),
+            block_entity_type_tags: Arc::new(block_entity_type_tags),
             loot: Default::default(),
             predicates: Default::default(),
             songs: HashMap::new(),

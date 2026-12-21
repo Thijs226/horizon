@@ -1876,6 +1876,7 @@ impl LootData {
             "enchantment",
             "instrument",
             "entity_type",
+            "block_entity_type",
             "damage_type",
             // What `location_check`'s `biomes` names.
             "worldgen/biome",

@@ -86,6 +86,25 @@ impl Game<'_> {
             let tags = tags.iter().map(|(tag, ids)| (tag.clone(), members(ids)));
             items.set_tags(registry, tags.collect());
         }
+        for (key, target) in [
+            ("minecraft:entity_type", &mut items.entity_type_tags),
+            (
+                "minecraft:block_entity_type",
+                &mut items.block_entity_type_tags,
+            ),
+        ] {
+            let Some(tags) = r.registries.tags.get(key) else {
+                continue;
+            };
+            let members = |ids: &[i32]| -> std::collections::HashSet<String> {
+                ids.iter().filter_map(|&id| names.name(key, id)).collect()
+            };
+            *target = Arc::new(
+                tags.iter()
+                    .map(|(tag, ids)| (tag.clone(), members(ids)))
+                    .collect(),
+            );
+        }
         if let Some(entries) = r.registries.registries.get("minecraft:damage_type") {
             let ids = entries.iter().map(|(name, _)| name.clone()).collect();
             let damage_tags = r
@@ -154,6 +173,8 @@ mod tests {
         dirt_in_block_tag: Option<bool>,
         stick_in_item_tag: Option<bool>,
         lava_in_fluid_tag: Option<bool>,
+        entity_type_tags: Option<Vec<String>>,
+        block_entity_type_tags: Option<Vec<String>>,
     }
 
     struct Probe(Arc<Mutex<Vec<Seen>>>);
@@ -168,6 +189,13 @@ mod tests {
             let key = |tag| tags.key(&Identifier::parse(tag).unwrap()).unwrap();
             let stick = host.item_key(&Identifier::parse("minecraft:stick").unwrap());
             let items = tags.items(key("test:items"));
+            let listed = |keys: Option<Vec<mod_api::TagKey>>| {
+                keys.map(|keys| {
+                    keys.into_iter()
+                        .map(|key| tags.name(key).unwrap().to_string())
+                        .collect()
+                })
+            };
             self.0.lock().unwrap().push(Seen {
                 cause: event.cause,
                 items: items.map(|keys| keys.into_iter().map(|key| key.id(host)).collect()),
@@ -176,6 +204,8 @@ mod tests {
                 dirt_in_block_tag: host.block_in_tag(block_key("minecraft:dirt"), "test:blocks"),
                 stick_in_item_tag: tags.is_in_tag(stick.unwrap(), key("test:items")),
                 lava_in_fluid_tag: host.fluid_in_tag("minecraft:lava", "test:fluids"),
+                entity_type_tags: listed(tags.entity_type_tags("minecraft:zombie")),
+                block_entity_type_tags: listed(tags.block_entity_type_tags("minecraft:furnace")),
             });
         }
     }
@@ -249,6 +279,16 @@ mod tests {
                         ),
                         ("minecraft:item", "test:items", &["minecraft:stick"]),
                         ("minecraft:fluid", "test:fluids", &["minecraft:lava"]),
+                        (
+                            "minecraft:entity_type",
+                            "test:undead",
+                            &["minecraft:zombie"],
+                        ),
+                        (
+                            "minecraft:block_entity_type",
+                            "test:machines",
+                            &["minecraft:furnace"],
+                        ),
                     ],
                 ));
                 assert!(seen.lock().unwrap().is_empty());
@@ -268,6 +308,8 @@ mod tests {
                         dirt_in_block_tag: Some(true),
                         stick_in_item_tag: Some(true),
                         lava_in_fluid_tag: Some(true),
+                        entity_type_tags: names(&["test:undead"]),
+                        block_entity_type_tags: names(&["test:machines"]),
                     }]
                 );
 
@@ -292,6 +334,8 @@ mod tests {
                         dirt_in_block_tag: Some(true),
                         stick_in_item_tag: Some(false),
                         lava_in_fluid_tag: Some(true),
+                        entity_type_tags: names(&["test:undead"]),
+                        block_entity_type_tags: names(&["test:machines"]),
                     }
                 );
             });
