@@ -486,9 +486,6 @@ pub struct LootEntity {
     pub frog_variant: Option<String>,
     /// A chicken's variant id (`minecraft:warm`).
     pub chicken_variant: Option<String>,
-    /// `Entity.get(CUSTOM_NAME)`: the live Text component as JSON, when the
-    /// entity is named. `None` without a name, or unprojected.
-    pub custom_name: Option<Value>,
     /// `Entity.get(CUSTOM_DATA)`: the entity's `data` compound. `None` is an
     /// unprojected capture (the predicate fails closed there); an empty
     /// compound is real absence.
@@ -7999,7 +7996,7 @@ mod entity_place_tests {
             &named(serde_json::json!({"minecraft:custom_name": {}})),
             &zombie
         ));
-        zombie.custom_name = Some(serde_json::json!("Bob"));
+        zombie.custom_name = Some(Tag::String("Bob".into()));
         assert!(ask(
             &named(serde_json::json!({"minecraft:custom_name": {}})),
             &zombie

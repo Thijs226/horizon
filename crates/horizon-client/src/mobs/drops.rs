@@ -482,18 +482,6 @@ pub fn loot_entity(m: &Mob, vehicle: Option<LootEntity>) -> LootEntity {
     if s == S::Chicken {
         e.chicken_variant = super::finalize::variant_component(m).map(|(_, id)| id);
     }
-    // `Entity.get(CUSTOM_NAME)`: the styled component, as the advancement
-    // views project it; a plain name with no component (a mod's) is still
-    // a literal text component.
-    e.custom_name = m
-        .custom_name_text
-        .as_ref()
-        .map(|t| t.component())
-        .or_else(|| {
-            m.custom_name
-                .as_ref()
-                .map(|n| crate::text::Text::literal(n.as_str()).component())
-        });
     // `Villager.getVillagerData().type()` (also ZombieVillager's), the
     // `minecraft:villager/variant` a predicate reads.
     if matches!(s, S::Villager | S::ZombieVillager) {
@@ -504,8 +492,8 @@ pub fn loot_entity(m: &Mob, vehicle: Option<LootEntity>) -> LootEntity {
         ));
     }
     e.powered = s == S::Creeper && m.extra.charged;
-    // `CopyNameFunction`'s entity source: the mob's custom name as its
-    // saved component tag.
+    // `Entity.get(CUSTOM_NAME)` and `CopyNameFunction`'s entity source: the
+    // mob's custom name as its saved component tag.
     e.custom_name = m.custom_name_tag();
     e.equipment = SLOTS
         .iter()
