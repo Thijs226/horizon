@@ -285,7 +285,7 @@ pub const HORIZON_CLIENTS_ONLY_REASON: &str =
 pub const ACCEPT_OLDER_CLIENTS: &str = "horizon-accept-older-clients";
 /// What a 26.2 client is told while only its packet ids are translated (#10404).
 pub const OLDER_CLIENTS_UNFINISHED: &str =
-    "This server lets 26.2 join, but Horizon cannot translate 26.2 yet: join with 26.4";
+    "This server lets 26.2 join, but Horizon cannot translate 26.2 yet: join with 26.4.1";
 
 /// How the server side of the network behaves: an integrated server's LAN
 /// uses the defaults, a dedicated server takes them from server.properties.
@@ -1207,6 +1207,15 @@ impl Shared {
             .filter(|e| !own(e.conn))
             .map(FarPlayer::of)
             .collect()
+    }
+    /// Visit `(entity_id, uuid)` of every player of the other hubs, without cloning
+    /// [`FarPlayer`] names, places or senders.
+    pub fn roster_far_ids(&self, own: impl Fn(u32) -> bool, mut visit: impl FnMut(u32, u128)) {
+        for e in self.roster.lock().unwrap().iter() {
+            if !own(e.conn) {
+                visit(e.entity_id, e.uuid);
+            }
+        }
     }
     /// The far-terrain seat of `conn` if they are in the roster for `dimension` (or have no
     /// recorded place yet), so a terrain-view change on another hub can unsettle it at once.
@@ -2577,7 +2586,7 @@ mod tests {
             lan.shared
                 .status_for(775, 775, None, "play.example.org")
                 .unwrap(),
-            r#"{"description":"Status","players":{"max":8,"online":0},"version":{"name":"26.4","protocol":775}}"#
+            r#"{"description":"Status","players":{"max":8,"online":0},"version":{"name":"26.4.1","protocol":775}}"#
         );
         assert!(lan.shared.take_status_asks().is_empty());
     }
@@ -2630,7 +2639,7 @@ mod tests {
         ask.reply.send(Some(parts)).unwrap();
         assert_eq!(
             asker.join().unwrap().unwrap(),
-            r#"{"description":"Hello","players":{"max":100,"online":3,"sample":[{"id":"12345678-9abc-def0-1234-56789abcdef0","name":"Alice"}]},"version":{"name":"26.4","protocol":775}}"#
+            r#"{"description":"Hello","players":{"max":100,"online":3,"sample":[{"id":"12345678-9abc-def0-1234-56789abcdef0","name":"Alice"}]},"version":{"name":"26.4.1","protocol":775}}"#
         );
     }
 
@@ -2642,7 +2651,7 @@ mod tests {
         parts.hide_players = true;
         assert_eq!(
             lan.shared.render_status(&parts, 775),
-            r#"{"description":"Status","version":{"name":"26.4","protocol":775}}"#
+            r#"{"description":"Status","version":{"name":"26.4.1","protocol":775}}"#
         );
         lan.shared.set_status_hook(true);
         let shared = lan.shared.clone();
