@@ -451,13 +451,13 @@ fn dense_mob_farm_constrained_link_reduces_outbound_bytes_without_culling() {
                       start_tick: u64,
                       ticks: u64|
      -> (usize, usize) {
-        hub.guests[0]
-            .sender
-            .pending
-            .store(pending_bytes, Ordering::Relaxed);
         let mut total_bytes = 0usize;
         let mut total_packets = 0usize;
         for step in 0..ticks {
+            hub.guests[0]
+                .sender
+                .pending
+                .store(pending_bytes, Ordering::Relaxed);
             for (i, m) in mobs.iter_mut().enumerate() {
                 let phase = (step + i as u64) as f64;
                 m.position[0] += (phase * 0.37).sin() * 0.04;
@@ -747,4 +747,67 @@ fn overdue_unanswered_pings_flag_without_sending_teleport_setback() {
         hub.guests[0].awaiting_teleport.is_none(),
         "overdue unanswered pings must not issue a teleport setback into a stalled link"
     );
+}
+
+#[test]
+fn tiny_relative_moves_arrive_without_drift_across_congestion_changes() {
+    use crate::lan::entity::Tracker;
+    use horizon_protocol::packets::play::{MoveEntity, MoveEntityPos, VecDelta};
+    let mobs = [17].into_iter().collect();
+    let mut tracker = Tracker::default();
+    let mut viewer = [0.0; 3];
+    let mut server = [0.0; 3];
+    let mut positions = std::collections::VecDeque::from([[0.0; 3]]);
+    let mut rng = 16807_u32;
+    for tick in 0..4096_u64 {
+        let mut out = vec![];
+        if tick % 16 < 12 {
+            let step = std::array::from_fn(|_| {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                (rng % 513) as i16 - 256
+            });
+            for (s, d) in server.iter_mut().zip(step) {
+                *s += f64::from(d) / 4096.0;
+            }
+            out.push(
+                C::MoveEntityPos(MoveEntityPos(MoveEntity {
+                    id: 17,
+                    delta: Some(VecDelta::Stepped(vec![(step, 1)], true)),
+                    rotation: None,
+                    on_ground: true,
+                }))
+                .encode()
+                .into(),
+            );
+        }
+        match tick % 83 {
+            0..=73 => mob_flow::pace(&mut tracker, &mut out, &mobs, tick, true),
+            74..=78 => mob_flow::pace(&mut tracker, &mut out, &mobs, tick, false),
+            _ => mob_flow::flush(&mut tracker, &mut out),
+        }
+        for body in out {
+            let mut r = horizon_protocol::buf::Reader::new(&body);
+            let C::MoveEntityPos(p) = C::decode(r.varint().unwrap(), r.rest()).unwrap() else {
+                panic!("move")
+            };
+            viewer = p.0.delta.unwrap().end(viewer);
+        }
+        // The viewer may lag by at most three ticks under severe congestion
+        // or one tick under moderate congestion. Any skipped delta would
+        // leave it off the recorded trajectory even after the queue drains.
+        positions.push_front(server);
+        positions.truncate(4);
+        let lag = match tick % 83 {
+            0..=73 => 3,
+            74..=78 => 1,
+            _ => 0,
+        };
+        assert!(
+            positions.iter().take(lag + 1).any(|&p| p == viewer),
+            "tick {tick}: viewer {viewer:?}, server {server:?}"
+        );
+        if tick % 16 == 15 || lag == 0 {
+            assert_eq!(viewer, server, "tick {tick}");
+        }
+    }
 }

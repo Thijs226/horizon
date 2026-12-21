@@ -5,7 +5,7 @@ use super::guest::Guest;
 use super::hub::{HostEvent, Hub, TickCtx};
 use super::prediction::{self, LagCredit};
 use crate::collisions::SceneCollisions;
-use horizon_anticheat::{Check, Config, FlagContext};
+use horizon_anticheat::{Check, CircuitBreaker, Config, FlagContext, GraceReason, SkipMetrics};
 use horizon_core::geometry::{Aabb, Vec3};
 use horizon_core::nbt::{JavaString, Tag};
 use std::{
@@ -68,6 +68,10 @@ pub struct Anticheat {
     tick_budget_start: Instant,
     /// Total replay turns skipped due to per-tick CPU budget exhaustion.
     pub budget_skips: u64,
+    /// Shared per-check FP circuit breaker (locked only on slow-path flags).
+    pub breaker: Arc<Mutex<CircuitBreaker>>,
+    /// Data-reliability / skip counters.
+    pub skips: SkipMetrics,
     /// `[anticheat.recorder]`, when it is on.
     pub recorder: Option<Box<super::recorder::Recorder>>,
 }
@@ -101,6 +105,8 @@ impl Anticheat {
             replayed_ticks_this_tick: 0,
             tick_budget_start: Instant::now(),
             budget_skips: 0,
+            breaker: Arc::default(),
+            skips: SkipMetrics::default(),
         }
     }
 
@@ -123,6 +129,8 @@ impl Anticheat {
             replayed_ticks_this_tick: 0,
             tick_budget_start: Instant::now(),
             budget_skips: 0,
+            breaker: Arc::clone(&self.breaker),
+            skips: SkipMetrics::default(),
             recorder: None,
         }
     }
@@ -174,6 +182,13 @@ impl Anticheat {
         self.is_stalled() || self.mspt_ms() > LAG_MSPT_THRESHOLD_MS
     }
 
+    /// Effective check mode after applying any active FP circuit-breaker downgrade.
+    pub(super) fn effective_mode(&self, check: Check, now_ms: f64) -> horizon_anticheat::CheckMode {
+        let configured = self.config.actions(check).mode;
+        let breaker = self.breaker.lock().unwrap_or_else(PoisonError::into_inner);
+        breaker.effective_mode(check, configured, &self.config.circuit_breaker, now_ms)
+    }
+
     /// Total log entries dropped due to bounded channel saturation.
     pub fn dropped_logs(&self) -> u64 {
         self.dropped_logs.load(Ordering::Relaxed)
@@ -181,6 +196,10 @@ impl Anticheat {
 
     /// A guest admitted at hub tick `now`.
     pub(super) fn admitted(&mut self, g: &mut Guest, now: u64) {
+        let now_ms = self.now_ms(now);
+        g.anticheat
+            .grace
+            .grant(GraceReason::Join, now_ms, &self.config.grace);
         if let Some(lag) = self.returning_lag_credit(g.uuid, now) {
             g.record.get_or_insert_default().set_lag(lag);
         }
@@ -404,7 +423,21 @@ impl Hub {
     pub fn anticheat_note_budget_skip(&mut self) {
         if let Some(ac) = self.anticheat.as_deref_mut() {
             ac.budget_skips = ac.budget_skips.saturating_add(1);
+            ac.skips.budget_exceeded = ac.skips.budget_exceeded.saturating_add(1);
         }
+    }
+
+    /// Grants a per-player transition grace window to guest `i`.
+    pub(super) fn anticheat_grace(&mut self, i: usize, reason: GraceReason) {
+        let ticks = self.ticks;
+        let Some(ac) = self.anticheat.as_deref() else {
+            return;
+        };
+        let now_ms = ac.now_ms(ticks);
+        let grace_cfg = ac.config.grace;
+        self.guests.update(i, |g| {
+            g.anticheat.grace.grant(reason, now_ms, &grace_cfg);
+        });
     }
 
     /// Records how long this hub's server or region tick took to execute, for lag-based
@@ -454,6 +487,7 @@ impl Hub {
                     &detail,
                     pings as f64,
                     super::prediction::record::UNANSWERED as f64,
+                    None,
                     events,
                     Setback::Skip,
                 );
@@ -488,6 +522,7 @@ impl Hub {
                 &format!("{ahead:.0} ms ahead"),
                 ahead,
                 eff_tol,
+                Some(horizon_anticheat::SignalKind::TimerPace),
                 events,
                 Setback::Allow(None),
             );
@@ -546,6 +581,7 @@ impl Hub {
                         &detail,
                         foul.observed,
                         foul.allowed,
+                        Some(horizon_anticheat::SignalKind::ReachDistance),
                         events,
                         Setback::Allow(None),
                     ) {
@@ -571,8 +607,8 @@ impl Hub {
         let Some(ac) = self.anticheat.as_deref() else {
             return false;
         };
-        let combat_cfg = ac.config.actions(Check::Combat);
-        combat_cfg.mode.allows_restrictions()
+        let combat_mode = ac.effective_mode(Check::Combat, now_ms);
+        combat_mode.allows_restrictions()
             && self
                 .guests
                 .get(i)
@@ -593,16 +629,18 @@ impl Hub {
         events: &mut Vec<HostEvent>,
     ) -> bool {
         use horizon_anticheat::combat::Foul;
-        let (detail, obs, exp) = match foul {
+        let (detail, obs, exp, sig) = match foul {
             Foul::NoSwing(n) => (
                 format!("attacked without swinging ({n} more attacks than swings in a tick)"),
                 f64::from(n),
                 0.0,
+                horizon_anticheat::SignalKind::NoSwing,
             ),
             Foul::TwoTargets(first, then) => (
                 format!("attacked entities {first} and {then} in one tick"),
                 2.0,
                 1.0,
+                horizon_anticheat::SignalKind::MultiTarget,
             ),
         };
         self.flag_with_obs(
@@ -612,6 +650,7 @@ impl Hub {
             &detail,
             obs,
             exp,
+            Some(sig),
             events,
             Setback::Allow(None),
         )
@@ -632,7 +671,9 @@ impl Hub {
             return None;
         }
         let now_ms = ac.now_ms(self.ticks);
-        let allows_restrict = ac.config.actions(Check::Ground).mode.allows_restrictions();
+        let allows_restrict = ac
+            .effective_mode(Check::Ground, now_ms)
+            .allows_restrictions();
         if stands {
             self.guests
                 .update(i, |g| g.anticheat.ground = Some((self.ticks, to[1])));
@@ -664,8 +705,18 @@ impl Hub {
         {
             return None;
         }
-        if ((still && self.guests[i].anticheat.ground_refused == Some(to))
-            || self.ghost_grace(i, to))
+        if self.ghost_grace(i, to) {
+            if allows_restrict
+                && self.guests[i]
+                    .anticheat
+                    .is_restricted(&ac.config, Check::Ground, now_ms)
+            {
+                return Some(GroundRefusal::Again);
+            }
+            return None;
+        }
+        if still
+            && self.guests[i].anticheat.ground_refused == Some(to)
             && allows_restrict
             && self.guests[i]
                 .anticheat
@@ -778,6 +829,7 @@ impl Hub {
         detail: &str,
         events: &mut Vec<HostEvent>,
     ) -> bool {
+        let sig = (check == Check::Ground).then_some(horizon_anticheat::SignalKind::GroundSupport);
         self.flag_with_obs(
             i,
             check,
@@ -785,6 +837,7 @@ impl Hub {
             detail,
             f64::from(weight),
             0.0,
+            sig,
             events,
             Setback::Allow(None),
         )
@@ -832,6 +885,7 @@ impl Hub {
                 self.anticheat
                     .as_deref()
                     .map_or(0.25, |ac| ac.config.blatant.speed),
+                Some(horizon_anticheat::SignalKind::BlatantSpeed),
                 &mut events,
                 Setback::Allow(Some((over.gross_from.unwrap_or(agreed), blatant_boundary))),
             );
@@ -857,6 +911,7 @@ impl Hub {
                 &detail,
                 over.worst,
                 exp,
+                Some(horizon_anticheat::SignalKind::MovementReplay),
                 &mut events,
                 Setback::Allow(Some((agreed, None))),
             );
@@ -903,6 +958,7 @@ impl Hub {
         detail: &str,
         observed: f64,
         expected: f64,
+        signal: Option<horizon_anticheat::SignalKind>,
         events: &mut Vec<HostEvent>,
         setback: Setback,
     ) -> bool {
@@ -918,30 +974,66 @@ impl Hub {
             return false;
         }
         let now_ms = ac.now_ms(ticks);
+        let configured_mode = ac.config.actions(check).mode;
+        let effective_mode = {
+            let breaker = ac.breaker.lock().unwrap_or_else(PoisonError::into_inner);
+            breaker.effective_mode(check, configured_mode, &ac.config.circuit_breaker, now_ms)
+        };
+        let mut eff_cfg = ac.config.clone();
+        if effective_mode != configured_mode {
+            match check {
+                Check::Timer => eff_cfg.timer.mode = effective_mode,
+                Check::Ground => eff_cfg.ground.mode = effective_mode,
+                Check::Prediction => eff_cfg.prediction.mode = effective_mode,
+                Check::Blatant => eff_cfg.blatant.mode = effective_mode,
+                Check::Combat => eff_cfg.combat.mode = effective_mode,
+                Check::Reach => eff_cfg.reach.mode = effective_mode,
+            }
+        }
         let (v, uuid, name, ping_ms, jitter_ms) = self.guests.update(i, |g| {
             let ping = g
                 .latency
                 .load(Ordering::Relaxed)
                 .clamp(0, i32::from(u16::MAX)) as u16;
-            (
-                g.anticheat.flag_at(&ac.config, check, weight, now_ms),
-                g.uuid,
-                g.name.clone(),
-                ping,
-                g.jitter_ms,
-            )
+            let verdict = match signal {
+                Some(sig) => g
+                    .anticheat
+                    .flag_with_signal(&eff_cfg, check, weight, now_ms, sig),
+                None => g.anticheat.flag_at(&eff_cfg, check, weight, now_ms),
+            };
+            (verdict, g.uuid, g.name.clone(), ping, g.jitter_ms)
         });
         if !v.log {
             return false;
         }
-        let lag_suppressed = v.restrict && allow_setback && ac.is_lagging();
+        let breaker_trip = {
+            let mut breaker = ac.breaker.lock().unwrap_or_else(PoisonError::into_inner);
+            breaker.record_flag(check, uuid, now_ms, &ac.config.circuit_breaker)
+        };
+        if let Some(trip) = breaker_trip {
+            let msg = format!(
+                "Calibration warning: {} downgraded to {:?} for {:.0}s ({} distinct players, {} flags)",
+                trip.check.name(),
+                trip.downgraded_to,
+                trip.cooldown_ms / 1000.0,
+                trip.distinct_players,
+                trip.total_flags,
+            );
+            ac.write_log(&msg);
+            events.push(HostEvent::Warn(format!("[Anticheat] {msg}")));
+        }
+        let is_lagging = ac.is_lagging();
+        let lag_suppressed = v.restrict && allow_setback && is_lagging;
+        let kick_lag_suppressed = v.kick && is_lagging;
         let restricted = v.restrict && allow_setback && !lag_suppressed;
+        let kicked = v.kick && !kick_lag_suppressed;
+        let kick_reason = kicked.then(|| ac.config.punishment.kick_reason.clone());
         let sends_setback = restricted
             && !matches!(check, Check::Combat | Check::Ground)
             && self.guests[i].awaiting_teleport.is_none();
         if let Some(recorder) = ac.recorder.as_deref_mut() {
             let conn = self.guests[i].conn;
-            recorder.flag(conn, check.name(), weight, v.vl, restricted, false, ticks);
+            recorder.flag(conn, check.name(), weight, v.vl, restricted, kicked, ticks);
         }
         let ctx = FlagContext {
             player_id: uuid,
@@ -1047,6 +1139,15 @@ impl Hub {
                 });
             }
             self.resend_teleport(i, back.map(|(at, _)| at));
+        }
+        if let Some(reason) = kick_reason {
+            let conn = self.guests[i].conn;
+            let text = if reason.is_empty() {
+                horizon_protocol::text::translatable("multiplayer.disconnect.kicked", &[])
+            } else {
+                horizon_protocol::text::literal(&reason)
+            };
+            self.kick(conn, text);
         }
         restricted
     }
