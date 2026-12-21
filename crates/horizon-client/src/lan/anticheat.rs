@@ -837,7 +837,17 @@ impl Hub {
                 0.0,
             ),
         };
-        self.flag_with_obs(i, Check::Packets, 1.0, &detail, obs, exp, events, None);
+        self.flag_with_obs(
+            i,
+            Check::Packets,
+            1.0,
+            &detail,
+            obs,
+            exp,
+            None,
+            events,
+            None,
+        );
     }
 
     /// `ground`, for a move from guest `i` that says it ends on the ground at `to`.
@@ -1168,6 +1178,7 @@ impl Hub {
                 Check::Blatant => eff_cfg.blatant.mode = effective_mode,
                 Check::Combat => eff_cfg.combat.mode = effective_mode,
                 Check::Reach => eff_cfg.reach.mode = effective_mode,
+                Check::Packets => eff_cfg.packets.mode = effective_mode,
             }
         }
         let (v, uuid, name, ping_ms, jitter_ms) = self.guests.update(i, |g| {

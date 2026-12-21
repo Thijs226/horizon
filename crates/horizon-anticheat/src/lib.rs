@@ -600,6 +600,7 @@ impl Default for Player {
             ground: None,
             ground_refused: None,
             attacks: combat::Attacks::default(),
+            packets: packets::Packets::default(),
             shadow: shadow::Shadow::default(),
         }
     }
@@ -831,9 +832,9 @@ mod tests {
 
     #[test]
     fn player_state_is_bounded_and_compact() {
-        // Keep per-player anticheat state compact (<= 1.5 KiB) and free of heap allocations.
+        // Keep per-player anticheat state compact (<= 1.625 KiB) and free of heap allocations.
         assert!(
-            std::mem::size_of::<Player>() <= 1536,
+            std::mem::size_of::<Player>() <= 1664,
             "Player size grew to {} bytes",
             std::mem::size_of::<Player>()
         );
