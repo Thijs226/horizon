@@ -83,6 +83,21 @@ HOOK_FILES = {HOOK_CATALOG, "hook-notes.md", GUEST_WIRE}
 # The guest's `hook` function and its arms, one per export a mod is called through, in the generator's method order.
 GUEST_DISPATCH = "pub fn hook(id: u32,"
 GUEST_ARM = re.compile(r"^\d+ => \{.*?(?=^\d+ => \{|^_ =>)", re.MULTILINE | re.DOTALL)
+# One-arm stack isolation wraps each normal arm's body in an `invoke` function. Strip that wrapper before
+# comparing, so only real dispatch changes need an added hook or host call to explain them.
+GUEST_WRAPPED_ARM = re.compile(
+    r"^(\d+ => \{ )#\[inline\(never\)\] #\[allow\(unused_mut, unused_variables\)\] fn invoke"
+    r"\(input: &mut crate::wire::Reader<'_>, out: &mut crate::wire::Writer\) "
+    r"-> Result<\(\), crate::wire::WireError> \{ let mut host = Guest; (.*?) Ok\(\(\)\) \} invoke\(input, out\)\? \}",
+    re.MULTILINE | re.DOTALL,
+)
+GUEST_HOOK_MATCH = re.compile(r"^(pub fn hook\(id: u32,[^\n]*\{\n)match id \{", re.MULTILINE)
+def canonical_guest_wire(text):
+    """Undo one-arm stack isolation's wrapper so dispatch comparisons see only semantic changes."""
+    text, wrapped = GUEST_WRAPPED_ARM.subn(r"\1\2 }", text)
+    if wrapped:
+        text, _ = GUEST_HOOK_MATCH.subn(r"\1let mut host = Guest;\nmatch id {", text, count=1)
+    return text
 GUEST_HOOK_ARM = re.compile(
     r"\d+ => \{ let receiver = (?:"
     r"super::hooks\(\)"
@@ -110,6 +125,7 @@ NATIVE_ONLY_CFG = '#[cfg(not(target_arch = "wasm32"))]'
 
 # The guest implementation of an area trait begins on its own line and each forwarder occupies one line.
 GUEST_HOST_IMPL = re.compile(r"^impl (?:\w+\s*::\s*)*\w+ for Guest \{\n", re.MULTILINE)
+GUEST_VIEW = re.compile(r"fn (\w+)\(&self\) -> crate::(\w+)<'_> \{ crate::\2::of\(self\) \}\n")
 # A handler trait's generated places: the line that turns the guest's `Arc<dyn Trait>` into a handler,
 # its held-object forwarding impl and one dispatch arm per method, beside the hooks' arms.
 GUEST_HANDLER_VIEW = re.compile(r"^if value\.is::<std::sync::Arc<dyn crate :: (\w+)>>\(\) \{.*\n", re.MULTILINE)
@@ -124,6 +140,9 @@ GUEST_HELD_HANDLER_HEADER = re.compile(
 )
 # A handler a host call takes, in its forwarder's parameters.
 GUEST_HANDLER_PARAM = re.compile(r"std\s*::\s*sync\s*::\s*Arc\s*<\s*dyn\s+crate\s*::\s*(\w+)\s*>")
+# A plain handler trait registered in the vocab with handler!(dyn Trait, ..); generic forms
+# (ResourceHandler<ItemResource>) are followed by <, not matched here.
+HANDLER_REGISTRATION = re.compile(r"handler!\(\s*dyn\s+([A-Za-z_]\w*)\s*[,)]")
 
 
 def read_text(path, root_marks):
@@ -155,6 +174,8 @@ def diff_files(base_dir, head_dir, base_root=None, head_root=None):
     for name in sorted(base_files & head_files):
         old = read_text(base_dir / name, [base_root] if base_root else [])
         new = read_text(head_dir / name, [head_root] if head_root else [])
+        if name == GUEST_WIRE:
+            old, new = canonical_guest_wire(old), canonical_guest_wire(new)
         if old != new:
             diffs.append((name, list(difflib.unified_diff(
                 old.splitlines(), new.splitlines(), f"base/{name}", f"head/{name}", lineterm="", n=1))))
@@ -465,8 +486,20 @@ def guest_wire_without_calls(guest, base):
     A wasm guest links a host call by its name, which carries the call's signature hash (`Area::method#hash`); the
     number beside it is the generator's position of the call among all imports, used only by a native guest built
     with the game. An added call takes a position, so every later import's number moves by one. A changed or removed
-    call loses its base name, and the base's forwarder for it is then missing from the head."""
+    call loses its base name, and the base's forwarder for it is then missing from the head.
+
+    A guest view constructor has no import. Accept only the generator's exact `View::of(self)`
+    form in a guest impl, and never strip a view the base already exposed."""
     known = set(HOST_IMPORT.findall(base))
+    known_views = set()
+    impl = None
+    for line in base.splitlines(keepends=True):
+        if GUEST_HOST_IMPL.fullmatch(line):
+            impl = line
+        elif line == "}\n":
+            impl = None
+        elif impl and (view := GUEST_VIEW.fullmatch(line)):
+            known_views.add((impl, view[1]))
     known_unsupported = {
         match.group(1)
         for line in base.splitlines(keepends=True)
@@ -475,8 +508,10 @@ def guest_wire_without_calls(guest, base):
     known_impls = set(GUEST_HOST_IMPL.findall(base))
     kept, added = [], set()
     new_impl, removed_forwarder = None, False
+    current_impl = None
     for line in guest.splitlines(keepends=True):
         if GUEST_HOST_IMPL.fullmatch(line):
+            current_impl = line
             new_impl = len(kept) if line not in known_impls else None
             removed_forwarder = False
         names = HOST_IMPORT.findall(line)
@@ -499,6 +534,14 @@ def guest_wire_without_calls(guest, base):
             if new_impl is not None:
                 removed_forwarder = True
             continue
+        if current_impl and (view := GUEST_VIEW.fullmatch(line)) and (current_impl, view[1]) not in known_views:
+            trait = current_impl.split(" for Guest")[0].split("::")[-1].strip().removeprefix("impl ")
+            added.add(f"{trait}::{view[1]}")
+            if new_impl is not None:
+                removed_forwarder = True
+            continue
+        if line == "}\n":
+            current_impl = None
         if line == "}\n" and new_impl is not None:
             # A new area with only added forwarders leaves its empty impl after stripping.
             omit = removed_forwarder and len(kept) == new_impl + 1
@@ -520,12 +563,29 @@ def handlers_taken_by_calls(guest, calls):
             for handler in GUEST_HANDLER_PARAM.findall(line.partition("host_import!")[0])}
 
 
+def registered_handler_traits(root):
+    """Plain handler traits the vocab registers with handler! under root.
+
+    Only the head's root is read: a base built in a worktree has its source, but a stored snapshot's
+    marker names the path it was generated from, which on another run is the head's own checkout.
+    The generated wire already says what the base had (its view lines), so the traits new there are
+    the ones to explain."""
+    if root is None:
+        return set()
+    path = Path(root) / "crates/horizon-mod-vocab/src/wire/wire_handlers.rs"
+    if not path.is_file():
+        return set()
+    return set(HANDLER_REGISTRATION.findall(path.read_text(encoding="utf-8", errors="replace")))
+
+
 def guest_wire_without_handlers(guest, base, taken):
     """The head's guest wire with the handler traits it adds removed, and the names of those traits.
 
     A handler is a mod's object the game calls back (`Arc<dyn Trait>`, `handler!` in the vocab); a mod hands one over
     through a host call, so a trait the base has no handler line for is removed only when it is in `taken`, the traits
-    the added calls take. Any other added trait stays and fails the comparison. Its view line, held impl and method
+    the added calls take (or a plain trait newly registered with handler! in the vocab: a new capability's handler,
+    whose provider-generic codec lines go with it). Any other added trait stays and fails the comparison.
+    Its view line, held impl and method
     dispatch arms go; an existing trait's lines stay and have to match the base, so a method added to or changed in an
     existing handler still fails. Each method's arm id is a hash of its name and
     signature, not a position, so no other arm moves; the records an arm names go with it, and the caller compares the
@@ -541,7 +601,8 @@ def guest_wire_without_handlers(guest, base, taken):
         kept, index = [], 0
         while index < len(lines):
             header = GUEST_HELD_HANDLER_HEADER.match(lines[index])
-            if not header or header[1] not in added:
+            removed = names_added_provider(lines[index]) or (header is not None and header[1] in added)
+            if not removed:
                 kept.append(lines[index])
                 index += 1
                 continue
@@ -552,11 +613,23 @@ def guest_wire_without_handlers(guest, base, taken):
                 index += 1
         return "".join(kept)
 
-    guest = remove_added_held_impls(guest)
+    def names_added_provider(text):
+        # The provider-generic forms of an added trait, as the generator spaces them: a block's, an
+        # item's, and an entity's, whose context follows the handler.
+        compact = text.replace(" ", "")
+        return any(form.format(trait) in compact for trait in added
+                   for form in ("crate::BlockCapabilityProvider<dyncrate::{}>",
+                                "crate::ItemCapabilityProvider<dyncrate::{}>",
+                                "crate::EntityCapabilityProvider<dyncrate::{},"))
+
     arms = [arm for arm in GUEST_ARM.finditer(guest, max(guest.find(GUEST_DISPATCH), 0))
-            if (handler := GUEST_HANDLER_ARM.match(arm[0])) and handler[1] in added]
+            if ((handler := GUEST_HANDLER_ARM.match(arm[0])) and handler[1] in added)
+            or names_added_provider(arm[0])]
     for arm in reversed(arms):
         guest = guest[:arm.start()] + guest[arm.end():]
+    guest = remove_added_held_impls(guest)
+    guest = "".join(line for line in guest.splitlines(keepends=True)
+                    if not names_added_provider(line))
     return guest, added
 
 
@@ -616,8 +689,12 @@ def noted_bumped_hooks(base_dir, head_dir, base_root, head_root, base_revision=N
         except (OSError, tomllib.TOMLDecodeError):
             continue
         for entry in note.get("ids", []):
-            if isinstance(entry, str) and entry.startswith("hook:"):
+            if not isinstance(entry, str):
+                continue
+            if entry.startswith("hook:"):
                 named.add(entry[len("hook:"):].split(".", 1)[0])
+            elif entry.startswith("method:Hooks::"):
+                named.add(entry[len("method:Hooks::"):].split(".", 1)[0])
     return named & before & after
 
 
@@ -692,16 +769,25 @@ def explained_additions(base_dir, head_dir, diffs, base_root, head_root, base_re
     calls, handlers, shared = set(), set(), set()
     explained_bumped = set()
     if GUEST_WIRE in changed:
-        base = read_text(base_dir / GUEST_WIRE, [base_root] if base_root else [])
-        head = read_text(head_dir / GUEST_WIRE, [head_root] if head_root else [])
+        base = canonical_guest_wire(read_text(base_dir / GUEST_WIRE, [base_root] if base_root else []))
+        head = canonical_guest_wire(read_text(head_dir / GUEST_WIRE, [head_root] if head_root else []))
         full, base_full = head, base
         head, held_calls = guest_wire_without_held_additions(head, base)
         if head is None:
             return nothing
+        # Find the added calls first: a handler an added call takes is removed with it, and a
+        # newly registered handler trait explains its own lines. Then remove the handlers while
+        # their held impls are still whole, and the calls after, so neither removal eats the
+        # other's lines.
+        stripped, _, calls = guest_wire_without_calls(head, base)
+        if stripped is None:
+            return nothing
+        taken = handlers_taken_by_calls(full, calls)
+        taken |= registered_handler_traits(head_root)
+        head, handlers = guest_wire_without_handlers(head, base, taken)
         head, base, calls = guest_wire_without_calls(head, base)
         if head is None:
             return nothing
-        head, handlers = guest_wire_without_handlers(head, base, handlers_taken_by_calls(full, calls))
         head, shared = guest_wire_without_shared_items(head, base)
         calls.update(held_calls)
         if hooks:
@@ -713,7 +799,7 @@ def explained_additions(base_dir, head_dir, diffs, base_root, head_root, base_re
                 head, hooks, base, added_calls=bool(calls), native_records=native_records)
             if calls:
                 base = records_in_order(base)
-        elif calls:
+        elif calls or handlers:
             head, base = records_in_order(head), records_in_order(base)
             explained = head
         elif bumped:
@@ -972,7 +1058,8 @@ def compare(base_dir, head_dir, allow_added=False, base_root=None, head_root=Non
         if notes_revised:
             print(f"Hook notes revised under a listed exact revision (accepted): {NOTE_UPDATES}")
         explained = bool(
-            hook_additions or bumped_hooks or call_additions or parts_additions or shared or notes_revised
+            hook_additions or bumped_hooks or call_additions or handler_additions or parts_additions
+            or shared or notes_revised
         )
     status = verdict(files_added, files_removed, diffs, explained, allow_added, internals, failing + ambiguous, stale)
     lines = summary(files_added, files_removed, diffs, internals=internals, accepted=accepted, stale=stale,

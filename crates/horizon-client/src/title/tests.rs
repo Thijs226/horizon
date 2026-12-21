@@ -33,7 +33,7 @@ impl Fixture {
                     Tag::compound([
                         ("LevelName", Tag::String(name.into())),
                         ("version", Tag::Int(19133)),
-                        ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+                        ("DataVersion", Tag::Int(horizon_world::WORLD_DATA_VERSION)),
                         ("GameType", Tag::Int(1)),
                         ("allowCommands", Tag::Byte(1)),
                         ("WorldGenSettings", settings),
@@ -268,6 +268,25 @@ fn direct_connection_remembers_the_address_on_cancel_escape_and_join() {
     f.title.escape();
     f.click("Direct Connection");
     assert!(f.title.focused_field().unwrap().1.is_empty());
+}
+
+#[test]
+fn redirected_direct_connection_keeps_the_remembered_address_on_escape() {
+    let mut f = Fixture::new();
+    f.title.last_server = "localhost:25566".into();
+    assert!(f.title.open_by_id("direct_connect"));
+    assert_eq!(f.title.focused_field().unwrap().1, "localhost:25566");
+    f.title.escape();
+    assert_eq!(f.title.last_server, "localhost:25566");
+}
+
+#[test]
+fn open_by_id_world_create_resets_create_recreated() {
+    let mut f = Fixture::new();
+    f.title.create_recreated = true;
+    assert!(f.title.open_by_id("world_create"));
+    assert!(!f.title.create_recreated);
+    assert!(f.title.create_return_to_main);
 }
 
 /// While the game gates the title (a mod listens to the screen hooks), the
@@ -1871,7 +1890,7 @@ fn world_list_names_every_game_mode_and_hardcore_in_red() {
                 Tag::compound([
                     ("LevelName", Tag::String(folder.into())),
                     ("version", Tag::Int(19133)),
-                    ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+                    ("DataVersion", Tag::Int(horizon_world::WORLD_DATA_VERSION)),
                     ("GameType", Tag::Int(game_type)),
                     (
                         "difficulty_settings",
@@ -2717,7 +2736,7 @@ fn optimizing_without_a_backup_upgrades_chunks_and_returns_to_the_list() {
         }
     ));
     assert!(f.title.optimize.is_none());
-    assert_eq!(chunk_version(&file), horizon_world::DATA_VERSION);
+    assert_eq!(chunk_version(&file), horizon_world::WORLD_DATA_VERSION);
 }
 
 #[test]
@@ -2777,7 +2796,7 @@ fn optimizing_after_a_backup_starts_when_the_backup_is_done() {
     assert_eq!(saved, before);
     wait_while_optimizing(&mut f);
     assert!(!crate::save::SessionLock::is_locked(&dir));
-    assert_eq!(chunk_version(&file), horizon_world::DATA_VERSION);
+    assert_eq!(chunk_version(&file), horizon_world::WORLD_DATA_VERSION);
 }
 
 #[test]
@@ -2837,7 +2856,7 @@ fn a_finished_optimization_stamps_the_level_data() {
     wait_while_optimizing(&mut f);
     let root = crate::save::read_dat(&path).unwrap();
     let version = root.get("Data").and_then(|d| d.get("DataVersion"));
-    assert!(matches!(version, Some(Tag::Int(v)) if *v == horizon_world::DATA_VERSION));
+    assert!(matches!(version, Some(Tag::Int(v)) if *v == horizon_world::WORLD_DATA_VERSION));
 }
 
 /// `AbstractButton.extractDefaultLabel`: a label too wide for its button is

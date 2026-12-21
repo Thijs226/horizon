@@ -134,17 +134,11 @@ impl Game<'_> {
     /// yields by being overwritten instead.
     fn close_screen_behind_debug_options(&mut self) {
         match self.screen {
-            Screen::Inventory => {
+            Screen::Inventory | Screen::Creative => {
                 self.close_container();
                 self.pause_focus = None;
                 self.set_screen(Screen::Playing);
                 self.pause_menu = true;
-                self.capture(true);
-            }
-            Screen::Creative => {
-                self.pad_clear_focus();
-                self.carried = None;
-                self.set_screen(Screen::Playing);
                 self.capture(true);
             }
             Screen::Mod => {
@@ -563,7 +557,7 @@ fn debug_options_interrupts(screen: Screen, playing_overlay: bool) -> bool {
         | Screen::DebugOptions
         | Screen::HudEditor
         | Screen::Studio
-        | Screen::EmoteWheel => false,
+        | Screen::Overlay(_) => false,
     }
 }
 

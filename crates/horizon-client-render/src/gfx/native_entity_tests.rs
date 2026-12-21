@@ -102,7 +102,11 @@ fn the_packs_entity_shader_validates() {
         let source = shader_with(entity, more);
         let reads = entity.contains("entity_material");
         assert_eq!(source.contains("horizon_entity_quads"), reads);
-        let source = if surfaces { surfaced(&source) } else { source };
+        let source = if surfaces {
+            surfaced(&source, false, false)
+        } else {
+            source
+        };
         let module = naga::front::wgsl::parse_str(&source)
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
         naga::valid::Validator::new(
@@ -204,6 +208,7 @@ fn a_pack_reads_the_light_source_tier_the_engine_s_look_reads() {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = texture.create_view(&Default::default());
     let sampler = device.create_sampler(&Default::default());
@@ -287,6 +292,7 @@ fn a_pack_reads_the_light_source_tier_the_engine_s_look_reads() {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = target.create_view(&Default::default());
         let read = device.create_buffer(&wgpu::BufferDescriptor {
@@ -574,7 +580,7 @@ fn an_entity_s_surface_is_present_where_its_depth_is() {
         let n = depths.len();
         let list: Vec<String> = depths.iter().map(|d| format!("{d:e}")).collect();
         // A flat triangle a depth that covers only its own texel's centre (64 texels a row).
-        let source = surfaced(&shader_with(entity, "surface = true\n"))
+        let source = surfaced(&shader_with(entity, "surface = true\n"), false, false)
             + &format!(
                 "
 @vertex fn test_vs(@builtin(vertex_index) v: u32) -> horizon_entity_out {{
@@ -622,6 +628,7 @@ fn an_entity_s_surface_is_present_where_its_depth_is() {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&Default::default());
         let sampler = device.create_sampler(&Default::default());
@@ -713,6 +720,7 @@ fn an_entity_s_surface_is_present_where_its_depth_is() {
                 format,
                 usage: usage | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let attach = wgpu::TextureUsages::RENDER_ATTACHMENT;
@@ -872,6 +880,7 @@ fn engine_coverage_discards_before_the_entity_stage_runs() {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let pixels = [255u8, 255, 255, alpha].repeat(16);
         queue.write_texture(
@@ -943,6 +952,7 @@ fn engine_coverage_discards_before_the_entity_stage_runs() {
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let target_view = target.create_view(&Default::default());
 
@@ -1109,6 +1119,7 @@ fn faded_item_keeps_low_tint_alpha_and_texel_cutout_in_native_pack() {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let pixels = [255u8, 255, 255, alpha].repeat(16);
         queue.write_texture(
@@ -1155,6 +1166,7 @@ fn faded_item_keeps_low_tint_alpha_and_texel_cutout_in_native_pack() {
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let target_view = target.create_view(&Default::default());
     let read = device.create_buffer(&wgpu::BufferDescriptor {

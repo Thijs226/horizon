@@ -1,6 +1,7 @@
 //! Hub operations on what guests perceive and do beyond the basics: sounds,
 //! level events, animations and block containers with their clicks.
 use super::{
+    guest::Guest,
     hub::Hub,
     menu::{self, Menu, NativeMenuEvent, Rules, SlotBacking, SlotRef, Slots, View},
     provenance,
@@ -161,6 +162,63 @@ impl Hub {
         }
     }
 
+    /// `ServerPlayer.requestDebugSubscriptions`: the connection's requested
+    /// set replaces the old one wholesale, duplicates dropped (it is a set).
+    pub fn request_debug_subscriptions(&mut self, conn: u32, subscriptions: &[i32]) {
+        let Some(i) = self.guests.connection_index(conn) else {
+            return;
+        };
+        let mut requested: Vec<i32> = Vec::new();
+        for sub in subscriptions {
+            if !requested.contains(sub) {
+                requested.push(*sub);
+            }
+        }
+        self.guests.update(i, |g| g.debug_subscriptions = requested);
+    }
+
+    /// `ServerDebugSubscribers.hasRequiredPermissions`: an op (an ops entry
+    /// or permission level 2+) or the integrated server's owner. Vanilla's
+    /// owner branch also requires running in the IDE; Horizon has no IDE
+    /// mode, and its integrated owner is the singleplayer owner.
+    fn debug_subscriptions_allowed(&self, guest: &Guest) -> bool {
+        guest.permission >= 2
+            || self.ops.contains_key(&guest.uuid)
+            || self.singleplayer_owner == Some(guest.uuid)
+    }
+
+    /// `ServerPlayer.debugSubscriptions()`: the requested set, or empty
+    /// while the connection lacks the permissions — the view every vanilla
+    /// emitter (`ServerDebugSubscribers`, `LevelDebugSynchronizers`,
+    /// `RemoteSampleLogger`) reads. Value and event emission has no
+    /// producer in Horizon yet (the level synchronizers arrive with the
+    /// debug commands); the tick-time sample emission reads this through
+    /// `debug_subscriber_conns`.
+    pub fn debug_subscriptions<'a>(&self, guest: &'a Guest) -> &'a [i32] {
+        if self.debug_subscriptions_allowed(guest) {
+            &guest.debug_subscriptions
+        } else {
+            &[]
+        }
+    }
+
+    /// `ServerDebugSubscribers.getSubscribersFor`: the connections
+    /// currently subscribed to `subscription`, allowed ones only.
+    pub fn debug_subscriber_conns(&self, subscription: i32) -> Vec<u32> {
+        self.guests
+            .iter()
+            .filter(|g| self.debug_subscriptions(g).contains(&subscription))
+            .map(|g| g.conn)
+            .collect()
+    }
+
+    /// `ServerDebugSubscribers.hasAnySubscriberFor`.
+    pub fn has_debug_subscriber(&self, subscription: i32) -> bool {
+        self.guests
+            .iter()
+            .any(|g| self.debug_subscriptions(g).contains(&subscription))
+    }
+
     /// `ChunkMap.sendToTrackingPlayers`: send to every placed guest that
     /// tracks the entity `id`, and wrapped to the clients viewing the level that do.
     pub fn send_to_tracking(&self, id: i32, packet: &C) {
@@ -172,21 +230,23 @@ impl Hub {
         {
             g.sender.send(body.clone());
         }
-        self.send_view_trackers(id, packet);
+        self.send_view_trackers(id, packet, |_| true);
     }
 
     /// `ServerChunkCache.sendToTrackingPlayersAndSelf`: send to every placed
     /// guest that tracks the entity `id`, and to the guest whose entity it is.
     pub fn send_to_tracking_and_self(&self, id: i32, packet: &C) {
+        self.send_to_tracking_and_self_if(id, packet, |_| true);
+    }
+
+    fn send_to_tracking_and_self_if(&self, id: i32, packet: &C, eligible: impl Fn(u32) -> bool) {
         let body = packet.encode();
-        for g in self
-            .guests
-            .iter()
-            .filter(|g| self.here(g) && (g.entity_id == id || g.tracker.is_tracking(id)))
-        {
+        for g in self.guests.iter().filter(|g| {
+            self.here(g) && (g.entity_id == id || g.tracker.is_tracking(id)) && eligible(g.conn)
+        }) {
             g.sender.send(body.clone());
         }
-        self.send_view_trackers(id, packet);
+        self.send_view_trackers(id, packet, eligible);
     }
 
     /// Send to every placed guest within `range` blocks of `at`
@@ -360,6 +420,24 @@ impl Hub {
         self.send_to_tracking_and_self(id, &C::EntityEvent(play::EntityEvent { id, event }));
     }
 
+    /// A guest joining after the broadcast can receive the entity's first
+    /// pairing without also receiving its past events.
+    pub fn queued_entity_event(
+        &self,
+        id: i32,
+        event: i8,
+        viewers: Option<&crate::fast_hash::FxHashSet<u32>>,
+    ) {
+        let Some(viewers) = viewers else {
+            return self.entity_event(id, event);
+        };
+        self.send_to_tracking_and_self_if(
+            id,
+            &C::EntityEvent(play::EntityEvent { id, event }),
+            |conn| viewers.contains(&conn),
+        );
+    }
+
     /// `ServerPlayer.crit` (`magicCrit` when `magic`): send the victim's
     /// animation to the players tracking the attacker and the attacker
     /// themselves (`sendToTrackingPlayersAndSelf`).
@@ -436,7 +514,8 @@ impl Hub {
         );
     }
 
-    /// Open a block container for a guest (ServerPlayer.openMenu). `mod_type`
+    /// `ServerPlayer.openMenu`: return the installed window id, or `None`
+    /// if the guest or menu type is unknown. `mod_type`
     /// is the caller's explicit choice: the resolved mod menu type for a mod
     /// block's open, `None` for a stock or vehicle menu — never a registry
     /// lookup by `menu_kind`, whose id may collide with a mod menu type.
@@ -453,7 +532,7 @@ impl Hub {
         slots: Slots,
         items: Vec<Option<ItemStack>>,
         extra: Option<Vec<u8>>,
-    ) {
+    ) -> Option<i32> {
         self.open_menu_window(
             conn,
             menu_kind,
@@ -463,7 +542,7 @@ impl Hub {
             slots,
             items,
             extra,
-        );
+        )
     }
 
     /// Record the backing block-entity generation of `conn`'s open menu.
@@ -708,7 +787,7 @@ impl Hub {
         }))
     }
 
-    fn send_menu_content(&mut self, i: usize, mut items: Vec<Option<ItemStack>>) {
+    pub(super) fn send_menu_content(&mut self, i: usize, mut items: Vec<Option<ItemStack>>) {
         for j in 0..36 {
             items.push(self.guests[i].inventory[player_slot(j)].clone());
         }
@@ -724,7 +803,7 @@ impl Hub {
         }
         let net: Vec<_> = items.iter().map(|s| self.stack(s)).collect();
         let carried = self.guests[i].carried.clone();
-        let carried = self.stack(&carried);
+        let carried_net = self.stack(&carried);
         self.guests.update(i, |g| {
             let Some(menu) = g.menu.as_mut() else {
                 return;
@@ -734,9 +813,11 @@ impl Hub {
                 container: menu.window,
                 state: menu.state,
                 items: net,
-                carried,
+                carried: carried_net,
             });
             menu.sent = items;
+            // `broadcastFullState` also tells the carried stack.
+            g.sent_carried = Some(carried);
             g.send(&packet);
             g.inventory_told();
             if equipment {
@@ -1361,6 +1442,10 @@ impl Hub {
             let net = self.stack(&carried);
             self.guests[i].send(&C::SetCursorItem(play::SetCursorItem { item: net }));
         }
+        // The client now believes this carried stack (told, or already
+        // agreed): it is the last sent one.
+        self.guests
+            .update(i, |g| g.sent_carried = Some(carried.clone()));
         // What the client now believes of the slots this click settled equals the
         // server's state (`handleContainerClick`'s `setRemoteSlotUnsafe` for the
         // claimed slots). A slot changed beside the click, such as a block's
@@ -1515,7 +1600,10 @@ impl Hub {
                     }
                 });
             }
-            // Then the data slots, as broadcastChanges does.
+            // Then the carried stack (`synchronizeCarriedToRemote` runs
+            // before the data slots in broadcastChanges), then the data
+            // slots.
+            self.sync_carried(i);
             self.sync_container_data(i, world);
         }
     }

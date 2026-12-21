@@ -108,6 +108,21 @@ impl Game<'_> {
     }
     /// `LivingEntity.getItemBlockingWith` and the inputs of `applyItemBlocking`
     /// for an attack from `from` (`DamageSource.getSourcePosition`).
+    /// Whether the player is currently blocking with a `blocks_attacks` item
+    /// whose block delay has passed (`LivingEntity.isBlocking`).
+    pub(in crate::game) fn player_is_blocking(&self) -> bool {
+        let Some((slot, ticks)) = self.using else {
+            return false;
+        };
+        let Some(stack) = self.stack_in(slot) else {
+            return false;
+        };
+        let Some(component) = self.blocks_attacks(stack) else {
+            return false;
+        };
+        block_delay_passed(&component, ticks)
+    }
+
     pub(super) fn player_blocking(
         &self,
         from: Option<[f64; 3]>,
@@ -162,6 +177,10 @@ impl Game<'_> {
                 .is_some_and(|list| list.iter().any(|spec| matches(spec))),
             pierce,
             angle,
+            // The direct entity's weapon (`DamageSource.getWeaponItem`) is
+            // not carried to this boundary; only the snowball's zero-damage
+            // hits take that branch in vanilla.
+            weapon_knocks_back_even_with_zero_damage: false,
         })
     }
     /// After a hurt with the shield raised: `hurtBlockingItem`, `onBlocked`

@@ -219,11 +219,28 @@ impl Game<'_> {
                 };
                 clicks.push((menu_slot, button, input));
             }
+            let mut detail_keys = Vec::new();
             for (menu_slot, button, input) in clicks {
-                if menu.click(env, menu_slot, button, input).is_err() {
-                    // Vanilla's server throws: nothing of this click is kept.
-                    return Some(false);
+                // `AbstractContainerMenu.clicked`: the "Container click"
+                // crash details are set before the click runs, because a
+                // throw becomes a `ReportedException` naming them.
+                let details = menu.crash_details(menu_slot, button, input);
+                for (key, value) in &details {
+                    horizon_client::crash::set_detail(key, value.clone());
+                    if !detail_keys.contains(key) {
+                        detail_keys.push(*key);
+                    }
                 }
+                if let Err(exception) = menu.click(env, menu_slot, button, input) {
+                    // The `ReportedException` equivalent: the crash hook
+                    // writes the report with the details above. The panic
+                    // unwinds `menu_session` before anything is copied
+                    // back, so nothing of this click is kept.
+                    panic!("{exception}");
+                }
+            }
+            for key in detail_keys {
+                horizon_client::crash::clear_detail(key);
             }
             Some(true)
         });
@@ -910,10 +927,21 @@ impl Game<'_> {
         }
     }
     pub(super) fn click_inventory(&mut self, right: bool) {
+        self.click_inventory_inner(right, true);
+    }
+    /// `click_inventory` for `inventory_press`, which already offered this
+    /// press to the recipe book: a refused repeat click on the last placed
+    /// recipe is unclaimed (`recipe_book_click` false), and dispatching to
+    /// the book again would reach the button underneath the alternatives
+    /// overlay it just consumed and place a different recipe instead.
+    pub(super) fn click_inventory_after_book(&mut self, right: bool) {
+        self.click_inventory_inner(right, false);
+    }
+    fn click_inventory_inner(&mut self, right: bool, try_book: bool) {
         if self.mod_browser_press(right) || self.mount_click(right) {
             return;
         }
-        if self.recipe_book_click(right) {
+        if try_book && self.recipe_book_click(right) {
             return;
         }
         if self.station_click(right) {

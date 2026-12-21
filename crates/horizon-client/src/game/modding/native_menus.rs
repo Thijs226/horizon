@@ -78,7 +78,7 @@ impl Game<'_> {
             .hub
             .guests
             .iter()
-            .find(|g| g.placed && g.participates_online() && g.uuid == uuid)?;
+            .find(|g| g.placed && !g.disconnect_pending && g.receives_packets() && g.uuid == uuid)?;
         Some(g.conn)
     }
     /// Opens a chest menu of `rows` rows (1 to 6) titled `title` for the
@@ -239,8 +239,9 @@ impl Game<'_> {
         if !self.guest_may_open(conn, &id, pos, false) {
             return Ok(None);
         }
+        let hidden = Self::registered_menu_hidden_slots(&id, kind.slots);
         Ok(self.open_player_window(conn, replace, |host| {
-            host.hub.open_menu_window(
+            let window = host.hub.open_menu_window(
                 conn,
                 &id,
                 Some(kind),
@@ -249,7 +250,11 @@ impl Game<'_> {
                 horizon_client::lan::menu::Slots::Native,
                 vec![None; kind.slots],
                 Some(extra),
-            )
+            );
+            if window.is_some() && !hidden.is_empty() {
+                host.hub.hide_menu_slots(conn, hidden);
+            }
+            window
         }))
     }
     /// The native menu the player has open as window `window`, for its slots;

@@ -319,13 +319,14 @@ pub(super) fn start_game<'a>(
     // here, from the same entity-model document the rest worker read.
     let prepared = match prepared {
         Some(prepared) => Some(prepared),
-        None => Some(GameCpuResources::load(
+        None => Some(GameCpuResources::load_for_side(
             &horizon_assets::resource_source::ResourceRoot::new(
                 options.resources.clone(),
                 packs::cache_dir(),
                 pack.source.clone(),
             ),
             entity_models.as_deref(),
+            options.execution_role.is_logical_server(),
         )?),
     };
     let mut game = Game::new(res, pack, gui, options, settings, audio, prepared)?;
@@ -426,6 +427,7 @@ pub(super) fn start_game<'a>(
     game.publish_initial_client_models()?;
     // Finish Setup -> Config -> World before any screen, connection, input or tick hooks.
     game.native_configs_client_start();
+    game.refresh_creative_catalog();
     // After the World phase: the Host bridge refuses add_particle during Setup, as for a mod.
     if let Some(directory) = std::env::var_os("HORIZON_NATIVE_CLIENT_PARTICLES_FIXTURE") {
         game.run_native_client_particles_fixture(std::path::Path::new(&directory))?;
@@ -492,14 +494,10 @@ pub(super) fn start_game<'a>(
                 .with_user(|| game.options.player_name());
             title.last_server = game.settings.file.string("lastServer");
             title.skip_multiplayer_warning = game.settings.file.bool("skipMultiplayerWarning");
-            // Gui.addInitialScreens: the accessibility onboarding comes first,
-            // and having queued it makes the initial title keep its logo
-            // through the fade-in (`new TitleScreen(true, LogoRenderer(keep))`).
-            let onboarding = game.settings.file.bool("onboardAccessibility");
-            if onboarding {
+            // Gui.addInitialScreens: the accessibility onboarding comes first.
+            if game.settings.file.bool("onboardAccessibility") {
                 title.start_onboarding();
             }
-            title.start_title_fade(onboarding);
             game.show_title(title);
         }
     }

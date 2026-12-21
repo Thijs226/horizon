@@ -1,5 +1,6 @@
 //! Registered serializer resolution, fatal unknown IDs of code mods and shared grid dispatch.
 use super::*;
+use horizon_items::recipe_sources::source_path;
 use mod_api::{CraftingGrid, CraftingRecipeValue, RecipeOwner};
 use std::result::Result;
 
@@ -16,10 +17,7 @@ impl std::fmt::Debug for ModRecipe {
             .finish_non_exhaustive()
     }
 }
-fn source_path(name: &str) -> String {
-    let (namespace, path) = name.split_once(':').unwrap_or(("minecraft", name));
-    format!("data/{namespace}/recipe/{path}.json")
-}
+
 /// What a recipe file's `type` resolves to before the file is parsed.
 /// `Debug` is for the tests' `unwrap_err`, which reads the reason a type is refused.
 #[derive(Debug)]
@@ -341,6 +339,42 @@ impl Recipes {
             }
         }
         self.find_for(context, crafter, grid, size, map_scale)
+    }
+
+    /// The first matching recipe and its assembled outcome: `Some((id, None))`
+    /// when the recipe matches but assembles to nothing (`Recipe.assemble`
+    /// returning `ItemStack.EMPTY`, as a validate-rejected template does),
+    /// where `find_with_dimensions` collapses that to no recipe at all.
+    pub fn find_outcome(
+        &self,
+        context: &LoopContext,
+        grid: &[Option<ItemStack>],
+        size: usize,
+    ) -> Option<(&str, Option<ItemStack>)> {
+        let vanilla = Input::of_rect(grid, size, size, size)?;
+        let vanilla_stacks = InputStacks::from_input(&vanilla);
+        let input = self
+            .mod_crafting
+            .then(|| snapshot_dimensions(grid, size, size, size))
+            .flatten();
+        let ctx = Context {
+            recipes: self,
+            context,
+            map_scale: &|_| None,
+        };
+        for (id, recipe) in &self.crafting {
+            let result = Self::try_recipe(
+                &ctx,
+                Some(&vanilla),
+                Some(&vanilla_stacks),
+                input.as_ref(),
+                recipe,
+            );
+            if let Some(output) = result {
+                return Some((id.as_str(), output));
+            }
+        }
+        None
     }
 
     /// Lookup preserves the dimensions supplied to recipe_for, including rectangles.

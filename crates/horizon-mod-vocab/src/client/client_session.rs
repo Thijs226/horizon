@@ -1,6 +1,6 @@
 //! Read-only client session and local-player status.
 
-use crate::{BlockPos, GameMode, Identifier, Text, Vec3};
+use crate::{BlockPos, GameMode, Identifier, ItemStack, Text, Vec3};
 
 /// The connected server, not the reconnect target of an earlier session.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -297,6 +297,28 @@ impl ClientFishingHook {
     }
 }
 
+/// A lectern block entity this client tracks, read with
+/// `ClientSession::client_lectern`: the book on it and its current page,
+/// without opening the lectern screen.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct ClientLectern {
+    /// The lectern's block position.
+    pub pos: BlockPos,
+    /// The book on the lectern, or none when it holds no book.
+    pub book: Option<ItemStack>,
+    /// Zero-based current page, as the client tracks it.
+    pub page: usize,
+}
+
+impl ClientLectern {
+    /// A lectern read from its parts.
+    pub fn new(pos: BlockPos, book: Option<ItemStack>, page: usize) -> Self {
+        Self { pos, book, page }
+    }
+}
+
 /// A server dialog as open now, read with `ClientSession::client_dialog_view`:
 /// title, body text, inputs and button labels. Read-only; filling or
 /// submitting is not part of this read.
@@ -360,5 +382,57 @@ impl ClientDialogInput {
     /// An input from its parts.
     pub fn new(key: String, label: Text, kind: ClientDialogInputKind) -> Self {
         Self { key, label, kind }
+    }
+}
+
+/// Why the last multiplayer connection ended, read with
+/// `ClientSession::client_last_disconnect`. This is a coarse classification of
+/// the reason as shown, not a guarantee that a retry is safe or welcome; a mod
+/// must still cap retries, default off, and not retry a kick or a ban.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum ClientDisconnectKind {
+    /// The player left on purpose. Nothing to retry.
+    UserQuit,
+    /// The server removed the player: a kick, a ban, or a whitelist refusal.
+    Kicked,
+    /// The server closed, is restarting, or the attempt timed out: retryable.
+    ServerClosed,
+    /// The connection itself failed: a reset or a protocol error.
+    NetworkError,
+    /// Anything else, including a server reason this client does not classify.
+    Other,
+}
+
+/// The last multiplayer disconnect, read with
+/// `ClientSession::client_last_disconnect`: the reason as shown to the player,
+/// the server address in the form `TitleRequest::Connect` accepts, and a coarse
+/// kind that classifies the reason as shown, not a guarantee that a retry is
+/// safe or welcome. Kept after the disconnect so a mod on the disconnected
+/// screen can decide whether to ask for a reconnect; a mod must still cap
+/// retries and default off. Cleared when a new connection starts.
+/// Friend-invite secrets are redacted from the address, as in `ClientServer`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct ClientDisconnect {
+    /// The disconnect reason as shown to the player; empty for a user quit.
+    pub reason: String,
+    /// The last server address (`host` or `host:port`), when there was one.
+    pub address: Option<String>,
+    /// The coarse kind of disconnect: a classification of the reason as shown,
+    /// not a guarantee a retry is safe or welcome.
+    pub kind: ClientDisconnectKind,
+}
+
+impl ClientDisconnect {
+    /// A disconnect from its parts.
+    pub fn new(reason: String, address: Option<String>, kind: ClientDisconnectKind) -> Self {
+        Self {
+            reason,
+            address,
+            kind,
+        }
     }
 }

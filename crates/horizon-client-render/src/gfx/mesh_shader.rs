@@ -157,6 +157,10 @@ pub(in crate::gfx) fn mesh_frame_allowed(inputs: &MeshGateInputs) -> bool {
         || inputs.external_caps.is_some_and(|caps| {
             (!caps.material || caps.mesh_terrain) && !caps.displacement && !caps.looks
         });
+    // A `shaders/` pack's shadow pass draws the flat lists and needs flat-frame programs, but
+    // one of Horizon's own packs with `[shadow]` draws the CPU section lists, which mesh frames
+    // still build (`NativeShadow::draw_shadow`).
+    let shadow_ok = !inputs.has_shadow_view || inputs.external_caps.is_some_and(|caps| caps.shadow);
     inputs.has_mesh_terrain
         && !inputs.mesh_oom_backing_off
         && inputs.has_flat
@@ -171,7 +175,7 @@ pub(in crate::gfx) fn mesh_frame_allowed(inputs: &MeshGateInputs) -> bool {
         && external_ok
         // Non-flat water mirror draws `self.draws[..solid_draws]`, which mesh frames leave empty.
         && !inputs.has_mirror_plane
-        && !inputs.has_shadow_view
+        && shadow_ok
         // Far-terrain LOD draws on mesh frames use vanilla `solid_opaque`/`solid_cutout`
         // (single color target, no pack `surface` MRT), so keep `has_lods` gating off
         // `mesh_frame` when a v0.2 `[material]` pack is active while allowing LODs on
@@ -277,11 +281,45 @@ pub(in crate::gfx) fn switch_with(setting: crate::graphics::TerrainPipelineMode)
     resolve_with(std::env::var_os(ENV_VAR).as_deref(), setting)
 }
 
+/// Minimum useful mesh dispatch capacity for enabling the terrain mesh pipeline.
+///
+/// The cull pass dispatches slices per arena page and clamps each dispatch to device limits.
+/// Apple7/Apple8 report only 1,024 workgroups, which can truncate ordinary scenes (#24141).
+/// This threshold avoids selecting mesh on those devices; the per-page frame check also guards
+/// against overflow on devices with higher limits.
+pub(in crate::gfx) const MIN_MESH_DISPATCH_WORKGROUPS: u32 = 1 << 16;
+
+/// Most workgroups one 2D mesh dispatch can launch under `limits`, as `write_2d_mesh_dispatch`
+/// shapes it: `x` capped by the per-dimension and total limits, `y` by what the total leaves.
+pub(in crate::gfx) fn mesh_dispatch_capacity(limits: &wgpu::Limits) -> u64 {
+    let max_dim = limits.max_mesh_workgroups_per_dimension.clamp(1, 65_535);
+    let max_total = limits.max_mesh_workgroup_total_count.max(1);
+    dispatch_capacity(max_dim, max_total)
+}
+
+fn dispatch_capacity(max_dim: u32, max_total: u32) -> u64 {
+    let wg_x = max_dim.min(max_total);
+    u64::from(wg_x) * u64::from(max_dim.min(max_total / wg_x))
+}
+
+fn pages_fit_dispatch(
+    mut counts: impl Iterator<Item = usize>,
+    slices_per_meshlet: usize,
+    capacity: u64,
+) -> bool {
+    counts.all(|count| (count as u64).saturating_mul(slices_per_meshlet as u64) <= capacity)
+}
+
+/// Whether `limits` offer enough capacity to make the mesh pipeline useful.
+pub(in crate::gfx) fn dispatch_fits_frame(limits: &wgpu::Limits) -> bool {
+    mesh_dispatch_capacity(limits) >= u64::from(MIN_MESH_DISPATCH_WORKGROUPS)
+}
+
 /// Computes the adapter offer status for hardware mesh shaders (`MeshPipelineOffer`).
 pub(super) fn adapter_offer(adapter: &wgpu::Adapter) -> crate::graphics::MeshPipelineOffer {
     if adapter.get_info().device_type == wgpu::DeviceType::Cpu {
         crate::graphics::MeshPipelineOffer::Software
-    } else if adapter.features().contains(MESH_SHADER) {
+    } else if adapter.features().contains(MESH_SHADER) && dispatch_fits_frame(&adapter.limits()) {
         crate::graphics::MeshPipelineOffer::Offered
     } else {
         crate::graphics::MeshPipelineOffer::Unsupported
@@ -901,6 +939,15 @@ pub(in crate::gfx) struct MeshSectionStore {
 
 #[allow(dead_code)]
 impl MeshSectionStore {
+    /// Each page uses separate opaque and cutout dispatches; conservatively bound either one.
+    pub fn pages_fit_dispatch(&self) -> bool {
+        pages_fit_dispatch(
+            self.table.pages.values().map(|page| page.resident_count),
+            self.config.max_slices_per_meshlet() as usize,
+            dispatch_capacity(self.max_mesh_wg_dim, self.max_mesh_wg_total),
+        )
+    }
+
     fn invalidate_page(&mut self, page: u32) {
         if let Some(pg) = self.gpu_pages.get_mut(&page) {
             pg.prepared_revision = 0;
@@ -2344,6 +2391,42 @@ impl MeshTerrain {
 mod tests {
     use super::*;
 
+    #[test]
+    fn mesh_dispatch_capacity_applies_per_page() {
+        assert!(pages_fit_dispatch([512].into_iter(), 2, 1024));
+        assert!(!pages_fit_dispatch([1025].into_iter(), 1, 1024));
+        assert!(pages_fit_dispatch([512, 512].into_iter(), 2, 1024));
+    }
+
+    #[test]
+    fn mesh_dispatch_must_fit_a_frame() {
+        let limits = |dim, total| wgpu::Limits {
+            max_mesh_workgroups_per_dimension: dim,
+            max_mesh_workgroup_total_count: total,
+            ..Default::default()
+        };
+        // Metal Apple7/Apple8 (M1/M2): 1024 per draw drops all but 1024 slices of a frame (#24141).
+        assert_eq!(mesh_dispatch_capacity(&limits(1024, 1024)), 1024);
+        assert!(!dispatch_fits_frame(&limits(1024, 1024)));
+        // Metal Apple9 (2^20): x = 65 535 (dimension clamp), y = 2^20 / 65 535 = 16.
+        assert_eq!(
+            mesh_dispatch_capacity(&limits(1 << 20, 1 << 20)),
+            65_535 * 16
+        );
+        assert!(dispatch_fits_frame(&limits(1 << 20, 1 << 20)));
+        // Desktop Vulkan/D3D12: 65 535 per dimension, 2^22 total.
+        // x = 65 535, y = floor(2^22 / 65 535) = 64.
+        assert_eq!(
+            mesh_dispatch_capacity(&limits(65_535, 1 << 22)),
+            65_535 * 64
+        );
+        assert!(dispatch_fits_frame(&limits(65_535, 1 << 22)));
+        // Total below the dimension limit caps x and leaves one row.
+        assert_eq!(mesh_dispatch_capacity(&limits(65_535, 4096)), 4096);
+        // A device that reports no mesh limits is treated as one workgroup.
+        assert_eq!(mesh_dispatch_capacity(&limits(0, 0)), 1);
+    }
+
     fn validate_wgsl(label: &str, source: &str) -> naga::Module {
         let module = naga::front::wgsl::parse_str(source)
             .unwrap_or_else(|e| panic!("{label} WGSL parse failed:\n{}", e.emit_to_string(source)));
@@ -2539,6 +2622,36 @@ mod tests {
             "v0.2 [material] pack with mesh_terrain=true must be allowed on mesh path"
         );
 
+        // v0.2 [shadow] pack: its shadow pass draws the CPU shadow list, not flat frames.
+        let native_shadow_pack = MeshGateInputs {
+            has_external: true,
+            external_caps: Some(Capabilities {
+                shadow: true,
+                ..Default::default()
+            }),
+            has_shadow_view: true,
+            ..base
+        };
+        assert!(
+            mesh_frame_allowed(&native_shadow_pack),
+            "v0.2 [shadow] pack must be allowed on mesh path"
+        );
+        let material_shadow_pack = MeshGateInputs {
+            has_external: true,
+            external_caps: Some(Capabilities {
+                shadow: true,
+                material: true,
+                mesh_terrain: true,
+                ..Default::default()
+            }),
+            has_shadow_view: true,
+            ..base
+        };
+        assert!(
+            mesh_frame_allowed(&material_shadow_pack),
+            "v0.2 [material]+[shadow] pack with mesh_terrain=true must be allowed on mesh path"
+        );
+
         let blocked_cases: &[(&str, fn(&mut MeshGateInputs))] = &[
             ("no mesh_terrain", |g| g.has_mesh_terrain = false),
             ("oom backoff", |g| g.mesh_oom_backing_off = true),
@@ -2623,7 +2736,7 @@ mod tests {
                 });
                 g.has_mirror_plane = true;
             }),
-            ("shadow_view", |g| g.has_shadow_view = true),
+            ("shaders/ pack shadow_view", |g| g.has_shadow_view = true),
             ("v0.2 material pack with lods present", |g| {
                 g.has_external = true;
                 g.external_caps = Some(Capabilities {
@@ -2992,7 +3105,7 @@ mod tests {
         let view = glam::Mat4::look_at_rh(glam::Vec3::ZERO, glam::Vec3::NEG_Y, glam::Vec3::NEG_Z);
         let view_proj = proj * view;
         let frustum = crate::gfx::Frustum::from_view_projection(view_proj);
-        let planes = frustum.planes.map(|p| p.to_array());
+        let planes = frustum.planes().map(|p| p.to_array());
 
         let mut globals: crate::gfx::Globals = bytemuck::Zeroable::zeroed();
         globals.view_proj = view_proj.to_cols_array_2d();
@@ -3021,6 +3134,7 @@ mod tests {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             for z in 0..layers {
                 queue.write_texture(
@@ -3190,6 +3304,7 @@ mod tests {
             format: color_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let color_view = color_tex.create_view(&Default::default());
         let vis_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -3201,6 +3316,7 @@ mod tests {
             format: crate::gfx::visbuffer::IDS,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let vis_view = vis_tex.create_view(&Default::default());
         let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -3212,6 +3328,7 @@ mod tests {
             format: depth_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let depth_view = depth_tex.create_view(&Default::default());
         cull.bind_depth(&device, &depth_view);
@@ -3579,7 +3696,7 @@ mod tests {
         let view = glam::Mat4::look_at_rh(glam::Vec3::ZERO, glam::Vec3::NEG_Y, glam::Vec3::NEG_Z);
         let view_proj = proj * view;
         let frustum = crate::gfx::Frustum::from_view_projection(view_proj);
-        let planes = frustum.planes.map(|p| p.to_array());
+        let planes = frustum.planes().map(|p| p.to_array());
 
         let mut globals: crate::gfx::Globals = bytemuck::Zeroable::zeroed();
         globals.view_proj = view_proj.to_cols_array_2d();
@@ -3610,6 +3727,7 @@ mod tests {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let solid_2x2: [u8; 16] = [255; 16];
         #[rustfmt::skip]
@@ -3658,6 +3776,7 @@ mod tests {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -3989,6 +4108,7 @@ mod tests {
                 format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let view = tex.create_view(&Default::default());
             (tex, view)
@@ -4661,7 +4781,7 @@ mod tests {
         let view = glam::Mat4::look_at_rh(glam::Vec3::ZERO, glam::Vec3::NEG_Y, glam::Vec3::NEG_Z);
         let view_proj = proj * view;
         let frustum = crate::gfx::Frustum::from_view_projection(view_proj);
-        let planes = frustum.planes.map(|p| p.to_array());
+        let planes = frustum.planes().map(|p| p.to_array());
 
         let mut globals: crate::gfx::Globals = bytemuck::Zeroable::zeroed();
         globals.view_proj = view_proj.to_cols_array_2d();
@@ -4690,6 +4810,7 @@ mod tests {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             for z in 0..layers {
                 queue.write_texture(
@@ -4912,6 +5033,7 @@ mod tests {
             format: color_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let color_view = color_tex.create_view(&Default::default());
         let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -4923,6 +5045,7 @@ mod tests {
             format: depth_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let depth_view = depth_tex.create_view(&Default::default());
         cull.bind_depth(&device, &depth_view);
@@ -5239,6 +5362,7 @@ mod tests {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let solid_2x2: [u8; 16] = [255; 16];
         #[rustfmt::skip]
@@ -5346,7 +5470,7 @@ mod tests {
         let view = glam::Mat4::look_at_rh(glam::Vec3::ZERO, glam::Vec3::NEG_Y, glam::Vec3::NEG_Z);
         let view_proj = proj * view;
         let frustum = crate::gfx::Frustum::from_view_projection(view_proj);
-        let planes = frustum.planes.map(|p| p.to_array());
+        let planes = frustum.planes().map(|p| p.to_array());
 
         let mut globals: crate::gfx::Globals = bytemuck::Zeroable::zeroed();
         globals.view_proj = view_proj.to_cols_array_2d();
@@ -5375,6 +5499,7 @@ mod tests {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -5607,6 +5732,7 @@ mod tests {
                 format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let view = tex.create_view(&Default::default());
             (tex, view)

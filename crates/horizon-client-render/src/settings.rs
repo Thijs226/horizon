@@ -1021,6 +1021,7 @@ pub enum Opt {
     MonochromeLogo,
     PanoramaSpeed,
     HideSplashTexts,
+    AllowModScreenReplacement,
     NarratorHotkey,
     RotateWithMinecarts,
     HighContrastBlockOutlines,
@@ -1038,6 +1039,11 @@ pub enum Opt {
     PadAdaptiveTriggers,
     PadLightbar,
     PadLookSensitivity,
+    /// The right stick as a compass: its angle turns the view at once and its
+    /// tilt pitches it (`flickstick`).
+    PadFlickStick,
+    /// How far a flick turns (`PadSettings::flick_stick_sensitivity`).
+    PadFlickStickSensitivity,
     PadPointerSpeed,
     PadScrollSpeed,
     PadRepeatDelay,
@@ -1355,9 +1361,9 @@ mod tests {
         // (#10092 put it between them) is not in the file.
         let out = Settings::default().serialize();
         assert!(!out.contains("emote"), "{out}");
-        assert!(out.contains(
-            "\nkey_key.friends:key.keyboard.o\nkey_key.socialInteractions:key.keyboard.p\n"
-        ));
+        assert!(
+            out.contains("\nkey_key.friends:key.keyboard.o\nkey_key.otherPlayers:key.keyboard.p\n")
+        );
         let mut s = Settings::default();
         s.keys.set("key.emote", "key.keyboard.g");
         assert!(!s.serialize().contains("emote"));

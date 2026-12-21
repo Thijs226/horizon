@@ -178,6 +178,13 @@ pub(crate) fn translate_core_in_dirs(
     let vertex = stage(vertex, ShaderStage::Vertex, None).map_err(CoreStageError::Vertex)?;
     let fragment =
         stage(fragment, ShaderStage::Fragment, fragment_glue).map_err(CoreStageError::Fragment)?;
+    // A classic-only program can compile under every define yet leave the second
+    // coefficient target unwritten. It isn't a usable improved-transparency set.
+    if defines.contains(&"OIT_TRANSMITTANCE") && !locations(&fragment, false).contains(&1) {
+        return Err(CoreStageError::Link(
+            "missing second transmittance output".into(),
+        ));
+    }
     let given = locations(&vertex, false);
     if let Some(missing) = locations(&fragment, true)
         .into_iter()
@@ -590,6 +597,11 @@ fn rewrite(
             };
             let qualifiers = decl.qualifiers.join(" ");
             match decl.storage {
+                // 26.4's OIT includes declare subpass inputs under pass-specific
+                // guards. Let the GLSL preprocessor discard the inactive branches.
+                "uniform" if decl.ty == "subpassInput" => {
+                    writeln!(out, "{line}").unwrap();
+                }
                 "uniform" if decl.ty == "sampler2D" => {
                     let binding = SAMPLERS
                         .iter()

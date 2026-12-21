@@ -196,6 +196,7 @@ fn real_packs_read() {
                     }),
                     ..terrain.clone()
                 }),
+                split_terrain_parts: false,
                 terrain_geometry: Some(horizon_shaders::GeometryInputs {
                     inputs: horizon_shaders::GbuffersInputs {
                         declarations: format!(
@@ -396,6 +397,7 @@ fn backends(post: &horizon_shaders::Post) {
                 };
                 let pipeline = hlsl::PipelineOptions {
                     entry_point: Some((stage, point.clone())),
+                    multisampled: false,
                 };
                 let mut out = String::new();
                 hlsl::Writer::new(&mut out, &options, &pipeline)

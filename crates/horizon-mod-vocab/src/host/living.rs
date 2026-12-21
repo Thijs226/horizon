@@ -209,6 +209,20 @@ pub trait LivingBackend {
     #[access(WorldOnly)]
     fn living_equipment(&self, living: LivingRef, slot: EquipmentSlot) -> Option<ItemStack>;
     /// Side: both.
+    /// The level of `enchantment` (`minecraft:frost_walker`) on the stack in `slot` as gameplay
+    /// sees it (`EnchantmentHelper.getItemEnchantmentLevel` on `getItemBySlot(slot)`, after the
+    /// mods' `get_enchantment_level`): 0 for an empty slot, a slot the entity does not have or an
+    /// enchantment the stack does not carry. Players, guests, mobs, armor stands and the dragon.
+    /// None for a stale handle, and for a player another region of the same server holds (its gear is
+    /// not read from here).
+    #[access(WorldOnly)]
+    fn living_enchantment_level(
+        &self,
+        living: LivingRef,
+        slot: EquipmentSlot,
+        enchantment: &str,
+    ) -> Option<u32>;
+    /// Side: both.
     /// The stack in hand `hand` (`LivingEntity.getItemInHand`). API 382.
     #[access(WorldOnly)]
     fn living_hand_item(&self, living: LivingRef, hand: Hand) -> Option<ItemStack>;
@@ -292,9 +306,10 @@ pub trait LivingBackend {
     fn living_in_melee_range(&self, living: LivingRef, target: EntityRef) -> Option<bool>;
     /// Side: server.
     /// `LivingEntity.canFreeze`: the decision the freeze tick itself runs —
-    /// a mob's (`ai::can_freeze`: not `#freeze_immune_entity_types`, no
+    /// a mob's (`ai::can_freeze`: not `#immune_to_freezing`, no
     /// `#freeze_immune_wearables` worn), a player's
-    /// (`PlayerMotion::can_freeze`: not a spectator, no immune armor).
+    /// (`PlayerMotion::can_freeze`: not a spectator, no immune armor, not on
+    /// fire).
     /// None for a stale handle, an armor stand or the dragon.
     #[access(WorldOnly)]
     fn living_can_freeze(&self, living: LivingRef) -> Option<bool>;
