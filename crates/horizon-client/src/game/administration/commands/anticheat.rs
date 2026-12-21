@@ -40,6 +40,18 @@ impl Game<'_> {
         if self.ui.registries.permission < level {
             return Err(unavailable());
         }
+        // As `/antidupe`: a silent source gets no output, and only a guest or the console asks
+        // (not rcon, a command block, a command-block cart or an entity).
+        if self.command_source.is_some_and(|source| source.silent) {
+            return Ok(0);
+        }
+        let from_console = !self.rcon_source
+            && self.command_source.is_some_and(|source| {
+                !source.origin_player && source.block.is_none() && source.cart.is_none()
+            });
+        if self.lan_acting.is_none() && !from_console {
+            return Err(unavailable());
+        }
         let ac = host.hub.anticheat.as_deref().ok_or_else(unavailable)?;
         if id == "anticheat.top" {
             let minutes = match ctx.get("minutes") {
@@ -48,10 +60,10 @@ impl Game<'_> {
             };
             let lines = ac.top_flags(Duration::from_secs(minutes as u64 * 60), TOP_PLAYERS);
             if lines.is_empty() {
-                self.system_message(Text::literal(format!("No anticheat flags in the last {minutes} min")));
+                self.system_message(Text::tr("horizon.anticheat.top.none", &[&minutes]));
                 return Ok(0);
             }
-            self.system_message(Text::literal(format!("Anticheat flags, last {minutes} min:")));
+            self.system_message(Text::tr("horizon.anticheat.top.header", &[&minutes]));
             for line in lines {
                 self.system_message(Text::literal(line));
             }
@@ -65,11 +77,14 @@ impl Game<'_> {
             .ok_or_else(unavailable)?;
         let on = id == "anticheat.alerts.on";
         ac.set_alerts_for(uuid, on);
-        self.system_message(Text::literal(if on {
-            "Anticheat alerts on for you"
-        } else {
-            "Anticheat alerts off for you (/anticheat alerts on turns them back on)"
-        }));
+        self.system_message(Text::tr(
+            if on {
+                "horizon.anticheat.alerts.on"
+            } else {
+                "horizon.anticheat.alerts.off"
+            },
+            &[],
+        ));
         Ok(1)
     }
 }
