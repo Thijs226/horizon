@@ -2429,18 +2429,12 @@ impl Game<'_> {
             }
             if !keep
                 && let Some(at) = self.armor_stands.iter().position(|a| a.id == stand_id)
-                && self.armor_stands[at]
-                    .effects
-                    .iter()
-                    .any(|e| e.id == effect_id)
-            {
-                if let Some(e) = self.armor_stands[at]
+                && let Some(e) = self.armor_stands[at]
                     .effects
                     .iter_mut()
                     .find(|e| e.id == effect_id)
-                {
-                    e.duration = 0;
-                }
+            {
+                e.duration = 0;
             }
         }
     }
