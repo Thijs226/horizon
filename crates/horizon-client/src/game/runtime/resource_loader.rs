@@ -48,7 +48,7 @@ impl CatalogLoad {
             Self::Client => {
                 let mut creative = Creative::load(root).map_err(|error| error.to_string())?;
                 creative.set_pack_modifiers(
-                    horizon_client::polytone_creative_tabs::TabModifier::read_all(root),
+                    horizon_client::pack_hooks::formats().creative_tab_modifiers(root),
                 );
                 Ok(creative.into())
             }
