@@ -1161,6 +1161,9 @@ impl Launcher {
         std::thread::spawn(move || {
             let instance =
                 (source == SourceId::Horizon).then(horizon_launcher::instances::selected);
+            let _game = instance
+                .as_ref()
+                .map(|i| horizon_launcher::game_shader_api::for_home(&i.home));
             if let Some(i) = &instance {
                 query.for_instance(source, i);
             }

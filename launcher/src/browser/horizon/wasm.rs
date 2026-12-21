@@ -257,6 +257,10 @@ mod tests {
     }
 
     fn registry(dir: &Path) -> index::Index {
+        registry_with_internals(dir, false)
+    }
+
+    fn registry_with_internals(dir: &Path, internals: bool) -> index::Index {
         let mut index = sample();
         let mut p = index.project("coords_hud").unwrap().clone();
         p.key = None;
@@ -264,7 +268,7 @@ mod tests {
         p.versions = [("2.0.0", NEW), ("1.0.0", OLD)]
             .map(|(version, sdk)| {
                 let mut v = p.versions[0].clone();
-                let manifest = format!(
+                let mut manifest = format!(
                     r#"
 id = "coords_hud"
 name = "HUD"
@@ -278,6 +282,9 @@ built_with = "test"
 "#,
                     manifest::sha512_of(&module)
                 );
+                if internals && sdk == NEW {
+                    manifest.push_str("[[internals]]\npath = 'Round::listening'\nkind = 'field'\n");
+                }
                 let uses = serde_json::json!({"schema":1,"made_for":sdk,"entries":[]}).to_string();
                 let bytes = Package::write_files(
                     &manifest,
@@ -305,6 +312,29 @@ built_with = "test"
             .into();
         index.projects = vec![p];
         index
+    }
+
+    #[test]
+    fn previous_game_internals_fall_back_before_installing_or_reenabling() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut index = registry_with_internals(dir.path(), true);
+        let home = dir.path().join("profile");
+        fs::create_dir_all(&home).unwrap();
+        let install = |index: &index::Index| {
+            let item = project_of(index, &index.projects[0]).unwrap();
+            install_from(index, &Files::LOCAL, &item, &home, &|_, _| {}).unwrap()[0]
+                .version
+                .clone()
+        };
+        index.projects[0].versions[0].game = "26.3".into();
+        assert_eq!(install(&index), "1.0.0");
+        index.projects[0].versions[0].game = super::super::GAME.into();
+        assert_eq!(install(&index), "2.0.0");
+        index.projects[0].versions[0].game = "26.3".into();
+        let p = &index.projects[0];
+        let error = install_version(&index, &Files::LOCAL, p, &p.versions[0], &home, &|_, _| {})
+            .unwrap_err();
+        assert!(error.contains("internals"), "{error}");
     }
 
     #[test]

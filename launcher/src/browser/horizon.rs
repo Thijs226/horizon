@@ -1313,6 +1313,28 @@ struct InstallPlanner<'a> {
     downloads: Option<Downloads<'a>>,
 }
 
+/// Apply the same manifest checks while choosing a version and when installing or
+/// re-enabling it. The registry does not list a Wasm mod's game internals.
+fn package_refusal(
+    p: &index::Project,
+    v: &index::Version,
+    package: &horizon_platform::mod_package::Package,
+    path: &Path,
+) -> Result<Option<String>, String> {
+    if let Some(why) = wasm::inspect(package, path)? {
+        return Ok(Some(format!("{}: {why}", p.name)));
+    }
+    Ok(
+        (v.game != GAME && !package.manifest.internals.is_empty()).then(|| {
+            trf(
+                "{mod} uses game internals and needs an update for Minecraft {game}.",
+                &[("mod", &p.name), ("game", GAME)],
+            )
+            .to_string()
+        }),
+    )
+}
+
 /// Keep the verified candidate until publication. Separate subdirectories allow two
 /// projects to use the same filename. The caller owns the staging directory.
 struct Downloads<'a> {
@@ -1372,7 +1394,7 @@ impl<'a> InstallPlanner<'a> {
             }
         }
         match refused {
-            Some(why) => Err(format!("{}: {why}", p.name)),
+            Some(why) => Err(why),
             None => Ok(None),
         }
     }
@@ -1404,7 +1426,7 @@ impl<'a> InstallPlanner<'a> {
         };
         index::check_file(self.index, p, v, &path)?;
         let package = horizon_platform::mod_package::Package::read(&path)?;
-        let why = wasm::inspect(&package, &path)?;
+        let why = package_refusal(p, v, &package, &path)?;
         if installed.is_none() {
             if why.is_none() {
                 downloads.paths.insert(v.file.sha256.clone(), path);
@@ -2196,8 +2218,8 @@ fn install_version_with_jars_and_dep(
         let installed_path = home.join(&old.file);
         if p.kind == index::Kind::Mod {
             let package = horizon_platform::mod_package::Package::read(&installed_path)?;
-            if let Some(why) = wasm::inspect(&package, &installed_path)? {
-                return Err(format!("{}: {}", p.name, why));
+            if let Some(why) = package_refusal(p, v, &package, &installed_path)? {
+                return Err(why);
             }
         }
         let enabled = guard(&installed_path)?;
@@ -2254,15 +2276,8 @@ fn install_version_with_jars_and_dep(
     let trust = checked?;
     if p.kind == index::Kind::Mod {
         let package = horizon_platform::mod_package::Package::read(&path)?;
-        if let Some(why) = wasm::inspect(&package, &path)? {
-            return Err(format!("{}: {}", p.name, why));
-        }
-        if v.game != GAME && !package.manifest.internals.is_empty() {
-            return Err(trf(
-                "{mod} uses game internals and needs an update for Minecraft {game}.",
-                &[("mod", &p.name), ("game", GAME)],
-            )
-            .to_string());
+        if let Some(why) = package_refusal(p, v, &package, &path)? {
+            return Err(why);
         }
     }
     let settings = if let (Kind::Mod, Some(on)) = (project.kind, guard(&path)?) {
