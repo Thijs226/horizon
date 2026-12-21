@@ -440,13 +440,15 @@ fn a_failed_periodic_save_has_no_success_callback_and_can_be_retried() {
         let (mut game, _alice, _bob) = server_with_two_operators(&dir, &mut resources);
         let blocked = block_alice(&dir);
         game.message = None;
-        game.save_game_with(false).unwrap();
+        // The writer may finish before the save polls it (then the failure is this save's own
+        // error) or after (then the save returns): either way alice's write failed.
+        let _ = game.save_game_with(false);
         let _ = game.finish_player_autosaves(true);
         assert_eq!(*events.lock().unwrap(), [7]);
         assert!(game.message.is_none());
 
         std::fs::remove_dir(blocked).unwrap();
-        game.save_game_with(false).unwrap();
+        let _ = game.save_game_with(false);
         // The tick polls without waiting (`levels.rs`): the deferred success
         // notification lands on the poll that sees the batch finish.
         for _ in 0..10_000 {

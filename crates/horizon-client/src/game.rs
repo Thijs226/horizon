@@ -6742,6 +6742,10 @@ impl Game<'_> {
             log::warn!("Horizon: an autosave's level.dat did not reach the disk: {error}");
         }
         self.world_writes.clear_error();
+        // Every write is finished: a failed guest file or a deferred "saved" of this world must
+        // not carry into the next one.
+        self.player_autosaves = Default::default();
+        self.pending_autosave_notification = false;
         self.session_lock = None;
         self.clear_world_parts();
         self.world_adopted = false;

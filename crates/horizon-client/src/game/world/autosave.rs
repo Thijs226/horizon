@@ -141,12 +141,9 @@ impl Game<'_> {
         // Take any deferred notification first: announcing the previous save
         // here would interleave its "saved" between this save's "saving" and
         // "saved". This save announces itself (or defers its own), so a drained
-        // batch's notification is superseded; only an unfinished one restores it.
-        let deferred_notification = self.pending_autosave_notification;
+        // batch's notification is superseded (a waiting finish drains every write).
         self.pending_autosave_notification = false;
         let previous = self.finish_player_autosaves(true);
-        self.pending_autosave_notification =
-            deferred_notification && matches!(previous, Ok(false));
         if let Err(error) = previous {
             log::warn!("Horizon: previous player save failed: {error}");
         }
@@ -373,7 +370,10 @@ impl Game<'_> {
             if let Some(error) = limbo_error {
                 return Err(error);
             }
-            if notify_when_saved && self.check_player_saves().is_ok() {
+            // As the waiting save: a covered player's missing write fails this save (no
+            // announcement, no seals), rather than being swallowed.
+            self.check_player_saves()?;
+            if notify_when_saved {
                 self.notify_game_saved(false);
             }
             if let Some(sink) = self.lan.as_ref().and_then(|host| host.hub.provenance()) {
