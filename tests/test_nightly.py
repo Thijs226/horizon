@@ -854,10 +854,11 @@ class SdkPairTests(unittest.TestCase):
 
     def test_an_sdk_asset_is_trusted_only_under_the_forks_signature_for_its_own_tag(self):
         folder = Path.cwd() / "SDK assets"
-        command = nightly.signature_check("a" * 40, folder, ["sdk.json"])
+        with mock.patch.object(nightly.train, "REPO", "someone/horizon"):
+            command = nightly.signature_check("a" * 40, folder, ["sdk.json"])
         self.assertEqual(command[:6], ["cargo", "run", "--locked", "--quiet", "-p", "horizon-release-sign"])
         arguments = command[command.index("--") + 1:]
-        self.assertEqual(arguments, ["verify", "--repository", "horizon-rust/horizon", "--tag", "sdk-" + "a" * 40,
+        self.assertEqual(arguments, ["verify", "--repository", "someone/horizon", "--tag", "sdk-" + "a" * 40,
                                      "--only", "sdk.json", str(folder)])
         self.assertNotIn("--publishing", command, "an unsigned SDK is refused, as the launcher refuses it")
 
@@ -1041,12 +1042,12 @@ class OffMainDryRunTests(unittest.TestCase):
         # one exception is the vanilla data, which a dry run needs to build at all: its two secrets go to the game
         # build alone, which gives them only to its data jobs, and only for main's commit or a dry-run/* branch's
         # (game-build.yml's plan; tests/test_ci_parity_fuzz.py).
-        data = {f"      {name}: ${{{{ secrets.{name} }}}}" for name in ("VANILLA_DATA_DEPLOY_KEY", "VANILLA_DATA_PASSPHRASE")}
+        data = {f"      {name}: ${{{{ secrets.{name} }}}}" for name in ("VANILLA_DATA_DEPLOY_KEY", "VANILLA_DATA_PASSPHRASE_26_4_1")}
         self.assertLessEqual(data, set(build.splitlines()))
         for line in build.splitlines():
             if ("secrets." in line or "'release'" in line) and line not in data:
                 self.assertIn(dry, line)
-        self.assertEqual(set(jobs["build"]["secrets"]), {"VANILLA_DATA_DEPLOY_KEY", "VANILLA_DATA_PASSPHRASE"})
+        self.assertEqual(set(jobs["build"]["secrets"]), {"VANILLA_DATA_DEPLOY_KEY", "VANILLA_DATA_PASSPHRASE_26_4_1"})
         self.assertEqual(set(jobs["sdk-publish"]["secrets"]), {"RELEASE_SIGNING_KEY", "RELEASE_SIGNING_KEY_NEXT"})
         self.assertIn(dry, jobs["sdk-publish"]["with"]["publish"])
         sdk = yaml.safe_load((WORKFLOWS / "sdk-publish.yml").read_text())["jobs"]
