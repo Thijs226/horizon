@@ -243,6 +243,17 @@ pub fn run(dir: &Path) -> Result<(), String> {
     engine::check_starts(&program)?;
     let _lock = lock(dir)?;
     let shared = Shared::new(dir);
+    if config
+        .properties
+        .contains_key("disable_vanilla_chunk_loaders")
+        && let Err(error) = config::promote_loader_toggle(dir)
+    {
+        note(
+            &shared,
+            "WARN",
+            &format!("Keeping the loader property: {error}"),
+        );
+    }
     let _endpoint = api::start(shared.clone())?;
     if let Some(address) = crate::management::start(shared.clone())? {
         note(
@@ -287,6 +298,7 @@ pub fn run(dir: &Path) -> Result<(), String> {
     let mut watch: Option<Watch> = None;
     let (mut program, mut resources) = (program, resources);
     loop {
+        let backup_gate = shared.backing_up.lock().unwrap();
         // Read again before every start: edits to server.toml apply on the next restart, and so does a
         // switch to another release.
         let mut config = Config::load(dir)?;
@@ -318,6 +330,7 @@ pub fn run(dir: &Path) -> Result<(), String> {
             ),
         );
         shared.set_phase(Phase::Starting);
+        drop(backup_gate);
         if force_stop.load(Ordering::SeqCst) {
             handle_force_stop(&shared);
             return Ok(());
@@ -976,6 +989,37 @@ fn classify_exit(
     ExitKind::Crashed
 }
 
+/// Consume the request together with the work queued for that restart. A refused
+/// restore must never replace a world on an unrelated future start.
+fn take_restart(shared: &Shared) -> bool {
+    if !shared.restart.load(Ordering::SeqCst) {
+        return false;
+    }
+    let mut restore = shared.restore.lock().unwrap();
+    let mut update = shared.update.lock().unwrap();
+    shared.restart.store(false, Ordering::SeqCst);
+    let Err(reason) = shared.check_restart() else {
+        return true;
+    };
+    let restoring = restore.take().is_some();
+    let switching = update.pending.take().is_some();
+    drop(update);
+    drop(restore);
+    if switching {
+        shared.finish_update(false, reason);
+    } else {
+        note(shared, "ERROR", &reason);
+    }
+    if restoring {
+        note(
+            shared,
+            "WARN",
+            "Restore cancelled. Fix server.toml and request the restore again.",
+        );
+    }
+    false
+}
+
 /// Runs one engine process to its end: console lines in, the log out, and a clean `stop` when asked.
 fn supervise(
     shared: &Arc<Shared>,
@@ -1028,6 +1072,12 @@ fn supervise(
         }
         while let Ok(line) = console.try_recv() {
             let command = line.trim().trim_start_matches('/');
+            if command.split_whitespace().next() == Some("restart")
+                && let Err(error) = shared.check_restart()
+            {
+                note(shared, "ERROR", &error);
+                continue;
+            }
             if command == "horizon:force-stop" {
                 handle_force_stop(shared);
                 restart = false;
@@ -1066,7 +1116,7 @@ fn supervise(
         if signal {
             shared.shutdown.store(true, Ordering::SeqCst);
         }
-        if shared.restart.swap(false, Ordering::SeqCst) && stopping.is_none() {
+        if take_restart(shared) && stopping.is_none() {
             restart = true;
             note(shared, "INFO", "Restarting the server");
             // Before the game stops, so that its kick is not what the players see.
@@ -1369,6 +1419,50 @@ mod tests {
                 want,
                 "code={code:?} not_up={not_up} restart={restart} shutdown={shutdown} stopping={stopping}"
             );
+        }
+    }
+
+    #[test]
+    fn conversion_journal_blocks_prepare_world_before_rewriting_server_toml() {
+        for with_native_marker in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "horizon-server-convert-gate-{with_native_marker}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            // server.toml asks for a prune: a prepare_world that ran it would rewrite the mode to off.
+            let toml_text = format!("{}\n[prune_chunks]\nmode = \"delete\"\n", config::TEMPLATE);
+            std::fs::write(dir.join("server.toml"), &toml_text).unwrap();
+            let config = Config::load(&dir).unwrap();
+            assert_eq!(
+                config.prune_chunks.mode,
+                horizon_server_launch::prune::Mode::Delete
+            );
+            let world = dir.join(&config.world.name);
+            std::fs::create_dir_all(&world).unwrap();
+            if with_native_marker {
+                std::fs::write(
+                    world.join(horizon_platform::world::world_storage::NATIVE_LEVEL),
+                    b"native",
+                )
+                .unwrap();
+            }
+            std::fs::write(
+                world.join(horizon_platform::world::world_storage::CONVERT_JOURNAL),
+                b"native\n",
+            )
+            .unwrap();
+            let shared = Shared::with_install(&dir, None);
+            let error = prepare_world(&shared, &dir, &config).unwrap_err();
+            assert!(error.contains("re-run the conversion"), "{error}");
+            assert!(error.contains("world was not opened"), "{error}");
+            assert_eq!(
+                std::fs::read_to_string(dir.join("server.toml")).unwrap(),
+                toml_text,
+                "prepare_world must refuse before rewriting server.toml"
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
         }
     }
 
@@ -1955,6 +2049,50 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap()
+    }
+
+    #[test]
+    fn refusing_a_restart_cancels_the_queued_restore_and_finishes_the_update() {
+        let dir =
+            std::env::temp_dir().join(format!("horizon-refused-restart-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(config::FILE), "[server]\nport = 'bad'\n").unwrap();
+        let shared = Shared::with_install(&dir, None);
+        *shared.restore.lock().unwrap() = Some(("backup.zip".into(), None));
+        {
+            let mut update = shared.update.lock().unwrap();
+            update.busy = Some("Restarting".into());
+            update.pending = Some(("v2".into(), Duration::from_secs(30)));
+        }
+        shared.restart.store(true, Ordering::SeqCst);
+        assert!(!take_restart(&shared));
+        assert!(shared.restore.lock().unwrap().is_none());
+        let update = shared.update.lock().unwrap();
+        assert!(update.pending.is_none() && update.busy.is_none());
+        assert!(!update.ok);
+        assert_eq!(update.finished, 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "daily"]
+    fn invalid_config_refuses_console_and_requested_restarts_before_stopping_the_game() {
+        let dir =
+            std::env::temp_dir().join(format!("horizon-restart-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("server.toml"), "[server]\nport = 'bad'\n").unwrap();
+        let shared = Shared::with_install(&dir, None);
+        let (sender, console) = mpsc::channel();
+        sender.send("/restart".to_owned()).unwrap();
+        sender.send("list".to_owned()).unwrap();
+        shared.restart.store(true, Ordering::SeqCst);
+        // The game should receive the next command immediately and exit normally.
+        let mut child = game(r#"read line && [ "$line" = list ]"#);
+        let exit = supervise(&shared, &mut child, &console, &mut None);
+        assert!(matches!(exit, Exit::Stopped));
+        assert!(child.wait().unwrap().success());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]

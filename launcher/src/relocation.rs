@@ -127,9 +127,13 @@ fn ensure_idle(source: &Roots) -> Result<(), String> {
     let services = crate::servers::registered_services()
         .map_err(|e| format!("Couldn't check for background servers: {e}"))?;
     if !services.is_empty() {
-        return Err(format!(
-            "Turn off running in the background on the Servers page, or run `horizon-server --dir <server folder> service uninstall` (add --system for a system service), before moving data: {}",
-            services.join(", ")
+        // The command stays for a system-scope service, which the Servers page cannot
+        // switch off or remove: without it the move has no way on.
+        return Err(crate::i18n::trf(
+            "Turn off running in the background on the Servers page, or run \
+             `horizon-server --dir <server folder> service uninstall` (add --system for a \
+             system service), before moving data: {services}",
+            &[("services", &services.join(", "))],
         ));
     }
     #[cfg(windows)]
@@ -304,17 +308,34 @@ impl Worker {
     /// the result. A panic in the move is a failed move, still reported. stop set ends the move
     /// before its next file. The exit code.
     pub fn run_and_finish(&self, mut report: impl FnMut(Update), stop: &AtomicBool) -> i32 {
+        let mut steps = Vec::new();
+        let mut relay = |update| {
+            if let Update::Step(step) = update {
+                steps.push(step);
+            }
+            report(update);
+        };
         let result =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run(&mut report, stop)))
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run(&mut relay, stop)))
                 .unwrap_or_else(|_| {
                     Err(crate::i18n::tr("The move stopped unexpectedly").to_string())
                 });
-        self.finish(&result)
+        // Nothing may change the tree while the worker is verifying its copy.
+        if let Ok((_, root)) = &result {
+            crate::launcher_log::moved(root, &steps, true);
+        } else if !steps.is_empty() {
+            crate::launcher_log::moved(&backend::data_dir(), &steps, false);
+        }
+        self.finish(&result.map(|(backup, _)| backup))
     }
 
-    /// Moves the data, telling `report` what it does. Ok holds the old roots, which the
-    /// reopened launcher offers to remove.
-    fn run(&self, report: &mut impl FnMut(Update), stop: &AtomicBool) -> Result<String, String> {
+    /// Returns both the old roots, which the reopened launcher offers to remove, and
+    /// the new launcher root for the worker's diagnostics.
+    fn run(
+        &self,
+        report: &mut impl FnMut(Update),
+        stop: &AtomicBool,
+    ) -> Result<(String, PathBuf), String> {
         let target = self
             .target
             .as_ref()
@@ -340,7 +361,11 @@ impl Worker {
             &source,
             target,
             |message| {
-                say(message);
+                // Step messages go to stderr; per-file updates stay on the progress channel so
+                // large trees do not incur a stderr write per file.
+                if message != data_location::progress::FILE {
+                    say(message);
+                }
                 if let Some(update) = Update::from_progress(message) {
                     (report.borrow_mut())(update);
                 }
@@ -360,7 +385,7 @@ impl Worker {
             },
         )?;
         let _ = writeln!(std::io::stdout(), "{}", destination.launcher.display());
-        Ok(backup)
+        Ok((backup, destination.launcher))
     }
 
     /// Reports the result and, for the launcher's move, opens it again to show it. The exit code.

@@ -74,11 +74,9 @@ pub fn list() -> Vec<Entry> {
 }
 
 fn list_in(file: &Path) -> Vec<Entry> {
-    entries_at(file)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|e| e.host.is_some() || e.dir.is_dir())
-        .collect()
+    let mut entries = entries_at(file).unwrap_or_default();
+    entries.retain(|e| e.host.is_some() || e.dir.is_dir());
+    entries
 }
 
 /// Every entry the file holds, readable now or not: a mutation writes this
@@ -562,103 +560,10 @@ pub fn runtime_release() -> Option<String> {
     Some(target.file_name()?.to_string_lossy().into_owned())
 }
 
-/// Where `horizon-server` finds the game files: the folder install.sh keeps across updates.
-pub fn game_files(root: &Path, game_version: &str) -> PathBuf {
-    root.join("game-files/horizon-client").join(game_version)
-}
-
-/// Whether the servers' game files are there.
-pub fn game_files_ready() -> bool {
-    game_files(&runtime_root(), "26.3")
-        .join("horizon-resources.json")
-        .is_file()
-}
-
-/// Whether an installed version can host: it ships `horizon-server` and is prepared.
-pub fn can_host(tag: &str) -> Result<(), String> {
-    if !backend::version_dir(tag).join(PROGRAM).is_file() {
-        return Err(format!(
-            "Horizon {tag} has no server program. Install a newer version on the Versions page."
-        ));
-    }
-    if !backend::check_prepared(tag) {
-        return Err(format!(
-            "Horizon {tag} isn't prepared yet: press Prepare on the Play page (it uses your own Minecraft {})",
-            backend::game_version(tag)
-        ));
-    }
-    Ok(())
-}
-
-/// Sets up the servers' programs from the installed version `tag` (if none are yet) and copies its
-/// prepared game files for them. Safe to run again: it only refreshes the game files.
-pub fn set_up(tag: &str) -> Result<(), String> {
-    can_host(tag)?;
-    // The data generator's reports the game reads at run time, as Play checks them.
-    backend::need_prepared(tag)?;
-    set_up_in(
-        &runtime_root(),
-        &backend::version_dir(tag),
-        tag,
-        &backend::game_version(tag),
-    )
-}
-
-/// [`set_up`] with its folders given (for tests).
-pub fn set_up_in(root: &Path, version: &Path, tag: &str, game_version: &str) -> Result<(), String> {
-    let releases = root.join("releases");
-    fs::create_dir_all(&releases).map_err(|e| format!("{}: {e}", releases.display()))?;
-    let release = releases.join(tag);
-    if !root.join("current").exists() {
-        if !release.join(PROGRAM).is_file() {
-            let scratch = releases.join(format!(".{tag}.copying"));
-            let _ = fs::remove_dir_all(&scratch);
-            copy_release(version, &scratch).map_err(|e| format!("copying {tag}: {e}"))?;
-            let _ = fs::remove_dir_all(&release);
-            fs::rename(&scratch, &release).map_err(|e| e.to_string())?;
-        }
-        let local = release.join(".local");
-        fs::create_dir_all(&local).map_err(|e| e.to_string())?;
-        let link = local.join("horizon-client");
-        if link.symlink_metadata().is_err() {
-            fs::create_dir_all(root.join("game-files/horizon-client"))
-                .map_err(|e| e.to_string())?;
-            point(&link, &root.join("game-files/horizon-client")).map_err(|e| e.to_string())?;
-        }
-        point(&root.join("current"), &release).map_err(|e| e.to_string())?;
-    }
-    // The game leases the folder it is started from and opens its completion marker there. A copy
-    // of a release is an installation, as install.sh lays one out, so it needs the marker too.
-    let running = fs::canonicalize(root.join("current")).unwrap_or(release);
-    complete(&running)?;
-    // The game files: a copy (preparing again rewrites files in place), swapped in whole.
-    let from = version.join(".local/horizon-client").join(game_version);
-    let to = game_files(root, game_version);
-    let fresh = staging(&to, "copying");
-    let _ = fs::remove_dir_all(&fresh);
-    copy_dir(&from, &fresh).map_err(|e| format!("copying the game files: {e}"))?;
-    let old = staging(&to, "old");
-    let _ = fs::remove_dir_all(&old);
-    let had_old = to.exists();
-    if had_old {
-        fs::rename(&to, &old).map_err(|e| e.to_string())?;
-    }
-    if let Err(e) = fs::rename(&fresh, &to) {
-        // Put the previous files back rather than stranding the server without any.
-        if had_old && fs::rename(&old, &to).is_err() {
-            return Err(crate::i18n::trf(
-                "{error} (the previous game files are in {path})",
-                &[
-                    ("error", &e.to_string()),
-                    ("path", &old.display().to_string()),
-                ],
-            ));
-        }
-        return Err(e.to_string());
-    }
-    let _ = fs::remove_dir_all(&old);
-    Ok(())
-}
+mod runtime_setup;
+pub use runtime_setup::{can_host, game_files, game_files_ready, set_up, set_up_in};
+#[cfg(test)]
+pub(crate) use runtime_setup::{game_files_ready_in, set_up_from_versions};
 
 /// A sibling staging path that keeps the whole folder name: `26.3.copying`, not
 /// `26.copying`, which `with_extension` makes of a dotted version name and
@@ -947,7 +852,10 @@ impl Problem {
                     "Port {port} is already used by another program (maybe another server). Use a free \
                      port instead: friends then add it to the address."
                 ),
-                fix: Some(Fix::UsePort(free_port(port + 1, &[]))),
+                // No verified free port (every candidate taken/unbindable): offer no
+                // suggestion rather than presenting an unverified port as free.
+                fix: free_port(port.checked_add(1).unwrap_or(1024), &ports_taken())
+                    .map(Fix::UsePort),
             };
         }
         if has("no prepared game files") || has("not found next to the resources") {
@@ -1044,17 +952,26 @@ impl Default for NewServer {
     }
 }
 
-/// A port nobody listens on, from `from` up, and not one of `taken`.
-pub fn free_port(from: u16, taken: &[u16]) -> u16 {
+/// A port nobody listens on, from `from` up, and not one of `taken`; `None` when
+/// no candidate in the searched range is verified free.
+pub fn free_port(from: u16, taken: &[u16]) -> Option<u16> {
     let bind = if cfg!(test) || std::env::var_os("HORIZON_TEST_LOOPBACK").is_some_and(|v| v == "1")
     {
         "127.0.0.1"
     } else {
         "0.0.0.0"
     };
-    (from..u16::MAX)
-        .find(|p| !taken.contains(p) && std::net::TcpListener::bind((bind, *p)).is_ok())
-        .unwrap_or(from)
+    free_port_by(from, taken, &|p| {
+        std::net::TcpListener::bind((bind, p)).is_ok()
+    })
+}
+
+/// The search `free_port` runs, with availability asked of `available` (so tests need
+/// no real sockets): from `from` to the top of the range, then from 1024.
+fn free_port_by(from: u16, taken: &[u16], available: &dyn Fn(u16) -> bool) -> Option<u16> {
+    (from..=u16::MAX)
+        .chain(1024..from)
+        .find(|p| !taken.contains(p) && available(*p))
 }
 
 /// The game and panel ports for a new server: distinct — the panel pick
@@ -1236,8 +1153,14 @@ pub fn create(spec: &NewServer, tag: Option<&str>, log: &dyn Fn(String)) -> Resu
     Ok(entry)
 }
 
-/// A copy of a world folder, without the lock a running game holds.
-fn copy_world(from: &Path, to: &Path) -> std::io::Result<()> {
+/// A copy of a world folder, holding its `session.lock` so the game cannot
+/// write it while it is read; the lock file itself stays out of the copy.
+fn copy_world(from: &Path, to: &Path) -> Result<(), String> {
+    let _lock = crate::worlds::lock_world(from).map_err(|e| format!("{}: {e}", from.display()))?;
+    copy_tree(from, to).map_err(|e| e.to_string())
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
@@ -1247,7 +1170,7 @@ fn copy_world(from: &Path, to: &Path) -> std::io::Result<()> {
         }
         let target = to.join(&name);
         if entry.file_type()?.is_dir() {
-            copy_world(&entry.path(), &target)?;
+            copy_tree(&entry.path(), &target)?;
         } else {
             fs::copy(entry.path(), target)?;
         }

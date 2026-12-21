@@ -554,6 +554,11 @@ impl Levels {
     pub fn loaded_ticking(&self, x: i32, z: i32) -> bool {
         self.get(x, z).is_none_or(|(l, _)| l <= BLOCK_TICKING)
     }
+    /// The simulation level (`inEntityTickingRange` and `inBlockTickingRange` read it): 0 with no
+    /// tickets, where everything ticks.
+    pub fn simulation_level(&self, x: i32, z: i32) -> u8 {
+        self.get(x, z).map_or(0, |(_, s)| s)
+    }
     /// The same as [`Self::entity_ticking`] at a block position.
     pub fn entity_ticking_at(&self, x: i32, z: i32) -> bool {
         self.entity_ticking(x >> 4, z >> 4)
@@ -583,6 +588,9 @@ pub struct ChunkTickets {
     levels: Levels,
     /// What the levels are kept from, for the held sources.
     fields: field::Propagated,
+    /// Keep the original timed tickets for streaming, expiry and saves. Only their
+    /// scheduler strength (including what mods see) is capped at FULL.
+    travel_only: bool,
     portal: Vec<PortalTicket>,
     /// The `TicketType.ENDER_PEARL` tickets: timed as `PORTAL` ones are, but not saved
     /// (`TicketType`'s flags 14 have no `FLAG_PERSIST`).
@@ -597,6 +605,20 @@ pub struct ChunkTickets {
 }
 
 impl ChunkTickets {
+    /// Set when opening a level, before any tickets propagate.
+    pub fn with_travel_only_tickets(mut self, travel_only: bool) -> Self {
+        self.travel_only = travel_only;
+        self
+    }
+
+    fn timed_level(&self, ticket: &PortalTicket) -> i32 {
+        if self.travel_only {
+            ticket.level.max(i32::from(FULL))
+        } else {
+            ticket.level
+        }
+    }
+
     /// `None`: tick everywhere.
     pub fn update(&mut self, mut sources: Option<Sources>) {
         // The game submits a fresh `Sources` value every tick even when no
@@ -622,7 +644,10 @@ impl ChunkTickets {
             s.players.dedup();
             s.forced.sort_unstable();
             s.viewed.sort_unstable();
-            s.portal = self.timed().map(|t| (t.chunk, t.level)).collect();
+            s.portal = self
+                .timed()
+                .map(|t| (t.chunk, self.timed_level(t)))
+                .collect();
             s.portal.sort_unstable();
         }
         if sources == self.sources {
@@ -688,11 +713,20 @@ impl ChunkTickets {
     }
 
     fn portal_matches(&self, sources: &Sources) -> bool {
-        self.portal.len() + self.ender_pearl.len() == sources.portal.len()
-            && sources.portal.iter().all(|chunk| {
-                self.timed()
-                    .any(|ticket| (ticket.chunk, ticket.level) == *chunk)
-            })
+        if self.portal.len() + self.ender_pearl.len() != sources.portal.len() {
+            return false;
+        }
+        // A portal and a pearl can both map to FULL at the same position. If one
+        // moves, checking only that every old position still exists misses the new one.
+        let key = |t: &PortalTicket| (t.chunk, self.timed_level(t));
+        sources
+            .portal
+            .iter()
+            .all(|old| self.timed().any(|t| key(t) == *old))
+            && (!self.travel_only
+                || self
+                    .timed()
+                    .all(|t| sources.portal.binary_search(&key(t)).is_ok()))
     }
     /// The timed tickets that give levels: `PORTAL`, then `ENDER_PEARL`.
     fn timed(&self) -> impl Iterator<Item = &PortalTicket> {
@@ -732,6 +766,14 @@ impl ChunkTickets {
     pub fn levels_unpaused(&self) -> Levels {
         self.levels.clone()
     }
+    /// Whether the last propagation put `(x, z)` at an entity-ticking loading level. Unlike
+    /// [`Levels::loaded_entity_ticking`], a level that has propagated nothing yet holds nothing:
+    /// vanilla's `ChunkHolder` of a just-forced chunk reaches `ENTITY_TICKING` only when the
+    /// next tick runs the ticket update.
+    pub fn propagated_entity_ticking(&self, x: i32, z: i32) -> bool {
+        self.loading_level(x, z) <= ENTITY_TICKING
+    }
+
     /// The last propagated loading level, with the FULL ring even when no listener is
     /// recording level changes. The unrecorded map keeps every block-ticking chunk and
     /// every direct FULL source. Any omitted level 33 is one step from a level 32.
@@ -756,7 +798,7 @@ impl ChunkTickets {
     }
 
     /// Visit direct scheduler tickets at this chunk. The player, dragon and viewed
-    /// areas use the inputs to the last propagation; portals use the live timed store.
+    /// areas use the inputs to the last propagation. Portals and pearls use the live timed stores.
     /// The caller reads the owners of the forced chunks from streaming instead.
     pub fn visit_direct_tickets(
         &self,
@@ -764,7 +806,14 @@ impl ChunkTickets {
         mut visit: impl FnMut(&'static str, i32),
     ) {
         for ticket in self.portal.iter().filter(|ticket| ticket.chunk == chunk) {
-            visit("portal", ticket.level);
+            visit("portal", self.timed_level(ticket));
+        }
+        for ticket in self
+            .ender_pearl
+            .iter()
+            .filter(|ticket| ticket.chunk == chunk)
+        {
+            visit("ender_pearl", self.timed_level(ticket));
         }
         let Some(s) = &self.sources else {
             return;
@@ -1256,6 +1305,40 @@ mod tests {
         t.levels()
     }
 
+    /// A forced chunk (strength 3) and a `PORTAL` ticket (strength 4) on the same chunk pack
+    /// two unequal strengths in the other field, in that order. Removing the forced source
+    /// must leave the portal's strength intact (not OR into it), and removing the portal
+    /// afterwards must still find and remove it.
+    #[test]
+    fn removing_one_of_two_unequal_sources_on_a_chunk_keeps_the_other() {
+        let mut tickets = ChunkTickets::default();
+        tickets.add_portal((0, 0));
+        let sources = |forced: Vec<(i32, i32)>| {
+            Some(Sources {
+                forced,
+                view_distance: 10,
+                simulation_distance: 10,
+                ..Sources::default()
+            })
+        };
+        tickets.update(sources(vec![(0, 0)]));
+        assert_eq!(tickets.loading_level(0, 0), PORTAL_LEVEL as u8);
+        tickets.update(sources(Vec::new()));
+        assert_eq!(
+            tickets.loading_level(0, 0),
+            PORTAL_LEVEL as u8,
+            "the portal source alone still gives its level"
+        );
+        for _ in 0..=PORTAL_TIMEOUT {
+            tickets.tick_portal(|_| true);
+        }
+        tickets.update(sources(Vec::new()));
+        assert!(
+            !tickets.levels().loaded_ticking(0, 0),
+            "with both sources gone the chunk is unloaded"
+        );
+    }
+
     /// A viewed `Ticking` area entity-ticks its square and block-ticks the ring past it; a
     /// `Loaded` one is loaded and ticks nothing. Neither is a player's or a forced chunk's
     /// ticket, and the grid and the tiles agree.
@@ -1616,6 +1699,71 @@ mod tests {
         assert!(!l.block_ticking(41, 0));
     }
 
+    #[test]
+    fn moving_a_pearl_off_a_travel_only_portal_loads_its_new_chunk() {
+        let mut tickets = ChunkTickets::default().with_travel_only_tickets(true);
+        tickets.add_portal((0, 0));
+        tickets.add_ender_pearl((0, 0));
+        tickets.update(Some(Sources::default()));
+        for _ in 0..41 {
+            tickets.tick_portal(|_| true);
+        }
+        tickets.add_ender_pearl((8, 0));
+        tickets.update(Some(Sources::default()));
+        assert_eq!(tickets.loading_level(0, 0), FULL);
+        assert_eq!(tickets.loading_level(8, 0), FULL);
+    }
+
+    #[test]
+    fn travel_only_tickets_load_without_running_unattended_chunks() {
+        let saved = PortalTicket {
+            chunk: (0, 0),
+            level: 28,
+            ticks_left: 9,
+        };
+        let mut tickets =
+            ChunkTickets::with_saved_portal(vec![saved]).with_travel_only_tickets(true);
+        tickets.add_portal((10, 0));
+        tickets.add_ender_pearl((10, 0));
+        tickets.update(Some(Sources::default()));
+        for x in [0, 10] {
+            assert_eq!(tickets.loading_level(x, 0), FULL);
+            let levels = tickets.levels();
+            assert!(!levels.entity_ticking(x, 0));
+            assert!(!levels.random_ticking(x, 0));
+            assert!(!levels.block_ticking(x, 0));
+            assert!(!levels.block_ticking(x + 1, 0));
+        }
+        let mut direct = Vec::new();
+        tickets.visit_direct_tickets((10, 0), |kind, level| direct.push((kind, level)));
+        assert_eq!(direct, [("portal", 33), ("ender_pearl", 33)]);
+        assert_eq!(tickets.portal_tickets()[0].level, 28);
+
+        // Independent player and forced tickets still run their chunks. Once
+        // they leave, refreshing the portal cannot sustain the machinery.
+        tickets.update(Some(Sources {
+            players: vec![(0, 0)],
+            forced: vec![(10, 0)],
+            ..Sources::default()
+        }));
+        assert!(tickets.levels().entity_ticking(0, 0));
+        assert!(tickets.levels().entity_ticking(10, 0));
+        for _ in 0..350 {
+            tickets.tick_portal(|_| true);
+            tickets.add_portal((10, 0));
+            tickets.update(Some(Sources::default()));
+            assert!(!tickets.levels().block_ticking(10, 0));
+        }
+        assert_eq!(tickets.loading_level(0, 0), UNLOADED);
+        assert_eq!(tickets.loading_level(10, 0), FULL);
+        for _ in 0..301 {
+            tickets.tick_portal(|_| true);
+        }
+        tickets.update(Some(Sources::default()));
+        assert_eq!(tickets.loading_level(10, 0), UNLOADED);
+        assert!(!tickets.keeps_dimension_active());
+    }
+
     /// `placeEnderPearlTicket`'s `ENDER_PEARL` ticket of radius 2 (level 31): the
     /// pearl's chunk entity ticks, its neighbours block tick; it holds the
     /// level active for 41 counted ticks (timeout 40) and is not saved.
@@ -1624,6 +1772,13 @@ mod tests {
         let mut t = ChunkTickets::default();
         t.add_ender_pearl((100, -7));
         t.update(Some(Sources::default()));
+        let direct = |t: &ChunkTickets, x| {
+            let mut tickets = Vec::new();
+            t.visit_direct_tickets((x, -7), |kind, level| tickets.push((kind, level)));
+            tickets
+        };
+        assert_eq!(direct(&t, 100), [("ender_pearl", 31)]);
+        assert!(direct(&t, 101).is_empty());
         let l = t.levels();
         assert!(l.entity_ticking(100, -7) && !l.entity_ticking(101, -7));
         assert!(l.block_ticking(101, -6) && !l.block_ticking(102, -7));
@@ -1640,6 +1795,7 @@ mod tests {
         assert!(t.keeps_dimension_active(), "40 counted ticks in");
         t.tick_portal(|_| true);
         assert!(!t.keeps_dimension_active(), "gone at the 41st");
+        assert!(direct(&t, 100).is_empty());
         t.update(Some(Sources::default()));
         assert!(!t.levels().block_ticking(100, -7));
     }
