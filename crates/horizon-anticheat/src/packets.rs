@@ -136,9 +136,23 @@ pub struct Packets {
     /// The on-ground flag of the last move `sendPosition` made, until a teleport may have changed it.
     ground: Option<bool>,
     tick: Tick,
+    /// The last pitch the client sent, to tell a pitch it stored from one the server set.
+    sent_pitch: Option<f32>,
 }
 
 impl Packets {
+    /// Remember a pitch the client sent.
+    pub fn remember_pitch(&mut self, pitch: f32) {
+        if pitch.is_finite() {
+            self.sent_pitch = Some(pitch);
+        }
+    }
+
+    /// Whether `pitch` is what the client itself last sent (stored by the server as sent).
+    pub fn sent_pitch(&self, pitch: f32) -> bool {
+        self.sent_pitch.is_some_and(|sent| (sent - pitch).abs() < 1.0e-3)
+    }
+
     /// The client built a new player (Login, Respawn): its memory of what it sent is new.
     pub fn reset(&mut self) {
         *self = Self {

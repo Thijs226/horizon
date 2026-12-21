@@ -652,14 +652,15 @@ impl Hub {
         let riding = self.riding.vehicle.contains_key(&self.guests[i].entity_id);
         let fouls = self.guests.update(i, |g| {
             let own = g.entity_id;
-            // A pitch beyond the range the server set itself is the server's, until the client turns.
-            let server_pitch = g.pitch.abs() > 90.0;
+            // A pitch beyond the range the server set itself is the server's, until the client turns:
+            // not one the client sent (a passenger's turn is stored as sent).
+            let server_pitch = g.pitch.abs() > 90.0 && !g.anticheat.packets.sent_pitch(g.pitch);
             let reset = g.new_player.swap(false, Ordering::Relaxed);
             let a = &mut g.anticheat.packets;
             if reset {
                 a.reset();
             }
-            match packet {
+            let fouls = match packet {
                 S::MovePlayerPos(p) => a.moved(
                     Move::Pos,
                     Some([p.x, p.y, p.z]),
@@ -710,7 +711,17 @@ impl Hub {
                         .collect()
                 }
                 _ => Vec::new(),
+            };
+            let sent = match packet {
+                S::MovePlayerPosRot(p) => Some(p.pitch),
+                S::MovePlayerRot(p) => Some(p.pitch),
+                S::UseItem(p) => Some(p.pitch),
+                _ => None,
+            };
+            if let Some(pitch) = sent {
+                g.anticheat.packets.remember_pitch(pitch);
             }
+            fouls
         });
         for foul in fouls {
             self.packets_foul(i, foul, events);
@@ -1216,7 +1227,8 @@ impl Hub {
         let is_lagging = ac.is_lagging();
         let lag_suppressed = v.restrict && is_lagging;
         let kick_lag_suppressed = v.kick && is_lagging;
-        let restricted = v.restrict && !lag_suppressed;
+        // A packet foul is log-only: it never restricts or sets the player back.
+        let restricted = v.restrict && !lag_suppressed && check != Check::Packets;
         let kicked = v.kick && !kick_lag_suppressed;
         let kick_reason = kicked.then(|| ac.config.punishment.kick_reason.clone());
         if let Some(recorder) = ac.recorder.as_deref_mut() {
@@ -1241,8 +1253,6 @@ impl Hub {
             ", restriction suppressed (server lag)"
         } else if restricted && check == Check::Combat {
             ", attacks restricted"
-        } else if restricted && check == Check::Packets {
-            ""
         } else if restricted && check == Check::Ground {
             ", claim dropped"
         } else if restricted {
