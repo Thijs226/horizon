@@ -1583,6 +1583,15 @@ impl Game<'_> {
                 if !mod_ticks.is_empty() {
                     self.tick_stand_mod_effects(stand_id, &mod_ticks, max_health);
                 }
+                // A mod effect may have killed (and removed) this stand: find it again, and end its
+                // tick when it is gone.
+                let i = if self.armor_stands.get(i).is_some_and(|s| s.id == stand_id) {
+                    i
+                } else if let Some(at) = self.armor_stands.iter().position(|s| s.id == stand_id) {
+                    at
+                } else {
+                    return Ok(());
+                };
                 let a = &mut self.armor_stands[i];
                 // Air below the max refills by 4 a tick (`increaseAirSupply`), in
                 // water too: a stand is in `#can_breathe_under_water`, so it never
@@ -2376,9 +2385,11 @@ impl Game<'_> {
             let Some(stand) = self.armor_stands.iter().find(|a| a.id == stand_id) else {
                 return;
             };
+            // An effect an earlier one in this pass ended (duration 0) is no longer active.
             let active_effects: Vec<mod_api::EffectKey> = stand
                 .effects
                 .iter()
+                .filter(|e| e.duration == -1 || e.duration > 0)
                 .filter_map(|e| {
                     e.registry_index
                         .and_then(mod_api::__private::effect_key_by_index)
@@ -2401,10 +2412,10 @@ impl Game<'_> {
             for change in changes {
                 match change {
                     mod_api::EffectTickChange::Heal(amount) => {
-                        if let Some(a) =
-                            self.armor_stands.iter_mut().find(|a| a.id == stand_id)
-                            && a.health > 0.0
+                        if let Some(at) = self.armor_stands.iter().position(|a| a.id == stand_id)
+                            && self.armor_stands[at].health > 0.0
                         {
+                            let a = &mut self.armor_stands[at];
                             a.health = (a.health + amount).clamp(0.0, max_health);
                         }
                     }
@@ -2417,10 +2428,19 @@ impl Game<'_> {
                 }
             }
             if !keep
-                && let Some(a) = self.armor_stands.iter_mut().find(|a| a.id == stand_id)
-                && let Some(e) = a.effects.iter_mut().find(|e| e.id == effect_id)
+                && let Some(at) = self.armor_stands.iter().position(|a| a.id == stand_id)
+                && self.armor_stands[at]
+                    .effects
+                    .iter()
+                    .any(|e| e.id == effect_id)
             {
-                e.duration = 0;
+                if let Some(e) = self.armor_stands[at]
+                    .effects
+                    .iter_mut()
+                    .find(|e| e.id == effect_id)
+                {
+                    e.duration = 0;
+                }
             }
         }
     }
@@ -2565,22 +2585,6 @@ impl Game<'_> {
                 .iter()
                 .filter(|m| candidate_ids.iter().any(|c| c == m.id()))
                 .collect();
-            if attribute == "minecraft:max_health"
-                && (held
-                    .iter()
-                    .any(|m| m.id() == "minecraft:effect.health_boost")
-                    || !want.is_empty())
-            {
-                health_touched = true;
-            }
-            if attribute == "minecraft:max_absorption"
-                && (held
-                    .iter()
-                    .any(|m| m.id() == "minecraft:effect.absorption")
-                    || !want.is_empty())
-            {
-                absorption_touched = true;
-            }
             let same = held.len() == want.len()
                 && want.iter().all(|w| {
                     held.iter().any(|h| {
@@ -2589,6 +2593,26 @@ impl Game<'_> {
                             && h.operation() == w.operation()
                     })
                 });
+            // Any effect-owned modifier removed or changed on these attributes (a mod effect's
+            // included) moves the maximum the amount is clamped to.
+            if attribute == "minecraft:max_health"
+                && (held
+                    .iter()
+                    .any(|m| m.id() == "minecraft:effect.health_boost")
+                    || !want.is_empty()
+                    || !same)
+            {
+                health_touched = true;
+            }
+            if attribute == "minecraft:max_absorption"
+                && (held
+                    .iter()
+                    .any(|m| m.id() == "minecraft:effect.absorption")
+                    || !want.is_empty()
+                    || !same)
+            {
+                absorption_touched = true;
+            }
             if same {
                 continue;
             }
