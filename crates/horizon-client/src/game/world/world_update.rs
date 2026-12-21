@@ -135,6 +135,8 @@ impl Game<'_> {
     pub(super) fn clear_lod_for_world_entry(&mut self) {
         self.clear_lod();
         self.lod_first_load = true;
+        self.lod_cache_invalidated = false;
+        self.lod_cache_validated = false;
     }
     pub(super) fn prepare_lod(&mut self) {
         let in_world = self.renderer.is_some() && self.player.is_some() && self.title.is_none();
@@ -169,7 +171,10 @@ impl Game<'_> {
         {
             self.clear_lod_for_world_entry();
         }
-        if self.lod_source_attempted || self.export_server_calls_blocked() {
+        if self.lod_cache_invalidated
+            || self.lod_source_attempted
+            || self.export_server_calls_blocked()
+        {
             return;
         }
         self.lod_source_attempted = true;
@@ -232,7 +237,11 @@ impl Game<'_> {
                         });
                     terrain::Bobby::new(bobby, decode, self.res.facts())
                 });
-                terrain::ServerTerrain::with_bobby(dir, bobby) as _
+                terrain::ServerTerrain::with_bobby_and_validation(
+                    dir,
+                    bobby,
+                    remote.session.biome_seed().is_none() && !self.lod_cache_validated,
+                ) as _
             }),
             _ => Some(self.streaming.lod_source()),
         };
@@ -253,6 +262,22 @@ impl Game<'_> {
         self.poll_network();
         self.handle_dropped_sections();
         horizon_client::spans::time("prepare_lod", || self.prepare_lod());
+        if self
+            .lod
+            .as_ref()
+            .is_some_and(|lod| lod.source_invalidated())
+        {
+            self.lod_cache_invalidated = true;
+            self.clear_lod();
+        } else if self
+            .lod
+            .as_ref()
+            .is_some_and(|lod| lod.source_validation_accepted())
+        {
+            self.lod_cache_validated = true;
+            self.clear_lod();
+            self.prepare_lod();
+        }
         self.apply_handoff_lod_edits();
         let (uploads, unloaded) = self.advance_chunk_streaming();
         self.finish_loaded_chunks();
@@ -564,12 +589,8 @@ impl Game<'_> {
             .add(super::region_profile::Step::StreamEntities, timing);
         self.native_full_chunk_snapshots(&modified);
         let saved: Result<()> = if modified.is_empty() {
-            if census.is_some()
-                && keys
-                    .iter()
-                    .any(|&key| self.save.has_pending_region_write(key))
-            {
-                self.save.flush()
+            if census.is_some() {
+                self.save.flush_columns(keys)
             } else {
                 Ok(())
             }
@@ -584,38 +605,35 @@ impl Game<'_> {
                     Some(poi_claims),
                 )?;
                 if census.is_some() {
-                    self.save.flush()?;
+                    self.save.flush_columns(keys)?;
                 }
                 Ok(())
             })
         };
-        let ok = if let Err(e) = &saved {
-            if !e.is::<horizon_client::save::StorageFailed>() {
-                log::warn!("Horizon: keeping dirty chunks after a failed unload save: {e}");
-            }
-            if let Some(census) = &mut census {
-                census.retain(|(place, _)| {
-                    !matches!(*place, Place::Chunk { cx, cz, .. } if self.world.modified.contains(&(cx, cz)))
-                });
-            }
-            false
-        } else {
-            if let Some(census) = &census {
-                let failed = self.save.failed_chunk_writes();
-                let saved_chunks: std::collections::HashSet<_> = modified
-                    .iter()
-                    .map(|chunk| (chunk.x, chunk.z))
-                    .filter(|key| !failed.contains(key))
-                    .collect();
+        let rejected = census.is_some() && {
+            let failed = self.restore_failed_chunks();
+            keys.iter().any(|key| failed.contains(key))
+        };
+        if let Err(e) = &saved
+            && !e.is::<horizon_client::save::StorageFailed>()
+        {
+            log::warn!("Horizon: keeping dirty chunks after a failed unload save: {e}");
+        }
+        let ok = saved.is_ok() && !rejected;
+        if let Some(census) = &mut census {
+            if ok {
                 for entry in census {
-                    if matches!(entry.0, Place::Chunk { cx, cz, .. } if saved_chunks.contains(&(cx, cz)))
+                    if matches!(entry.0, Place::Chunk { cx, cz, .. } if self.world.modified.contains(&(cx, cz)))
                     {
                         self.publish_provenance_census(Pass::Save, std::slice::from_ref(entry));
                     }
                 }
+            } else {
+                census.retain(|(place, _)| {
+                    !matches!(*place, Place::Chunk { cx, cz, .. } if self.world.modified.contains(&(cx, cz)))
+                });
             }
-            true
-        };
+        }
         if let Some(census) = census {
             self.publish_provenance_census(Pass::Unload, &census);
         }
