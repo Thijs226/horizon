@@ -1671,6 +1671,23 @@ fn pinned_version<'a>(
     Ok((p, v))
 }
 
+/// Check the exact file fetched during GitHub dependency planning with
+/// the same build and manifest rules used by the registry installer.
+pub(crate) fn dependency_refusal(
+    id: &str,
+    version: &str,
+    sha256: &str,
+    package: &horizon_platform::mod_package::Package,
+    path: &Path,
+) -> Result<Option<String>, String> {
+    let index = index()?;
+    let (p, v) = pinned_version(&index, id, version, sha256)?;
+    if p.kind == index::Kind::Mod {
+        return package_refusal(p, v, package, path);
+    }
+    Ok(None)
+}
+
 /// Downloads the pinned registry version `version` of `id` into `folder` and checks it against
 /// the index (size, SHA-256, signature and its own manifest), exactly as an install does, without
 /// installing it: the caller reads what it declares before anything is committed.
