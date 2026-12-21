@@ -3121,27 +3121,14 @@ impl HudBatch {
         &mut self,
         atlas: &HudAtlas,
         name: &str,
-        rect: [f32; 4],
-        tw: f32,
-        th: f32,
-    ) {
-        self.sprite_region_tinted(atlas, name, rect, tw, th, u32::MAX);
-    }
-
-    /// [`Self::sprite_region`] tinted with `color`.
-    pub fn sprite_region_tinted(
-        &mut self,
-        atlas: &HudAtlas,
-        name: &str,
         [x, y, w, h]: [f32; 4],
         tw: f32,
         th: f32,
-        color: u32,
     ) {
         if let Some(mut r) = atlas.sprites.get(name).copied() {
             r.u1 = r.u0 + (r.u1 - r.u0) * w / tw;
             r.v1 = r.v0 + (r.v1 - r.v0) * h / th;
-            self.rect_uv(x, y, w, h, r, color);
+            self.rect_uv(x, y, w, h, r, u32::MAX);
         }
     }
     /// `GuiGraphicsExtractor.fill`: a solid rectangle on `RenderPipelines.GUI`.
@@ -4087,6 +4074,7 @@ pub struct HudRenderer {
     dynamic_groups: HashMap<u32, (u64, wgpu::BindGroup)>,
     dynamic_missing_group: Option<wgpu::BindGroup>,
     pub sprite_animations: Vec<(Rect, crate::sprites::SpriteAnimation, (usize, usize, u32))>,
+    animate_scratch: animate::AnimateScratch,
     /// The shared atlas texture, for run-time glyph uploads.
     pub atlas_texture: Option<wgpu::Texture>,
     pipeline: Pipeline,
@@ -4412,6 +4400,7 @@ impl HudRenderer {
             dynamic_missing_group: None,
             atlas_texture: None,
             sprite_animations: Vec::new(),
+            animate_scratch: animate::AnimateScratch::default(),
             pipeline,
             picture_pipeline,
             invert_pipeline,
