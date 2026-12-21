@@ -150,7 +150,8 @@ impl Packets {
 
     /// Whether `pitch` is what the client itself last sent (stored by the server as sent).
     pub fn sent_pitch(&self, pitch: f32) -> bool {
-        self.sent_pitch.is_some_and(|sent| (sent - pitch).abs() < 1.0e-3)
+        self.sent_pitch
+            .is_some_and(|sent| (sent - pitch).abs() < 1.0e-3)
     }
 
     /// The client built a new player (Login, Respawn): its memory of what it sent is new.
