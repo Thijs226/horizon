@@ -404,6 +404,8 @@ impl Decoration {
         &self,
         data: &Arc<GeneratorData>,
         seed: i64,
+        feature_seed_salt: i64,
+        dimension: Option<&str>,
         generation: WorldGenerationContext,
         worker: &mut WorkerState,
         region: &mut [ProtoChunk; 9],
@@ -487,7 +489,13 @@ impl Decoration {
         // preconditions were validated before swapping stand-ins into `region`.
         let terrain = TerrainRegion::new(chunks, generation)
             .and_then(|region| region.with_block_bindings(&self.bindings))
-            .map(|region| region.with_world_seed(seed))
+            .map(|region| {
+                let region = region.with_world_seed(seed);
+                match dimension {
+                    Some(dimension) => region.with_dimension(dimension),
+                    None => region,
+                }
+            })
             .map_err(|e| resource(e.to_string()))?;
         let structures_only = worker.structures_only;
         let references = region[4].structure_starts.clone();
@@ -534,10 +542,10 @@ impl Decoration {
             [center.x * 16 + 15, min_y + height - 1, center.z * 16 + 15],
         );
         let mut structure_errors = 0;
-        let result = self.plan.decorate(
+        let result = self.plan.decorate_salted(
             &mut world,
             center,
-            seed,
+            super::decoration::DecorationSeeds::salted(seed, feature_seed_salt),
             STEPS.len(),
             |world, random, decoration_seed, step| {
                 let Some(structures) = structures else {
@@ -665,6 +673,9 @@ impl Decoration {
         }
         result?;
         stats.failed += structure_errors;
+        region[4]
+            .terrain
+            .update_retro_gen_status(PreLightChunkStage::Features.status());
         region[4]
             .terrain
             .set_generation_stage(PreLightChunkStage::Features);
@@ -884,7 +895,13 @@ impl crate::level::LevelAccess for ShapeLevel<'_, '_> {
     /// The parts' `canSurvive` answer for `state` at `pos`, asked before the block's own rule
     /// exactly as the live game's level asks it: a mod's answer replaces the rule, so a feature
     /// and a hand placement agree (#17943).
-    fn before_can_survive(&self, pos: BlockPos, state: BlockStateId, survives: &mut Option<bool>) {
+    fn before_can_survive(
+        &self,
+        _ticks: &crate::level::Ticks,
+        pos: BlockPos,
+        state: BlockStateId,
+        survives: &mut Option<bool>,
+    ) {
         *survives = crate::native_worldgen_hooks::can_survive(state, [pos.x, pos.y, pos.z]);
     }
     /// The parts of the soil `ground`'s answer for the plant `state` above it, asked before the
@@ -1495,6 +1512,9 @@ impl PlacementContext for World<'_> {
     fn world_seed(&mut self) -> Result<i64, PlacementQueryError> {
         self.region.world_seed()
     }
+    fn dimension(&mut self) -> Result<&str, PlacementQueryError> {
+        self.region.dimension()
+    }
     fn update_shape_at_face(
         &mut self,
         position: [i32; 3],
@@ -1706,7 +1726,25 @@ impl PlacementContext for World<'_> {
     ) -> Result<(), PlacementQueryError> {
         self.region.schedule_block_tick(position, block, delay)
     }
+    fn noise_biome_is(&mut self, quart: [i32; 3], id: &str) -> Result<bool, PlacementQueryError> {
+        // Read the stored quart directly. biome_identity applies the block-position zoom.
+        let biome = self.region.noise_biome(&self.biomes, quart)?;
+        let name = self
+            .biome_names
+            .get(biome.0 as usize)
+            .ok_or_else(|| query("unknown biome in the generation palette"))?;
+        Ok(name.as_ref() == id)
+    }
     fn biome_identity(&mut self, position: [i32; 3]) -> Result<BiomeId, PlacementQueryError> {
+        // Vanilla `ChunkAccess.getBiome` clamps Y to the level height before
+        // the stored-biome lookup, so an above-limit position (emerald
+        // attempts reach y 480) resolves as the top row's biome, with the
+        // zoom corner pick made at the clamped Y.
+        let position = [
+            position[0],
+            position[1].clamp(self.build.0, self.build.1 - 1),
+            position[2],
+        ];
         if let Some(biome) = self.uniform_biome(position) {
             return Ok(biome);
         }
@@ -1717,6 +1755,9 @@ impl PlacementContext for World<'_> {
             )
             .copied()
             .map_err(Into::into)
+    }
+    fn biome_name(&self, biome: BiomeId) -> Option<&str> {
+        self.biome_names.get(biome.0 as usize).map(AsRef::as_ref)
     }
     fn biome_allows_feature(
         &mut self,
@@ -1780,7 +1821,10 @@ impl PlacementContext for World<'_> {
         size: i32,
         y: i32,
     ) -> Result<Option<bool>, PlacementQueryError> {
-        let (x1, z1) = (x0.wrapping_add(size), z0.wrapping_add(size));
+        let (x1, z1) = (
+            x0.wrapping_add(size).wrapping_sub(1),
+            z0.wrapping_add(size).wrapping_sub(1),
+        );
         if size < 0 || x1 < x0 || z1 < z0 {
             return Ok(None);
         }
@@ -1844,10 +1888,11 @@ fn set_feature_bit(bits: &mut Vec<u64>, feature: FeatureIdentity) {
     bits[word] |= 1 << (feature.0 % 64);
 }
 /// Vanilla 26.3 `Biome.shouldFreeze` / `warmEnoughToRain` /
-/// `getHeightAdjustedTemperature` fast check: when `modifier == None` and
-/// `y <= sea_level + 17`, height cooling is not applied, so temperature is
-/// identically `base_temperature` (`>= 0.15_f32` is `false` for `< 0.15_f32`
-/// or `NaN`). Note `shouldFreeze` intentionally ignores `has_precipitation`.
+/// `getHeightAdjustedTemperature` fast check: when `modifier == None` and `y`
+/// is at or below `snow_line::height_cooling_start` (`sea_level + 17`), height
+/// cooling is not applied, so temperature is identically `base_temperature`
+/// (`>= 0.15_f32` is `false` for `< 0.15_f32` or `NaN`). Note `shouldFreeze`
+/// intentionally ignores `has_precipitation`.
 #[inline]
 pub(crate) fn cannot_freeze_fast(
     settings: BiomeTemperatureSettings,
@@ -1856,7 +1901,7 @@ pub(crate) fn cannot_freeze_fast(
 ) -> bool {
     settings.modifier == TemperatureModifier::None
         && settings.base_temperature >= 0.15_f32
-        && y <= sea_level.wrapping_add(17)
+        && y <= super::snow_line::height_cooling_start(sea_level)
 }
 
 /// Vanilla 26.3 `Biome.shouldSnow` checks

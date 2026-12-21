@@ -42,6 +42,17 @@ Two more Java servers, both dev-only downloads into .local/server-bench/jars (ne
   tools/benchmark-deps/mods.lock.json (and Fabric API only if Lithium asks for it), checked against the lock's SHA-512.
 Both run with the same heap as vanilla (`--heap`).
 
+A copy of a real world: `--world DIR` gives every run a fresh copy of the world folder DIR (it holds `level.dat`;
+the copy is deleted after the run, and the original is never touched). The copy's server settings are the
+benchmark's own: offline mode, bound to 127.0.0.1 (unless `--bots-via` is on), automatic backups off, no Discord
+webhook or other secret (only the world folder is copied, never the server's settings). `--clone-players` gives
+`Bot0..BotN-1` the saved data of the world's N most recently active players (tools/world_players.py), so the bots
+stand where those players stood. The bots are held to `--ready-timeout`: the measure window starts, after
+`--warmup`, only once every bot holds the chunks round it (`ready` in horizon-bots' line), and the run reports
+how long that took (`load_seconds`). `--regions alternate` with `--repeat N` runs regions off and on, one after
+the other in the opposite order every second round; the report gives each regions-on run's split ticks and
+the reasons regions came home (`region_windows`).
+
 Three more load shapes for the chunk senders (`--churn`, `--slow`, `--hop`, below) run beside the main bots; with
 `HORIZON_CHUNK_STATS=10` Horizon logs how its chunk caches did (`chunk_cache` in each run), and
 `HORIZON_CHUNK_CACHE=...` changes their policy (src/lan/chunk_cache.rs).
@@ -79,11 +90,12 @@ import urllib.request
 import zipfile
 
 try:
-    from . import lab, runtime, test_rust_parity as base
+    from . import lab, runtime, test_rust_parity as base, world_players
 except ImportError:
     import lab
     import runtime
     import test_rust_parity as base
+    import world_players
 
 ROOT = lab.ROOT
 EXE = '.exe' if os.name == 'nt' else ''
@@ -100,8 +112,8 @@ SAVED = re.compile(r'Saved (.+?\.hzperf) \(the file stays')
 
 PROPERTIES = {
     'level-seed': '12345',
-    'view-distance': '10',
-    'simulation-distance': '10',
+    'view-distance': os.environ.get('HORIZON_BENCH_VIEW', '10'),
+    'simulation-distance': os.environ.get('HORIZON_BENCH_VIEW', '10'),
     'online-mode': 'false',
     'white-list': 'false',
     'gamemode': 'creative',
@@ -164,7 +176,7 @@ def tree_pids(root):
     return tree
 
 
-def tree_detail(root):
+def tree_detail(root, region_profile=False):
     """Linux only, else None: the tree's anonymous resident bytes (RssAnon), the sum of each process's peak
     resident set (VmHWM), and its job pool workers (threads named `horizon-worker-*`): how many and their
     CPU seconds."""
@@ -173,6 +185,7 @@ def tree_detail(root):
     anon = peak = workers = 0
     worker_cpu = 0.0
     worker_tids = []
+    region_threads = {}
     for pid in tree_pids(root):
         base = Path('/proc') / str(pid)
         try:
@@ -186,7 +199,19 @@ def tree_detail(root):
             continue
         for task in tasks:
             try:
-                if not (task / 'comm').read_text(errors='replace').startswith('horizon-worker'):
+                name = (task / 'comm').read_text(errors='replace')
+                if region_profile and name.startswith('Region worker '):
+                    fields = (task / 'stat').read_text(errors='replace').rpartition(')')[2].split()
+                    status = (task / 'status').read_text(errors='replace').splitlines()
+                    switches = {k: int(v) for k, _, v in (l.partition(':') for l in status)
+                                if k in ('voluntary_ctxt_switches', 'nonvoluntary_ctxt_switches')}
+                    if len(switches) == 2:
+                        # Start time distinguishes a reused Linux thread ID.
+                        region_threads[(task.name, fields[19])] = (
+                            (int(fields[11]) + int(fields[12])) / CLOCK_TICKS,
+                            switches['voluntary_ctxt_switches'], switches['nonvoluntary_ctxt_switches'])
+                    continue
+                if not name.startswith('horizon-worker'):
                     continue
                 fields = (task / 'stat').read_text(errors='replace').rpartition(')')[2].split()
             except OSError:
@@ -195,7 +220,7 @@ def tree_detail(root):
             worker_tids.append(task.name)
             worker_cpu += (int(fields[11]) + int(fields[12])) / CLOCK_TICKS
     return {'anon': anon, 'peak': peak, 'workers': workers, 'worker_cpu': worker_cpu,
-            'worker_tids': tuple(sorted(worker_tids)), 'at': time.monotonic()}
+            'worker_tids': tuple(sorted(worker_tids)), 'at': time.monotonic(), 'region_threads': region_threads}
 
 
 GUEST_STACK = (128 + 8) * 1024 * 1024
@@ -267,6 +292,28 @@ def worker_utilization(samples):
         used += delta
         available += elapsed * (before['workers'] + after['workers']) / 2
     return round(used / available, 3) if available else None
+
+
+def region_thread_usage(samples):
+    """Linux region pool only, including parked threads. Exclude intervals with thread churn."""
+    cpu = voluntary = involuntary = seconds = capacity = 0.0
+    for before, after in zip(samples, samples[1:]):
+        a, b = before['region_threads'], after['region_threads']
+        elapsed = after['at'] - before['at']
+        if not a or a.keys() != b.keys() or elapsed <= 0:
+            continue
+        seconds += elapsed
+        capacity += elapsed * len(a)
+        for tid, (used, slept, preempted) in b.items():
+            cpu += used - a[tid][0]
+            voluntary += slept - a[tid][1]
+            involuntary += preempted - a[tid][2]
+    if not seconds:
+        return None
+    return {'sample_seconds': round(seconds, 3), 'mean_threads': round(capacity / seconds, 2),
+            'cpu_cores': round(cpu / seconds, 4), 'utilization': round(cpu / capacity, 4),
+            'voluntary_switches_per_second': round(voluntary / seconds, 2),
+            'involuntary_switches_per_second': round(involuntary / seconds, 2)}
 
 
 def seconds_to_98pct_unique(samples, bots):
@@ -457,8 +504,8 @@ def pumpkin_config(text, port, args):
     sections = {
         'logging': {'color': 'false'},
         'networking.java': {'address': f'"127.0.0.1:{port}"', 'online_mode': 'false', 'encryption': 'false',
-                            'max_players': '200', 'view_distance': PROPERTIES['view-distance'],
-                            'simulation_distance': PROPERTIES['simulation-distance']},
+                            'max_players': '200', 'view_distance': str(getattr(args, 'view_distance', 10)),
+                            'simulation_distance': str(getattr(args, 'simulation_distance', 10))},
         'networking.java.authentication': {'enabled': 'false'},
         'networking.java.authentication.textures': {'enabled': 'false'},
         'networking.query': {'enabled': 'false', 'address': f'"127.0.0.1:{port + 1}"'},
@@ -542,6 +589,184 @@ def tick_query(server):
     return result
 
 
+# The server's own profile of region ticking (one line every 200 ticks), and what a problem looks like in its log.
+REGION_WINDOW = re.compile(r'regions: region ticks .*?split ticks (\d+) \(.*?; landed for: ?(.*)$')
+# The regions' own ticks in a window, on their threads (each region on its own schedule).
+REGION_OWN_TICKS = re.compile(r'regions: region ticks (\d+) \(avg ([\d.]+) p95 ([\d.]+) p99 ([\d.]+) max ([\d.]+) ms\)')
+REGION_CHANGE = re.compile(r'regions: region \d+ (split off|merged into) region \d+(?: in ([\d.]+) ms)?')
+REGION_REASON = re.compile(r'\s*(.+?) (\d+)\s*(?:,|$)')
+REGION_TICKS_PER_WINDOW = 200
+WORKER_PHASES = re.compile(r'regions: worker (CPU|wall) ([\d.]+) ms/tick over (\d+) ticks: (.*)')
+WORKER_DETAIL = re.compile(r'regions: worker detail ticks (\d+) scheduled (\d+) missed (\d+) '
+                           r'lag_sum_ms ([\d.]+) lag_max_ms ([\d.]+) scanned (\d+) rebuilds (\d+)')
+SERVER_PHASES = re.compile(r'per tick: (.*?); landed for:')
+PHASE_TIME = re.compile(r'(\w+) (-?\d+(?:\.\d+)?)')
+PROBLEMS = {
+    'entity_ids_exhausted': 'entity ids exhausted',
+    'entity_pass_lifted': 'entity pass is lifted',
+    'save_lost_entities': 'regions: save lost entities',
+    'region_failed': 'a region of',
+    'panicked': 'panicked',
+    'game_stopped': 'The game stopped unexpectedly',
+}
+
+
+def phase_means(samples):
+    """Averages weighted by the number of measured ticks, including when the region count changes."""
+    ticks = sum(n for n, _, _ in samples)
+    totals = {}
+    for n, _, phases in samples:
+        for name, ms in phases.items():
+            totals[name] = totals.get(name, 0.0) + n * ms
+    return {'ticks': ticks, 'ms_per_tick': round(sum(n * ms for n, ms, _ in samples) / ticks, 4),
+            'phases_ms': {k: round(v / ticks, 4) for k, v in totals.items()}}
+
+
+def region_windows(lines, *, skip_partial=False):
+    """What the server's region profile lines (`regions: ...`, one every 200 ticks) say: the ticks they cover, the
+    ticks that split or merged regions, and why regions came home;
+    with the regions' own ticks (how many, their average, and the worst window's P99 and max, in ms) when the lines
+    have them. None when there is no such line (regions off, or a window too short to log one)."""
+    # The worker lines precede their server summary. Only commit them when that summary arrives.
+    pending = {}
+    samples = {'cpu': [], 'wall': []}
+    details, server_steps = [], []
+    windows = ticks = split_ticks = 0
+    changes = {'splits': [], 'merges': []}
+    reasons = {}
+    own = {'ticks': 0, 'sum': 0.0, 'p95': 0.0, 'p99': 0.0, 'max': 0.0}
+    for line in lines:
+        if 'regions: ' not in line:
+            continue
+        change = REGION_CHANGE.search(line)
+        if change:
+            kind = 'splits' if change.group(1) == 'split off' else 'merges'
+            changes[kind].append(float(change.group(2)) if change.group(2) else None)
+            continue
+        if timing := WORKER_PHASES.search(line):
+            clock, total, count, phases = timing.groups()
+            if int(count):
+                pending[clock.lower()] = (int(count), float(total), {k: float(v) for k, v in PHASE_TIME.findall(phases)})
+            continue
+        if detail := WORKER_DETAIL.search(line):
+            pending['detail'] = detail.groups()
+            continue
+        m = REGION_WINDOW.search(line)
+        if not m:
+            continue
+        # The first 200-tick window may start in warmup. Split/merge events are timestamped
+        # individually and still count throughout the measurement.
+        if skip_partial:
+            skip_partial = False
+            pending.clear()
+            continue
+        for clock in samples:
+            if clock in pending:
+                samples[clock].append(pending[clock])
+        if 'detail' in pending:
+            details.append(pending['detail'])
+        pending.clear()
+        if steps := SERVER_PHASES.search(line):
+            server_steps.append({k: float(v) for k, v in PHASE_TIME.findall(steps.group(1))})
+        windows += 1
+        ticks += REGION_TICKS_PER_WINDOW
+        split_ticks += int(m.group(1))
+        for why, n in REGION_REASON.findall(m.group(2)):
+            reasons[why] = reasons.get(why, 0) + int(n)
+        o = REGION_OWN_TICKS.search(line)
+        if o:
+            n = int(o.group(1))
+            own['ticks'] += n
+            own['sum'] += n * float(o.group(2))
+            for k, g in (('p95', 3), ('p99', 4), ('max', 5)):
+                own[k] = max(own[k], float(o.group(g)))
+    if not windows:
+        return None
+    out = {'windows': windows, 'ticks': ticks, 'split_ticks': split_ticks,
+           'split_share': round(split_ticks / ticks, 3),
+           'reasons': dict(sorted(reasons.items(), key=lambda kv: -kv[1]))}
+    for clock, rows in samples.items():
+        if rows:
+            out['worker_' + clock] = phase_means(rows)
+    if server_steps:
+        out['server_ms_per_tick'] = {k: round(statistics.fmean(row[k] for row in server_steps), 4)
+                                     for k in server_steps[0] if all(k in row for row in server_steps)}
+    if details:
+        completed, scheduled, missed, lag, worst, scanned, rebuilt = zip(*details)
+        scheduled = sum(map(int, scheduled))
+        out['worker_detail'] = {
+            'ticks': sum(map(int, completed)), 'scheduled': scheduled, 'missed': sum(map(int, missed)),
+            'start_lag_ms': round(sum(map(float, lag)) / scheduled, 4) if scheduled else None,
+            'max_start_lag_ms': max(map(float, worst)) if scheduled else None,
+            'chunks_scanned': sum(map(int, scanned)), 'topology_rebuilds': sum(map(int, rebuilt)),
+        }
+    for kind, events in changes.items():
+        times = sorted(t for t in events if t is not None)
+        out[kind] = {'count': len(events), 'timed': len(times)}
+        if times:
+            out[kind].update(p99_ms=times[int(len(times) * 0.99)], max_ms=times[-1])
+    if own['ticks']:
+        out['region_ticks'] = {'ticks': own['ticks'], 'average': round(own['sum'] / own['ticks'], 2),
+                               'p95': own['p95'], 'p99': own['p99'], 'max': own['max']}
+    return out
+
+
+def problems(lines):
+    """How many log lines show each problem of PROBLEMS (only those that appear)."""
+    counts = {key: sum(text in l for l in lines) for key, text in PROBLEMS.items()}
+    return {k: n for k, n in counts.items() if n}
+
+
+def harden_toml(text, bots_via=False):
+    """A server.toml for a run on a copy of a real server: listening on 127.0.0.1 only (unless the bots come from
+    another machine), automatic backups off, offline mode, no web panel, and no Discord webhook (a copied
+    server.toml could carry one: the whole [discord] table goes)."""
+    if not bots_via:
+        text = text.replace('bind = ""', 'bind = "127.0.0.1"', 1)
+    text = re.sub(r'(?ms)(^\[backups\]$.*?^every = )"[^"]*"', r'\1"0"', text)
+    text = re.sub(r'(?m)^online_mode = \w+', 'online_mode = false', text)
+    text = re.sub(r'(?ms)^\[discord\]\n.*?(?=^\[|\Z)', '', text)
+    return text
+
+
+def copy_world(source, target):
+    """A copy of the world folder `source` at `target` (copy-on-write where the file system has it), without its
+    session lock. Returns the seconds it took."""
+    source = Path(source)
+    if not (source / 'level.dat').is_file():
+        raise RuntimeError(f'{source} is not a world folder (no level.dat)')
+    started = time.time()
+    if os.name == 'nt':
+        shutil.copytree(source, target, symlinks=True)
+    else:
+        try:
+            subprocess.run(['cp', '-a', '--reflink=auto', str(source), str(target)], check=True)
+        except FileNotFoundError:
+            shutil.copytree(source, target, symlinks=True)
+    (target / 'session.lock').unlink(missing_ok=True)
+    return round(time.time() - started, 1)
+
+
+def wait_ready(bot_lines, bots, timeout, process):
+    """Waits until the bots' per-second line says every bot is online and holds its chunks; returns when (seconds
+    it waited). Raises when they don't within `timeout`, or when the bots stop."""
+    started = time.time()
+    while time.time() - started < timeout:
+        for line in reversed(list(bot_lines)[-3:]):
+            try:
+                sample = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(sample, dict) and 'ready' in sample:
+                if sample.get('ready', 0) >= bots:
+                    return round(time.time() - started, 1)
+                break
+        if process.poll() is not None:
+            raise RuntimeError('the bots stopped before they held their chunks')
+        time.sleep(1)
+    raise RuntimeError(f'the bots did not all hold their chunks within {timeout} s')
+
+
 def server_command(kind, directory, args):
     java = ['java', f'-Xms{args.heap}', f'-Xmx{args.heap}', '-Duser.timezone=UTC']
     if kind == 'vanilla':
@@ -590,6 +815,11 @@ def server_command(kind, directory, args):
     subprocess.run([server, '--dir', directory, 'import', directory / 'server.properties'], check=True,
                    capture_output=True)
     toml = directory / 'server.toml'
+    if getattr(args, 'world', None):
+        # The copy's level.dat names the mods the real server ran (a code mod such as `smp`), which a bench box
+        # does not have: without this the game refuses to open the copy. The copy is thrown away, so it may lose
+        # those mods' blocks.
+        toml.write_text(harden_toml(toml.read_text(), bool(args.bots_via)) + '\n[missing_mods]\nallow = true\n')
     # The same settings, without the web panel.
     toml.write_text(re.sub(r'(?m)^bind = "127\.0\.0\.1:8130"', 'bind = ""', toml.read_text()))
     if args.anticheat:
@@ -604,6 +834,9 @@ def server_command(kind, directory, args):
     if args.dab:
         # Mob AI far from players (docs/hosting.md): the defaults of Pufferfish's DAB.
         toml.write_text(toml.read_text() + '\n[entities]\ndab = true\n')
+    if getattr(args, 'regions_on', False):
+        # Region ticking (docs/hosting.md, "Regions"), with its default deadline.
+        toml.write_text(toml.read_text() + '\n[regions]\nenabled = true\n')
     return [server, '--dir', directory, 'run']
 
 
@@ -749,6 +982,39 @@ def populate(server, spec, seed):
             server.console(f'execute at @r run summon {kind} ~{dx} ~3 ~{dz} {data}'.rstrip())
 
 
+def horizon_memory(directory):
+    """The game's `memory` report (`horizon-ctl memory`), asked on its control endpoint
+    (`.horizon/engine.json`: a port and a token), cut to what a benchmark compares; None if it can't be asked."""
+    import socket
+    try:
+        endpoint = json.loads((directory / '.horizon' / 'engine.json').read_text())
+        with socket.create_connection(('127.0.0.1', int(endpoint['port'])), timeout=60) as sock:
+            lines = sock.makefile('rw', encoding='utf-8')
+            replies = []
+            for line in (f'auth {endpoint["token"]}', 'memory'):
+                lines.write(line + '\n')
+                lines.flush()
+                replies.append(json.loads(lines.readline()))
+    except (OSError, ValueError, KeyError) as e:
+        return {'error': str(e)}
+    report = replies[1]
+    keep = ('process', 'allocator', 'columns', 'terrain_storage', 'light_queue', 'generation_queue')
+    out = {k: report.get(k) for k in keep if k in report}
+    generation = report.get('server_generation') or {}
+    out['generation_mb'] = {k: v for k, v in generation.items() if k.endswith('_mb')}
+    return out
+
+
+def stopped_lines(lines):
+    """The lines that say the game stopped and the supervisor started it again, with the error before each."""
+    out = []
+    for i, line in enumerate(lines):
+        if 'The game stopped unexpectedly' in line:
+            cause = next((l for l in reversed(lines[max(0, i - 30):i]) if 'ERROR' in l or 'panicked' in l), None)
+            out.append(f'{cause.strip()} -> {line.strip()}' if cause else line.strip())
+    return out
+
+
 CHUNK_CACHE = re.compile(r'\[chunk-cache\] (\{.*\})')
 
 
@@ -808,23 +1074,54 @@ def start_sidecars(server, args, port, bot_lines, stop):
     return threads, procs
 
 
-def run_once(kind, bots, behaviour, args, out):
-    name = f'{kind}-{behaviour}-{bots}'
+def run_once(kind, bots, behaviour, args, out, regions=None):
+    """One run. `regions` is None for a server without the setting (or when --regions is plain on or off), else
+    True or False, the side of a `--regions alternate` pair."""
+    label = kind if regions is None else f'{kind}-regions-{"on" if regions else "off"}'
+    args.regions_on = args.regions == 'on' if regions is None else regions
+    name = f'{label}-{behaviour}-{bots}'
     directory = out / name
     shutil.rmtree(directory, ignore_errors=True)
     directory.mkdir(parents=True)
     port = args.port = lab.free_port()
-    props = dict(PROPERTIES, **{'server-port': str(port), 'level-seed': str(args.seed)})
+    view = str(args.view or args.view_distance or PROPERTIES['view-distance'])
+    props = dict(PROPERTIES, **{'server-port': str(port), 'level-seed': str(args.seed),
+                                'view-distance': view, 'simulation-distance': str(args.simulation_distance or view)})
+    if args.difficulty:
+        props['difficulty'] = args.difficulty
     if args.ground:
         props.update({'level-type': 'minecraft\\:flat', 'generate-structures': 'false', 'gamemode': 'survival'})
+    if behaviour in ('roam', 'stand'):
+        # On foot: survival, and the server lets a bot hold its height.
+        props.update({'gamemode': 'survival', 'allow-flight': 'true'})
     (directory / 'server.properties').write_text(''.join(f'{k}={v}\n' for k, v in props.items()))
     (directory / 'eula.txt').write_text('eula=true\n')
+    result = {'server': label, 'bots': bots, 'behaviour': behaviour}
+    if args.world:
+        # A fresh copy of the world every run; the copy is deleted when the run is over.
+        try:
+            if kind != 'horizon':
+                raise RuntimeError('--world is for the Horizon server')
+            result['world_copy_seconds'] = copy_world(args.world, directory / 'world')
+            if args.clone_players:
+                cloned = world_players.assign(directory / 'world', bots)
+                result['players_cloned'] = len(cloned)
+                dims = {}
+                for entry in cloned.values():
+                    dims[entry['dim']] = dims.get(entry['dim'], 0) + 1
+                result['player_dimensions'] = dims
+        except (RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as e:
+            result['error'] = f'the world copy: {e}'
+            shutil.rmtree(directory / 'world', ignore_errors=True)
+            return result
     command = server_command(kind, directory, args)
     if args.nice:
         command = ['nice', '-n', str(args.nice), *command]
     started = time.time()
-    server = Server(command, directory, out / f'{name}.log')
-    result = {'server': kind, 'bots': bots, 'behaviour': behaviour}
+    env = lab.game_env(HORIZON_TRACE_MOVEMENT=1) if kind == 'horizon' else None
+    if env is not None and args.region_profile:
+        env['HORIZON_REGION_PROFILE'] = '1'
+    server = Server(command, directory, out / f'{name}.log', env=env)
     try:
         server.wait_for(PUMPKIN_READY if kind == 'pumpkin' else DONE, 600)
         result['start_seconds'] = round(time.time() - started, 2)
@@ -841,33 +1138,50 @@ def run_once(kind, bots, behaviour, args, out):
                 server.console(f'summon {mob_kind} {x} 100 {z} {{PersistenceRequired:1b}}')
         time.sleep(5)
         report = out / f'{name}-bots.json'
-        total = bots * args.join_every + args.warmup + args.seconds
+        gate = bool(bots and (args.world or args.wait_ready))
+        total = (bots * args.join_every + (args.ready_timeout if gate else 0) + args.warmup + args.seconds
+                 + (200 if args.grid else 0))
         # The summary comes back on stdout after the per-second lines, so it works over ssh too.
         # No bots: the idle server, measured the same way.
         bot_process = subprocess.Popen(['true'] if bots == 0 else [
              *bots_command(args), '--server', f'{args.connect}:{port}', '--bots', str(bots),
              '--behaviour', behaviour, '--join-every', str(args.join_every), '--seconds', str(int(total)),
-             '--seed', str(args.seed), '--report', '-',
+             '--seed', str(args.seed), '--report', '-', '--stdin-stop', '--view-distance', view,
              *(['--explore-speed', str(args.explore_speed)] if args.explore_speed else []),
              *(['--height', '0', '--ground'] if args.ground else []),
+             *(['--say-every', str(args.chat_every)] if args.chat_every else []),
              *(['--capture', str(args.capture)] if args.capture else [])],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace')
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8',
+            errors='replace')
         bot_lines = []
         threading.Thread(target=lambda: bot_lines.extend(bot_process.stdout), daemon=True).start()
         # Unread, a chatty run's stderr fills the pipe and the bots block on it.
         bot_errors, errors_read = drain(bot_process.stderr)
-        # All bots in, then the warm-up; --spread waits for the last bots inside it.
-        if args.entities or (args.spread and bots):
-            time.sleep(bots * args.join_every)
-            warm_until = time.time() + args.warmup
-            if args.spread and bots:
-                result['spread_online'] = spread(server, bot_lines, bots, args.spread, args.seed, args.warmup,
-                                                 0 if args.ground or behaviour == 'fight' else BOT_HEIGHT)
-            if args.entities:
-                populate(server, args.entities, args.seed)
-            time.sleep(max(0.0, warm_until - time.time()))
-        else:
-            time.sleep(bots * args.join_every + args.warmup)
+        # All bots in, then the warm-up: after every bot holds its chunks, when it matters (a real world's chunks
+        # come off the disk, so the first minutes are loading, not the work being measured). --spread waits for
+        # the last bots inside the warm-up.
+        time.sleep(bots * args.join_every)
+        if gate:
+            result['load_seconds'] = wait_ready(bot_lines, bots, args.ready_timeout, bot_process)
+        warm_until = time.time() + args.warmup
+        if args.spread and bots:
+            result['spread_online'] = spread(server, bot_lines, bots, args.spread, args.seed, args.warmup,
+                                             0 if args.ground or behaviour == 'fight' else BOT_HEIGHT)
+        if args.entities:
+            populate(server, args.entities, args.seed)
+        time.sleep(max(0.0, warm_until - time.time()))
+        grid = args.grid
+        if grid:
+            # Keep the original 13-column grid and allow several bots at each location.
+            for b in range(bots):
+                cell = b // args.grid_group
+                server.console(f'tp Bot{b} {(cell % 13 - 6) * grid} 169 {(cell // 13 - 6) * grid}')
+                time.sleep(0.02)
+            time.sleep(45)
+        if os.environ.get('HORIZON_BENCH_PROBE'):
+            for b in range(0, bots, max(1, bots // 12)):
+                server.console(f'data get entity Bot{b} Pos')
+            time.sleep(2)
         stop_sidecars = threading.Event()
         args.bots_hopping = bots
         sidecars = start_sidecars(server, args, port, bot_lines, stop_sidecars) if kind == 'horizon' else ([], [])
@@ -875,11 +1189,13 @@ def run_once(kind, bots, behaviour, args, out):
         # Horizon's chunk caches' counters as the measured window starts (the server logs them every few seconds).
         cache_before = chunk_cache_stats(server.since(0)) if kind == 'horizon' else None
         measure_start = time.time()
+        measure_lines = server.count()
+        bot_start = len(bot_lines)
         rss, ticks, details = [], [], []
         _, last_cpu = tree_usage(server.process.pid)
         last_time = time.time()
         first_cpu, first_time = last_cpu, last_time
-        first_detail = tree_detail(server.process.pid)
+        first_detail = tree_detail(server.process.pid, args.region_profile)
         next_sample = last_time + 1
         next_query = time.time()
         next_save = time.time() + (args.save_every or 0)
@@ -900,7 +1216,7 @@ def run_once(kind, bots, behaviour, args, out):
                 rss.append(r)
                 last_cpu, last_time = c, now
                 next_sample = now + 1
-                if (d := tree_detail(server.process.pid)) is not None:
+                if (d := tree_detail(server.process.pid, args.region_profile)) is not None:
                     details.append(d)
             if pending_save is not None:
                 started, deadline, begin = pending_save
@@ -931,6 +1247,16 @@ def run_once(kind, bots, behaviour, args, out):
             elif now >= next_query:
                 pending_query = tick_query_start(server)
                 next_query = now + 5
+        bot_end = len(bot_lines)
+        # Freeze the log before memory queries, disconnects and optional linger.
+        if args.regions_on:
+            lines = server.since(measure_lines)
+            result['region_windows'] = region_windows(lines, skip_partial=True)
+            result['regions_profile'] = [line for line in lines if REGION_WINDOW.search(line)][-6:]
+        if kind == 'horizon':
+            # What holds the server's memory as the window ends (memory.rs): the columns by part, the
+            # generation caches and the process, from the game's own census on its control endpoint.
+            result['memory'] = horizon_memory(directory)
         # Only a snapshot taken while the bots are still connected is loaded memory: the sampling
         # loop's tick queries can run past the end of the bot run, and the bots can also disconnect
         # while the snapshot request itself is in progress, so check again after it returns.
@@ -942,6 +1268,12 @@ def run_once(kind, bots, behaviour, args, out):
         stop_sidecars.set()
         for proc in sidecars[1]:
             proc.terminate()
+        # The bots end on their own at `total`; a run that gated on their chunks ends them here instead.
+        try:
+            bot_process.stdin.write('stop\n')
+            bot_process.stdin.flush()
+        except (BrokenPipeError, ValueError, OSError):
+            pass
         bot_process.wait(timeout=total + 120)
         if args.linger:
             # The bots are gone: what the server gives back while nobody is on.
@@ -963,20 +1295,21 @@ def run_once(kind, bots, behaviour, args, out):
         if bot_process.returncode and bot_errors:
             # Why horizon-bots stopped, or which bots failed.
             result['bots_stderr'] = list(bot_errors)
-        measured, rest = [], []
-        for line in list(bot_lines):
+        measured, window, rest = [], [], []
+        for index, line in enumerate(list(bot_lines)):
             try:
                 sample = json.loads(line)
             except ValueError:
                 sample = None
             if isinstance(sample, dict) and 't' in sample:
                 measured.append(sample)
+                if bot_start <= index < bot_end:
+                    window.append(sample)
             elif isinstance(sample, dict) and set(sample) == {'spawn'}:
                 # The first bot's spawn position (horizon-bots prints it for perf_bench --server-bots).
                 continue
             else:
                 rest.append(line)
-        window = [l for l in measured if l['t'] >= measured[-1]['t'] - args.seconds] if measured else []
         summary_text = ''.join(rest)
         summary = json.loads(summary_text) if summary_text.strip() else {}
         report.write_text(json.dumps(summary, indent=2) + '\n')
@@ -1020,6 +1353,8 @@ def run_once(kind, bots, behaviour, args, out):
             'unique_chunks_per_bot': {k: mean([b['unique_chunks'] for b in v]) for k, v in by_behaviour.items()},
             'resent': summary.get('resent'),
             'pulled_back': summary.get('pulled_back'),
+            'pulls': summary.get('pulls'),
+            'respawns': summary.get('respawns'),
             'moved_too_quickly': sum('moved too quickly!' in l for l in server.since(0)),
             'anticheat_flags': flag_count(directory),
             'moved_wrongly': sum('moved wrongly!' in l for l in server.since(0)),
@@ -1036,12 +1371,25 @@ def run_once(kind, bots, behaviour, args, out):
             **({'save_all_seconds': saves} if args.save_every else {}),
             **save_stats(server.since(0)),
         })
+        if kind == 'horizon' and args.regions != 'off':
+            result.update(region_cost(result, window, extra_players=bool(args.churn or args.slow)))
+        if args.region_profile and first_detail:
+            result['region_threads'] = region_thread_usage([first_detail, *details])
+        result['regions'] = args.regions_on
+        if found := problems(server.since(0)):
+            result['problems'] = found
         if profiling:
             finish_profile(server, directory, result)
+        # A game that stopped was started again by the supervisor: what was measured after it is an empty
+        # server, not this run.
+        if stopped := stopped_lines(server.since(0)):
+            result['error'] = 'the game stopped during the run: ' + ' / '.join(stopped[:2])
     except Exception as e:  # a failed run is reported, and the next one still runs
         result['error'] = str(e)
     finally:
         server.stop()
+        if args.world:
+            shutil.rmtree(directory / 'world', ignore_errors=True)
     return result
 
 
@@ -1077,6 +1425,105 @@ def work(runs):
     return rows
 
 
+def region_cost(run, window, *, extra_players=False):
+    """Normalize process and worker CPU separately. An overloaded server may tick slower than 20 Hz."""
+    result = {'online_min': min((s['online'] for s in window), default=None),
+              'ready_min': min((s['ready'] for s in window), default=None)}
+    # Sidecar clients contribute CPU but their online time isn't in the main bots' samples.
+    if extra_players:
+        return result
+    bots = run['bots']
+    if not bots or result['online_min'] != bots or run['bots_failed'] or run['bots_joined'] != bots:
+        return result
+    if run['cpu_percent'] is not None:
+        result['cpu_ms_per_player_second'] = round(run['cpu_percent'] * 10 / bots, 4)
+    windows = run.get('region_windows') or {}
+    cpu = windows.get('worker_cpu')
+    if cpu and cpu['ticks'] == windows.get('region_ticks', {}).get('ticks'):
+        result['worker_cpu_ms_per_player_server_tick'] = round(
+            cpu['ms_per_tick'] * cpu['ticks'] / windows['ticks'] / bots, 5)
+    return result
+
+
+def region_pairs(runs):
+    """Compare the two Horizon runs in each alternate round only when both did comparable work."""
+    pairs = {}
+    for run in runs:
+        if run['server'] in ('horizon-regions-on', 'horizon-regions-off'):
+            key = (run['behaviour'], run['bots'], run['round'])
+            pairs.setdefault(key, {})[run['server']] = run
+    rows = []
+    for (behaviour, bots, round_), pair in pairs.items():
+        if len(pair) != 2:
+            continue
+        off, on = pair['horizon-regions-off'], pair['horizon-regions-on']
+        row = {'behaviour': behaviour, 'bots': bots, 'round': round_}
+        rows.append(row)
+        if any('error' in r or r.get('problems') for r in (off, on)):
+            row['excluded'] = 'run errors or server problems'
+        elif not bots or any(r.get('cpu_ms_per_player_second') is None for r in (off, on)):
+            row['excluded'] = 'missing CPU or incomplete player population'
+        elif not (on.get('region_windows') or {}).get('region_ticks'):
+            row['excluded'] = 'no complete resident region sample'
+        elif any(r.get(k) is None for r in (on, off) for k in ('chunks_per_second', 'unique_per_second')):
+            row['excluded'] = 'missing chunk samples'
+        elif not work([off, on])[0]['equal']:
+            row['excluded'] = 'unequal chunk throughput'
+        else:
+            for key, getter in [('cpu', lambda r: r['cpu_percent']), ('rss', lambda r: r['rss_mb']['mean']),
+                                ('mspt', lambda r: r['mspt']['average']), ('p95', lambda r: r['mspt']['p95']),
+                                ('p99', lambda r: r['mspt']['p99'])]:
+                before, after = getter(off), getter(on)
+                if before and after is not None:
+                    row[key + '_change_pct'] = round(100 * (after / before - 1), 2)
+    return rows
+
+
+def sides(kind, regions, round_):
+    """The runs one server makes in a round: one, or with `--regions alternate` the two of Horizon (None: the
+    setting doesn't apply). Regions off goes first in even rounds, on first in odd ones."""
+    if kind != 'horizon' or regions != 'alternate':
+        return [None]
+    return [False, True] if round_ % 2 == 0 else [True, False]
+
+
+def regions_summary(runs):
+    """One line per run that loaded a world or ticked by regions: copy and load time, split ticks and landings."""
+    lines = []
+    for r in runs:
+        if 'error' in r or not (r.get('load_seconds') is not None or r.get('region_windows') or r.get('problems')):
+            continue
+        parts = [f'{r["server"]} {r["behaviour"]} {r["bots"]} round {r.get("round", 0)}:']
+        if r.get('load_seconds') is not None:
+            parts.append(f'copy {r.get("world_copy_seconds")} s, bots held their chunks after {r["load_seconds"]} s')
+        windows = r.get('region_windows')
+        if windows:
+            why = ', '.join(f'{k} {v}' for k, v in windows['reasons'].items()) or 'none'
+            parts.append(f'split ticks {windows["split_ticks"]}/{windows["ticks"]} ({windows["split_share"]:.0%}); '
+                         f'landed for: {why}')
+            for kind in ('splits', 'merges'):
+                events = windows.get(kind)
+                if events:
+                    parts.append(f'{kind} {events["count"]}')
+                    if events['timed']:
+                        parts.append(f'p99 {events["p99_ms"]} max {events["max_ms"]} ms')
+            own = windows.get('region_ticks')
+            if own:
+                parts.append(f'region ticks {own["ticks"]}: avg {own["average"]} p95 {own["p95"]} p99 {own["p99"]} '
+                             f'max {own["max"]} ms (worst window)')
+            if cpu := windows.get('worker_cpu'):
+                top = sorted(cpu['phases_ms'].items(), key=lambda pair: -pair[1])[:3]
+                parts.append(f'worker CPU {cpu["ms_per_tick"]} ms/tick (' +
+                             ', '.join(f'{k} {v}' for k, v in top) + ')')
+            if detail := windows.get('worker_detail'):
+                parts.append(f'missed {detail["missed"]}/{detail["scheduled"]}, '
+                             f'mean start lag {detail["start_lag_ms"]} ms')
+        if r.get('problems'):
+            parts.append('PROBLEMS ' + json.dumps(r['problems']))
+        lines.append(' '.join(parts))
+    return lines
+
+
 def versions(kinds):
     """The Paper build and the Fabric loader and Lithium versions that ran, for the report."""
     out = {}
@@ -1093,8 +1540,12 @@ def parse_args(argv=None):
     parser.add_argument('--bots', default='1,10,25,50')
     parser.add_argument('--behaviour', default='walk,explore', help='one pass per behaviour (comma-separated)')
     parser.add_argument('--join-every', type=float, default=1.0)
+    parser.add_argument('--chat-every', type=int, default=0,
+                        help='every bot says a line in chat every N ticks (Horizon bots); 0, the default, never')
     parser.add_argument('--capture', type=Path, help='capture first bot play packets for protocol replay (overwritten each run)')
     parser.add_argument('--warmup', type=int, default=60)
+    parser.add_argument('--view-distance', type=int, default=int(PROPERTIES['view-distance']),
+                        help='server.properties view-distance (every server)')
     parser.add_argument('--save-every', type=int, default=0,
                         help='run `save-all flush` every N seconds of the measure window and report how long each takes; '
                              'the Horizon save-palette counters in the report also need HORIZON_SAVE_STATS=1 in the environment')
@@ -1126,6 +1577,33 @@ def parse_args(argv=None):
                         help='summon this many mobs ~100 blocks from the spawn, away from the bots (the DAB fixture)')
     parser.add_argument('--anticheat', action='store_true',
                         help="turn Horizon's anticheat on (server.toml [anticheat]); its flags are counted")
+    parser.add_argument('--grid', type=int, default=os.environ.get('HORIZON_BENCH_GRID', '0'), metavar='BLOCKS',
+                        help='teleport bots to a grid this many blocks apart after warmup, then settle for 45 s')
+    parser.add_argument('--grid-group', type=int, default=1, metavar='N', help='bots per grid location')
+    parser.add_argument('--region-profile', action='store_true',
+                        help='record detailed region phase CPU/wall clocks and deadline counters with --regions')
+    parser.add_argument('--regions', nargs='?', const='on', default='off', choices=['on', 'off', 'alternate'],
+                        help="tick the world by regions (server.toml [regions] enabled); Horizon only. 'alternate' "
+                             'runs regions off and on, one after the other (the other way round every second '
+                             '--repeat round). Use --grid 1024 to separate players')
+    parser.add_argument('--world', type=Path, default=None, metavar='DIR',
+                        help='a world folder (it holds level.dat): every run gets a fresh copy of it, deleted after the '
+                             'run; the original is never written. Horizon only')
+    parser.add_argument('--clone-players', action='store_true',
+                        help="with --world: Bot0..BotN-1 get the saved data of the world's N most recently active "
+                             'players (tools/world_players.py), to start where those players were')
+    parser.add_argument('--wait-ready', action='store_true',
+                        help='start the warm-up only once every bot holds the chunks round it (always with --world)')
+    parser.add_argument('--ready-timeout', type=int, default=900,
+                        help='seconds the bots get to hold their chunks (their join time not counted); the run '
+                             'fails when they do not')
+    parser.add_argument('--difficulty', choices=['peaceful', 'easy', 'normal', 'hard'],
+                        help='server difficulty (default easy)')
+    parser.add_argument('--simulation-distance', type=int, default=0,
+                        help='server simulation distance (defaults to the view distance)')
+    parser.add_argument('--view', type=int, default=0,
+                        help='view distance of the server and the bots (default 10, or '
+                             'HORIZON_BENCH_VIEW)')
     parser.add_argument('--ground', action='store_true',
                         help='a flat survival world, the bots walking on its ground and saying so in every move '
                              "(what the anticheat's ground check judges)")
@@ -1141,6 +1619,12 @@ def parse_args(argv=None):
     parser.add_argument('--repeat', type=int, default=1,
                         help='rounds: every server and bot count once per round, the servers alternated')
     args = parser.parse_args(argv)
+    if args.grid < 0 or args.grid_group < 1 or (args.grid_group != 1 and not args.grid):
+        parser.error('--grid needs positive spacing with --grid-group, and at least one bot per group')
+    if args.grid and args.spread:
+        parser.error('choose either --grid or --spread')
+    if args.region_profile and args.regions == 'off':
+        parser.error('--region-profile needs --regions on or alternate')
     if args.spread < 0:
         parser.error('--spread is the side of the square in blocks, 0 (off) or more')
     if args.linger < 0:
@@ -1154,15 +1638,19 @@ def main():
     out = lab.LOCAL / 'server-bench'
     out.mkdir(parents=True, exist_ok=True)
     runs = []
+    if args.clone_players and not args.world:
+        parser.error('--clone-players needs --world')
     for round_ in range(args.repeat):
         for behaviour in args.behaviour.split(','):
             for bots in [int(b) for b in args.bots.split(',')]:
                 for kind in args.servers.split(','):
-                    print(f'{kind}, {bots} {behaviour} bots...', flush=True)
-                    result = run_once(kind, bots, behaviour, args, out)
-                    result['round'] = round_
-                    runs.append(result)
-                    print(json.dumps(result), flush=True)
+                    for regions in sides(kind, args.regions, round_):
+                        label = kind if regions is None else f'{kind} regions {"on" if regions else "off"}'
+                        print(f'{label}, {bots} {behaviour} bots...', flush=True)
+                        result = run_once(kind, bots, behaviour, args, out, regions)
+                        result['round'] = round_
+                        runs.append(result)
+                        print(json.dumps(result), flush=True)
     report = {
         'kind': 'horizon-server-benchmark',
         'date': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
@@ -1170,27 +1658,43 @@ def main():
         'commit': subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=ROOT, capture_output=True, text=True).stdout.strip(),
         'java': subprocess.run(['java', '--version'], capture_output=True, text=True).stdout.splitlines()[:1],
         'versions': versions(args.servers.split(',')),
-        'settings': {**{k: v for k, v in vars(args).items() if k != 'pumpkin_files'}, 'out': str(args.out),
+        'settings': {**{k: v for k, v in vars(args).items() if k != 'pumpkin_files'}, 'out': str(args.out), 'world': str(args.world) if args.world else None,
                      'pumpkin': str(args.pumpkin) if args.pumpkin else None,
                      'capture': str(args.capture) if args.capture else None, 'properties': PROPERTIES},
         'runs': runs,
         'work': work(runs),
+        **({'region_pairs': region_pairs(runs)} if args.regions == 'alternate' else {}),
     }
     path = args.out or out / 'report.json'
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(report, indent=2) + '\n')
-    print(f'\n{"server":8} {"pass":8} {"bots":>4} {"start s":>8} {"MSPT":>6} {"P95":>6} {"P99":>6} {"RSS MB":>7} '
+    print(f'\n{"server":20} {"pass":8} {"bots":>4} {"start s":>8} {"MSPT":>6} {"P95":>6} {"P99":>6} {"RSS MB":>7} '
           f'{"CPU %":>6} {"chunks/s":>8} {"/bot":>6} {"resent":>6} {"pulled":>6} {"joined":>6} {"join ms":>7}')
     for r in runs:
         if 'error' in r:
-            print(f'{r["server"]:8} {r["behaviour"]:8} {r["bots"]:>4}  failed: {r["error"].splitlines()[0]}')
+            print(f'{r["server"]:20} {r["behaviour"]:8} {r["bots"]:>4}  failed: {r["error"].splitlines()[0]}')
             continue
         # A mixed pass: every bot's.
         per_bot = r['chunks_per_bot'].get(r['behaviour']) or round((r['chunks_total'] or 0) / max(r['bots'], 1))
-        print(f'{r["server"]:8} {r["behaviour"]:8} {r["bots"]:>4} {r["start_seconds"]:>8} {r["mspt"]["average"]!s:>6} '
+        print(f'{r["server"]:20} {r["behaviour"]:8} {r["bots"]:>4} {r["start_seconds"]:>8} {r["mspt"]["average"]!s:>6} '
               f'{r["mspt"]["p95"]!s:>6} {r["mspt"]["p99"]!s:>6} {r["rss_mb"]["mean"]!s:>7} {r["cpu_percent"]!s:>6} '
               f'{r["chunks_per_second"]!s:>8} {per_bot!s:>6} {r["resent"]!s:>6} {r["pulled_back"]!s:>6} '
               f'{r["bots_joined"]!s:>6} {(r.get("join_ms") or {}).get("p50_ms")!s:>7}')
+    measured = [r for r in runs if (r.get('memory') or {}).get('columns')]
+    if measured:
+        print('\nColumns as the window ended (the game\'s census, MiB): total, blocks, light, biomes, sections, '
+              'light arrays; terrain storage if reported:')
+        for r in measured:
+            c = r['memory']['columns']
+            print(f'{r["server"]:8} {r["behaviour"]:8} {r["bots"]:>4}  {c["total_mb"]:>8} {c["blocks_mb"]:>8} '
+                  f'{c["light_mb"]:>7} {c["biomes_mb"]:>6} {c["sections"]:>8} {c["light_arrays"]:>8}  '
+                  f'{json.dumps(r["memory"].get("terrain_storage"))}')
+    summary = regions_summary(runs)
+    if summary:
+        print('\nLoading and regions (split ticks count server-thread work, splits and merges count individual events):')
+        print('\n'.join(summary))
+    for pair in report.get('region_pairs', []):
+        print('Regions on vs off:', json.dumps(pair))
     detailed = [r for r in runs if 'anon_mb' in r]
     if detailed:
         print(f'\n{"server":8} {"pass":8} {"bots":>4} {"anon MB":>8} {"peak sum MB":>13} {"workers":>9} {"busy":>5} '

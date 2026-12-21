@@ -124,7 +124,17 @@ fn duplicate_handler_ids_fail_and_publish_nothing() {
     assert!(matches!(result, Err(PermissionError::DuplicateHandler)));
     // A failed setup is its own state: node usages are refused, not run at their levels.
     assert_eq!(service.node_policy(), NodePolicy::Refused);
-    let query = service.query(&node(PermissionValueType::Boolean), None, 1, &[]);
+    let query = service.query_with(
+        &node(PermissionValueType::Boolean),
+        None,
+        1,
+        &[],
+        &mut Reply {
+            mod_id: "garden",
+            value: None,
+            providers: Vec::new(),
+        },
+    );
     assert!(matches!(query, Err(PermissionError::HandlerFailed)));
 }
 
@@ -301,5 +311,26 @@ fn the_providing_mod_sees_the_default_the_node_was_declared_with() {
             NodeDefault::Level(PermissionLevel::Admins),
             NodeDefault::Value(PermissionValue::Integer(7))
         ]
+    );
+}
+
+#[test]
+fn a_region_keeps_the_selected_mod_policy_even_for_operators() {
+    let mut service = PermissionService::new();
+    let gate = node(PermissionValueType::Boolean);
+    service
+        .register_node(gate.clone(), NodeDefault::Level(PermissionLevel::All))
+        .unwrap();
+    let ids = gathered(&[("garden.policy", "garden")]);
+    gather_handlers(&mut service, &ids, "garden.policy").unwrap();
+    let mut region = service.for_region(std::sync::Arc::new(|_, _| PermissionLevel::Admins));
+    let mut reply = Reply {
+        mod_id: "garden",
+        value: Some(|| Ok(PermissionValue::Boolean(false))),
+        providers: vec![],
+    };
+    assert_eq!(
+        region.query_with(&gate, Some(7), 7, &[], &mut reply),
+        Ok(PermissionValue::Boolean(false))
     );
 }

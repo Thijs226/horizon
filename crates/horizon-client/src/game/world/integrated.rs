@@ -72,7 +72,7 @@ pub(super) fn take_server_core() -> Option<horizon_threads::server_core::ServerC
 /// The server thread's stack size: [`SERVER_THREAD_STACK`], or what `RUST_MIN_STACK` asks for
 /// when that is larger. std reads the variable only for a thread spawned without a size, and
 /// harnesses raise it for this thread (`tools/test_wind_burst_hook.py`, the parity tools).
-fn server_thread_stack() -> usize {
+pub(in crate::game) fn server_thread_stack() -> usize {
     static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| stack_for(std::env::var("RUST_MIN_STACK").ok().as_deref()))
 }
@@ -112,8 +112,6 @@ struct Flags {
     /// `options.entityDistanceScaling` (an `f32`'s bits), which
     /// `IntegratedServer.getScaledTrackingDistance` reads on every call.
     entity_distance: AtomicU32,
-    /// The PvP page's legacy combat rules, which the server's hits follow from the next tick.
-    legacy_rules: AtomicBool,
     /// `MinecraftServer.isCurrentlySaving`: the server is autosaving.
     saving: AtomicBool,
     /// Splitscreen players joined through memory (offline uuids): let in although the world is
@@ -134,6 +132,10 @@ struct Flags {
     /// dimension and feet), and the lines of the last tick there.
     debug_at: Mutex<Option<(Dim, [i32; 3])>>,
     debug: Mutex<super::debug_lines::ServerDebug>,
+    /// The world's station tables, its packs' stonecutter and smithing recipes
+    /// included: the window lists its station menus by them, as the server
+    /// takes the owner's buttons by them (`stonecutter_table`).
+    stations: Mutex<Option<Arc<horizon_client::stations::StationData>>>,
 }
 
 impl Flags {
@@ -217,6 +219,11 @@ impl Integrated {
         dimension: &str,
     ) -> Option<Arc<horizon_client::vanillagen::VanillaTerrain>> {
         self.flags.terrain.lock().ok()?.get(dimension).cloned()
+    }
+    /// The world's station tables as the server installed them
+    /// ([`Game::publish_world_stations`]), once it has.
+    pub fn stations(&self) -> Option<Arc<horizon_client::stations::StationData>> {
+        self.flags.stations.lock().ok()?.clone()
     }
     /// The server's load progress and chunk status map.
     pub fn load_view(&self) -> &Arc<horizon_client::level_loading::ServerLoadView> {
@@ -304,10 +311,6 @@ impl Integrated {
         self.flags
             .entity_distance
             .store(entity.to_bits(), Ordering::Relaxed);
-    }
-    /// The window's legacy combat rules option, for the server's hits.
-    pub fn set_legacy_rules(&self, on: bool) {
-        self.flags.legacy_rules.store(on, Ordering::Relaxed);
     }
     #[cfg(test)]
     pub(super) fn set_test_published(&self, port: u16) {
@@ -627,9 +630,9 @@ impl Game<'_> {
         flags
             .entity_distance
             .store(settings.entity_distance.to_bits(), Ordering::Relaxed);
-        flags
-            .legacy_rules
-            .store(self.pvp_legacy_rules(), Ordering::Relaxed);
+        // The server's rule, before it ticks: from here on this window keeps it current
+        // (game.rs, each frame).
+        self.apply_pvp_legacy_rules();
         let (ready_tx, ready) = channel();
         let (tasks, server_tasks) = channel();
         let server_flags = flags.clone();
@@ -737,6 +740,9 @@ impl Game<'_> {
         handle.world_name = world_name;
         self.server_packs_world_pack(&folder);
         self.connect_local(pipe, &player)?;
+        // `Minecraft.doWorldLoad`'s join end: the friends presence status
+        // posts at the next tick instead of the long fallback interval.
+        horizon_client::social::try_update_presence();
         if let Some(r) = self.remote.as_mut() {
             // `new LevelLoadTracker(newWorld ? 500L : 0L)`.
             r.level_load = horizon_client::level_loading::LevelLoadTracker::new(if new_world {
@@ -924,7 +930,7 @@ impl Game<'_> {
                     // everything (saveEverything, without flushing), as an
                     // autosave does.
                     log::info!("Saving and pausing game...");
-                    self.save_game_with(false)?;
+                    self.save_game_if_storage_healthy(false)?;
                 }
                 was_paused = paused;
                 if paused {
@@ -1151,6 +1157,11 @@ impl Game<'_> {
             pending: None,
             load: LoadPhase::default(),
         });
+        self.publish_world_stations();
+        // PlayerList.placeNewPlayer caches the owner's profile before any
+        // chunk loads, so a legacy owner name of theirs converts to their
+        // UUID (`convertMobOwnerIfNecessary` checks the cache first).
+        horizon_client::save::note_known_player(&launch.player, owner);
         // MinecraftServer.prepareLevels: the saved tickets' chunks load; the
         // player's chunks come after.
         let view = &flags.load;
@@ -1167,12 +1178,19 @@ impl Game<'_> {
             .lan
             .connect_local()?;
         let _ = ready.send(Ok((pipe, self.level.name.clone())));
+        // `MinecraftServer.setInitialSpawn` on an uninitialized level (its
+        // spawn not yet saved): `PREPARE_GLOBAL_SPAWN` opens the search
+        // `settle_spawn` runs, and its start is logged as vanilla's is.
+        if self.level.spawn.is_none() {
+            view.start(Stage::PrepareGlobalSpawn, 0);
+        }
         startup::time("server.settle_spawn", || self.settle_spawn())
     }
 
     /// `MinecraftServer.stopServer`: the players are saved and sent away,
     /// then the world is saved.
     pub(super) fn stop_integrated(&mut self, crashed: bool) -> Result<()> {
+        self.land_residents();
         // The integrated server's nameToIdCache goes with the server.
         super::dedicated::clear_user_cache();
         // Abort background terrain generation/decoration on shutdown, matching vanilla behavior.
@@ -1209,6 +1227,16 @@ pub(super) struct ServerOptions {
 
 /// The server thread's side.
 impl Game<'_> {
+    /// Hands the window this server's station tables, as the world's packs
+    /// made them: the window runs the server and lists its own recipes, but
+    /// it never loads the world's packs itself.
+    pub(in crate::game) fn publish_world_stations(&self) {
+        if let Some(serving) = &self.serving
+            && let Ok(mut stations) = serving.flags.stations.lock()
+        {
+            *stations = self.world_tables.as_ref().map(|t| t.stations.clone());
+        }
+    }
     /// IntegratedServer.teardownPublishedState, also reached when a shutdown
     /// callback unwinds before the normal stop path can retire the server.
     pub(in crate::game) fn stop_serving(&mut self) {
@@ -1405,7 +1433,6 @@ impl Game<'_> {
         // IntegratedServer.getScaledTrackingDistance reads the option each time.
         self.settings.entity_distance =
             f32::from_bits(flags.entity_distance.load(Ordering::Relaxed));
-        self.set_pvp_legacy_rules(flags.legacy_rules.load(Ordering::Relaxed));
         let Some(host) = self.lan.as_mut() else {
             return;
         };
@@ -1649,7 +1676,7 @@ impl Game<'_> {
     }
 }
 
-fn server_game(
+pub(super) fn server_game(
     res: &Arc<Resources>,
     pack: PackResources,
     options: Options,
@@ -1704,6 +1731,30 @@ impl Game<'_> {
             }
         }
         std::process::exit(101);
+    }
+}
+
+/// A window's handle on a server that is `game` itself, with no thread: for a
+/// test of what the server publishes to its window.
+#[cfg(test)]
+pub(super) fn serve_in_place(game: &mut Game<'_>) -> Integrated {
+    let flags = Arc::new(Flags::default());
+    let (tasks, receiver) = channel::<Task>();
+    game.serving = Some(Serving {
+        flags: flags.clone(),
+        tasks: receiver,
+        owner: 0,
+        pending: None,
+        load: LoadPhase::default(),
+    });
+    Integrated {
+        flags,
+        thread: None,
+        emergency_save: None,
+        tasks,
+        world_name: String::new(),
+        save_folder: String::new(),
+        rule_registry: Arc::new(horizon_client::gamerules::RuleRegistry::vanilla()),
     }
 }
 

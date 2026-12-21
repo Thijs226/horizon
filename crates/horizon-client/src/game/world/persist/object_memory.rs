@@ -41,6 +41,12 @@ impl Game<'_> {
     /// Internal object lookup, including a passenger refused level residency.
     /// This is deliberately separate from `level_entity` and native handle queries.
     pub(in crate::game) fn mob_object(&self, id: u32) -> Option<&Mob> {
+        if let Some(index) = self.save_index() {
+            return index
+                .mob_first(id)
+                .map(|i| &self.mobs[i])
+                .or_else(|| self.persist.off_level.get(&id).and_then(OffLevel::as_mob));
+        }
         self.mobs
             .iter()
             .find(|mob| mob.id == id)
@@ -61,10 +67,14 @@ impl Game<'_> {
     /// A boat object, resident or retained by a passenger graph.
     /// Selectors, tracking and ticking keep iterating `boats` instead.
     pub(in crate::game) fn boat_object(&self, id: u32) -> Option<&crate::game::boats::Boat> {
-        self.boats
-            .iter()
-            .find(|boat| boat.id == id)
-            .or_else(|| self.persist.off_level.get(&id).and_then(OffLevel::as_boat))
+        if let Some(index) = self.save_index() {
+            if let Some(position) = index.boat_first(id) {
+                return Some(&self.boats[position]);
+            }
+        } else if let Some(boat) = self.boats.iter().find(|boat| boat.id == id) {
+            return Some(boat);
+        }
+        self.persist.off_level.get(&id).and_then(OffLevel::as_boat)
     }
 
     /// A minecart object, resident or retained by a passenger graph.
@@ -73,10 +83,14 @@ impl Game<'_> {
         &self,
         id: u32,
     ) -> Option<&crate::game::minecarts::Minecart> {
-        self.carts
-            .iter()
-            .find(|cart| cart.id == id)
-            .or_else(|| self.persist.off_level.get(&id).and_then(OffLevel::as_cart))
+        if let Some(index) = self.save_index() {
+            if let Some(position) = index.cart_first(id) {
+                return Some(&self.carts[position]);
+            }
+        } else if let Some(cart) = self.carts.iter().find(|cart| cart.id == id) {
+            return Some(cart);
+        }
+        self.persist.off_level.get(&id).and_then(OffLevel::as_cart)
     }
 
     /// Internal topology only: resident objects followed by retained passengers.
@@ -285,12 +299,14 @@ impl Game<'_> {
                 drop_item,
                 fall_distance,
                 on_ground: entity_nbt::flag(&tag, "OnGround"),
+                support: Default::default(),
                 stuck: Vec3::ZERO,
                 damage: horizon_client::falling_block::Damage::from_nbt(
                     &tag,
                     self.res.facts().get(state).name.ends_with("anvil"),
                 ),
                 saved: Some(Box::new((uuid, tag.clone()))),
+                size_answer: None,
             });
         }
     }
@@ -381,6 +397,7 @@ impl Game<'_> {
                 entity_nbt::loaded_rotation(&tag)
             };
             self.tnts.push(crate::game::tnt::PrimedTnt {
+                ticks: 0,
                 used_portal,
                 attachment_lifetime: Default::default(),
                 rotation,
@@ -392,17 +409,20 @@ impl Game<'_> {
                 velocity: entity_nbt::motion(&tag),
                 fuse,
                 on_ground: entity_nbt::flag(&tag, "OnGround"),
+                support: Default::default(),
                 fall_distance: horizon_client::save::float(tag.get("fall_distance")).unwrap_or(0.0),
                 stuck: Vec3::ZERO,
                 in_water: false,
                 owner: None,
                 guest: None,
+                primer: None,
                 // PrimedTnt.readAdditionalSaveData: 4 by default,
                 // kept to 0..128.
                 power: entity_nbt::tnt_power(&tag),
                 block_state: tag
                     .get("block_state")
                     .and_then(|v| entity_nbt::state_from_nbt(self.pack.assets.registry, v)),
+                size_answer: None,
             });
             // `Entity.load`: the `PortalCooldown` of one that just came through,
             // which `handlePortal` counts down every tick.
@@ -444,6 +464,7 @@ impl Game<'_> {
             b.fire_ticks = crate::game::boats::saved_fire(&tag);
             b.ticks_frozen = crate::game::boats::saved_ticks_frozen(&tag);
             b.pitch = entity_nbt::rotation(&tag)[1];
+            b.previous_pitch = b.pitch;
             // Entity.load: OnGround and fall_distance, as saved.
             (b.on_ground, b.fall_distance) = entity_nbt::ground_from_nbt(&tag);
             if chest {
@@ -573,6 +594,15 @@ impl Game<'_> {
         if horizon_client::mobs::camel::is_camel(m.species()) {
             horizon_client::mobs::camel::finish_load(&mut m, self.world.game_time);
         }
+        if m.species() == horizon_client::mobs::Species::Bee {
+            // `NeutralMob.setTimeToRemainAngry` for a legacy `AngerTime`.
+            horizon_client::mobs::bee::finish_load(&mut m, self.world.game_time);
+        }
+        if horizon_client::mobs::persistent_anger(m.species()) {
+            // The same legacy settle for the other `NeutralMob`s, before the
+            // countdown below is read from the end time.
+            horizon_client::mobs::finish_load_anger(&mut m, self.world.game_time);
+        }
         // `NeutralMob.readPersistentAngerSaveData`: the anger runs until its
         // end time, and the mob is angry at the target again, through
         // `Mob.setTarget` -> `asValidTarget`: a player the golem cannot attack
@@ -652,26 +682,31 @@ impl Game<'_> {
     /// `Passengers`, after the passengers it kept from loading. Discarded
     /// passengers cannot save even before their list entry is swept.
     pub(super) fn mob_passenger_objects(&self, id: u32) -> Vec<MobObject> {
-        let mut riders: Vec<(i64, u32, MobObject)> = self
-            .mobs
-            .iter()
-            .enumerate()
-            .filter(|(_, mob)| mob.extra.mount == Some(id) && !mob.removed)
-            .map(|(index, mob)| (mob.extra.vehicle_order, mob.id, MobObject::Resident(index)))
-            .chain(
-                self.persist
-                    .off_level
-                    .iter()
-                    .filter_map(|(&object_id, object)| {
-                        let mob = object.as_mob()?;
-                        (mob.extra.mount == Some(id) && !mob.removed).then_some((
-                            mob.extra.vehicle_order,
-                            mob.id,
-                            MobObject::OffLevel(object_id),
-                        ))
-                    }),
-            )
-            .collect();
+        // Under a save index the riders are already grouped by vehicle; outside
+        // one (the walks below) every level mob is asked about each vehicle.
+        let mut riders: Vec<(i64, u32, MobObject)> = match self.save_index() {
+            Some(index) => index.riders_of(id).to_vec(),
+            None => self
+                .mobs
+                .iter()
+                .enumerate()
+                .filter(|(_, mob)| mob.extra.mount == Some(id) && !mob.removed)
+                .map(|(index, mob)| (mob.extra.vehicle_order, mob.id, MobObject::Resident(index)))
+                .chain(
+                    self.persist
+                        .off_level
+                        .iter()
+                        .filter_map(|(&object_id, object)| {
+                            let mob = object.as_mob()?;
+                            (mob.extra.mount == Some(id) && !mob.removed).then_some((
+                                mob.extra.vehicle_order,
+                                mob.id,
+                                MobObject::OffLevel(object_id),
+                            ))
+                        }),
+                )
+                .collect(),
+        };
         riders.sort_by_key(|&(order, id, _)| (order, id));
         if let Some(driver) = self.mob_object(id).and_then(|mob| mob.extra.rider)
             && let Some(position) = riders.iter().position(|&(_, id, _)| id == driver)
@@ -862,17 +897,17 @@ impl Game<'_> {
     }
 
     pub(super) fn mob_object_slot(&self, id: u32) -> Option<MobObject> {
-        self.mobs
-            .iter()
-            .position(|mob| mob.id == id)
-            .map(MobObject::Resident)
-            .or_else(|| {
-                self.persist
-                    .off_level
-                    .get(&id)
-                    .and_then(OffLevel::as_mob)
-                    .map(|_| MobObject::OffLevel(id))
-            })
+        let first = match self.save_index() {
+            Some(index) => index.mob_first(id),
+            None => self.mobs.iter().position(|mob| mob.id == id),
+        };
+        first.map(MobObject::Resident).or_else(|| {
+            self.persist
+                .off_level
+                .get(&id)
+                .and_then(OffLevel::as_mob)
+                .map(|_| MobObject::OffLevel(id))
+        })
     }
 
     pub(super) fn mob_object_slots(&self) -> impl Iterator<Item = MobObject> + '_ {
@@ -995,6 +1030,7 @@ impl Game<'_> {
             |other| self.persist.uuid_of(other),
         );
         self.put_last_hurt_by_mob(self.mob_at(object), &mut tag);
+        self.put_angry_at_guest(self.mob_at(object), &mut tag);
         if horizon_client::mobs::camel::is_camel(self.mob_at(object).species())
             && let Tag::Compound(c) = &mut tag
         {
@@ -1042,7 +1078,13 @@ impl Game<'_> {
                 }
             }
         }
-        for vehicle in self.riding.into_iter().chain(
+        let general = self
+            .resident_entities
+            .general
+            .rows
+            .iter()
+            .filter_map(|r| r.mount);
+        for vehicle in self.riding.into_iter().chain(general).chain(
             self.lan
                 .iter()
                 .flat_map(|host| host.hub.guests.iter().filter_map(|guest| guest.vehicle)),

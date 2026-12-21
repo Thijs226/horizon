@@ -2,8 +2,8 @@
 //! `permission-handler`, and the handler that asks the providing mod through
 //! `permission_handler_query`. A failed answer is an explicit error, never a grant. Side: server.
 //!
-//! The permission service (`permission_service.rs`) provides `PermissionHandler`,
-//! `register_handler_factory`, `finish_gathering` and `query`.
+//! `horizon_gameplay::permission_service` provides `PermissionHandler`,
+//! `register_handler_factory`, `finish_gathering` and `query_with`.
 
 use super::permission_service::{
     DEFAULT_HANDLER_ID, ModAnswers, PermissionHandler, PermissionService,
@@ -31,6 +31,13 @@ impl ModPermissionHandler {
 }
 
 impl PermissionHandler for ModPermissionHandler {
+    fn for_region(
+        &self,
+        _levels: super::permission_service::LevelSource,
+    ) -> Option<Box<dyn PermissionHandler>> {
+        Some(Box::new(Self::new(&self.id, &self.owner)))
+    }
+
     fn id(&self) -> &str {
         &self.id
     }

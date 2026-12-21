@@ -20,7 +20,7 @@ pub mod part_tables;
 mod part_tables_tests;
 mod sides;
 #[cfg(test)]
-mod source_tests;
+pub(crate) mod source_tests;
 use crate::connected::{Pick, TileLayer};
 use crate::{
     assets::{Assets, RenderAssets},
@@ -38,7 +38,7 @@ use horizon_world::{
     fluid::{FluidKind, FluidState},
     registry::BlockStateId,
 };
-pub use mod_geometry::{has_section_geometry, register_section_geometry};
+pub use mod_geometry::{ModelData, has_section_geometry, register_section_geometry};
 use mod_tint::ModLayer;
 pub use mod_tint::{
     ModTintValues, has_custom_block_tint_sources, register_block_tint_sources,
@@ -219,12 +219,13 @@ mod vertex_tests {
         let bounds: [f32; 12] = [
             0.5, 0.5, 0.125, 0.875, -0.25, 0.625, 0.5, 0.5, 0.875, 0.125, 1.25, 0.375,
         ];
-        for shape in face.shapes {
-            assert_eq!(shape.bounds.map(f32::to_bits), bounds.map(f32::to_bits));
-            assert!(shape.partial);
-        }
-        assert!(!face.shapes[0].cubic);
-        assert!(face.shapes[1].cubic);
+        assert_eq!(
+            face.shape.bounds.map(f32::to_bits),
+            bounds.map(f32::to_bits)
+        );
+        assert!(face.shape.partial);
+        assert!(!face.shape.cubic(false));
+        assert!(face.shape.cubic(true));
         assert_eq!(face.uv_fixed, [[0, 0], [1, 2], [49152, 65535], [65535, 0]]);
     }
 
@@ -511,6 +512,18 @@ pub struct TerrainSource {
     cell: u32,
 }
 impl TerrainSource {
+    /// The same model/fluid pair lookup as the pack's storage shader, when the
+    /// device needs the resolved material in a vertex attribute instead.
+    pub(crate) fn material(self, ids: &[i32]) -> (i32, u32) {
+        let fluid = ((self.cell >> 12) & 1) as usize;
+        let id = ids
+            .as_chunks::<2>()
+            .0
+            .get(self.state as usize)
+            .filter(|_| self.cell & (1 << 13) != 0)
+            .map_or(-1, |pair| pair[fluid]);
+        (id, self.cell)
+    }
     pub(crate) fn new(state: u32, pos: [i32; 3], emission: u8, fluid: bool) -> Self {
         debug_assert!(pos.iter().all(|&v| (0..16).contains(&v)));
         Self {
@@ -1605,7 +1618,8 @@ impl MeshTables {
         let info = self.info.get(state.0 as usize)?;
         let [x, y, z] = pos;
         let origin = [x >> 4, z >> 4, y & !15];
-        let mut tints = Tints::new(region, biomes, zoom, blend_radius, origin).with_colormaps(self);
+        let mut tints =
+            Tints::new(region, biomes, zoom, blend_radius, origin, &[]).with_colormaps(self);
         let local = [x & 15, y & 15, z & 15];
         let tinted = (state.0, info);
         self.tint_at(tinted, 0, &mut tints, local, nether_shading, true)
@@ -1623,7 +1637,8 @@ impl MeshTables {
     ) -> u32 {
         let [x, y, z] = pos;
         let origin = [x >> 4, z >> 4, y & !15];
-        let mut tints = Tints::new(region, biomes, zoom, blend_radius, origin).with_colormaps(self);
+        let mut tints =
+            Tints::new(region, biomes, zoom, blend_radius, origin, &[]).with_colormaps(self);
         tints.water(x & 15, y & 15, z & 15)
     }
     /// `BlockColors` for each of the state's tint indices at `pos`, as the
@@ -1647,8 +1662,8 @@ impl MeshTables {
                 .map_or_else(Vec::new, |info| {
                     let [x, y, z] = pos;
                     let origin = [x >> 4, z >> 4, y & !15];
-                    let mut tints =
-                        Tints::new(region, biomes, zoom, blend_radius, origin).with_colormaps(self);
+                    let mut tints = Tints::new(region, biomes, zoom, blend_radius, origin, &[])
+                        .with_colormaps(self);
                     let local = [x & 15, y & 15, z & 15];
                     (0..i32::from(info.tint_count))
                         .map(|i| {
@@ -2185,7 +2200,11 @@ struct TintScratch {
 struct Tints<'a> {
     region: &'a [[Option<&'a Chunk>; 3]; 3],
     biomes: &'a Biomes,
+    model_data: &'a ModelData,
     zoom: BiomeZoom,
+    /// The columns hold a biome per block (a 26.4 server's, zoomed by it): 26.4's
+    /// `ClientLevel.calculateBlockTint` reads those as they are, and `zoom` goes unused.
+    blocks: bool,
     radius: i32,
     plains: u16,
     /// Chunk x, chunk z and the section's lowest block y.
@@ -2215,11 +2234,14 @@ impl<'a> Tints<'a> {
         zoom: BiomeZoom,
         radius: i32,
         origin: [i32; 3],
+        model_data: &'a ModelData,
     ) -> Self {
         Self {
             region,
             biomes,
+            model_data,
             zoom,
+            blocks: region[1][1].is_some_and(Chunk::block_biomes),
             radius: radius.clamp(0, 7),
             plains: biomes.id("minecraft:plains"),
             origin,
@@ -2243,6 +2265,7 @@ impl<'a> Tints<'a> {
         zoom: BiomeZoom,
         radius: i32,
         origin: [i32; 3],
+        model_data: &'a ModelData,
     ) -> Self {
         let mut asked_colors = std::mem::take(&mut scratch.asked_colors);
         asked_colors.clear();
@@ -2257,7 +2280,9 @@ impl<'a> Tints<'a> {
         Self {
             region,
             biomes,
+            model_data,
             zoom,
+            blocks: region[1][1].is_some_and(Chunk::block_biomes),
             radius: radius.clamp(0, 7),
             plains: biomes.id("minecraft:plains"),
             origin,
@@ -2339,7 +2364,14 @@ impl<'a> Tints<'a> {
         // One biome over the section and its blend margin: no zoom per block.
         let id = match self.uniform_biome() {
             Some(biome) => biome,
-            None => Self::biome_id(&self.zoom, self.region, self.plains, self.origin, at),
+            None => Self::biome_id(
+                &self.zoom,
+                self.blocks,
+                self.region,
+                self.plains,
+                self.origin,
+                at,
+            ),
         };
         let [cx, cz, base_y] = self.origin;
         let block = [cx * 16 + at[0], base_y + at[1], cz * 16 + at[2]];
@@ -2360,7 +2392,14 @@ impl<'a> Tints<'a> {
     /// The biome of block `(x, y, z)` (section-local x/z, y in 0..16), as `BiomeManager.getBiome`
     /// picks it.
     fn biome(&self, x: i32, y: i32, z: i32) -> &'a str {
-        let id = Self::biome_id(&self.zoom, self.region, self.plains, self.origin, [x, y, z]);
+        let id = Self::biome_id(
+            &self.zoom,
+            self.blocks,
+            self.region,
+            self.plains,
+            self.origin,
+            [x, y, z],
+        );
         &self.biomes.get(id).name
     }
     /// `BiomeManager.getBiome` over the loaded chunks (plains where there is none), for block
@@ -2368,13 +2407,33 @@ impl<'a> Tints<'a> {
     /// while it holds a layer.
     fn biome_id(
         zoom: &BiomeZoom,
+        blocks: bool,
         region: &[[Option<&Chunk>; 3]; 3],
         plains: u16,
         [cx, cz, base_y]: [i32; 3],
         [x, y, z]: [i32; 3],
     ) -> u16 {
-        let q = zoom.quart_at_block(BlockPos::new(cx * 16 + x, base_y + y, cz * 16 + z));
+        let block = [cx * 16 + x, base_y + y, cz * 16 + z];
+        if blocks {
+            return Self::block_biome(region, plains, [cx, cz], block);
+        }
+        let q = zoom.quart_at_block(BlockPos::new(block[0], block[1], block[2]));
         Self::quart_biome(region, plains, [cx, cz], q)
+    }
+    /// The biome of block `b` in the loaded columns around chunk `(cx, cz)` that hold one per
+    /// block, plains where there is none.
+    fn block_biome(
+        region: &[[Option<&Chunk>; 3]; 3],
+        plains: u16,
+        [cx, cz]: [i32; 2],
+        b: [i32; 3],
+    ) -> u16 {
+        let (rx, rz) = ((b[0] >> 4) - cx + 1, (b[2] >> 4) - cz + 1);
+        if (0..3).contains(&rx) && (0..3).contains(&rz) {
+            region[rz as usize][rx as usize].map_or(plains, |c| c.biome(b[0], b[1], b[2]))
+        } else {
+            plains
+        }
     }
     /// The biome of quart cell `q` in the loaded chunks around chunk `(cx, cz)`, plains where
     /// there is none.
@@ -2399,6 +2458,22 @@ impl<'a> Tints<'a> {
     /// holds one biome, every zoomed cell is that biome.
     fn uniform_biome(&mut self) -> Option<u16> {
         if let Some(uniform) = self.uniform {
+            return uniform;
+        }
+        if self.blocks {
+            // Every column's section at this height holding one biome, the same (a missing
+            // column counts as plains): the blend squares reach no other.
+            let base_y = self.origin[2];
+            let mut seen = None;
+            let uniform = self.region.iter().flatten().all(|c| {
+                let biome = match c {
+                    None => Some(u32::from(self.plains)),
+                    Some(c) => c.section_at(base_y).ok().and_then(|s| s.biomes.uniform()),
+                };
+                biome.is_some() && *seen.get_or_insert(biome) == biome
+            });
+            let uniform = uniform.then(|| seen.flatten().map(|b| b as u16)).flatten();
+            self.uniform = Some(uniform);
             return uniform;
         }
         let (r, [cx, cz, base_y]) = (self.radius, self.origin);
@@ -2509,6 +2584,10 @@ impl<'a> Tints<'a> {
                 }
                 let wx = bx + x + dx;
                 let mut biome = layer.zoomed[cell];
+                if biome == NO_BIOME && self.blocks {
+                    biome = Self::block_biome(self.region, self.plains, [cx, cz], [wx, by, wz]);
+                    layer.zoomed[cell] = biome;
+                }
                 if biome == NO_BIOME {
                     // BiomeManager.getBiome over the loaded chunks (plains
                     // where there is none): `quart_at_block`, its cell's
@@ -2604,6 +2683,8 @@ pub struct Mesher<'a> {
     /// The answers of the client `BlockPart` methods the fluid mesher reads; empty tables when
     /// no part subscribes.
     pub part_tables: &'a part_tables::PartTables,
+    /// The mod block entity data the section meshes with, snapshotted for its job.
+    pub model_data: &'a ModelData,
 }
 impl Mesher<'_> {
     /// `region[dz][dx]` are the chunks around the meshed column (centre 1,1).
@@ -2638,6 +2719,7 @@ impl Mesher<'_> {
                     self.zoom,
                     self.blend_radius,
                     [center.x, center.z, base_y],
+                    self.model_data,
                 );
                 mod_geometry::add(self, &mut tints, &mut out);
                 tints.return_to(&mut scratch.tints);
@@ -2684,6 +2766,7 @@ impl Mesher<'_> {
                             self.zoom,
                             self.blend_radius,
                             [center.x, center.z, base_y],
+                            self.model_data,
                         )
                         .with_colormaps(self.tables);
                         mod_geometry::add(self, &mut tints, &mut out);
@@ -2745,6 +2828,7 @@ impl Mesher<'_> {
             self.zoom,
             self.blend_radius,
             [center.x, center.z, base_y],
+            self.model_data,
         )
         .with_colormaps(self.tables);
         let catalog = &self.render.model_catalog;
@@ -3126,9 +3210,7 @@ impl Mesher<'_> {
         } else {
             lighting::cardinal(self.nether_shading, shade_face)
         };
-        // The quad's shape (bounds, partial, cubic), baked per face for full and
-        // non-full blocks: a pure function of the quad and the block's `full`.
-        let shape = &face.shapes[usize::from(state.full)];
+        let shape = &face.shape;
         // Grey level per vertex before tinting, vanilla light coords, and ambient occlusion factor.
         let (gray, coords, ao_factor) = if ao {
             let (brightness, coords) = if self.tables.ao_info.len() == self.tables.info.len() {
@@ -3139,6 +3221,7 @@ impl Mesher<'_> {
                     pos,
                     shape,
                     q.facing,
+                    state.full,
                 )
             } else {
                 lighting::ambient_occlusion_full(

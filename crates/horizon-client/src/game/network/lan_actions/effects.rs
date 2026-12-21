@@ -240,6 +240,9 @@ impl Game<'_> {
 
     /// The tick's arm swings for the players around (each guest's to everyone
     /// else), and `LivingEntity.updateSwingTime` for the guests' bodies here.
+    /// The host's own in-place swings go the same way: `LivingEntity.swing`
+    /// sends the packet to the tracking players, and the host's own window
+    /// already plays its swing locally, as a guest's client does.
     pub(in crate::game) fn lan_swings(&mut self) {
         let Some(host) = self.lan.as_mut() else {
             return;
@@ -250,14 +253,39 @@ impl Game<'_> {
             let Some(g) = host.hub.guest(conn) else {
                 continue;
             };
-            let (id, at, here) = (g.entity_id, g.position, host.hub.here(g));
+            let (id, at, active) = (
+                g.entity_id,
+                g.position,
+                host.hub.here(g) && g.body_present(),
+            );
             let play = host.play.get_mut(&conn).expect("play");
             let swung = std::mem::take(&mut play.swings) > 0;
-            if let (true, true, Some(c)) = (swung, here, play.swing.current) {
+            if !active {
+                play.swing.current = None;
+            } else if let (true, Some(c)) = (swung, play.swing.current) {
                 let packet = swing_packet(id, c.hand, c.animation);
                 host.hub.broadcast_near(at, 128.0, &packet, Some(conn));
             }
             play.swing.tick();
+        }
+        if self.lan_acting.is_none() {
+            let swung = self.swings_started.wrapping_sub(self.host_swings_sent) > 0;
+            self.host_swings_sent = self.swings_started;
+            if swung
+                && let (Some(owner), Some(c), Some(p)) = (
+                    host.hub
+                        .singleplayer_owner
+                        .and_then(|uuid| host.hub.guests.iter().find(|g| g.uuid == uuid)),
+                    self.swing.current,
+                    self.player.as_ref(),
+                )
+                && host.hub.here(owner)
+            {
+                let packet = swing_packet(owner.entity_id, c.hand, c.animation);
+                let at = [p.position.x, p.position.y, p.position.z];
+                host.hub
+                    .broadcast_near(at, 128.0, &packet, Some(owner.conn));
+            }
         }
     }
 }

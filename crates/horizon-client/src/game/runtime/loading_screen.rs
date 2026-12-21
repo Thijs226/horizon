@@ -28,7 +28,8 @@ pub(super) fn run_event_loop(mut game: Game<'_>) -> Result<()> {
         game.run_headless();
         // narrator::start ran for it too (options.txt's narrator setting).
         narrator::stop();
-        let result = write_report(&game).and_then(|()| game.error.take().map_or(Ok(()), Err));
+        let result =
+            write_report(&game).and_then(|()| game.error.take().map_or(Ok(()), |e| Err(e.boxed())));
         if game.options.is_client_start() {
             game.native_client_stopped();
             game.native_game_shutting_down();
@@ -43,7 +44,7 @@ pub(super) fn run_event_loop(mut game: Game<'_>) -> Result<()> {
     let result = result
         .map_err(Into::into)
         .and_then(|()| write_report(&game))
-        .and_then(|()| game.error.take().map_or(Ok(()), Err));
+        .and_then(|()| game.error.take().map_or(Ok(()), |e| Err(e.boxed())));
     if game.options.is_client_start() {
         game.native_client_stopped();
         game.native_game_shutting_down();
@@ -92,6 +93,18 @@ impl Loading {
         self.title_drawn
             || self.menu.pending.is_some()
             || self.ui_at.is_none_or(|at| at.elapsed() >= TITLE_FRAME_WAIT)
+    }
+    /// `start_game` joins the world resources before the mods hear `client_setup`, and that join
+    /// blocks the event loop. The game takes over only once their worker is done, so the title
+    /// keeps answering meanwhile (#21696). A failed worker is done as well: the join reports it.
+    fn world_resources_done(&self) -> bool {
+        match &self.loaded {
+            Some(Ok(loaded)) => loaded
+                .rest_loader
+                .as_ref()
+                .is_none_or(|loader| loader.handle.is_finished()),
+            _ => true,
+        }
     }
     pub(super) fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
@@ -209,7 +222,12 @@ impl Loading {
     }
     /// The menu bundle arrived: rebuild the loading screen with the real atlas
     /// and title panorama.
-    pub(super) fn set_ui(&mut self, gui: UiResources, root: PathBuf) {
+    pub(super) fn set_ui(
+        &mut self,
+        gui: UiResources,
+        root: PathBuf,
+        source: horizon_assets::resource_source::ResourceSource,
+    ) {
         log::info!(
             "Horizon: loading the title artwork after {} ms",
             self.started.elapsed().as_millis()
@@ -220,7 +238,7 @@ impl Loading {
             .map_or_else(Vec::new, |options| pack_finders::data_packs(&options.mods));
         super::startup_menu::list_menu_mods(&mut self.settings.mods);
         self.menu
-            .set_root(root, &self.settings, additional.into(), &gui.splashes);
+            .set_root(root, source, &self.settings, additional.into(), &gui.splashes);
         self.gui = Some(gui);
         self.title_drawn = false;
         horizon_client::ui_theme::reset_atlas();
@@ -388,7 +406,11 @@ impl Loading {
         let audio = if !options.execution_role.is_client() {
             Audio::silent(&loaded.pack.source)
         } else {
-            Audio::with_device(&loaded.pack.source, &self.settings.sound_device)
+            Audio::with_device(
+                &loaded.pack.source,
+                &self.settings.sound_device,
+                self.settings.directional_audio(),
+            )
         };
         // The menu read its language from the prepared root alone (`set_root`) and
         // `load_resources` skips it on this path: read it again with the mods' layers, in the
@@ -423,6 +445,8 @@ impl Loading {
         };
         drop(game_step);
         let game_ms = game_at.elapsed().as_millis();
+        game.dynamic_textures
+            .set_max_side(renderer.max_texture_side());
         game.renderer = Some(renderer);
         game.apply_first_launch_preset();
         game.resize_state = Some(game.resize_state_of(window.inner_size()));
@@ -494,7 +518,10 @@ impl ApplicationHandler for App {
                     event_loop.exit();
                     return;
                 }
-                match if loading.menu.reload_packs || !loading.ready_for_handoff() {
+                match if loading.menu.reload_packs
+                    || !loading.ready_for_handoff()
+                    || !loading.world_resources_done()
+                {
                     None
                 } else {
                     loading.loaded.take()

@@ -33,13 +33,11 @@ impl Game<'_> {
         use horizon_core::provenance::{Cause, Location, Transaction};
 
         let actor = self.command_mint_actor();
-        let Some(host) = self.lan.as_mut() else {
-            return give(self);
-        };
-        let Some(player) = host.hub.guest(conn).map(|guest| guest.uuid) else {
-            return give(self);
-        };
-        let Some(observer) = host.hub.provenance_host_mut() else {
+        let Some(player) = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guest(conn).map(|guest| guest.uuid))
+        else {
             return give(self);
         };
         let visit = |view: &mut View<'_>, inventory: &mut [Option<ItemStack>]| {
@@ -53,14 +51,24 @@ impl Game<'_> {
                 );
             }
         };
-        let max = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
-        let mut before = observer.snapshot(&max);
-        visit(&mut before, &mut self.inventory);
-        let before = before.finish();
+        // The host's lock is taken for the snapshot alone and dropped before the command runs:
+        // the command's own mints lock it again.
+        let before = {
+            let Some(host) = self.lan.as_mut() else {
+                return give(self);
+            };
+            let Some(observer) = host.hub.provenance_host_mut() else {
+                return give(self);
+            };
+            let max = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
+            let mut before = observer.snapshot(&max);
+            visit(&mut before, &mut self.inventory);
+            before.finish()
+        };
         let result = give(self);
         if let Some(host) = self.lan.as_mut() {
             let tick = host.hub.ticks;
-            if let Some(observer) = host.hub.provenance_host_mut() {
+            if let Some(mut observer) = host.hub.provenance_host_mut() {
                 let max = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
                 let mut after = observer.hygiene_and_collect(&max);
                 visit(&mut after, &mut self.inventory);
@@ -143,6 +151,30 @@ impl Game<'_> {
         } else {
             let uuid = self.native_acting_id();
             self.after_commit(crate::game::transactions::After::GivePickup(uuid, flash));
+        }
+    }
+    /// `give_acting_stack` for a refunded canceled toss: what does not fit is spawned at `at`
+    /// without asking `item_toss` again, so a listener that cancels cannot loop.
+    pub(in crate::game) fn give_acting_stack_untossed(
+        &mut self,
+        stack: ItemStack,
+        at: [f64; 3],
+        v: [f64; 3],
+        owner: Option<[i32; 4]>,
+    ) {
+        let uuid = self.native_acting_id();
+        self.journal_player(uuid);
+        let mut flash = stack.clone();
+        flash.count = 1;
+        match self.add_stack_to_inventory(stack) {
+            Some(rest) => {
+                let spawned = self.spawn_item(rest, at, v, 0);
+                if let Some(item) = spawned.and_then(|id| self.dropped_item_mut(id)) {
+                    item.thrower = None;
+                    item.target = owner;
+                }
+            }
+            None => self.after_commit(crate::game::transactions::After::GivePickup(uuid, flash)),
         }
     }
     pub(in crate::game) fn give_pickup(&mut self, stack: ItemStack) {

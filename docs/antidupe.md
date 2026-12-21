@@ -41,7 +41,7 @@ mode = "alert"          # "alert" logs and tells operators; "quarantine" also le
 track = "unstackable"   # "unstackable", "valuables" or "all"
 mod_copies = "allow"    # "alert" flags copies a server mod makes too
 alerts = true           # tell operators in game
-alert_level = 2         # the operator level that sees alerts and may run /antidupe
+alert_level = 2         # permission level (0 to 4) that sees alerts; /antidupe requires at least level 1
 log = "logs/antidupe.log"   # inside the server folder
 flush_ms = 1000         # how often the ledger's log reaches the disk
 checkpoint_mb = 16      # log size that starts a checkpoint
@@ -53,6 +53,7 @@ watched = ["minecraft:diamond", "minecraft:netherite_ingot", "..."]   # see belo
 [antidupe.velocity]
 enabled = true
 window_s = 600
+max_windows = 16384
 ```
 
 - **`track`.** `unstackable` (the default) follows every item that doesn't stack: tools, weapons, armour, shulker

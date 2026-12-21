@@ -8,7 +8,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 use {
     crate::compression::{Compression, invalid},
@@ -19,12 +19,33 @@ use {
 };
 
 const SECTOR: usize = 4096;
+/// Zero padding for a chunk's last sector: streamed from this instead of a resized Vec.
+const ZERO_PAD: [u8; SECTOR] = [0; SECTOR];
 const HEADER: usize = SECTOR * 2;
 const MAX_COMPRESSED: usize = 64 * 1024 * 1024;
+/// Chunk size for a positioned payload read below.
+const READ_CHUNK_BYTES: usize = 64 * 1024;
 
 thread_local! {
     /// Decompression storage retained by each region-reading worker.
     static NBT_DECODE_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    /// Initialized scratch a positioned payload read copies through, reused across reads on
+    /// this thread so its one-time zero-fill is never paid per chunk.
+    static PAYLOAD_READ_SCRATCH: RefCell<Vec<u8>> =
+        RefCell::new(vec![0u8; READ_CHUNK_BYTES]);
+}
+
+/// Whether `sync_data()` calls are skipped in `RegionFile::sync()`.
+/// Set once at server startup from `ServerProperties.sync_chunk_writes`.
+/// When false, `sync_data()` is skipped: writes occur in order but without
+/// durability guarantees (crash may lose recent chunks without header
+/// corruption). When true or unset, keep current two-sync behaviour.
+static SYNC_CHUNK_WRITES: AtomicBool = AtomicBool::new(true);
+
+/// Set the `sync_chunk_writes` value from server properties.
+/// Must be called once before any `RegionFile::sync()` calls.
+pub fn set_sync_chunk_writes(writes: bool) {
+    SYNC_CHUNK_WRITES.store(writes, Ordering::SeqCst);
 }
 
 /// The most decode buffer a region-reading worker retains between chunks: a
@@ -98,6 +119,55 @@ impl Read for Disk {
             #[cfg(test)]
             Self::Sim(sim) => sim.read(buf),
         }
+    }
+}
+impl Disk {
+    /// Read into `buf` at `offset`: `pread` on Unix leaves the handle's
+    /// position alone, while Windows' `seek_read` moves it to the end of what
+    /// was read, so only Unix saves the seek. Elsewhere, and on the test disk,
+    /// it seeks and reads as before, so the bytes and their order are the same
+    /// either way.
+    fn read_at(&mut self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        match self {
+            Self::File(file) => {
+                #[cfg(unix)]
+                {
+                    std::os::unix::fs::FileExt::read_at(file, buf, offset)
+                }
+                #[cfg(windows)]
+                {
+                    std::os::windows::fs::FileExt::seek_read(file, buf, offset)
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    file.seek(SeekFrom::Start(offset))?;
+                    file.read(buf)
+                }
+            }
+            #[cfg(test)]
+            Self::Sim(sim) => {
+                sim.seek(SeekFrom::Start(offset))?;
+                sim.read(buf)
+            }
+        }
+    }
+
+    /// Fill `buf` from `offset`, looping over short reads the way
+    /// `Read::read_exact` does: `UnexpectedEof` when the file ends first.
+    #[cfg(test)]
+    fn read_exact_at(&mut self, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+        while !buf.is_empty() {
+            match self.read_at(buf, offset) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => {
+                    buf = &mut buf[n..];
+                    offset += n as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 }
 impl Write for Disk {
@@ -258,6 +328,13 @@ fn write_region_header(
 /// The header of a region file, from its start: each chunk's place (sector
 /// and sector count) and timestamp.
 fn read_header(file: &mut (impl Read + Seek)) -> io::Result<([u32; 1024], [u32; 1024])> {
+    read_header_with(file, false)
+}
+
+fn read_header_with(
+    file: &mut (impl Read + Seek),
+    strict: bool,
+) -> io::Result<([u32; 1024], [u32; 1024])> {
     let len = file.seek(SeekFrom::End(0))?;
     file.seek(SeekFrom::Start(0))?;
     // RegionFile's constructor: a short header (an empty or truncated file)
@@ -269,6 +346,9 @@ fn read_header(file: &mut (impl Read + Seek)) -> io::Result<([u32; 1024], [u32; 
             0 => break,
             n => read += n,
         }
+    }
+    if strict && read != 0 && read != HEADER {
+        return Err(invalid("truncated Anvil header"));
     }
     let mut offsets = [0; 1024];
     let mut timestamps = [0; 1024];
@@ -287,17 +367,80 @@ fn read_header(file: &mut (impl Read + Seek)) -> io::Result<([u32; 1024], [u32; 
         // Vanilla drops entries that overlap the header, are empty or start past
         // the end of the file (logged as invalid sectors).
         if start < 2 || count == 0 || u64::from(start) * SECTOR as u64 > len {
+            if strict {
+                return Err(invalid(format!("invalid Anvil sector entry at slot {i}")));
+            }
             offsets[i] = 0;
+        }
+        if strict && u64::from(start + count) * SECTOR as u64 > len {
+            return Err(invalid(format!(
+                "invalid Anvil sector allocation at slot {i}: extends past end of file"
+            )));
+        }
+    }
+    if strict {
+        let mut ordered = offsets;
+        ordered.sort_unstable();
+        let mut end = 2;
+        for offset in ordered.into_iter().filter(|offset| *offset != 0) {
+            let start = offset >> 8;
+            if start < end {
+                return Err(invalid("overlapping Anvil sector entries"));
+            }
+            end = start + (offset & 255);
         }
     }
     Ok((offsets, timestamps))
+}
+/// The `len` inline payload bytes at `offset`: `None` when the file ends
+/// first (a truncated chunk). The positioned read fills a thread-local
+/// scratch, then the result Vec copies only the bytes read: not a zero-filled
+/// `vec![0; len]` memset per chunk.
+fn read_payload(file: &mut Disk, offset: u64, len: usize) -> io::Result<Option<Vec<u8>>> {
+    let mut data = Vec::with_capacity(len);
+    let mut scratch = PAYLOAD_READ_SCRATCH.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_empty() {
+            vec![0; READ_CHUNK_BYTES]
+        } else {
+            std::mem::take(&mut *slot)
+        }
+    });
+    let mut done = 0;
+    let mut result = Ok(());
+    while done < len {
+        let take = (len - done).min(scratch.len());
+        match file.read_at(&mut scratch[..take], offset + done as u64) {
+            Ok(0) => {
+                result = Err(io::ErrorKind::UnexpectedEof.into());
+                break;
+            }
+            Ok(n) => {
+                data.extend_from_slice(&scratch[..n]);
+                done += n;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        }
+    }
+    if PAYLOAD_READ_SCRATCH.with(|slot| slot.borrow_mut().is_empty()) {
+        PAYLOAD_READ_SCRATCH.with(|slot| *slot.borrow_mut() = scratch);
+    }
+    match result {
+        Ok(()) => Ok(Some(data)),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 /// `RegionFile.getChunkDataInputStream` for the chunk the header puts at
 /// `offset`: a chunk the file cannot deliver is absent (`null`), not an
 /// error, so a reader skips it the way vanilla does instead of giving up on
 /// the whole region.
 fn read_record(
-    file: &mut (impl Read + Seek),
+    file: &mut Disk,
     directory: &Path,
     chunk: ChunkPos,
     offset: u32,
@@ -306,9 +449,9 @@ fn read_record(
     if offset == 0 {
         return Ok(None);
     }
-    file.seek(SeekFrom::Start(u64::from(offset >> 8) * SECTOR as u64))?;
+    let start = u64::from(offset >> 8) * SECTOR as u64;
     let mut header = [0; 5];
-    if file.read(&mut header)? < header.len() {
+    if file.read_at(&mut header, start)? < header.len() {
         return Ok(None); // "Chunk header is truncated"
     }
     let len = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
@@ -337,11 +480,9 @@ fn read_record(
         }
         data
     } else {
-        let mut data = vec![0; len - 1];
-        match file.read_exact(&mut data) {
-            Ok(()) => data,
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => return Err(e),
+        match read_payload(file, start + header.len() as u64, len - 1)? {
+            Some(data) => data,
+            None => return Ok(None),
         }
     };
     Ok(Some(ChunkRecord {
@@ -413,6 +554,31 @@ fn remove_if_exists(path: &Path) -> io::Result<()> {
 }
 
 impl RegionFile {
+    /// Forget pending headers for a closed dimension whose region directories have been replaced.
+    /// The caller must hold the world's session lock and exclude in-process opens.
+    pub fn forget_replaced_headers(dimension: &Path) {
+        uncommitted().retain(|file, _| {
+            let Some(folder) = file.parent() else {
+                return true;
+            };
+            if !matches!(
+                folder.file_name().and_then(|name| name.to_str()),
+                Some("region" | "entities" | "poi")
+            ) {
+                return true;
+            }
+            let Some(root) = folder.parent() else {
+                return true;
+            };
+            let root = if root.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                root
+            };
+            root != dimension && !root.canonicalize().is_ok_and(|root| root == dimension)
+        });
+    }
+
     pub fn position(&self) -> ChunkPos {
         self.position
     }
@@ -420,6 +586,14 @@ impl RegionFile {
         let path = path.as_ref().to_owned();
         let file = File::open(&path)?;
         Self::from_file(path, Disk::File(file), false)
+    }
+
+    /// Open an offline source without silently dropping damaged header entries.
+    pub fn open_strict(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref().to_owned();
+        let mut file = File::open(&path)?;
+        let header = read_header_with(&mut file, true)?;
+        Self::from_header(path, Disk::File(file), false, header)
     }
 
     /// Open for reading and in-place writes (`write`, `clear`, made durable
@@ -456,8 +630,17 @@ impl RegionFile {
     }
 
     fn from_file(path: PathBuf, mut file: Disk, writable: bool) -> io::Result<Self> {
+        let header = read_header(&mut file)?;
+        Self::from_header(path, file, writable, header)
+    }
+
+    fn from_header(
+        path: PathBuf,
+        file: Disk,
+        writable: bool,
+        (offsets, timestamps): ([u32; 1024], [u32; 1024]),
+    ) -> io::Result<Self> {
         let position = position_from_path(&path)?;
-        let (offsets, timestamps) = read_header(&mut file)?;
         let mut region = Self {
             file,
             path,
@@ -604,45 +787,55 @@ impl RegionFile {
             self.free(start, sectors);
             return Err(invalid("region sector address limit exceeded"));
         }
-        let directory = self.path.parent().unwrap_or(Path::new(".")).to_owned();
-        let external_file = external_path(&directory, chunk);
-        let temporary = directory.join(format!(".c.{}.{}.mcc.tmp", chunk.x, chunk.z));
-        let mut data = Vec::with_capacity(sectors * SECTOR);
+        // Only an external chunk needs paths; an inline write streams the
+        // record straight to its sectors instead of holding a whole padded
+        // copy of it.
+        let mut temporary: Option<PathBuf> = None;
         if external {
             // A link at the temporary's name is replaced, never written through; the rename
             // then replaces a link at the `.mcc`'s own name.
             // The region's sync only covers the stub, not this external payload: synced here.
-            let written = horizon_core::no_follow::write(&temporary, &record.compressed, true);
-            if let Err(e) = written {
-                let _ = fs::remove_file(&temporary);
+            let directory = self.path.parent().unwrap_or(Path::new(".")).to_owned();
+            let path = directory.join(format!(".c.{}.{}.mcc.tmp", chunk.x, chunk.z));
+            if let Err(e) = horizon_core::no_follow::write(&path, &record.compressed, true) {
+                let _ = fs::remove_file(&path);
                 self.free(start, sectors);
                 return Err(e);
             }
-            data.extend_from_slice(&1u32.to_be_bytes());
-            data.push(record.compression as u8 | 128);
-        } else {
-            data.extend_from_slice(&(record.compressed.len() as u32 + 1).to_be_bytes());
-            data.push(record.compression as u8);
-            data.extend_from_slice(&record.compressed);
+            temporary = Some(path);
         }
-        data.resize(sectors * SECTOR, 0);
         // The sectors first, then the `.mcc`: until the rename the chunk's
         // stub in memory still names the `.mcc` it had, so a step that fails
-        // leaves the two matched.
-        let written = self
-            .file
-            .seek(SeekFrom::Start((start * SECTOR) as u64))
-            .and_then(|_| self.file.write_all(&data))
-            .and_then(|_| {
-                if external {
-                    fs::rename(&temporary, &external_file)
-                } else {
-                    Ok(())
-                }
-            });
-        if let Err(e) = written {
+        // leaves the two matched. Payload streams to the file in fixed pieces
+        // (length+codec head, the compressed bytes, zero pad under one sector)
+        // instead of one sectors-sized Vec copy.
+        let written = (|| {
+            self.file.seek(SeekFrom::Start((start * SECTOR) as u64))?;
+            let mut head = [0u8; 5];
             if external {
-                let _ = fs::remove_file(&temporary);
+                head[..4].copy_from_slice(&1u32.to_be_bytes());
+                head[4] = record.compression as u8 | 128;
+                self.file.write_all(&head)?;
+                self.file.write_all(&ZERO_PAD[..SECTOR - 5])?;
+            } else {
+                head[..4].copy_from_slice(&(record.compressed.len() as u32 + 1).to_be_bytes());
+                head[4] = record.compression as u8;
+                self.file.write_all(&head)?;
+                self.file.write_all(&record.compressed)?;
+                let pad = sectors * SECTOR - (5 + record.compressed.len());
+                self.file.write_all(&ZERO_PAD[..pad])?;
+            }
+            if let Some(path) = &temporary {
+                let directory = self.path.parent().unwrap_or(Path::new(".")).to_owned();
+                let external_file = external_path(&directory, chunk);
+                fs::rename(path, &external_file)
+            } else {
+                Ok(())
+            }
+        })();
+        if let Err(e) = written {
+            if let Some(path) = &temporary {
+                let _ = fs::remove_file(path);
             }
             self.free(start, sectors);
             return Err(e);
@@ -728,14 +921,21 @@ impl RegionFile {
     /// chunks. Sectors that could not be synced drop the batch
     /// ([`discard_staged`](Self::discard_staged)) rather than being synced
     /// again.
+    ///
+    /// When `sync_chunk_writes` is false, `sync_data()` calls are skipped
+    /// so writes go through the page cache: order is kept but a crash can
+    /// lose recent chunks without corrupting the header's view.
     pub fn sync(&mut self) -> io::Result<()> {
+        let writes = SYNC_CHUNK_WRITES.load(Ordering::SeqCst);
         if !self.header_staged {
-            self.file.sync_data()?;
+            if writes {
+                self.file.sync_data()?;
+            }
             self.sync_folder()?;
             return self.remove_unused_externals();
         }
         if self.sectors_written {
-            if let Err(e) = self.file.sync_data() {
+            if writes && let Err(e) = self.file.sync_data() {
                 // A retried sync could report written pages the kernel
                 // dropped after this failure as on the disk, and the header
                 // would then name sectors that are not there.
@@ -749,7 +949,9 @@ impl RegionFile {
         self.sync_folder()?;
         self.commit_unfinished = Some(Commit::Sync);
         self.write_header()?;
-        self.file.sync_data()?;
+        if writes {
+            self.file.sync_data()?;
+        }
         self.header_written();
         self.remove_unused_externals()
     }
@@ -913,6 +1115,12 @@ impl RegionFile {
         )
     }
 
+    pub fn read_nbt(&mut self, chunk: ChunkPos) -> io::Result<Option<NamedTag>> {
+        self.read(chunk)?
+            .map(|record| record.nbt(Limits::saved()))
+            .transpose()
+    }
+
     /// The chunk as [`read`](Self::read) would give it with its `c.X.Z.mcc`
     /// taken from `directory`: `None` unless its stub marks it as stored in
     /// that file (and that file is there).
@@ -944,10 +1152,9 @@ impl RegionFile {
         if offset == 0 {
             return Ok(false);
         }
-        self.file
-            .seek(SeekFrom::Start(u64::from(offset >> 8) * SECTOR as u64))?;
         let mut header = [0; 5];
-        Ok(self.file.read(&mut header)? == header.len() && header[4] & 128 != 0)
+        let start = u64::from(offset >> 8) * SECTOR as u64;
+        Ok(self.file.read_at(&mut header, start)? == header.len() && header[4] & 128 != 0)
     }
 
     /// The `c.X.Z.mcc` files this region's oversized chunks are stored in
@@ -1061,7 +1268,7 @@ impl RegionHeader {
         }
         let directory = self.path.parent().unwrap_or(Path::new("."));
         read_record(
-            &mut File::open(&self.path)?,
+            &mut Disk::File(File::open(&self.path)?),
             directory,
             chunk,
             self.offsets[i],
@@ -1312,6 +1519,25 @@ mod tests {
                 RETAINED_DECODE_BYTES * 2 + 1
             );
         });
+    }
+
+    #[test]
+    fn a_positioned_read_starts_at_its_offset_and_reports_the_end() {
+        let image: Vec<u8> = (0..64).collect();
+        let drive = Rc::new(RefCell::new(sim::Drive::synced(image)));
+        let mut disk = Disk::Sim(sim::Handle::new(drive));
+        let mut eight = [0; 8];
+        assert_eq!(disk.read_at(&mut eight, 10).unwrap(), 8);
+        assert_eq!(eight, [10, 11, 12, 13, 14, 15, 16, 17]);
+        // Each read starts at its own offset, not where the last one ended.
+        assert_eq!(disk.read_at(&mut eight, 0).unwrap(), 8);
+        assert_eq!(eight, [0, 1, 2, 3, 4, 5, 6, 7]);
+        // A short read loops; the end of the file is UnexpectedEof, with what
+        // was there kept, as Read::read_exact leaves it.
+        let mut tail = [0; 8];
+        let err = disk.read_exact_at(&mut tail, 60).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(&tail[..4], &[60, 61, 62, 63]);
     }
 
     #[test]
@@ -1719,6 +1945,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn strict_region_refuses_allocation_past_eof() {
+        let directory = scratch_folder();
+        let path = directory.join("r.0.0.mca");
+        let mut bytes = vec![0; SECTOR * 3];
+        bytes[..4].copy_from_slice(&0x201_u32.to_be_bytes());
+        bytes[SECTOR * 2..SECTOR * 2 + 6].copy_from_slice(&[0, 0, 0, 2, 3, 42]);
+        fs::write(&path, &bytes).unwrap();
+        let pos = ChunkPos::new(0, 0);
+        let read =
+            |file: io::Result<RegionFile>| file.unwrap().read(pos).unwrap().unwrap().compressed;
+        assert_eq!(read(RegionFile::open_strict(&path)), [42]);
+        bytes[3] = 2;
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(read(RegionFile::open(&path)), [42]);
+        assert!(
+            matches!(RegionFile::open_strict(&path), Err(error) if error.kind() == io::ErrorKind::InvalidData)
+        );
+    }
+
     /// A record that names its chunk and version in its first six bytes,
     /// followed by bytes drawn from both, which no codec shrinks much.
     fn tagged(slot: usize, version: u32, len: usize) -> Vec<u8> {
@@ -1986,6 +2232,7 @@ mod tests {
     /// chunk a synced batch wrote reads back as that version or one the batch
     /// in flight wrote, and no read gives another chunk's bytes.
     #[test]
+    #[ignore = "daily"]
     fn a_power_cut_loses_no_synced_chunk_and_mixes_none_up() {
         assert_eq!(power_cuts(Order::Synced, INLINE, 3, 200), (0, 0));
     }
@@ -1994,6 +2241,7 @@ mod tests {
     /// between a `.mcc`'s rename and the next header finds bytes the codec
     /// of the synced stub decodes.
     #[test]
+    #[ignore = "daily"]
     fn a_power_cut_reads_every_oversized_chunk_in_its_stubs_codec() {
         assert_eq!(power_cuts(Order::Synced, OVERSIZED, 2, 60), (0, 0));
     }
@@ -2001,6 +2249,7 @@ mod tests {
     /// The test above can fail: the old order loses synced chunks and reads
     /// other chunks' bytes under the same cuts.
     #[test]
+    #[ignore = "daily"]
     fn the_old_write_order_loses_and_mixes_up_synced_chunks() {
         let (lost, wrong) = power_cuts(Order::Unsynced, INLINE, 3, 200);
         assert!(lost > 0, "lost {lost}");
@@ -2481,6 +2730,50 @@ mod tests {
         assert_eq!(read_image(&folder, image), Some((0, 2)));
         region.sync().unwrap();
         assert!(!uncommitted().contains_key(&folder.join("r.0.0.mca")));
+    }
+
+    #[test]
+    fn a_replaced_region_ignores_the_old_files_pending_header() {
+        let dimension = scratch_folder();
+        let active = dimension.join("region");
+        fs::create_dir(&active).unwrap();
+        let path = active.join("r.0.0.mca");
+        let (mut original, drive) = sim_region(&active);
+        let original_position = position(original.position, 0);
+        original
+            .write(original_position, &slot_0(Compression::None, 1, false))
+            .unwrap();
+        let ops = drive.borrow().ops;
+        drive.borrow_mut().fail = Some(ops + 2);
+        assert!(original.sync().is_err());
+        let ops = drive.borrow().ops;
+        drive.borrow_mut().fail = Some(ops + 1);
+        drop(original);
+
+        let staged = dimension.join("stage/r.0.0.mca");
+        let mut replacement = RegionFile::open_writable(&staged, true).unwrap();
+        let new_position = position(replacement.position, 1);
+        let record = ChunkRecord {
+            compression: Compression::None,
+            compressed: tagged(1, 7, 100),
+            timestamp: 7,
+        };
+        replacement.write(new_position, &record).unwrap();
+        replacement.sync().unwrap();
+        drop(replacement);
+        fs::rename(staged, &path).unwrap();
+
+        RegionFile::forget_replaced_headers(&dimension.canonicalize().unwrap());
+        let mut reopened = RegionFile::open_writable(path, false).unwrap();
+        assert!(reopened.read(original_position).unwrap().is_none());
+        assert_eq!(
+            reopened
+                .read(new_position)
+                .unwrap()
+                .as_ref()
+                .and_then(untag_record),
+            Some((1, 7))
+        );
     }
 
     /// A handle closed after its header write failed partway, the retry in

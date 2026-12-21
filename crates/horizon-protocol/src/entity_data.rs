@@ -9,6 +9,7 @@ use crate::{
     item::{Slot, Stack, Template},
 };
 use horizon_core::nbt::Tag;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -25,10 +26,13 @@ pub enum Value {
     Pos([i32; 3]),
     OptPos(Option<[i32; 3]>),
     OptUuid(Option<u128>),
+    OptGlobalPos(Option<crate::packets::play::GlobalPos>),
     /// Any VarInt-valued serializer (direction, block state, pose, variants ...).
     Id(i32),
     /// Several VarInts (VillagerData).
     Ids(Vec<i32>),
+    /// A named outfit override at [`HORIZON_VILLAGER_TYPE`]; `None` clears it.
+    VillagerType(Option<Arc<str>>),
     /// A particle choice: the `minecraft:particle_type` id plus its data.
     /// Rendered nowhere (the client spawns no world particles yet); decoded
     /// so the rest of an entry list survives a particle slot.
@@ -244,14 +248,14 @@ impl Particle {
                 data: Some(ParticleData::Mod(r.string(32767)?)),
             });
         }
-        // `minecraft:particle_type` registry order as of 26.3.
+        // `minecraft:particle_type` registry order as of 26.4.
         let data = match id {
-            1 | 2 | 36 | 121 | 125 => Some(ParticleData::State(ids::block_state(r.varint()?))),
+            1 | 2 | 37 | 121 | 125 => Some(ParticleData::State(ids::block_state(r.varint()?))),
             // 1.21.8 and older send `flash` without its colour: white, as the pinned version defaults it.
             particle_type::FLASH if ids::quirks().simple_spell_particles => {
                 Some(ParticleData::Color(-1))
             }
-            28 | 46 | 52 => Some(ParticleData::Color(r.i32()?)),
+            28 | 47 | 53 => Some(ParticleData::Color(r.i32()?)),
             21 => {
                 let color = if ids::quirks().components_before_1_21_2 {
                     legacy_rgb(r)?
@@ -290,9 +294,12 @@ impl Particle {
             particle_type::DRAGON_BREATH if ids::quirks().simple_spell_particles => {
                 Some(ParticleData::Scalar(1.0))
             }
-            particle_type::DRAGON_BREATH | 48 => Some(ParticleData::Scalar(r.f32()?)),
+            particle_type::DRAGON_BREATH | 49 => Some(ParticleData::Scalar(r.f32()?)),
+            // 26.4 `bubble_column_up` (84) and `current_down` (83) carry a
+            // float option (`popChance` / `radius`); they were simple in 26.3.
+            83 | 84 => Some(ParticleData::Scalar(r.f32()?)),
             115 => Some(ParticleData::Delay(r.varint()?)),
-            59 => {
+            60 => {
                 let at = [r.f64()?, r.f64()?, r.f64()?];
                 let color = r.i32()?;
                 let duration = if ids::quirks().trail_without_duration {
@@ -302,8 +309,8 @@ impl Particle {
                 };
                 Some(ParticleData::Trail(at, color, duration))
             }
-            57 => Some(ParticleData::Item(Template::read(r)?)),
-            58 => {
+            58 => Some(ParticleData::Item(Template::read(r)?)),
+            59 => {
                 let kind = if ids::quirks().vibration_source_identifier {
                     match r.string(32767)?.as_str() {
                         "minecraft:block" => 0,
@@ -507,6 +514,11 @@ fn read_value(kind: i32, r: &mut Reader) -> Result<Option<Value>> {
         OPTIONAL_LIVING_ENTITY_REFERENCE => {
             Value::OptUuid(if r.bool()? { Some(r.uuid()?) } else { None })
         }
+        OPTIONAL_GLOBAL_POS => Value::OptGlobalPos(if r.bool()? {
+            Some(crate::packets::play::GlobalPos::read(r)?)
+        } else {
+            None
+        }),
         // VillagerData: type, profession and level.
         VILLAGER_DATA => Value::Ids(vec![r.varint()?, r.varint()?, r.varint()?]),
         WOLF_VARIANT if ids::quirks().wolf_variant_holder => {
@@ -526,6 +538,16 @@ fn read_value(kind: i32, r: &mut Reader) -> Result<Option<Value>> {
                     .filter(|_| id >= 0)
                     .ok_or_else(|| crate::Error::new("invalid legacy variant id"))?,
             )
+        }
+        PAINTING_VARIANT if !ids::quirks().components_before_1_21 => {
+            // A holder (id + 1); 0 is a direct variant whose inline payload this
+            // reader does not model — refuse it like the legacy wolf case instead
+            // of misreading the payload as further entries.
+            let holder = r.varint()?;
+            if holder <= 0 {
+                return Err(crate::Error::new("inline painting variant is unsupported"));
+            }
+            Value::Id(holder)
         }
         // VarInt-encoded: direction, block states, optional ints, pose, the
         // holder-registry variants (cat to zombie nautilus, painting) and the
@@ -603,6 +625,7 @@ fn write_value(kind: i32, v: &Value, w: &mut Writer) {
         Value::Long(l) => w.varlong(*l),
         Value::Float(f) => w.f32(*f),
         Value::String(s) => w.string(s),
+        Value::VillagerType(name) => w.string(name.as_deref().unwrap_or_default()),
         Value::Text(t) => write_component(t, w),
         Value::OptText(t) => {
             w.bool(t.is_some());
@@ -624,6 +647,12 @@ fn write_value(kind: i32, v: &Value, w: &mut Writer) {
             w.bool(u.is_some());
             if let Some(u) = u {
                 w.uuid(*u);
+            }
+        }
+        Value::OptGlobalPos(g) => {
+            w.bool(g.is_some());
+            if let Some(g) = g {
+                crate::packets::play::GlobalPos::write(g, w);
             }
         }
         Value::Particle(p) => p.write(w),
@@ -680,6 +709,19 @@ impl Codec<Vec<(u8, i32, Value)>> for EntityData {
                 continue;
             }
             let kind = ids::entity_data_serializer(wire_kind);
+            if index == HORIZON_VILLAGER_TYPE && kind == serializer::STRING {
+                // Resource identifiers use only ASCII, so the regular STRING limit
+                // also bounds the number of bytes here.
+                let len = r.count(32767)?;
+                let name = std::str::from_utf8(r.bytes(len)?)
+                    .map_err(|_| crate::Error::new("villager type is not UTF-8"))?;
+                out.push((
+                    index,
+                    kind,
+                    Value::VillagerType((!name.is_empty()).then(|| Arc::from(name))),
+                ));
+                continue;
+            }
             match read_value(kind, r)? {
                 Some(v) => out.push((index, kind, v)),
                 None => {
@@ -740,6 +782,11 @@ fn shoulder_parrot(value: &Value) -> Tag {
     }
 }
 
+/// Horizon-only STRING entry carrying a villager or zombie villager's custom outfit
+/// name. An empty string drops the override; the normal VillagerData still carries a
+/// vanilla type. Keep it below both shoulder markers and off non-Horizon connections.
+pub const HORIZON_VILLAGER_TYPE: u8 = 0xFC;
+
 // Generated retained-allocation traversals; regenerate with protocol-retained-gen.
 impl crate::retained::OwnedHeap for Value {
     fn owned_heap_bytes(&self) -> usize {
@@ -783,10 +830,16 @@ impl crate::retained::OwnedHeap for Value {
             Self::OptUuid(field_0) => {
                 0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
             }
+            Self::OptGlobalPos(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
             Self::Id(field_0) => {
                 0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
             }
             Self::Ids(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+            Self::VillagerType(field_0) => {
                 0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
             }
             Self::Particle(field_0) => {
@@ -900,6 +953,52 @@ impl crate::retained::OwnedHeap for EntityData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_direct_painting_holder_is_refused_not_misread() {
+        let mut w = Writer::new();
+        w.u8(5);
+        w.varint(serializer::PAINTING_VARIANT);
+        w.varint(6);
+        w.u8(0xFF);
+        let values = EntityData::read(&mut Reader::new(&w.data)).unwrap();
+        assert_eq!(values, [(5, serializer::PAINTING_VARIANT, Value::Id(6))]);
+        let mut w = Writer::new();
+        w.u8(5);
+        w.varint(serializer::PAINTING_VARIANT);
+        w.varint(0);
+        w.varint(3);
+        w.u8(0xFF);
+        let mut r = Reader::new(&w.data);
+        assert!(EntityData::read(&mut r).is_err());
+        // Rejected at the holder itself (the old path read on into the payload):
+        // the trailing bytes are still unread.
+        assert_eq!(r.remaining(), 2);
+    }
+
+    #[test]
+    fn an_optional_global_pos_round_trips_without_truncating_the_rest() {
+        let values = vec![
+            (
+                5,
+                serializer::OPTIONAL_GLOBAL_POS,
+                Value::OptGlobalPos(Some(crate::packets::play::GlobalPos {
+                    dimension: "minecraft:overworld".into(),
+                    pos: [1, 2, 3],
+                })),
+            ),
+            (
+                6,
+                serializer::OPTIONAL_GLOBAL_POS,
+                Value::OptGlobalPos(None),
+            ),
+            (7, serializer::INT, Value::Int(42)),
+        ];
+        let mut w = Writer::new();
+        EntityData::write(&values, &mut w);
+        let back = EntityData::read(&mut Reader::new(&w.data)).unwrap();
+        assert_eq!(back, values);
+    }
 
     #[test]
     fn an_old_particle_with_no_pinned_counterpart_is_refused() {
@@ -1018,7 +1117,7 @@ mod tests {
                     let _up = ids::renumbering(version.ids().unwrap(), Way::Up);
                     Particle::read(&mut r).unwrap()
                 };
-                assert_eq!(p.id, 58);
+                assert_eq!(p.id, 59);
                 assert_eq!(p.data, Some(ParticleData::Vibration { source, ticks }));
                 assert_eq!(r.u8().unwrap(), 99);
                 let mut w = Writer::new();
@@ -1036,13 +1135,13 @@ mod tests {
         };
         let old = ServerVersion::V1_20_2.ids().unwrap();
         let particle = Particle {
-            id: 58,
+            id: 59,
             data: Some(ParticleData::Vibration {
                 source: PositionSource::Block([1, 2, 3]),
                 ticks: 20,
             }),
         };
-        // As a 1.20.2 peer holds it: vibration is particle 41 there (58 pinned).
+        // As a 1.20.2 peer holds it: vibration is particle 41 there (59 pinned).
         let mut wire_particle = particle.clone();
         wire_particle.id = 41;
         let mut w = Writer::new();
@@ -1244,10 +1343,13 @@ mod tests {
         ] {
             let ids = version.ids().unwrap();
             for (pinned, expected) in [
-                (15, ParticleData::Scalar(1.0)),
-                (23, ParticleData::ColorPower(-1, 1.0)),
-                (56, ParticleData::ColorPower(-1, 1.0)),
-                (52, ParticleData::Color(-1)),
+                (particle_type::DRAGON_BREATH, ParticleData::Scalar(1.0)),
+                (particle_type::EFFECT, ParticleData::ColorPower(-1, 1.0)),
+                (
+                    particle_type::INSTANT_EFFECT,
+                    ParticleData::ColorPower(-1, 1.0),
+                ),
+                (particle_type::FLASH, ParticleData::Color(-1)),
             ] {
                 let mut w = Writer::new();
                 w.varint(ids.particle_type.down(pinned).unwrap());
@@ -1428,7 +1530,7 @@ mod tests {
         assert_eq!(EntityData::read(&mut Reader::new(&bytes)).unwrap(), entries);
     }
 
-    /// Every particle data shape (26.3 codecs) round-trips, and a PARTICLES
+    /// Every particle data shape (26.4 codecs) round-trips, and a PARTICLES
     /// list is a VarInt count then each particle, so the entry after it
     /// still decodes.
     #[test]
@@ -1443,7 +1545,7 @@ mod tests {
             (23, Some(ParticleData::ColorPower(-1, 2.0))),
             (28, Some(ParticleData::Color(0x7f00ff00))),
             (
-                57,
+                58,
                 Some(ParticleData::Item(Stack {
                     item: 42,
                     count: 3,
@@ -1458,14 +1560,14 @@ mod tests {
                 Some(ParticleData::Mod("mymod:spark".to_owned())),
             ),
             (
-                58,
+                59,
                 Some(ParticleData::Vibration {
                     source: PositionSource::Block([-12, 64, 300]),
                     ticks: 20,
                 }),
             ),
             (
-                58,
+                59,
                 Some(ParticleData::Vibration {
                     source: PositionSource::Entity {
                         id: 99,
@@ -1474,7 +1576,7 @@ mod tests {
                     ticks: 8,
                 }),
             ),
-            (59, Some(ParticleData::Trail([1.5, -2.0, 3.25], 9, 40))),
+            (60, Some(ParticleData::Trail([1.5, -2.0, 3.25], 9, 40))),
             (115, Some(ParticleData::Delay(6))),
             (0, None),
         ]

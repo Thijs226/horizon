@@ -98,11 +98,22 @@ impl Config {
         if self.instance >= 4096 {
             return Err("antidupe.instance must be from 0 to 4095".into());
         }
+        // No operator's level is above 4 (the console included), so a higher
+        // `alert_level` would register `/antidupe` and the in-game alerts for
+        // nobody: refuse it instead of starting silently unreachable.
+        if self.alert_level > 4 {
+            return Err("antidupe.alert_level is a permission level from 0 to 4 \
+                 (use alerts = false to keep alerts out of chat)"
+                .into());
+        }
         if self.flush_ms == 0 {
             return Err("antidupe.flush_ms must be above zero".into());
         }
         if self.velocity.window_s < 10 {
             return Err("antidupe.velocity.window_s must be at least 10".into());
+        }
+        if self.velocity.max_windows == 0 {
+            return Err("antidupe.velocity.max_windows must be above zero".into());
         }
         if Path::new(&self.log).has_root()
             || self.log.contains(':')
@@ -131,6 +142,7 @@ pub fn parse_section(server_toml: &str) -> Result<Config, String> {
 pub struct VelocityConfig {
     pub enabled: bool,
     pub window_s: u64,
+    pub max_windows: usize,
     pub rule: Vec<VelocityRule>,
 }
 
@@ -139,6 +151,7 @@ impl Default for VelocityConfig {
         Self {
             enabled: true,
             window_s: 600,
+            max_windows: 16_384,
             rule: vec![
                 VelocityRule {
                     items: [

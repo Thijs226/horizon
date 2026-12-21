@@ -241,12 +241,14 @@ impl PermissionHost for Game<'_> {
             .hub
             .guests
             .iter()
-            .find(|guest| guest.uuid == uuid && guest.participates_online())
+            .find(|guest| guest.uuid == uuid && guest.receives_packets())
             .map(|guest| guest.permission);
-        guest.or_else(|| {
-            (host.hub.singleplayer_owner == Some(uuid))
-                .then(|| if self.allow_commands() { 4 } else { 0 })
-        })
+        guest
+            .or_else(|| host.hub.far_player(uuid).map(|far| far.permission))
+            .or_else(|| {
+                (host.hub.singleplayer_owner == Some(uuid))
+                    .then(|| if self.allow_commands() { 4 } else { 0 })
+            })
     }
 
     /// The live level, then `ops.json`, then the world's operators of a LAN or single-player
@@ -266,6 +268,14 @@ impl PermissionHost for Game<'_> {
 }
 
 impl Game<'_> {
+    pub(super) fn copy_region_permissions(&mut self, from: &Game<'_>) {
+        let lists = from.server_lists.clone();
+        let levels = self
+            .permission_query_state
+            .level_source(move |uuid| listed_level(lists.as_ref(), uuid));
+        self.permission_service = from.permission_service.for_region(levels);
+    }
+
     /// Gathers this server's permission nodes and handlers and selects the handler
     /// `configured_handler` names (`permission-handler`; empty selects the built-in one). Asked
     /// once per server start, after the operator list is read and before `server_starting`. The
@@ -325,6 +335,9 @@ impl Game<'_> {
         self.permission_query_state = QueryState::default();
         self.node_answers.clear();
         self.node_hidden.clear();
+        if let Some(host) = self.lan.as_mut() {
+            host.hub.clear_node_hidden();
+        }
     }
 
     /// Answers `node` for `uuid` through this server's selected handler. Online and offline UUIDs

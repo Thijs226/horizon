@@ -357,6 +357,16 @@ pub struct Updates {
 }
 
 /// What the supervisor and the API threads share.
+/// Where players connect, decided once when the supervisor starts: the proxy's
+/// listener or the game's own address. A pending `server.toml` edit is applied
+/// by a restart, so it must not be advertised before that.
+#[derive(Clone, Debug)]
+pub struct Hosting {
+    /// `[server] bind`; empty means every address.
+    pub ip: String,
+    pub port: u16,
+}
+
 pub struct Shared {
     pub dir: PathBuf,
     pub state: Mutex<State>,
@@ -389,6 +399,8 @@ pub struct Shared {
     pub management: crate::management::Clients,
     /// `[proxy]`'s listener, when it is on (proxy/mod.rs).
     pub proxy: Mutex<Option<crate::proxy::Proxy>>,
+    /// The address players connect to, once the supervisor starts it.
+    pub hosting: Mutex<Option<Hosting>>,
 }
 
 impl Shared {
@@ -424,6 +436,7 @@ impl Shared {
             phase_changed: std::sync::Condvar::new(),
             management: crate::management::Clients::default(),
             proxy: Mutex::new(None),
+            hosting: Mutex::new(None),
         })
     }
 
@@ -449,10 +462,19 @@ impl Shared {
         crate::supervisor::note(self, if ok { "INFO" } else { "ERROR" }, &message);
     }
 
+    /// The running supervisor can predate the engine on disk. Check the
+    /// configuration with the parser that will have to start the next game.
+    pub fn check_restart(&self) -> Result<(), String> {
+        Config::load(&self.dir)
+            .map(|_| ())
+            .map_err(|error| format!("Restart refused: {error}"))
+    }
+
     /// Asks for a restart on the installed release `tag` (the supervisor switches when the game stops).
     fn switch_to(&self, tag: String, timeout: Duration) {
-        self.update.lock().unwrap().busy = Some(format!("Restarting the game on {tag}"));
-        self.update.lock().unwrap().pending = Some((tag, timeout));
+        let mut update = self.update.lock().unwrap();
+        update.busy = Some(format!("Restarting the game on {tag}"));
+        update.pending = Some((tag, timeout));
         self.restart.store(true, Ordering::SeqCst);
     }
 
@@ -555,16 +577,30 @@ impl Shared {
         self.stop.store(true, Ordering::SeqCst);
     }
 
-    /// A backup while the server runs: the game saves everything and stops writing while the zip is made.
+    /// For a live Anvil backup, the game saves everything and pauses autosaving.
     pub fn back_up(&self, file_name: &str) -> Result<PathBuf, String> {
         let _one = self.backing_up.lock().unwrap();
         let config = Config::load(&self.dir)?;
-        let mut game = match self.phase() {
+        let world = self.dir.join(&config.world.name);
+        let phase = self.phase();
+        if phase == Phase::Stopped {
+            return backup::create(&self.dir, &config, file_name);
+        }
+        if horizon_platform::world::world_storage::is_native(&world) {
+            return Err(
+                "Native Horizon worlds can only be backed up with the server stopped".into(),
+            );
+        }
+        let mut game = match phase {
             Phase::Running => Some(
                 engine::Control::connect(&self.dir)
                     .map_err(|e| format!("the game didn't answer: {e}"))?,
             ),
-            // Between game runs nothing writes the world.
+            // Between game runs nothing writes the world. A restart is not between
+            // them yet: the old game is still saving until its process ends.
+            Phase::Restarting if self.state.lock().unwrap().engine_pid.is_some() => {
+                return Err(RESTARTING.into());
+            }
             Phase::Stopped | Phase::Restarting => None,
             Phase::Starting | Phase::Stopping => {
                 return Err("the game is starting or stopping: try again in a moment".into());
@@ -589,14 +625,18 @@ impl Shared {
                 save_on(&self.dir, None);
                 return Err(format!("the game didn't save: {e}"));
             }
-        }
-        let result = backup::create(&self.dir, &config, file_name);
-        if let Some(game) = game.as_mut() {
+            let result = backup::create_live_anvil(&self.dir, &config, file_name);
             save_on(&self.dir, Some(game));
+            result
+        } else {
+            backup::create(&self.dir, &config, file_name)
         }
-        result
     }
 }
+
+/// What `back_up` says while a restart still has the old game saving: the
+/// automatic backup tries again at its next tick instead of the next interval.
+pub(crate) const RESTARTING: &str = "the game is restarting: try again in a moment";
 
 /// A JSON error is a reply, but it does not mean the requested save command ran.
 fn reject_control_error(reply: Value) -> std::io::Result<Value> {
@@ -770,6 +810,16 @@ pub fn route(shared: &Arc<Shared>, request: &Request) -> Response {
             if shared.state.lock().unwrap().phase != Phase::Running {
                 return Response::error(409, "the game isn't running right now");
             }
+            if line
+                .trim()
+                .trim_start_matches('/')
+                .split_whitespace()
+                .next()
+                == Some("restart")
+                && let Err(error) = shared.check_restart()
+            {
+                return Response::error(409, &error);
+            }
             match engine::Control::connect(&shared.dir)
                 .and_then(|mut c| c.ask(&format!("console {}", line.trim_start_matches('/'))))
             {
@@ -789,6 +839,9 @@ pub fn route(shared: &Arc<Shared>, request: &Request) -> Response {
             Response::json(200, &json!({ "ok": true }))
         }
         ("POST", "/api/v1/restart") => {
+            if let Err(error) = shared.check_restart() {
+                return Response::error(409, &error);
+            }
             shared.restart.store(true, Ordering::SeqCst);
             Response::json(200, &json!({ "ok": true }))
         }
@@ -829,7 +882,11 @@ pub fn route(shared: &Arc<Shared>, request: &Request) -> Response {
                             Err(e) => return Response::error(400, &e),
                         },
                     };
-                    *shared.restore.lock().unwrap() = Some((name.clone(), dimension.clone()));
+                    if let Err(error) = shared.check_restart() {
+                        return Response::error(409, &error);
+                    }
+                    let mut restore = shared.restore.lock().unwrap();
+                    *restore = Some((name.clone(), dimension.clone()));
                     shared.restart.store(true, Ordering::SeqCst);
                     Response::json(200, &json!({ "name": name, "dimension": dimension }))
                 }
@@ -1413,8 +1470,14 @@ mod tests {
     #[test]
     fn lifecycle_replies_match_api_v1_goldens() {
         let cases: Value = serde_json::from_str(LIFECYCLE_GOLDENS).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-api-lifecycle-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(crate::config::FILE), crate::config::TEMPLATE).unwrap();
         for case in cases.as_array().unwrap() {
-            let shared = Shared::with_install(Path::new("unused"), None);
+            let shared = Shared::with_install(&dir, None);
             let sample = json!({ "t": 200, "tps": 20, "players": 2 });
             {
                 let mut state = shared.state.lock().unwrap();
@@ -1447,6 +1510,7 @@ mod tests {
             assert_eq!(response.status, case["status"], "{}", case["name"]);
             assert_eq!(body, case["body"], "{}", case["name"]);
         }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1475,6 +1539,77 @@ mod tests {
         assert_eq!(a.len(), 32);
         assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
+    }
+
+    /// A restart marks the phase before the old game stops saving, so a backup
+    /// then would zip files it is still writing.
+    #[test]
+    fn a_backup_while_the_game_is_still_restarting_waits() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-restart-backup-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".horizon")).unwrap();
+        std::fs::write(dir.join(crate::config::FILE), crate::config::TEMPLATE).unwrap();
+        let shared = Shared::new(&dir);
+        shared.set_phase(Phase::Restarting);
+        shared.state.lock().unwrap().engine_pid = Some(4242);
+        let said = shared.back_up("test.zip").unwrap_err();
+        assert!(said.contains("restarting"), "{said}");
+        assert!(
+            backup::list(&dir).is_empty(),
+            "a refused backup writes nothing"
+        );
+        // The game is gone (crash backoff): nothing writes the world any more.
+        shared.state.lock().unwrap().engine_pid = None;
+        let after = shared.back_up("test.zip");
+        assert!(
+            after
+                .as_ref()
+                .err()
+                .is_none_or(|e| !e.contains("restarting")),
+            "{after:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_backup_requires_the_server_to_be_stopped() {
+        use horizon_platform::world::world_storage::NATIVE_LEVEL;
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-api-native-backup-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join("world")).unwrap();
+        std::fs::write(dir.join(crate::config::FILE), crate::config::TEMPLATE).unwrap();
+        std::fs::write(dir.join("world").join(NATIVE_LEVEL), b"native metadata").unwrap();
+        let shared = Shared::new(&dir);
+        for phase in [Phase::Running, Phase::Restarting] {
+            shared.set_phase(phase);
+            let error = shared.back_up("native.zip").unwrap_err();
+            assert!(error.contains("with the server stopped"), "{error}");
+            assert!(!dir.join(backup::DIR).exists());
+        }
+        shared.set_phase(Phase::Stopped);
+        let world = dir.join("world");
+        let converter =
+            horizon_platform::world::session_lock::SessionLock::acquire(&world).unwrap();
+        let err = shared.back_up("native.zip").unwrap_err();
+        assert!(err.contains("already open"), "{err}");
+        assert!(!dir.join(backup::DIR).join("native.zip").exists());
+        assert!(!dir.join(backup::DIR).join("native.zip.part").exists());
+        drop(converter);
+        let backup = shared.back_up("native.zip").unwrap();
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(backup).unwrap()).unwrap();
+        assert_eq!(
+            archive
+                .by_name(&format!("world/{NATIVE_LEVEL}"))
+                .unwrap()
+                .size(),
+            15
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

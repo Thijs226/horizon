@@ -38,12 +38,12 @@ use crate::{
     packets::{login::Property, play},
 };
 
-/// The pinned (26.3) entity type ids of the two woods 1.21.1's `Boat.Type` lacks, which `pinned_ids::entity_type`
+/// The pinned (26.4) entity type ids of the two woods 1.21.1's `Boat.Type` lacks, which `pinned_ids::entity_type`
 /// (generated for the older registries) does not name.
-const PALE_OAK_BOAT: i32 = 95;
-const PALE_OAK_CHEST_BOAT: i32 = 96;
-const POPLAR_BOAT: i32 = 106;
-const POPLAR_CHEST_BOAT: i32 = 107;
+const PALE_OAK_BOAT: i32 = 97;
+const PALE_OAK_CHEST_BOAT: i32 = 98;
+const POPLAR_BOAT: i32 = 108;
+const POPLAR_CHEST_BOAT: i32 = 109;
 
 /// A pinned boat or raft of any wood as 1.21.1 shows it: the plain `boat` (oak) or `chest_boat` type in the
 /// pinned ids, and the wood as `Boat.Type`'s ordinal, which 1.21.1 keeps in entity data (index 11) until 1.21.2
@@ -140,6 +140,7 @@ pub(super) fn clientbound(state: State, id: i32, payload: &[u8]) -> Result<Optio
         cb::PLAYER_POSITION => player_position(payload)?,
         cb::PLAYER_INFO_UPDATE => player_info(payload, false)?,
         cb::EXPLODE => explode(payload)?,
+
         _ => return Ok(None),
     }))
 }
@@ -409,10 +410,24 @@ pub(super) fn serverbound(state: State, id: i32, payload: &[u8]) -> Result<Optio
             out.push(on_ground & 1);
             Ok(Some(out))
         }
+        sb::CONTAINER_CLOSE => container_close(payload).map(Some),
         sb::PLAYER_INPUT => player_input(payload).map(Some),
         sb::USE_ITEM_ON => use_item_on(payload).map(Some),
         _ => Ok(None),
     }
+}
+
+/// A 1.21.1 client's container_close window id is a byte where 1.21.2 has a VarInt (the
+/// mirror of the clientbound conversion in this module's header list).
+fn container_close(payload: &[u8]) -> Result<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let window = r.u8()?;
+    if r.remaining() != 0 {
+        return Err(Error::new("1.21.1 container_close with trailing bytes"));
+    }
+    let mut w = Writer::new();
+    w.varint(i32::from(window));
+    Ok(w.data)
 }
 
 /// A 1.21.1 client's use_item_on ends its block hit with `inside` and goes straight to the sequence; 1.21.2 added
@@ -703,6 +718,41 @@ mod tests {
     }
 
     #[test]
+    fn a_cooldown_group_takes_the_clients_item_id() {
+        let _ids =
+            super::super::ClientIds(super::super::CLIENT_IDS.replace(ServerVersion::V1_21_1.ids()));
+        let mut body = Writer::new();
+        play::Cooldown::write(
+            &play::Cooldown {
+                group: "minecraft:ender_pearl".into(),
+                duration: 20,
+            },
+            &mut body,
+        );
+        let down = cooldown(ServerVersion::V1_21_1, &body.data)
+            .unwrap()
+            .unwrap();
+        let mut want = Writer::new();
+        want.varint(993);
+        want.varint(20);
+        assert_eq!(down, want.data);
+        // A group the client has no item for is not sent.
+        let mut body = Writer::new();
+        play::Cooldown::write(
+            &play::Cooldown {
+                group: "minecraft:no_such_item".into(),
+                duration: 5,
+            },
+            &mut body,
+        );
+        assert!(
+            cooldown(ServerVersion::V1_21_1, &body.data)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn login_finished_gets_strict_error_handling_off_and_back() {
         let profile = [7u8; 20];
         let id = packet_ids::login::clientbound::LOGIN_FINISHED;
@@ -728,6 +778,28 @@ mod tests {
         w.varint(4);
         w.i16(2);
         round_trip(packet_ids::play::clientbound::CONTAINER_SET_SLOT, &w.data);
+    }
+
+    /// A 1.21.1 client's container_close window id is a byte; 200 widens to its VarInt.
+    #[test]
+    fn a_1_21_1_container_close_window_id_widens_to_a_varint() {
+        assert_eq!(
+            serverbound(
+                State::Play,
+                packet_ids::play::serverbound::CONTAINER_CLOSE,
+                &[200]
+            )
+            .unwrap(),
+            Some(vec![0xc8, 0x01])
+        );
+        assert!(
+            serverbound(
+                State::Play,
+                packet_ids::play::serverbound::CONTAINER_CLOSE,
+                &[1, 2]
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -885,6 +957,7 @@ mod tests {
             path: play::PositionPath::Linear([1.5, 70.0, -3.0]),
             yaw: 45.0,
             pitch: 10.0,
+            head_yaw: 45.0,
             on_ground: true,
         })
         .encode();
