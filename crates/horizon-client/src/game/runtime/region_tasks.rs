@@ -476,6 +476,10 @@ impl Tasks {
         });
     }
 
+    pub(in crate::game) fn pending_gathers_len(&self) -> usize {
+        lock(&self.gathers).len()
+    }
+
     /// The gathered commands that have every answer, or have waited long enough, with what came in.
     fn finished_gathers(&self) -> Vec<(Finish, Outcome, Vec<Outcome>)> {
         let now = self.now();
@@ -795,7 +799,12 @@ impl Game<'_> {
         let Some(conn) = self
             .lan
             .as_ref()
-            .and_then(|h| h.hub.guests.iter().find(|g| g.uuid == uuid && g.placed))
+            .and_then(|h| {
+                h.hub
+                    .guests
+                    .iter()
+                    .find(|g| g.uuid == uuid && g.placed && !g.is_virtual_operator())
+            })
             .map(|g| g.conn)
         else {
             return;
@@ -827,7 +836,7 @@ impl Game<'_> {
         }
         self.guest_close_menus_and_tell(conn);
         let dim = self.dim;
-        let Some(kit) = self.lan.as_mut().and_then(|h| h.take_player_kit(conn, dim)) else {
+        let Some(kit) = self.take_player_kit(conn, dim) else {
             return;
         };
         self.bind_lan_residents();
@@ -852,12 +861,14 @@ impl Game<'_> {
         let conn = kit.guest.conn;
         let dim = self.dim;
         let on_server = self.regions.link.is_none();
-        let Some(host) = self.lan.as_mut() else {
+        if self.lan.is_none() {
             return;
-        };
-        host.give_player_kit(kit, dim);
+        }
+        self.give_player_kit(kit, dim);
         if on_server {
-            host.hub.release_away_conns(&[conn]);
+            if let Some(host) = self.lan.as_mut() {
+                host.hub.release_away_conns(&[conn]);
+            }
             self.forget_away_conn(conn);
         }
         self.bind_lan_residents();

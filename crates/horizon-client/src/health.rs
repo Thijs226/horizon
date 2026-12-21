@@ -677,10 +677,17 @@ pub type Held = [Option<crate::items::ItemStack>; 2];
 pub struct Attack {
     /// The attacking entity's id, 0 for none.
     pub attacker: i32,
+    /// The living cause resolved by the level for an explicit source.
+    /// Unlike `player_uuid`, this also identifies guests and non-player mobs.
+    pub living_cause: Option<crate::mobs::Who>,
     /// The projectile delivering this hit, if any (`DamageSource.getDirectEntity`).
     pub projectile: Option<i32>,
     /// Whether that actual projectile extends `AbstractArrow` (including thrown tridents).
     pub projectile_is_arrow: bool,
+    /// `LargeFireball`, not the small fireball that shares its damage type.
+    pub projectile_is_large_fireball: bool,
+    /// An explicit direct entity can be living without being the causing one.
+    pub direct_is_living: bool,
     /// An explicitly supplied direct entity, including 0 for no direct entity.
     /// None uses the normal melee/projectile factory rules.
     pub direct: Option<i32>,
@@ -697,8 +704,11 @@ pub struct Attack {
 /// The attack of a hit nobody started: environment damage, falls, a level built outside a hit.
 pub static NO_ATTACK: Attack = Attack {
     attacker: 0,
+    living_cause: None,
     projectile: None,
     projectile_is_arrow: false,
+    projectile_is_large_fireball: false,
+    direct_is_living: false,
     direct: None,
     position: None,
     projectile_weapon: None,
@@ -1228,6 +1238,7 @@ impl PlayerMotion {
             totem_item: None,
             canceled: false,
             dealt: 0.0,
+            shoulders_to_remove: false,
         };
         if self.client_side {
             return Ok(hit);
@@ -1308,7 +1319,17 @@ impl PlayerMotion {
             knockback: hit.knocked,
             canceled: hit.canceled,
             dealt: hit.dealt,
+            shoulders_to_remove: hit.shoulders_to_remove,
         };
+        // A motion-tick hurt has no Game funnel to respawn at: record the
+        // offset-48 step on the body, for the game to drain the same tick.
+        // Refused and peaceful-zeroed hits record it here too, as vanilla
+        // removes the parrots before either outcome. A Game funnel that
+        // already respawned them clears this again (see
+        // `hurt_player_equipment`).
+        if outcome.shoulders_to_remove {
+            self.shoulder_removal_pending = true;
+        }
         if hit.totem_fired {
             h.totem_used = true;
             h.totem_item = hit.totem_item.take();
@@ -1432,6 +1453,7 @@ impl PlayerMotion {
             totem_item: hit.totem_item.take(),
             canceled: hit.canceled,
             dealt: hit.dealt,
+            shoulders_to_remove: hit.shoulders_to_remove,
         };
         let result = run(
             &mut ServerPlayerCombat::new(
@@ -1455,6 +1477,7 @@ impl PlayerMotion {
         hit.totem_item = environment.totem_item;
         hit.canceled = environment.canceled;
         hit.dealt = environment.dealt;
+        hit.shoulders_to_remove = environment.shoulders_to_remove;
         Ok(result)
     }
     /// Whether `set_health(value, false)` would change nothing: the health already holds exactly `value`
@@ -1565,6 +1588,9 @@ pub(crate) struct Environment<'a> {
     pub(crate) canceled: bool,
     /// The damage `ENTITY_HURT_PLAYER` is told of.
     pub(crate) dealt: f32,
+    /// Set when the hit reaches `removeEntitiesOnShoulder`: the shoulder
+    /// compounds live in the game, which respawns them at that step.
+    pub(crate) shoulders_to_remove: bool,
 }
 /// A hit on a player stopped at `hurtHelmet` ([`PlayerMotion::start_hurt`]): the hit's own
 /// state, which borrows nothing, so the game can run the helmet's wear on its real host.
@@ -1607,11 +1633,18 @@ pub struct PausedHurt {
     totem_item: Option<crate::items::ItemStack>,
     canceled: bool,
     dealt: f32,
+    /// `Player.hurtServer` reached `removeEntitiesOnShoulder` (offset 48):
+    /// the game takes the shoulder parrots off at that step.
+    shoulders_to_remove: bool,
 }
 impl PausedHurt {
     /// What `hurtHelmet` is given, if this hit wears the helmet.
     pub fn helmet_damage(&self) -> Option<f32> {
         self.pending.as_ref()?.helmet_damage()
+    }
+    /// Whether the hit reached `Player.removeEntitiesOnShoulder`.
+    pub fn shoulders_to_remove(&self) -> bool {
+        self.shoulders_to_remove
     }
 }
 /// `LivingEntity.applyItemBlocking` inputs for a raised `BlocksAttacks` item:
@@ -1625,17 +1658,33 @@ pub struct Blocking {
     pub pierce: bool,
     /// Angle between the head's view and the source position (pi without one).
     pub angle: f64,
+    /// `DamageSource.getWeaponItem` is present and in
+    /// `#minecraft:knocks_back_players_even_with_zero_damage`.
+    pub weapon_knocks_back_even_with_zero_damage: bool,
 }
 impl Blocking {
-    /// `BlocksAttacks.resolveBlockedDamage`: what the item stops of `damage`,
-    /// nothing for a source it bypasses or an arrow that pierces it.
-    pub fn blocked(&self, damage: f32) -> f32 {
-        if damage <= 0.0 || self.bypassed || self.pierce {
-            return 0.0;
+    /// `LivingEntity.applyItemBlocking`'s blocking inputs, without the item
+    /// wear it also does: `Some(blocked)` when the item stops something of
+    /// `damage`, `None` for a source it bypasses, an arrow that pierces it,
+    /// or (at 0 damage, unless the weapon is in
+    /// `#knocks_back_players_even_with_zero_damage`) a hit it never reaches.
+    pub fn blocked(&self, damage: f32) -> Option<f32> {
+        if self.bypassed || self.pierce {
+            return None;
+        }
+        if damage <= 0.0 {
+            if !self.weapon_knocks_back_even_with_zero_damage {
+                return None;
+            }
+            return self
+                .rules
+                .resolve(&mut MatchedSets, 1.0, self.angle)
+                .unwrap_or(None)
+                .map(|_| 0.0);
         }
         self.rules
             .resolve(&mut MatchedSets, damage, self.angle)
-            .unwrap_or(0.0)
+            .unwrap_or(None)
     }
 }
 /// How many hurts `PlayerMotion::hurt_log` keeps.
@@ -1702,6 +1751,10 @@ pub struct BlockOutcome {
     pub canceled: bool,
     /// The damage `ENTITY_HURT_PLAYER` is told of: past the block and the helmet.
     pub dealt: f32,
+    /// The hit reached `Player.removeEntitiesOnShoulder` (hurtServer offset
+    /// 48, before difficulty scaling): shoulder parrots come off even when
+    /// the hit was refused later or peaceful scaling zeroed it.
+    pub shoulders_to_remove: bool,
 }
 struct MatchedSets;
 impl horizon_world::blocking_rules::TypeMatchWorld for MatchedSets {
@@ -1709,6 +1762,9 @@ impl horizon_world::blocking_rules::TypeMatchWorld for MatchedSets {
     type Set = bool;
     fn source_in_set(&mut self, set: bool) -> io::Result<bool> {
         Ok(set)
+    }
+    fn invalid_damage_clamp(&mut self) -> io::Error {
+        io::Error::other("invalid damage clamp range")
     }
 }
 impl Environment<'_> {
@@ -1772,6 +1828,9 @@ impl<'a> ArmorWorld for Environment<'a> {
             &mut *self.random,
             value,
         ))
+    }
+    fn invalid_armor_clamp(&mut self) -> Self::Error {
+        io::Error::other("invalid armor clamp range")
     }
 }
 impl ServerDamageEnvironment<Attributes> for Environment<'_> {
@@ -2052,22 +2111,34 @@ impl HurtWorld for Environment<'_> {
     fn use_item(&mut self, _: &mut State) -> io::Result<()> {
         Ok(())
     }
-    fn apply_blocking(&mut self, _: &mut State, damage: f32) -> io::Result<f32> {
+    fn apply_blocking(&mut self, state: &mut State, damage: f32) -> io::Result<f32> {
+        Ok(self.apply_blocking_optional(state, damage)?.unwrap_or(0.0))
+    }
+    fn apply_blocking_optional(&mut self, _: &mut State, damage: f32) -> io::Result<Option<f32>> {
         if damage <= 0.0 {
-            return Ok(0.0);
+            // 26.4 reaches the angle and the weapon check before stopping:
+            // only a weapon in `#knocks_back_players_even_with_zero_damage`
+            // resolves (against 1), and it reports a present 0 with no item
+            // wear (`hurtBlockingItem` is not reached on this branch).
+            let vanilla = self.blocking.as_ref().and_then(|b| b.blocked(damage));
+            self.blocking_item_used = false;
+            self.blocked = vanilla.unwrap_or(0.0);
+            self.fully_blocked = vanilla.is_some();
+            return Ok(vanilla);
         }
         // Nothing is stopped without a raised item, or when its `bypassed_by` or a
         // piercing arrow skips it; a native mod may still force a block.
         let reached = matches!(&self.blocking, Some(b) if !b.bypassed && !b.pierce);
-        let vanilla = match &self.blocking {
+        let vanilla_present = match &self.blocking {
             Some(b) if reached => b.rules.resolve(&mut MatchedSets, damage, b.angle)?,
-            _ => 0.0,
+            _ => None,
         };
+        let vanilla = vanilla_present.unwrap_or(0.0);
         let shield_damage = self
             .blocking
             .as_ref()
             .map_or(0, |b| b.rules.item_damage.apply(vanilla));
-        let block = if vanilla > 0.0 {
+        let block = if vanilla_present.is_some() {
             ShieldBlock {
                 blocked: true,
                 blocked_damage: vanilla,
@@ -2083,7 +2154,7 @@ impl HurtWorld for Environment<'_> {
             .level
             .attack()
             .player_source(&self.source.definition().name, self.causing);
-        let vanilla_blocked = vanilla > 0.0;
+        let vanilla_blocked = vanilla_present.is_some();
         let Some(block) =
             self.level
                 .shield_block(Hurting::Player(self.entity, source), damage, block)
@@ -2097,7 +2168,7 @@ impl HurtWorld for Environment<'_> {
             if self.blocking_item_used {
                 self.shield_damage = shield_damage;
             }
-            return Ok(0.0);
+            return Ok(None);
         };
         self.blocking_item_used = true;
         self.blocked = block.blocked_damage;
@@ -2113,7 +2184,7 @@ impl HurtWorld for Environment<'_> {
             block.shield_damage
         };
         self.fully_blocked = self.blocked >= damage;
-        Ok(self.blocked)
+        Ok(Some(self.blocked))
     }
     fn freeze_hurts_extra(&mut self, _: &mut State) -> io::Result<bool> {
         Ok(false)
@@ -2264,6 +2335,12 @@ impl PlayerHurtWorld for Environment<'_> {
         Ok(self.source.in_tag("minecraft:bypasses_invulnerability"))
     }
     fn remove_shoulders(&mut self, _: &mut State) -> io::Result<()> {
+        // `Player.hurtServer` offset 48: synchronous, after the
+        // invulnerability/ability/dead checks and before difficulty scaling
+        // (offsets 51-107) and `super.hurtServer` (offset 120), so a
+        // peaceful-zeroed or later-refused hit still takes the parrots off.
+        // The compounds are the game's; it respawns them at this step.
+        self.shoulders_to_remove = true;
         Ok(())
     }
     fn scales_with_difficulty(&mut self, _: &mut State) -> io::Result<bool> {
@@ -2276,6 +2353,12 @@ impl PlayerHurtWorld for Environment<'_> {
     }
     fn difficulty(&mut self, _: &mut State) -> io::Result<Difficulty> {
         Ok(self.rules.difficulty)
+    }
+    fn weapon_knocks_back_on_zero_hit(&mut self, _: &mut State) -> io::Result<bool> {
+        // The direct entity's weapon (`DamageSource.getWeaponItem`) is not
+        // carried to this boundary with its item tags; only the snowball's
+        // zero-damage hits take that branch in vanilla (see `Blocking`).
+        Ok(false)
     }
 }
 impl ServerPlayerHurtWorld for Environment<'_> {
@@ -2548,6 +2631,7 @@ mod tests {
             bypassed: false,
             pierce: false,
             angle: 0.0,
+            weapon_knocks_back_even_with_zero_damage: false,
         };
         let id = health.damage.id("minecraft:mob_attack").unwrap();
         let o = player
@@ -2594,6 +2678,7 @@ mod tests {
                 bypassed: false,
                 pierce,
                 angle,
+                weapon_knocks_back_even_with_zero_damage: false,
             };
             let mut player =
                 crate::motion::PlayerMotion::new(&resources, horizon_core::geometry::Vec3::ZERO)
