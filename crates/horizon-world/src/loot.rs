@@ -496,10 +496,7 @@ fn known_tag_members(root: &Path) -> HashMap<String, HashSet<String>> {
             if let Some(ids) = by_registry.get(registry).and_then(|r| r["ids"].as_array()) {
                 known.insert(
                     kind.to_owned(),
-                    ids.iter()
-                        .filter_map(Value::as_str)
-                        .map(|id| qualify(id))
-                        .collect(),
+                    ids.iter().filter_map(Value::as_str).map(&qualify).collect(),
                 );
             }
         }
