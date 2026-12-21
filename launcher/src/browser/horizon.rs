@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub(crate) mod wasm;
+
 /// The registry's pages on the website, `<SITE>/<id>`.
 const SITE: &str = "https://playhorizon.dev/mods";
 /// The report form of a project.
@@ -492,7 +494,7 @@ enum Blocked {
     /// Shader packs made for this shader API, which the installed game doesn't serve.
     OtherShaderApi(String),
     /// Wasm mods whose versions for this game won't load on this Horizon.
-    IncompatibleWasm(index::WasmIncompatible),
+    IncompatibleWasm(String),
 }
 
 /// Whether version `v` of `p` is a shader pack made for a shader API line the installed game
@@ -507,6 +509,12 @@ fn needs_other_shader_api(p: &index::Project, v: &index::Version) -> bool {
 fn installable<'a>(index: &Index, p: &'a index::Project) -> Option<&'a index::Version> {
     match p.kind {
         index::Kind::Shader => index.installable_for(p, GAME, &crate::game_shader_api::served()),
+        index::Kind::Mod => p.versions.iter().find(|v| {
+            v.targets(&p.kind, GAME)
+                && v.capabilities.unknown().is_empty()
+                && index.revoked(&p.id, &v.file.sha256).is_none()
+                && wasm::listed(v).is_none()
+        }),
         _ => index.installable(p, GAME),
     }
 }
@@ -554,7 +562,7 @@ fn blocked_single(index: &Index, p: &index::Project) -> Option<Blocked> {
         // capability checks.
         if let Some(why) = for_game.iter().find_map(|v| {
             (v.capabilities.unknown().is_empty() && index.revoked(&p.id, &v.file.sha256).is_none())
-                .then(|| v.wasm_incompatible())
+                .then(|| wasm::listed(v))
                 .flatten()
         }) {
             return Some(Blocked::IncompatibleWasm(why));
@@ -625,7 +633,7 @@ fn project_of(index: &Index, p: &index::Project) -> Option<Project> {
             tr("Made for Horizon's earlier mod system: it can't be installed yet.").to_string()
         }
         Blocked::OtherShaderApi(api) => made_for_other_shader_api(&api),
-        Blocked::IncompatibleWasm(why) => incompatible_wasm(&why),
+        Blocked::IncompatibleWasm(why) => why,
     });
     Some(Project {
         source: SourceId::Horizon,
@@ -724,7 +732,7 @@ fn version_of(index: &Index, p: &index::Project, v: &index::Version) -> Version 
                     })
             })
             .or_else(|| needs_other_shader_api(p, v).then(|| other_shader_api(&v.api)))
-            .or_else(|| v.wasm_incompatible().map(|why| incompatible_wasm(&why))),
+            .or_else(|| wasm::listed(v)),
     }
 }
 
@@ -1302,6 +1310,16 @@ struct InstallPlanner<'a> {
     installed: &'a installed::Installed,
     selected: HashMap<&'a str, (&'a str, &'a str)>,
     steps: Vec<InstallStep<'a>>,
+    downloads: Option<Downloads<'a>>,
+}
+
+/// Keep the verified candidate until publication. Separate subdirectories allow two
+/// projects to use the same filename. The caller owns the staging directory.
+struct Downloads<'a> {
+    files: &'a Files,
+    folder: &'a Path,
+    progress: &'a dyn Fn(&str, f32),
+    paths: HashMap<String, PathBuf>,
 }
 
 impl<'a> InstallPlanner<'a> {
@@ -1312,6 +1330,7 @@ impl<'a> InstallPlanner<'a> {
             installed,
             selected: HashMap::new(),
             steps: Vec::new(),
+            downloads: None,
         }
     }
 
@@ -1319,27 +1338,81 @@ impl<'a> InstallPlanner<'a> {
     /// down, asking for no capability it doesn't know and (a shader pack) for a shader API
     /// line the installed game serves (as [`newest`] picks).
     fn installable_now(&self, p: &index::Project, v: &index::Version) -> bool {
-        v.game == GAME
+        v.targets(&p.kind, GAME)
             && self.index.revoked(&p.id, &v.file.sha256).is_none()
             && unsupported_capabilities(&v.capabilities).is_none()
-            && v.wasm_incompatible().is_none()
+            && wasm::listed(v).is_none()
             && !needs_other_shader_api(p, v)
     }
 
-    /// The newest installable version of `dep` satisfying `req` (any version when `None`):
-    /// versions are listed newest first, as [`newest`] picks.
-    fn newest_satisfying<'w>(
-        &self,
-        dep: &'w index::Project,
+    /// Try only eligible versions, keeping an installed dependency when it still fits.
+    /// No fallback on a bad download or malformed package, only a proven incompatibility.
+    fn choose<'w>(
+        &mut self,
+        p: &'w index::Project,
         req: Option<&semver::VersionReq>,
-    ) -> Option<&'w index::Version> {
-        dep.versions.iter().find(|w| {
-            self.installable_now(dep, w)
+        keep: bool,
+    ) -> Result<Option<&'w index::Version>, String> {
+        let preferred = keep.then(|| self.installed_satisfying(p, req)).flatten();
+        let mut refused = None;
+        for v in preferred.into_iter().chain(p.versions.iter().filter(|v| {
+            preferred.is_none_or(|old| old.file.sha256 != v.file.sha256)
                 && req.is_none_or(|r| {
-                    horizon_platform::mod_package::dependencies::parse_version(&w.version)
+                    horizon_platform::mod_package::dependencies::parse_version(&v.version)
                         .is_ok_and(|ver| r.matches(&ver))
                 })
-        })
+        })) {
+            if !self.installable_now(p, v) {
+                continue;
+            }
+            if let Some(why) = self.probe(p, v)? {
+                refused.get_or_insert(why);
+            } else {
+                return Ok(Some(v));
+            }
+        }
+        match refused {
+            Some(why) => Err(format!("{}: {why}", p.name)),
+            None => Ok(None),
+        }
+    }
+
+    fn probe(&mut self, p: &index::Project, v: &index::Version) -> Result<Option<String>, String> {
+        let Some(downloads) = &mut self.downloads else {
+            return Ok(None);
+        };
+        if p.kind != index::Kind::Mod {
+            return Ok(None);
+        }
+        let relative = relative(Kind::Mod, &p.id, &v.file.name)?;
+        let installed = self.installed.find(SourceId::Horizon, &p.id).filter(|e| {
+            e.version == v.version && stale_entry(self.home, e, false, &relative).is_none()
+        });
+        let path = if let Some(entry) = installed {
+            self.home.join(&entry.file)
+        } else {
+            let folder = tempfile::tempdir_in(downloads.folder)
+                .map_err(|e| e.to_string())?
+                .keep();
+            let line = format!("{} {}", p.name, v.version);
+            fetch(
+                &version_of(self.index, p, v).files[0],
+                &folder,
+                downloads.files,
+                &|f| (downloads.progress)(&line, f),
+            )?
+        };
+        index::check_file(self.index, p, v, &path)?;
+        let package = horizon_platform::mod_package::Package::read(&path)?;
+        let why = wasm::inspect(&package, &path)?;
+        if installed.is_none() {
+            if why.is_none() {
+                downloads.paths.insert(v.file.sha256.clone(), path);
+            } else {
+                fs::remove_file(path).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(why)
     }
 
     /// The installed version of `dep` when it satisfies `req` (any version when `None`) and
@@ -1435,10 +1508,7 @@ impl<'a> InstallPlanner<'a> {
                     });
                     match selected {
                         Some(w) => w,
-                        None => match self
-                            .installed_satisfying(dep, want.as_ref())
-                            .or_else(|| self.newest_satisfying(dep, want.as_ref()))
-                        {
+                        None => match self.choose(dep, want.as_ref(), true)? {
                             Some(w) => w,
                             None if want.is_none() => newest(self.index, dep)?,
                             None => {
@@ -1468,6 +1538,17 @@ impl<'a> InstallPlanner<'a> {
                             )
                         })?
                 };
+                if !req.sha256.is_empty() && !self.selected.contains_key(dep.id.as_str()) {
+                    if !self.installable_now(dep, dep_version) {
+                        return Err(trf(
+                            "{mod} {version} cannot be installed for this game.",
+                            &[("mod", &dep.name), ("version", &dep_version.version)],
+                        ));
+                    }
+                    if let Some(why) = self.probe(dep, dep_version)? {
+                        return Err(format!("{}: {why}", dep.name));
+                    }
+                }
                 self.add(dep, dep_version, true, depth + 1)?;
             }
         }
@@ -1522,10 +1603,10 @@ pub fn candidates(id: &str) -> Result<Option<Vec<Candidate>>, String> {
         p.versions
             .iter()
             .filter(|v| {
-                v.game == GAME
+                v.targets(&p.kind, GAME)
                     && index.revoked(&p.id, &v.file.sha256).is_none()
                     && v.capabilities.unknown().is_empty()
-                    && v.wasm_incompatible().is_none()
+                    && wasm::listed(v).is_none()
                     && !needs_other_shader_api(p, v)
             })
             .map(|v| Candidate {
@@ -1652,9 +1733,25 @@ fn install_from(
     if p.kind == index::Kind::Shader {
         crate::game_shader_api::said().map_err(|e| format!("{}: {e}.", p.name))?;
     }
-    let v = newest(index, p)?;
+    let newest = newest(index, p)?;
+    let _lock = crate::browser::lock_home(home).map_err(|e| e.to_string())?;
     let installed = installed::Installed::load(home)?;
     let mut planner = InstallPlanner::new(index, home, &installed);
+    let staging;
+    if matches!(p.kind, index::Kind::Mod | index::Kind::NativeMod) {
+        staging = installed::staging(home)?;
+        planner.downloads = Some(Downloads {
+            files,
+            folder: staging.path(),
+            progress,
+            paths: HashMap::new(),
+        });
+    }
+    let v = if p.kind == index::Kind::Mod {
+        planner.choose(p, None, false)?.unwrap_or(newest)
+    } else {
+        newest
+    };
     planner.add(p, v, false, 0)?;
     let mut done = Vec::with_capacity(planner.steps.len());
     for step in planner.steps {
@@ -1664,6 +1761,11 @@ fn install_from(
             step.project,
             step.version,
             Some(step.dependency),
+            planner
+                .downloads
+                .as_ref()
+                .and_then(|d| d.paths.get(&step.version.file.sha256))
+                .map(PathBuf::as_path),
             home,
             |_| Ok(Some(true)),
             progress,
@@ -1717,7 +1819,7 @@ fn newest<'a>(index: &Index, p: &'a index::Project) -> Result<&'a index::Version
             earlier.get_or_insert(why);
         } else if needs_other_shader_api(p, v) {
             other_api.get_or_insert(v.api.as_str());
-        } else if let Some(why) = v.wasm_incompatible() {
+        } else if let Some(why) = wasm::listed(v) {
             incompatible.get_or_insert(why);
         } else {
             return Ok(v);
@@ -1725,7 +1827,7 @@ fn newest<'a>(index: &Index, p: &'a index::Project) -> Result<&'a index::Version
     }
     Err(match (taken_down, other_api, earlier, incompatible) {
         (_, Some(api), _, _) => format!("{} {}.", p.name, other_shader_api(api)),
-        (_, None, _, Some(why)) => format!("{}: {}", p.name, incompatible_wasm(&why)),
+        (_, None, _, Some(why)) => format!("{}: {}", p.name, why),
         (_, None, Some(why), None) => format!("{}: {why}.", p.name),
         (Some(r), None, None, None) => format!("{} was taken down: {}", p.name, r.reason),
         (None, None, None, None) => trf(
@@ -1920,7 +2022,7 @@ fn install_version_guarded(
     guard: impl FnOnce(&Path) -> Result<Option<bool>, String>,
     progress: &dyn Fn(&str, f32),
 ) -> Result<installed::Entry, String> {
-    install_version_guarded_with_dep(index, files, p, v, None, home, guard, progress)
+    install_version_guarded_with_dep(index, files, p, v, None, None, home, guard, progress)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1930,6 +2032,7 @@ fn install_version_guarded_with_dep(
     p: &index::Project,
     v: &index::Version,
     as_dependency: Option<bool>,
+    staged: Option<&Path>,
     home: &Path,
     guard: impl FnOnce(&Path) -> Result<Option<bool>, String>,
     progress: &dyn Fn(&str, f32),
@@ -1942,6 +2045,7 @@ fn install_version_guarded_with_dep(
             version: v,
         },
         as_dependency,
+        staged,
         home,
         guard,
         progress,
@@ -2005,6 +2109,7 @@ fn install_version_with_jars(
     install_version_with_jars_and_dep(
         install,
         Some(dependency),
+        None,
         home,
         guard,
         progress,
@@ -2015,6 +2120,7 @@ fn install_version_with_jars(
 fn install_version_with_jars_and_dep(
     install: Install<'_>,
     as_dependency: Option<bool>,
+    staged: Option<&Path>,
     home: &Path,
     guard: impl FnOnce(&Path) -> Result<Option<bool>, String>,
     progress: &dyn Fn(&str, f32),
@@ -2023,6 +2129,7 @@ fn install_version_with_jars_and_dep(
         &[horizon_platform::mod_package::manifest::JarRequirement],
     ) -> Result<(), crate::jars::PrepareError>,
 ) -> Result<installed::Entry, String> {
+    let _game = crate::game_shader_api::for_home(home);
     let Install {
         index,
         files,
@@ -2042,8 +2149,8 @@ fn install_version_with_jars_and_dep(
     if needs_other_shader_api(p, v) {
         return Err(format!("{} {}.", p.name, other_shader_api(&v.api)));
     }
-    if let Some(why) = v.wasm_incompatible() {
-        return Err(format!("{}: {}", p.name, incompatible_wasm(&why)));
+    if let Some(why) = wasm::listed(v) {
+        return Err(format!("{}: {}", p.name, why));
     }
     if !v.targets(&p.kind, GAME) {
         return Err(trf(
@@ -2089,10 +2196,8 @@ fn install_version_with_jars_and_dep(
         let installed_path = home.join(&old.file);
         if p.kind == index::Kind::Mod {
             let package = horizon_platform::mod_package::Package::read(&installed_path)?;
-            if let Some(why) =
-                index::Wasm::inspect(&package, &installed_path)?.and_then(|w| w.incompatible())
-            {
-                return Err(format!("{}: {}", p.name, incompatible_wasm(&why)));
+            if let Some(why) = wasm::inspect(&package, &installed_path)? {
+                return Err(format!("{}: {}", p.name, why));
             }
         }
         let enabled = guard(&installed_path)?;
@@ -2127,7 +2232,10 @@ fn install_version_with_jars_and_dep(
     let line = format!("{} {}", p.name, v.version);
     let file = &version_of(index, p, v).files[0];
     let staging = installed::staging(home)?;
-    let path = fetch(file, staging.path(), files, &|f| progress(&line, f))?;
+    let path = match staged {
+        Some(path) => path.to_owned(),
+        None => fetch(file, staging.path(), files, &|f| progress(&line, f))?,
+    };
     // A shader pack for a line the game serves and this launcher doesn't: the game checks it.
     let served = match p.kind {
         index::Kind::Shader => crate::game_shader_api::served(),
@@ -2146,8 +2254,8 @@ fn install_version_with_jars_and_dep(
     let trust = checked?;
     if p.kind == index::Kind::Mod {
         let package = horizon_platform::mod_package::Package::read(&path)?;
-        if let Some(why) = index::Wasm::inspect(&package, &path)?.and_then(|w| w.incompatible()) {
-            return Err(format!("{}: {}", p.name, incompatible_wasm(&why)));
+        if let Some(why) = wasm::inspect(&package, &path)? {
+            return Err(format!("{}: {}", p.name, why));
         }
         if v.game != GAME && !package.manifest.internals.is_empty() {
             return Err(trf(
