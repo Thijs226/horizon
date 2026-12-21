@@ -984,11 +984,10 @@ impl AwayInbox {
             let Some(queue) = inbox.get_mut(conn) else {
                 continue;
             };
+            // An emptied queue stays: the connection's next event reuses its buffer instead of growing a new one
+            // every tick. `take_all` (the player leaving the regions) removes it.
             while queue.front().is_some_and(|(e, _)| handles(e)) {
                 out.extend(queue.pop_front());
-            }
-            if queue.is_empty() {
-                inbox.remove(conn);
             }
         }
         out
