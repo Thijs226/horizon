@@ -182,7 +182,8 @@ fn phases(
         .unwrap_or(0)
         .clamp(12, NAME_WIDTH_CAP)
         + 2;
-    let regional = options.thread.as_deref() == Some("Region workers");
+    // `--slow` always reads the main thread's ring, whatever thread was named.
+    let regional = !options.slow && options.thread.as_deref() == Some("Region workers");
     let share = if regional {
         "%region"
     } else if side == Side::Client {

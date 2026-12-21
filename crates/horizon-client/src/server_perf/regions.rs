@@ -72,6 +72,8 @@ impl RegionTick {
 pub(super) struct Recording {
     feed: Arc<RegionFeed>,
     recorder: SpanRecorder,
+    /// The feed's epoch already ended: dropping must not advance it again (odd means recording).
+    closed: bool,
 }
 
 impl Recording {
@@ -80,13 +82,31 @@ impl Recording {
         Self {
             feed: Arc::clone(feed),
             recorder: SpanRecorder::new("Region workers", Side::Server, Unit::Tick),
+            closed: false,
         }
+    }
+
+    /// Takes the pending batch. With `close`, the feed stops accepting ticks in the same critical
+    /// section, so every accepted tick is in the batch and every later one is turned away.
+    fn take(&mut self, close: bool) -> Batch {
+        let mut pending = self
+            .feed
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if close && !self.closed {
+            self.feed.epoch.fetch_add(1, Ordering::Release);
+            self.closed = true;
+        }
+        std::mem::take(&mut *pending)
     }
 }
 
 impl Drop for Recording {
     fn drop(&mut self) {
-        self.feed.epoch.fetch_add(1, Ordering::Release);
+        if !self.closed {
+            self.feed.epoch.fetch_add(1, Ordering::Release);
+        }
         *self
             .feed
             .pending
@@ -102,13 +122,7 @@ impl Session {
         let Some(mut recording) = self.regions.take() else {
             return;
         };
-        let batch = std::mem::take(
-            &mut *recording
-                .feed
-                .pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        let batch = recording.take(finish);
         let recorder = &mut recording.recorder;
         for raw in batch.ticks {
             let root = raw.last().expect("worker tick root");
