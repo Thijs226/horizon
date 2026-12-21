@@ -910,13 +910,34 @@ fn codecs(root: &Path) -> Result<(u64, Vec<std::path::PathBuf>), String> {
         }
         out.into_iter().collect()
     }
+    // Only exclude an unconditional test gate. In particular cfg(not(test)) and
+    // cfg(any(test, feature = "...")) may be present in a production build.
     fn test_only(attrs: &[syn::Attribute]) -> bool {
         attrs.iter().any(|attr| {
             attr.path().is_ident("cfg")
-                && quote::ToTokens::to_token_stream(attr)
-                    .to_string()
-                    .contains("test")
+                && attr
+                    .parse_args::<syn::Path>()
+                    .is_ok_and(|path| path.is_ident("test"))
         })
+    }
+
+    /// Keep a conditional attribute whenever it could be applied. The generator runs
+    /// on the host and doesn't know the guest's complete set of target features.
+    fn has_attr(attrs: &[syn::Attribute], matches: fn(&syn::Meta) -> bool) -> bool {
+        fn includes(meta: &syn::Meta, matches: fn(&syn::Meta) -> bool) -> bool {
+            if let syn::Meta::List(list) = meta
+                && list.path.is_ident("cfg_attr")
+            {
+                use syn::{Meta, Token, punctuated::Punctuated};
+                return list
+                    .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+                    .map_or(true, |args| {
+                        args.iter().skip(1).any(|arg| includes(arg, matches))
+                    });
+            }
+            matches(meta)
+        }
+        attrs.iter().any(|a| includes(&a.meta, matches))
     }
     fn attrs(item: &Item) -> &[syn::Attribute] {
         match item {
@@ -964,24 +985,27 @@ fn codecs(root: &Path) -> Result<(u64, Vec<std::path::PathBuf>), String> {
             Item::Struct(_) | Item::Enum(_) => {}
             _ => return false,
         }
-        attrs(item)
-            .iter()
-            .filter(|a| a.path().is_ident("wire"))
-            .any(|attr| {
-                let mut found = false;
-                let parsed = attr.parse_nested_meta(|meta| {
-                    if meta.path.is_ident("via") {
-                        let ty: syn::Type = meta.value()?.parse()?;
-                        if let syn::Type::Path(p) = ty {
-                            found = p.path.segments.last().is_some_and(|s| s.ident == "String");
-                        }
-                    } else if meta.path.is_ident("crate") {
-                        meta.value()?.parse::<syn::Path>()?;
+        has_attr(attrs(item), |meta| {
+            let syn::Meta::List(list) = meta else {
+                return false;
+            };
+            if !list.path.is_ident("wire") {
+                return false;
+            }
+            let mut found = false;
+            let parsed = list.parse_nested_meta(|meta| {
+                if meta.path.is_ident("via") {
+                    let ty: syn::Type = meta.value()?.parse()?;
+                    if let syn::Type::Path(p) = ty {
+                        found = p.path.segments.last().is_some_and(|s| s.ident == "String");
                     }
-                    Ok(())
-                });
-                parsed.is_ok() && found
-            })
+                } else if meta.path.is_ident("crate") {
+                    meta.value()?.parse::<syn::Path>()?;
+                }
+                Ok(())
+            });
+            parsed.is_err() || found
+        })
     }
     /// The `serde` shape of every item in a file holding a `#[wire(via = String)]` type: its
     /// wire bytes are JSON written by `serde` (`MeshDefinition`), which no layout describes.
@@ -992,7 +1016,7 @@ fn codecs(root: &Path) -> Result<(u64, Vec<std::path::PathBuf>), String> {
             {
                 json(nested, texts);
             }
-            let serde = attrs(item).iter().any(|attr| {
+            let serde = has_attr(attrs(item), |attr| {
                 attr.path().is_ident("derive")
                     && ["Serialize", "Deserialize"].iter().any(|derive| {
                         quote::ToTokens::to_token_stream(attr)
@@ -1199,11 +1223,9 @@ mod tests {
     fn every_hand_written_codec_is_in_a_file_the_core_hash_reads() {
         use syn::Item;
         fn test_only(attrs: &[syn::Attribute]) -> bool {
-            attrs.iter().any(|attr| {
-                attr.path().is_ident("cfg")
-                    && quote::ToTokens::to_token_stream(attr)
-                        .to_string()
-                        .contains("test")
+            attrs.iter().any(|a| {
+                a.path().is_ident("cfg")
+                    && a.parse_args::<syn::Ident>().is_ok_and(|id| id == "test")
             })
         }
         /// Whether `items` hold what `codecs`' `items` hashes: a `Wire` impl or a macro writing one.
@@ -1294,6 +1316,26 @@ mod tests {
             hash(mesh),
             hash(&format!("{mesh} #[cfg(test)] mod example {{ {compact} }}"))
         );
+    }
+
+    #[test]
+    fn production_and_conditional_json_types_keep_their_shape_checks() {
+        let hash = |source: &str| core_hash_of("crates/horizon-mod-vocab/src/mesh.rs", source);
+        for attrs in [
+            "#[cfg(not(test))] #[wire(via = String)]",
+            "#[cfg_attr(all(), wire(via = String))]",
+            "#[cfg_attr(unix, cfg_attr(feature = \"mesh\", wire(via = String)))]",
+        ] {
+            let source = format!(
+                "#[derive(serde::Serialize, Wire)] {attrs} struct Mesh {{ part: Part }}
+                #[cfg_attr(all(), derive(serde::Serialize))] struct Part {{ width: u32 }}"
+            );
+            assert_ne!(
+                hash(&source),
+                hash(&source.replace("width", "height")),
+                "{attrs}"
+            );
+        }
     }
 
     /// `codecs`' hash of a tree holding only `text` at `key` (and the real network NBT codec).
