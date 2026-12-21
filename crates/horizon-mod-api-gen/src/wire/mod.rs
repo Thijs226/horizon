@@ -948,10 +948,50 @@ fn codecs(root: &Path) -> Result<(u64, Vec<std::path::PathBuf>), String> {
             }
         }
     }
+    /// Match the same attribute syntax as the Wire derive. Comments, examples and
+    /// string literals cannot turn unrelated serde records into transport inputs.
+    fn via_string(item: &Item) -> bool {
+        if test_only(attrs(item)) {
+            return false;
+        }
+        match item {
+            Item::Mod(module) => {
+                return module
+                    .content
+                    .as_ref()
+                    .is_some_and(|(_, nested)| nested.iter().any(via_string));
+            }
+            Item::Struct(_) | Item::Enum(_) => {}
+            _ => return false,
+        }
+        attrs(item)
+            .iter()
+            .filter(|a| a.path().is_ident("wire"))
+            .any(|attr| {
+                let mut found = false;
+                let parsed = attr.parse_nested_meta(|meta| {
+                    if meta.path.is_ident("via") {
+                        let ty: syn::Type = meta.value()?.parse()?;
+                        if let syn::Type::Path(p) = ty {
+                            found = p.path.segments.last().is_some_and(|s| s.ident == "String");
+                        }
+                    } else if meta.path.is_ident("crate") {
+                        meta.value()?.parse::<syn::Path>()?;
+                    }
+                    Ok(())
+                });
+                parsed.is_ok() && found
+            })
+    }
     /// The `serde` shape of every item in a file holding a `#[wire(via = String)]` type: its
     /// wire bytes are JSON written by `serde` (`MeshDefinition`), which no layout describes.
     fn json(list: &[Item], texts: &mut Vec<String>) {
         for item in list.iter().filter(|item| !test_only(attrs(item))) {
+            if let Item::Mod(module) = item
+                && let Some((_, nested)) = &module.content
+            {
+                json(nested, texts);
+            }
             let serde = attrs(item).iter().any(|attr| {
                 attr.path().is_ident("derive")
                     && ["Serialize", "Deserialize"].iter().any(|derive| {
@@ -1038,7 +1078,8 @@ fn codecs(root: &Path) -> Result<(u64, Vec<std::path::PathBuf>), String> {
             .map_err(|e| format!("{key}: {e}"))?
             .replace("\r\n", "\n");
         let codec_module = key.starts_with("crates/horizon-mod-vocab/src/wire/");
-        let via_json = text.contains("wire(via = String)");
+        // Cheap prefilter only. Rust attributes may contain whitespace and comments.
+        let via_json = text.contains("wire") && text.contains("via") && text.contains("String");
         if !codec_module && !via_json && !text.contains("Wire for") {
             continue;
         }
@@ -1049,7 +1090,7 @@ fn codecs(root: &Path) -> Result<(u64, Vec<std::path::PathBuf>), String> {
         } else {
             items(&file.items, &mut texts);
         }
-        if via_json {
+        if via_json && file.items.iter().any(via_string) {
             json(&file.items, &mut texts);
         }
         for text in &texts {
@@ -1232,6 +1273,26 @@ mod tests {
         assert!(
             read > 0,
             "no hand-written codec found outside the codec module"
+        );
+    }
+
+    #[test]
+    fn only_a_real_json_wire_attribute_pulls_in_serde_shapes() {
+        let hash = |source: &str| core_hash_of("crates/horizon-mod-vocab/src/mesh.rs", source);
+        let mesh = "#[derive(serde::Serialize, Wire)] struct Mesh { width: u32 }";
+        let annotated = mesh.replace("struct Mesh", "#[wire(via = String)] struct Mesh");
+        assert_eq!(
+            hash(mesh),
+            hash(&format!("/// Example: #[wire(via = String)]\n{mesh}"))
+        );
+        let compact = annotated.replace("via = String", "via=String");
+        assert_eq!(hash(&annotated), hash(&compact));
+        assert_ne!(hash(&compact), hash(&compact.replace("width", "height")));
+        let nested = format!("mod inner {{ {compact} }}");
+        assert_ne!(hash(&nested), hash(&nested.replace("width", "height")));
+        assert_eq!(
+            hash(mesh),
+            hash(&format!("{mesh} #[cfg(test)] mod example {{ {compact} }}"))
         );
     }
 
