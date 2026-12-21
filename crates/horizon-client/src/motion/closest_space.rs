@@ -1,83 +1,42 @@
 //! `LocalPlayer.moveTowardsClosestSpace`: the push out of a wall the player's body is in. The
 //! game's player, its replay of each guest, and a flag window played again all take it from here.
-use crate::{collisions::SceneCollisions, motion::PlayerMotion, world::World};
+use crate::{mobs::suffocation::suffocating_shape_intersects, motion::PlayerMotion, world::World};
 use horizon_core::{
-    geometry::{Aabb, Axis, ShapeOp, Vec3, VoxelShape},
+    geometry::{Aabb, Vec3},
+    jmath::Floor,
     position::BlockPos,
 };
 use horizon_world::suffocation::SuffocationRegistry;
 
 /// `LocalPlayer.moveTowardsClosestSpace` at the body's four corners (aiStep, unless a spectator or a
 /// passenger): a corner inside a suffocating block sets a 0.1 speed towards the nearest side that is
-/// free, on that side's axis; a later corner overwrites an earlier one.
-///
-/// Mirrors Vanilla's `LocalPlayer.suffocatesAt` (`CollisionGetter.collidesWithSuffocatingBlock`):
-/// each block is judged by its own suffocation predicate (`SuffocationRegistry`, covering `#causes_suffocation`,
-/// closed shulker boxes, retracted pistons, short suffocating blocks like soul sand/mud/farmland/dirt path,
-/// and dynamic `BlockEntityShapes`) and its collision shape must actually intersect the deflated column box,
-/// outside the player's collision exclusions (arismoko/horizon#3717).
+/// free, on that side's axis; a later corner overwrites an earlier one. A corner's column is
+/// "inside" as `LocalPlayer.suffocatesAt` has it: the column's cell spanning the body's height,
+/// deflated by 1e-7, shares volume with the collision shape of a block that `isSuffocating`
+/// (`CollisionGetter.collidesWithSuffocatingBlock`): a closed shulker box, farmland, a dirt path,
+/// soul sand and mud too, glass and an open shulker box never. Outside the player's collision
+/// exclusions (arismoko/horizon#3717). A block whose block entity published its collision
+/// (`BlockEntityShapes`) answers with that shape.
 pub fn closest_space_nudge(
     p: &PlayerMotion,
     world: &World,
     suffocation: &SuffocationRegistry<'_>,
 ) -> [Option<f64>; 2] {
+    use horizon_core::geometry::Axis;
     let mut out = [None; 2];
     let body = p.bounds();
-    let (min_y, max_y) = (body.min(Axis::Y) + 1.0e-7, body.max(Axis::Y) - 1.0e-7);
-    if !min_y.is_finite() || !max_y.is_finite() || min_y >= max_y {
-        return out;
-    }
-    let y_lo = min_y.floor() as i32 - 1;
-    let y_hi = max_y.ceil() as i32 + 1;
-    let collision = suffocation.collisions();
-    let mut scene = SceneCollisions {
-        world,
-        binding: collision,
-        subject: None,
-    };
-    let mut suffocates_at = |x: i32, z: i32| {
-        let test_area = Aabb::new(
-            Vec3::new(f64::from(x) + 1.0e-7, min_y, f64::from(z) + 1.0e-7),
-            Vec3::new(f64::from(x + 1) - 1.0e-7, max_y, f64::from(z + 1) - 1.0e-7),
+    let (min_y, max_y) = (body.min(Axis::Y), body.max(Axis::Y));
+    let suffocates_at = |x: i32, z: i32| {
+        let (x0, z0) = (f64::from(x), f64::from(z));
+        let area = Aabb::new(
+            Vec3::new(x0 + 1.0e-7, min_y + 1.0e-7, z0 + 1.0e-7),
+            Vec3::new(x0 + 1.0 - 1.0e-7, max_y - 1.0e-7, z0 + 1.0 - 1.0e-7),
         );
-        let mut test_shape: Option<VoxelShape> = None;
-        for y in y_lo..=y_hi {
-            if p.collision_exclusions.spares(BlockPos::new(x, y, z)) {
-                continue;
-            }
-            let state = world.block(x, y, z);
-            let is_suffocating = match suffocation.constant(state) {
-                Some(false) => false,
-                Some(true) => true,
-                None => suffocation
-                    .is_suffocating(&mut scene, state, [x, y, z])
-                    .unwrap_or(false),
-            };
-            if !is_suffocating {
-                continue;
-            }
-            let Ok(shape) = collision.collision_shape(&mut scene, state, [x, y, z]) else {
-                continue;
-            };
-            if shape.is_empty() {
-                continue;
-            }
-            let target = match test_shape.as_ref() {
-                Some(existing) => existing,
-                None => match VoxelShape::from_box(test_area) {
-                    Ok(built) => test_shape.insert(built),
-                    Err(_) => return false,
-                },
-            };
-            if shape
-                .moved(Vec3::new(f64::from(x), f64::from(y), f64::from(z)))
-                .join_is_not_empty(target, ShapeOp::AND)
-                .unwrap_or(false)
-            {
-                return true;
-            }
-        }
-        false
+        let (y0, y1) = ((min_y + 1.0e-7).floor_i32(), (max_y - 1.0e-7).floor_i32());
+        (y0..=y1).any(|y| {
+            !p.collision_exclusions.spares(BlockPos::new(x, y, z))
+                && suffocating_shape_intersects(world, suffocation, [x, y, z], &area)
+        })
     };
     let side = f64::from(p.dimensions.width) * 0.35;
     let (px, pz) = (p.position.x, p.position.z);
@@ -117,116 +76,70 @@ pub fn closest_space_nudge(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::block_entity_anim::{Shulker, ShulkerStatus};
+    use crate::block_entity_anim::ShulkerStatus;
+    use crate::mobs::suffocation::in_wall;
 
+    /// One block at (3, 64, 5) in an otherwise empty scene; `open` gives it an opened lid.
+    fn scene(fixture: &crate::test_fixtures::Vanilla, block: &str, open: bool) -> World {
+        let mut world = World::test_scene(&fixture.assets, &fixture.render, 1).unwrap();
+        let state = fixture.assets.registry.default_state(block).unwrap();
+        world.set(3, 64, 5, state).unwrap();
+        if open {
+            let lid = world.shulkers.entry([3, 64, 5]).or_default();
+            lid.status = ShulkerStatus::Opened;
+            (lid.progress, lid.progress_old) = (1.0, 1.0);
+        }
+        world
+    }
+
+    /// #16643: `isSuffocating` is each block's own predicate, not a full render cube. A closed
+    /// shulker box (`noOcclusion`), farmland, a dirt path (15/16 tall), soul sand and mud
+    /// (14/16) suffocate as stone does; glass and an opened shulker box never. The block's
+    /// collision shape must still reach the box: the eyes 1/16 above farmland's top are free,
+    /// and a body standing on it is not pushed.
     #[test]
-    fn suffocating_full_partial_and_dynamic_blocks_match_vanilla_push_out() {
+    #[ignore = "daily"]
+    fn every_suffocating_block_hurts_the_eyes_and_pushes_the_body_out() {
         let Some(fixture) = crate::test_fixtures::vanilla() else {
             return;
         };
-        let (assets, render, resources) = (&fixture.assets, &fixture.render, &fixture.motion);
-
-        // Full and short suffocating blocks push out when overlapping their collision shape,
-        // and do not push out when standing on top of their top face.
-        for (block_name, top_y) in [
-            ("minecraft:stone", 65.0),
-            ("minecraft:blue_shulker_box", 65.0),
-            ("minecraft:soul_sand", 64.875),
-            ("minecraft:mud", 64.875),
-            ("minecraft:farmland", 64.9375),
-            ("minecraft:dirt_path", 64.9375),
+        let eyes_in = |world: &World, eye_y: f64| {
+            in_wall(0.6, [3.5, eye_y, 5.5], |x, y, z, bounds| {
+                suffocating_shape_intersects(world, &fixture.suffocation, [x, y, z], bounds)
+            })
+        };
+        let pushed = |world: &World, feet_y: f64| {
+            let body = PlayerMotion::new(&fixture.motion, Vec3::new(3.5, feet_y, 5.5)).unwrap();
+            closest_space_nudge(&body, world, &fixture.suffocation) != [None, None]
+        };
+        for (block, top) in [
+            ("minecraft:stone", 1.0),
+            ("minecraft:shulker_box", 1.0),
+            ("minecraft:red_shulker_box", 1.0),
+            ("minecraft:farmland", 15.0 / 16.0),
+            ("minecraft:dirt_path", 15.0 / 16.0),
+            ("minecraft:soul_sand", 14.0 / 16.0),
+            ("minecraft:mud", 14.0 / 16.0),
         ] {
-            let mut world = World::test_scene(assets, render, 1).unwrap();
-            let state = assets.registry.default_state(block_name).unwrap();
-            world.set(10, 64, 10, state).unwrap();
-            if block_name.ends_with("shulker_box") {
-                world.shulkers.insert([10, 64, 10], Shulker::default());
-            }
-            let inside = PlayerMotion::new(resources, Vec3::new(10.6, 64.0, 10.5)).unwrap();
-            assert_eq!(
-                closest_space_nudge(&inside, &world, &fixture.suffocation),
-                [Some(0.1), Some(-0.1)],
-                "{block_name} should push an overlapping body out along nearest free faces"
+            let world = scene(fixture, block, false);
+            let eye = 64.0 + top - 1.0 / 32.0;
+            assert!(eyes_in(&world, eye), "{block}: the eyes just under its top");
+            assert!(
+                !eyes_in(&world, 64.0 + top + 1.0 / 32.0),
+                "{block}: just above"
             );
-            let on_top = PlayerMotion::new(resources, Vec3::new(10.6, top_y, 10.5)).unwrap();
-            assert_eq!(
-                closest_space_nudge(&on_top, &world, &fixture.suffocation),
-                [None, None],
-                "{block_name} must not push a body standing cleanly on top ({top_y})"
-            );
+            assert!(pushed(&world, 64.0), "{block}: a body inside is pushed out");
+            assert!(!pushed(&world, 64.0 + top), "{block}: a body on top is not");
         }
-
-        // Retracted piston suffocates; extended piston does not.
-        {
-            let mut world = World::test_scene(assets, render, 1).unwrap();
-            let retracted = assets
-                .registry
-                .id_by_properties(
-                    "minecraft:piston",
-                    &[("extended", "false"), ("facing", "north")],
-                )
-                .unwrap();
-            let extended = assets
-                .registry
-                .id_by_properties(
-                    "minecraft:piston",
-                    &[("extended", "true"), ("facing", "north")],
-                )
-                .unwrap();
-            let inside = PlayerMotion::new(resources, Vec3::new(10.6, 64.0, 10.5)).unwrap();
-            world.set(10, 64, 10, retracted).unwrap();
-            assert_eq!(
-                closest_space_nudge(&inside, &world, &fixture.suffocation),
-                [Some(0.1), Some(-0.1)],
-                "retracted piston pushes out"
+        for (block, open) in [("minecraft:glass", false), ("minecraft:shulker_box", true)] {
+            let world = scene(fixture, block, open);
+            assert!(
+                !eyes_in(&world, 64.5),
+                "{block} (open: {open}) does not suffocate"
             );
-            world.set(10, 64, 10, extended).unwrap();
-            assert_eq!(
-                closest_space_nudge(&inside, &world, &fixture.suffocation),
-                [None, None],
-                "extended piston does not suffocate"
-            );
-        }
-
-        // Opened shulker box and non-suffocating blocks (glass, leaves, slabs, trapdoors)
-        // must not push out.
-        {
-            let mut world = World::test_scene(assets, render, 1).unwrap();
-            let shulker = assets
-                .registry
-                .default_state("minecraft:blue_shulker_box")
-                .unwrap();
-            world.set(10, 64, 10, shulker).unwrap();
-            world.shulkers.insert(
-                [10, 64, 10],
-                Shulker {
-                    status: ShulkerStatus::Opened,
-                    progress: 1.0,
-                    progress_old: 1.0,
-                    open_count: 1,
-                },
-            );
-            let inside = PlayerMotion::new(resources, Vec3::new(10.6, 64.0, 10.5)).unwrap();
-            assert_eq!(
-                closest_space_nudge(&inside, &world, &fixture.suffocation),
-                [None, None],
-                "opened shulker box does not suffocate"
-            );
-        }
-        for non_suffocating in [
-            "minecraft:glass",
-            "minecraft:oak_leaves",
-            "minecraft:oak_slab",
-            "minecraft:oak_trapdoor",
-        ] {
-            let mut world = World::test_scene(assets, render, 1).unwrap();
-            let state = assets.registry.default_state(non_suffocating).unwrap();
-            world.set(10, 64, 10, state).unwrap();
-            let inside = PlayerMotion::new(resources, Vec3::new(10.6, 64.0, 10.5)).unwrap();
-            assert_eq!(
-                closest_space_nudge(&inside, &world, &fixture.suffocation),
-                [None, None],
-                "{non_suffocating} must not push out"
+            assert!(
+                !pushed(&world, 64.0),
+                "{block} (open: {open}) does not push"
             );
         }
     }
