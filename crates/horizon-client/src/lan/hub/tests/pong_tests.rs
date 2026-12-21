@@ -102,7 +102,7 @@ fn a_client_that_leaves_the_pings_unanswered_is_flagged_by_prediction() {
 }
 
 #[test]
-fn anticheat_ping_never_repeats_tick_id_and_copy_settings_never_rewinds() {
+fn dimension_passes_ping_once_without_advancing_the_deadline_clock() {
     use horizon_anticheat::Config;
     let (mut hub, _rx) = hub_with_a_guest();
     hub.set_anticheat(Config {
@@ -114,22 +114,52 @@ fn anticheat_ping_never_repeats_tick_id_and_copy_settings_never_rewinds() {
         g.record = Some(Default::default());
     });
     hub.ticks = 50;
+    hub.config.dimension = "minecraft:the_nether".into();
+    hub.anticheat_ping();
+    assert_eq!(hub.guests[0].record.as_ref().unwrap().last_pinged(), None);
+    hub.config.dimension = "minecraft:overworld".into();
     hub.anticheat_ping();
     assert_eq!(
         hub.guests[0].record.as_ref().unwrap().last_pinged(),
         Some(50)
     );
-    // Calling anticheat_ping again without hub.ticks advancing must bump ticks monotonically.
     hub.anticheat_ping();
-    assert_eq!(hub.ticks, 51);
+    assert_eq!(hub.ticks, 50);
+    assert_eq!(
+        hub.guests[0].record.as_ref().unwrap().last_pinged(),
+        Some(50)
+    );
+
+    let (mut server_hub, _rx2) = hub_with_a_guest();
+    server_hub.set_anticheat(Config {
+        log: String::new(),
+        ..Config::default()
+    });
+    server_hub.ticks = 40;
+    hub.copy_region_settings(&server_hub);
+    assert_eq!(hub.ticks, 50);
+    hub.ticks += 1;
+    hub.anticheat_ping();
     assert_eq!(
         hub.guests[0].record.as_ref().unwrap().last_pinged(),
         Some(51)
     );
+}
 
-    // copy_region_settings from a slower server hub must never rewind ticks.
-    let (mut server_hub, _rx2) = hub_with_a_guest();
-    server_hub.ticks = 40;
-    hub.copy_region_settings(&server_hub);
-    assert_eq!(hub.ticks, 51);
+#[test]
+fn a_transferred_record_accepts_an_outstanding_ping_from_a_faster_region() {
+    use horizon_anticheat::Config;
+    let (mut hub, _rx) = hub_with_a_guest();
+    hub.set_anticheat(Config {
+        log: String::new(),
+        ..Config::default()
+    });
+    hub.ticks = 40;
+    hub.guests
+        .update(0, |g| g.record.get_or_insert_default().pinged(50));
+    hub.anticheat_pong(0, 51);
+    assert_eq!(hub.guests[0].record.as_ref().unwrap().seen(), None);
+    hub.anticheat_pong(0, 50);
+    assert_eq!(hub.guests[0].record.as_ref().unwrap().seen(), Some(50));
+    assert_eq!(hub.ticks, 40);
 }
