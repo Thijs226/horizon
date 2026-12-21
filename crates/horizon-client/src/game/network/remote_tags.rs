@@ -86,24 +86,41 @@ impl Game<'_> {
             let tags = tags.iter().map(|(tag, ids)| (tag.clone(), members(ids)));
             items.set_tags(registry, tags.collect());
         }
-        for (key, target) in [
-            ("minecraft:entity_type", &mut items.entity_type_tags),
+        items.entity_type_tags_available = r.registries.tags.contains_key("minecraft:entity_type");
+        items.block_entity_type_tags_available = r
+            .registries
+            .tags
+            .contains_key("minecraft:block_entity_type");
+        for (key, target, order) in [
+            (
+                "minecraft:entity_type",
+                &mut items.entity_type_tags,
+                &mut items.entity_type_tag_order,
+            ),
             (
                 "minecraft:block_entity_type",
                 &mut items.block_entity_type_tags,
+                &mut items.block_entity_type_tag_order,
             ),
         ] {
             let Some(tags) = r.registries.tags.get(key) else {
                 continue;
             };
-            let members = |ids: &[i32]| -> std::collections::HashSet<String> {
-                ids.iter().filter_map(|&id| names.name(key, id)).collect()
-            };
+            let mut ordered = std::collections::HashMap::new();
+            for (tag, ids) in tags {
+                let members: Vec<String> = ids
+                    .iter()
+                    .filter_map(|&id| names.name(key, id))
+                    .collect();
+                ordered.insert(tag.clone(), members);
+            }
             *target = Arc::new(
-                tags.iter()
-                    .map(|(tag, ids)| (tag.clone(), members(ids)))
+                ordered
+                    .iter()
+                    .map(|(tag, members)| (tag.clone(), members.iter().cloned().collect()))
                     .collect(),
             );
+            *order = ordered;
         }
         if let Some(entries) = r.registries.registries.get("minecraft:damage_type") {
             let ids = entries.iter().map(|(name, _)| name.clone()).collect();

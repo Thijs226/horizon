@@ -7,8 +7,16 @@ impl horizon_world::loot::LootTags for Items {
             "item" => &self.item_tag_order,
             "block" => &self.block_tag_order,
             "fluid" => &self.fluid_tag_order,
-            "entity_type" => return sorted_members(&self.entity_type_tags, tag),
-            "block_entity_type" => return sorted_members(&self.block_entity_type_tags, tag),
+            "entity_type" => {
+                return ordered_members(&self.entity_type_tag_order, &self.entity_type_tags, tag);
+            }
+            "block_entity_type" => {
+                return ordered_members(
+                    &self.block_entity_type_tag_order,
+                    &self.block_entity_type_tags,
+                    tag,
+                );
+            }
             _ => return Vec::new(),
         }
         .get(tag)
@@ -43,6 +51,19 @@ impl horizon_world::loot::LootTags for Items {
     fn damage_type_in_tag(&self, damage_type: &str, tag: &str) -> Option<bool> {
         Items::damage_type_in_tag(self, damage_type, tag)
     }
+}
+
+/// Members in the resolved order the table now keeps; a table built before the order map
+/// existed (or a test setting only the set) falls back to sorted members.
+fn ordered_members(
+    order: &std::collections::HashMap<String, Vec<String>>,
+    tags: &std::collections::HashMap<String, std::collections::HashSet<String>>,
+    tag: &str,
+) -> Vec<String> {
+    order
+        .get(tag)
+        .cloned()
+        .unwrap_or_else(|| sorted_members(tags, tag))
 }
 
 /// Members of a registry tag the item table keeps only as a set: sorted for a
@@ -97,6 +118,30 @@ mod tests {
     }
 
     #[test]
+    fn with_tags_keeps_entity_and_block_entity_member_order() {
+        let items = Items::for_tests(HashMap::new()).with_tags(
+            None,
+            None,
+            Some(HashMap::from([(
+                "test:undead".into(),
+                vec!["minecraft:zombie".into(), "minecraft:skeleton".into()],
+            )])),
+            Some(HashMap::from([(
+                "test:machines".into(),
+                vec!["minecraft:furnace".into(), "minecraft:chest".into()],
+            )])),
+        );
+        assert_eq!(
+            items.members("entity_type", "test:undead"),
+            ["minecraft:zombie", "minecraft:skeleton"]
+        );
+        assert_eq!(
+            items.members("block_entity_type", "test:machines"),
+            ["minecraft:furnace", "minecraft:chest"]
+        );
+    }
+
+    #[test]
     fn entity_and_block_entity_type_tags_are_read_by_reverse_queries() {
         let mut items = Items::for_tests(HashMap::new());
         items.entity_type_tags = Arc::new(HashMap::from([(
@@ -105,20 +150,33 @@ mod tests {
                 .into_iter()
                 .collect(),
         )]));
+        items.entity_type_tag_order = HashMap::from([(
+            "minecraft:undead".into(),
+            vec!["minecraft:zombie".into(), "minecraft:skeleton".into()],
+        )]);
         items.block_entity_type_tags = Arc::new(HashMap::from([
             (
                 "test:containers".into(),
-                ["minecraft:chest".into()].into_iter().collect(),
+                ["minecraft:chest".into(), "minecraft:furnace".into()]
+                    .into_iter()
+                    .collect(),
             ),
             ("test:empty".into(), std::collections::HashSet::new()),
         ]));
+        items.block_entity_type_tag_order = HashMap::from([
+            (
+                "test:containers".into(),
+                vec!["minecraft:furnace".into(), "minecraft:chest".into()],
+            ),
+            ("test:empty".into(), Vec::new()),
+        ]);
 
         assert!(items.contains("entity_type", "minecraft:undead", "minecraft:zombie"));
         assert!(!items.contains("entity_type", "minecraft:undead", "minecraft:cow"));
         assert!(!items.contains("entity_type", "test:missing", "minecraft:zombie"));
         assert_eq!(
             items.members("entity_type", "minecraft:undead"),
-            ["minecraft:skeleton", "minecraft:zombie"]
+            ["minecraft:zombie", "minecraft:skeleton"]
         );
         assert!(items.members("entity_type", "test:missing").is_empty());
         assert_eq!(
@@ -127,10 +185,10 @@ mod tests {
         );
 
         assert!(items.contains("block_entity_type", "test:containers", "minecraft:chest"));
-        assert!(!items.contains("block_entity_type", "test:containers", "minecraft:furnace"));
+        assert!(items.contains("block_entity_type", "test:containers", "minecraft:furnace"));
         assert_eq!(
             items.members("block_entity_type", "test:containers"),
-            ["minecraft:chest"]
+            ["minecraft:furnace", "minecraft:chest"]
         );
         assert!(items.members("block_entity_type", "test:empty").is_empty());
         assert_eq!(

@@ -159,6 +159,16 @@ fn loot_callbacks_read_bound_damage_type_tags() {
     std::fs::create_dir_all(data.join("tags/damage_type")).unwrap();
     std::fs::write(dir.path().join("items.json"), "{}").unwrap();
     std::fs::write(
+        dir.path().join("entity-types.json"),
+        br#"{"demo:zombie":{}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("registries.json"),
+        br#"{"minecraft:block_entity_type":{"entries":{"demo:furnace":{}}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
         data.join("damage_type/shock.json"),
         br#"{"message_id":"demo.shock","scaling":"never","exhaustion":0.0}"#,
     )
@@ -182,12 +192,12 @@ fn loot_callbacks_read_bound_damage_type_tags() {
     std::fs::create_dir_all(data.join("tags/block_entity_type")).unwrap();
     std::fs::write(
         data.join("tags/entity_type/undead.json"),
-        br#"{"values":["demo:zombie"]}"#,
+        br#"{"values":["demo:zombie",{"id":"demo:absent","required":false}]}"#,
     )
     .unwrap();
     std::fs::write(
         data.join("tags/block_entity_type/machines.json"),
-        br#"{"values":["demo:furnace"]}"#,
+        br#"{"values":["demo:furnace",{"id":"demo:absent","required":false}]}"#,
     )
     .unwrap();
     let defaults = horizon_world::item_defaults::read(dir.path()).unwrap();
@@ -221,6 +231,12 @@ fn loot_callbacks_read_bound_damage_type_tags() {
         listed(view.block_entity_type_tags("demo:hopper")),
         Some(vec![])
     );
+    // Unknown optional members are not resolved, and an unknown requested type
+    // has no tags rather than no data.
+    assert!(!loot_data.in_tag("entity_type", "demo:undead", "demo:absent"));
+    assert!(!loot_data.in_tag("block_entity_type", "demo:machines", "demo:absent"));
+    assert_eq!(listed(view.entity_type_tags("demo:absent")), Some(vec![]));
+    assert_eq!(listed(view.block_entity_type_tags("demo:absent")), Some(vec![]));
     use horizon_world::loot::{LootTags, PackOverlay};
     assert_eq!(
         loot_data.damage_type_in_tag("demo:shock", "demo:mixed"),

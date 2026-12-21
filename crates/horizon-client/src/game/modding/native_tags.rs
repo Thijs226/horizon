@@ -101,6 +101,9 @@ pub(super) fn fluid_tags(items: Option<&Items>, fluid: FluidKey) -> Option<Vec<T
 }
 pub(super) fn entity_type_tags(items: Option<&Items>, entity_type: &str) -> Option<Vec<TagKey>> {
     let items = items?;
+    if !items.entity_type_tags_available {
+        return None;
+    }
     tags_holding(&items.entity_type_tags, entity_type)
 }
 pub(super) fn block_entity_type_tags(
@@ -108,6 +111,9 @@ pub(super) fn block_entity_type_tags(
     block_entity_type: &str,
 ) -> Option<Vec<TagKey>> {
     let items = items?;
+    if !items.block_entity_type_tags_available {
+        return None;
+    }
     tags_holding(&items.block_entity_type_tags, block_entity_type)
 }
 
@@ -649,6 +655,20 @@ mod tests {
             mod_api::Tags::block_entity_type_tags(&TagView(None), "minecraft:furnace"),
             None
         );
+        table.entity_type_tags_available = false;
+        table.block_entity_type_tags_available = false;
+        assert_eq!(
+            mod_api::Tags::entity_type_tags(&TagView(Some(&table)), "minecraft:zombie"),
+            None,
+            "a category the server did not send reads as unavailable"
+        );
+        assert_eq!(
+            mod_api::Tags::block_entity_type_tags(&TagView(Some(&table)), "minecraft:furnace"),
+            None,
+            "a category the server did not send reads as unavailable"
+        );
+        table.entity_type_tags_available = true;
+        table.block_entity_type_tags_available = true;
 
         Arc::make_mut(&mut table.entity_type_tags)
             .get_mut("test:hostile")
