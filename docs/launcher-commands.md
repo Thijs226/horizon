@@ -491,13 +491,21 @@ MCP: `instance_rename`.
 
 ## `horizon-launcher instance delete`
 
-Delete an instance: its folder (worlds, options, packs) goes to the Trash, where you can get it back. Horizon's own instance stays.
+Delete an instance: its folder (worlds, options, packs) goes to the Trash, where you can get it back. Horizon's own instance is only taken off the list, once you have another: its worlds stay on disk, and `instance restore` brings it back.
 
     horizon-launcher instance delete <INSTANCE>
 
 - `INSTANCE`
 
 MCP: `instance_delete`.
+
+## `horizon-launcher instance restore`
+
+Put Horizon's own instance back on the list after it was removed, with its worlds, version, name and launch options.
+
+    horizon-launcher instance restore
+
+MCP: `instance_restore`.
 
 ## `horizon-launcher instance icon`
 
@@ -539,6 +547,7 @@ Keep an instance on one installed Horizon version, or "latest" to follow updates
 
 - `INSTANCE`
 - `VERSION`
+- `--without-failed`: With "latest": when a mod's version that fits the new build can't be installed, go on without that mod instead of staying
 
 MCP: `instance_version`.
 
@@ -924,6 +933,7 @@ Install a pack and what it needs into an instance, by its id or slug (checksums 
 - `--world`: Install the project's data pack into this world of the instance (its name or folder)
 - `--instance`: The instance (default: the selected one)
 - `--everything`: Allow a version made for another Minecraft version
+- `--go-back`: Allow replacing an installed mod of Horizon's registry by an older version, when only that one fits this Horizon version (worlds can lose what the newer one added)
 - `--source` (modrinth, curseforge, horizon)
 
 MCP: `mods_install`.

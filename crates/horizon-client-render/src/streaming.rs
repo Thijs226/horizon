@@ -4090,7 +4090,7 @@ impl Streaming {
         self.waiting.clear();
         self.edge_since = None;
         self.meshing.clear();
-        self.lighting.clear();
+        // `lighting` stays: a save must know whose light is out of date (`owed_light`).
         self.jobs.notify_all();
     }
     /// `abort_generation` for a crash stop: a worker that panicked cannot
@@ -4188,6 +4188,30 @@ impl Streaming {
             || (!aborted
                 && !emergency
                 && (self.decorating > 0 || !self.finishing.is_empty() || !self.viewing.is_empty()))
+    }
+
+    /// The lit columns whose light is behind their blocks: a relight of theirs is queued or
+    /// running, or an edit near them has not been lit yet (light reaches up to 15 blocks, so
+    /// into the eight columns around it). A save writes them as not lit rather than wait.
+    pub fn owed_light(&self, world: &World) -> FxHashSet<(i32, i32)> {
+        let mut owed: FxHashSet<(i32, i32)> = world
+            .dirty_light
+            .iter()
+            .chain(self.lighting.keys())
+            .copied()
+            .collect();
+        let alias = world.chunks.alias();
+        for &((x, _, z), old, new) in &world.light_edits {
+            if self.light_tables.differs(old, new) {
+                for dz in -1..=1 {
+                    for dx in -1..=1 {
+                        owed.insert(alias.chunk((x >> 4) + dx, (z >> 4) + dz));
+                    }
+                }
+            }
+        }
+        owed.retain(|key| world.chunks.get(key).is_some_and(|c| c.lit));
+        owed
     }
 
     /// Check out the proto saves, yielding for late full saves first.
@@ -4690,6 +4714,23 @@ impl Streaming {
         }
         changed
     }
+    /// [`Self::set_transient_forced`]'s hold for a ticket that the loader block at `loader`
+    /// holds ([`crate::mod_chunk_tickets::CompactForced::loader`]). Released like any other.
+    pub fn hold_transient_loader(
+        &mut self,
+        ticket: crate::mod_chunk_tickets::TransientTicket,
+        footprint: crate::mod_chunk_tickets::TicketFootprint,
+        loader: mod_api::ChunkLoader,
+    ) -> bool {
+        let chunk = ticket.chunk;
+        let changed = self
+            .mod_tickets
+            .insert_transient_at(ticket, footprint, Some(loader));
+        if self.settle(chunk) {
+            self.rank_forced(chunk.0, chunk.1, chunk.0, chunk.1);
+        }
+        changed
+    }
     /// Bring `forced` and `compact_forced` in line with who holds `chunk`: true
     /// when it just became forced. The one writer of both sets, which are kept
     /// by stored chunk, as `commanded` is: a mod's ticket may be placed at any
@@ -4909,6 +4950,7 @@ fn compact_at_alias(
     if !alias.is_some() {
         return tickets.compact_at(key);
     }
+    use crate::mod_chunk_tickets::CenterLoader;
     let mut vanilla = false;
     let mut all: Option<crate::mod_chunk_tickets::CompactForced> = None;
     for (x, z) in tickets.chunks().filter(|&(x, z)| alias.chunk(x, z) == key) {
@@ -4920,6 +4962,8 @@ fn compact_at_alias(
         all.also_vanilla |= compact.also_vanilla;
         all.compact_1x1 |= compact.compact_1x1;
         all.compact_3x3 |= compact.compact_3x3;
+        // The stored chunk's loaders stand at its own blocks, not at the alias's.
+        all.loader = CenterLoader::preferred(all.loader, compact.loader.map(|l| l.stored(alias)));
     }
     if let Some(all) = &mut all {
         all.also_vanilla |= vanilla;
@@ -9023,6 +9067,25 @@ mod tests {
         assert!(!mod_holds_at(&tickets, &NO_ALIAS, 25, 0));
         assert!(tickets.remove(&ticket));
         assert!(!mod_holds_at(&tickets, &alias, 25, 0));
+    }
+
+    /// Mobs measure from stored blocks: a loader named at a far alias must stand in its stored
+    /// chunk too.
+    #[test]
+    fn a_loader_at_a_far_alias_stands_in_its_stored_chunk() {
+        let alias = LevelAlias::new(Some(Arc::new(horizon_core::chunk_alias::RepeatX(64))));
+        let mut tickets = ModTickets::default();
+        assert!(tickets.insert_with_footprint(
+            ModTicket {
+                controller: 0,
+                owner: crate::mod_chunk_tickets::TicketOwner::Block([164248, 64, 8]),
+                chunk: (10265, 0),
+                natural_spawning: true,
+            },
+            crate::mod_chunk_tickets::TicketFootprint::Compact3x3,
+        ));
+        let loader = compact_at_alias(&tickets, &alias, (25, 0)).and_then(|c| c.loader);
+        assert_eq!(loader.map(|l| l.block), Some([408, 64, 8]));
     }
 
     #[test]

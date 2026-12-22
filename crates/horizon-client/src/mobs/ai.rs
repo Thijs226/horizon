@@ -3939,9 +3939,22 @@ pub fn requires_custom_persistence(m: &Mob) -> bool {
 }
 /// Mob.checkDespawn, before the tick. Returns false when the mob is discarded.
 fn check_despawn(m: &mut Mob, w: &MobWorld) -> bool {
-    check_despawn_at(m, w.difficulty.effective == 0.0, w.nearest_player)
+    let mut distance = w.nearest_player.map(|p| m.distance_sqr(p));
+    // A loader block counts as a player for how far a monster is: for the idle roll as for the
+    // hard distance. AI still sees only real players.
+    if m.kind.category == "monster"
+        && let Some(loader) = w.loader_distance_sqr(m.position)
+    {
+        distance = Some(distance.map_or(loader, |d| d.min(loader)));
+    }
+    check_despawn_distance(m, w.difficulty.effective == 0.0, distance)
 }
+#[cfg(test)]
 pub(super) fn check_despawn_at(m: &mut Mob, peaceful: bool, nearest_player: Option<Vec3>) -> bool {
+    check_despawn_distance(m, peaceful, nearest_player.map(|p| m.distance_sqr(p)))
+}
+
+fn check_despawn_distance(m: &mut Mob, peaceful: bool, distance: Option<f64>) -> bool {
     // A mannequin is a LivingEntity, which never despawns.
     if m.species() == Species::Mannequin {
         return true;
@@ -3956,10 +3969,9 @@ pub(super) fn check_despawn_at(m: &mut Mob, peaceful: bool, nearest_player: Opti
     if peaceful && !m.kind.allowed_in_peaceful() {
         return false;
     }
-    let Some(p) = nearest_player else {
+    let Some(d) = distance else {
         return true;
     };
-    let d = m.distance_sqr(p);
     let persistent = m.persistent || requires_custom_persistence(m);
     // removeWhenFarAway: animals, villagers, golems, patrols and raiders,
     // zombie villagers being cured and ridden mobs stay, bar the two felines.
@@ -5285,7 +5297,6 @@ mod poison_effect_tests {
     /// shield, and a weaker one still tops it up to its own level (#11386).
     #[test]
     fn absorption_refills_on_every_accepted_add() {
-        use std::sync::Arc;
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")
             .join(horizon_core::VANILLA_VERSION);
@@ -5312,7 +5323,6 @@ mod poison_effect_tests {
     /// `<<` does (#11386).
     #[test]
     fn instant_effects_shift_like_java_on_mobs() {
-        use std::sync::Arc;
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")
             .join(horizon_core::VANILLA_VERSION);
@@ -5342,7 +5352,6 @@ mod poison_effect_tests {
     fn mob_effects_heal_harm_resist_absorb_and_slow_the_fall() {
         let mut test_level = crate::health::TestLevel::new(0);
         let level = &mut test_level.level();
-        use std::sync::Arc;
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")
             .join(horizon_core::VANILLA_VERSION);
@@ -8606,7 +8615,7 @@ mod allay_healing_tests {
                     mob.persistent = true;
                     mob.health = initial;
                     mob.extra.ints[2] = 37;
-                    mob.extra.allay.get_or_insert_with(Default::default);
+                    mob.extra.allay.get_or_insert_default();
                     super::super::allay::set_pickup_cooldown(&mut mob, Some(41));
                     mob.extra.egg_time = 30;
                     assert_eq!(mob.attrs.max_health, 20.0);

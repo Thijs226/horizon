@@ -35,6 +35,12 @@ pub enum Refusal {
         library: String,
         feature: String,
     },
+    /// A package of the mod has a Cargo.toml section that would change how the whole build
+    /// resolves (`[patch]`, `[replace]`, `[workspace]`).
+    Section {
+        mod_id: String,
+        section: &'static str,
+    },
     /// The game build's mod SDK can't be used.
     Sdk(super::sdk_cache::Refusal),
 }
@@ -62,13 +68,76 @@ impl std::fmt::Display for Refusal {
                 "E_NATIVE_FEATURES: {mod} requests unknown Cargo feature {feature} from {library}",
                 &[("mod", mod_id), ("library", library), ("feature", feature)],
             ),
+            Self::Section { mod_id, section } => trf(
+                "{mod}: {error}",
+                &[
+                    ("mod", mod_id),
+                    ("error", &section_reason(section)),
+                ],
+            ),
             Self::Sdk(refusal) => refusal.to_string(),
         };
         f.write_str(&text)
     }
 }
 
+/// The sections of a mod's Cargo.toml files that reach past the mod itself.
+const SECTIONS: [&str; 3] = ["patch", "replace", "workspace"];
+
+/// What the build log says of `section` in a mod's Cargo.toml.
+pub(super) fn section_reason(section: &str) -> String {
+    format!("[{section}] is not allowed in a native mod")
+}
+
 impl Refusal {
+    /// The mod it is about.
+    pub(super) fn mod_id(&self) -> Option<&str> {
+        match self {
+            Self::BuildScript { mod_id }
+            | Self::Features { mod_id }
+            | Self::LibraryFeatures { mod_id, .. }
+            | Self::UnknownFeature { mod_id, .. }
+            | Self::Section { mod_id, .. } => Some(mod_id),
+            Self::Sdk(_) => None,
+        }
+    }
+
+    /// Refuses `manifest`, the Cargo.toml at `path` of a package `mod_id` brings, for a section
+    /// of [`SECTIONS`]: the refusal names the mod, the line under it the file.
+    pub(super) fn check_sections(
+        mod_id: &str,
+        path: &Path,
+        manifest: &toml::Table,
+    ) -> Result<(), String> {
+        match SECTIONS.into_iter().find(|s| manifest.contains_key(*s)) {
+            Some(section) => {
+                let refusal = Self::Section {
+                    mod_id: mod_id.into(),
+                    section,
+                };
+                Err(format!("{refusal}\n{}", path.display()))
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Every refusal of `mod_id` alone, for finding which one a build's error holds.
+    pub(super) fn of_mod(mod_id: &str) -> impl Iterator<Item = Self> {
+        let mod_id = mod_id.to_owned();
+        let sections = SECTIONS.map(|section| Self::Section {
+            mod_id: mod_id.clone(),
+            section,
+        });
+        [
+            Self::BuildScript {
+                mod_id: mod_id.clone(),
+            },
+            Self::Features { mod_id },
+        ]
+        .into_iter()
+        .chain(sections)
+    }
+
     /// What the player reads about it, in the words of a mod that doesn't compile: the code and
     /// its remedy for the mod's author stay in the build log ([`Display`](std::fmt::Display)).
     pub fn plain(&self) -> String {
@@ -82,6 +151,10 @@ impl Refusal {
             | Self::UnknownFeature { mod_id, .. } => trf(
                 "{mod} can't be built here: it asks for build options Horizon's game doesn't offer.",
                 &[("mod", mod_id)],
+            ),
+            Self::Section { mod_id, section } => trf(
+                "{mod} can't be built here: its Cargo.toml has a [{section}] section, which Horizon doesn't allow.",
+                &[("mod", mod_id), ("section", section)],
             ),
             Self::Sdk(refusal) => return refusal.to_string(),
         };
@@ -367,23 +440,17 @@ fn lay_out(whole: &Path, build: &Path, link: bool) -> Result<Package, String> {
     }
     let mut files = Vec::new();
     every_file(whole, &mut files)?;
-    let missing: Vec<&String> = slices
+    let missing: Vec<_> = slices
         .runtime
         .iter()
         .chain(&slices.api)
         .filter(|name| !whole.join(name).is_file())
+        .map(String::as_str)
         .collect();
     if !missing.is_empty() {
         return Err(trf(
             "The prebuilt game is missing files its slices list: {files}.",
-            &[(
-                "files",
-                &missing
-                    .iter()
-                    .map(|name| name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            )],
+            &[("files", &missing.join(", "))],
         ));
     }
     for file in files {
@@ -732,7 +799,7 @@ pub(super) fn uses_raw_internals(project: &api::Project<'_>) -> bool {
 }
 
 /// Whether `project` depends on a crate that is not one of the game's own packages.
-fn registry_dependency(project: &api::Project<'_>) -> bool {
+pub(super) fn registry_dependency(project: &api::Project<'_>) -> bool {
     project.dependency_tables().any(|(_, dependencies)| {
         dependencies.iter().any(|(key, value)| {
             let name = value

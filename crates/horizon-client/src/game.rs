@@ -294,9 +294,6 @@ enum Screen {
     Mod,
     /// PvP & HUD's widget editor (game/interface/hud_editor.rs).
     HudEditor,
-    /// Horizon Studio script screen (`studio_screen_open`): canvas draws
-    /// itself, takes input through the screen hooks, does not draw chat.
-    Studio,
 }
 impl Screen {
     /// The id native mods see for this screen (`ScreenView.id`, the
@@ -328,7 +325,6 @@ impl Screen {
             Screen::DebugOptions => "debug_options",
             Screen::Mod => "mod",
             Screen::HudEditor => "hud_editor",
-            Screen::Studio => "studio",
         }
     }
 }
@@ -2215,9 +2211,8 @@ struct Game<'a> {
     /// The multiplayer server connected to last, and whether it is a Realm; the connection's
     /// lifecycle reaches the hooks through it (`last_server.rs`).
     last_server: horizon_client::last_server::LastServer,
-    /// Replay playback (game/replay.rs), and Horizon Studio's editor on it (game/studio.rs).
+    /// Replay playback (game/runtime/replay.rs).
     pub(super) replay: replay::Replay,
-    pub(super) studio: studio::Studio,
     /// This world is open to the network (game/lan.rs).
     lan: Option<lan::LanHost>,
     /// Single player's server thread, which `remote` is connected to.
@@ -3367,7 +3362,8 @@ impl Game<'_> {
         self.ensure_stateful_entity_table();
         // Spectators ignore block triggers (Entity.isIgnoringBlockTriggers).
         let spectator = self.spectator();
-        let player_box = self.player.as_ref().filter(|_| !spectator).map(|p| {
+        let triggers_blocks = !spectator && !self.current_staff_vanished();
+        let player_box = self.player.as_ref().filter(|_| triggers_blocks).map(|p| {
             let w = f64::from(p.dimensions.width) / 2.0;
             (
                 [p.position.x - w, p.position.y, p.position.z - w],
@@ -3420,12 +3416,12 @@ impl Game<'_> {
         } else {
             Default::default()
         };
-        let building_player_boxes =
-            (players && self.lan_acting.is_some()).then(|| self.lan_building_boxes.boxes(self.dim));
+        let building_player_boxes = (players && self.lan_acting.is_some())
+            .then(|| self.lan_building_boxes.boxes(self.dim, self.lan.as_ref()));
         let fire_players: Vec<[f64; 3]> = self
             .player
             .iter()
-            .filter(|_| !spectator)
+            .filter(|_| triggers_blocks)
             .map(|p| [p.position.x, p.position.y, p.position.z])
             .chain(guest_fire)
             .collect();
@@ -3452,7 +3448,7 @@ impl Game<'_> {
         for key in self
             .container
             .into_iter()
-            .filter(|_| !spectator)
+            .filter(|_| triggers_blocks)
             .chain(guest_containers)
         {
             open_containers.push(key);
@@ -3798,32 +3794,45 @@ impl Game<'_> {
             .ui
             .rules
             .bool_at(horizon_client::gamerules::vanilla::SPECTATORS_GENERATE_CHUNKS);
-        let mut players: Vec<((i32, i32), bool)> = self.lan.as_ref().map_or_else(Vec::new, |h| {
-            h.hub
+        let view_distance = self.settings.render_distance.clamp(2, 32);
+        let mut viewed = self.viewed_tickets();
+        let mut players = Vec::new();
+        // Even a skipped spectator must keep the headless tick-everywhere fallback off.
+        let mut any_player = self.player.is_some();
+        if let Some(host) = &mut self.lan {
+            // A region can inherit a guest before its first network visibility sync.
+            host.hub.sync_shared_names();
+            for guest in host
+                .hub
                 .guests
                 .iter()
-                .filter(|g| h.hub.here(g))
-                .filter(|g| !g.is_fake()) // fake players hold small forced tickets below
-                // A mod's view centre loads around it as around the player, who keeps their own
-                // chunks loaded where they stand (`Hub::set_view_center`).
-                .flat_map(|g| {
-                    std::iter::once((g.ticket_chunk(), g.spectator()))
-                        .chain(g.view_center.map(|c| (c, g.spectator())))
-                })
-                .collect()
-        });
-        if let Some(p) = &self.player {
+                .filter(|g| host.hub.here(g) && !g.is_fake())
+            {
+                any_player = true;
+                // A mod's view centre supplements the player's own ticket.
+                let centers = std::iter::once(guest.ticket_chunk()).chain(guest.view_center);
+                if host.staff_vanished(guest.uuid) {
+                    viewed.extend(centers.map(|center| {
+                        horizon_client::ticket_levels::ViewedTicket {
+                            center,
+                            radius: view_distance + 1,
+                            ticking: false,
+                        }
+                    }));
+                } else if game_mode::loads_chunks(rule, guest.spectator()) {
+                    players.extend(centers);
+                }
+            }
+        }
+        if let Some(p) = &self.player
+            && !self.acting_view_only()
+            && game_mode::loads_chunks(rule, self.spectator())
+        {
             players.push((
-                (
-                    (p.position.x.floor() as i32) >> 4,
-                    (p.position.z.floor() as i32) >> 4,
-                ),
-                self.spectator(),
+                (p.position.x.floor() as i32) >> 4,
+                (p.position.z.floor() as i32) >> 4,
             ));
         }
-        // A spectator the rule skips is still a player: a game that has one
-        // must not take the headless fixtures' tick-everywhere case below.
-        let any_player = !players.is_empty();
         let sources = (!self.options.execution_role.is_client() || any_player).then(|| {
             let mut forced = Vec::with_capacity(self.streaming.forced.len());
             let mut compact = Vec::with_capacity(self.streaming.compact_forced.len());
@@ -3849,11 +3858,7 @@ impl Game<'_> {
                 }
             }
             horizon_client::ticket_levels::Sources {
-                players: players
-                    .into_iter()
-                    .filter(|&(_, spectator)| game_mode::loads_chunks(rule, spectator))
-                    .map(|(chunk, _)| chunk)
-                    .collect(),
+                players,
                 forced,
                 compact,
                 // Filled from the `PORTAL` tickets by `update`.
@@ -3864,8 +3869,8 @@ impl Game<'_> {
                 dragon: (self.dimension_type().has_ender_dragon_fight
                     && self.fight.arena_watched())
                 .then_some((0, 0)),
-                viewed: self.viewed_tickets(),
-                view_distance: self.settings.render_distance.clamp(2, 32),
+                viewed,
+                view_distance,
                 // As written: DistanceManager.getPlayerTicketLevel floors the level, not the
                 // distance (the integrated server raises its window's option to 2 itself).
                 simulation_distance: self.settings.simulation_distance,
@@ -5699,13 +5704,6 @@ impl Game<'_> {
     /// `Camera.setRotation`: the camera's orientation, turned round in
     /// third-person front view.
     pub(super) fn camera_orientation(&self) -> glam::Quat {
-        if self.studio.flying() {
-            return camera_rotation(
-                horizon_client::camera::CameraType::FirstPerson,
-                self.studio.freecam.yaw,
-                self.studio.freecam.pitch,
-            ) * glam::Quat::from_rotation_z(self.studio.freecam.roll.to_radians());
-        }
         let rotation = match self.posed_rotation {
             // The frame's camera, already turned round in front view.
             Some((yaw, pitch)) => {
@@ -6501,6 +6499,14 @@ impl Game<'_> {
     }
 
     fn finish_open_world(&mut self, prepared: world_loading::PreparedWorld) -> Result<()> {
+        self.finish_open_world_with_sync(prepared, None)
+    }
+
+    fn finish_open_world_with_sync(
+        &mut self,
+        prepared: world_loading::PreparedWorld,
+        sync: Option<lan::sync::SyncPreload>,
+    ) -> Result<()> {
         self.reset_tutorial();
         // Another world: its generator, not the last one's Density line.
         self.debug_density.borrow_mut().clear();
@@ -6572,6 +6578,13 @@ impl Game<'_> {
                 .map(|tables| tables.bound.files.clone()),
         )
         .map_err(|e| format!("world registries: {e}"))?;
+        // Adopt the no-pack preload before mod hooks below call `registry_sync()`;
+        // otherwise `sync_data` misses the cache and builds network recipes twice (#25257).
+        if let Some(sync) = sync {
+            horizon_client::spans::startup::time("server.sync_adopt", || {
+                sync.adopt(&pack_files(&self.world_tables))
+            });
+        }
         // Warm this world's pack-aware loot data before gameplay can unpack
         // a container's pending table on its first inventory access.
         self.load_server_loot();
@@ -8643,6 +8656,14 @@ impl Game<'_> {
             let progress = Some(starting.handle.load_view())
                 .filter(|v| v.has_progress())
                 .map(|v| v.server_progress());
+            let view = starting.handle.load_view().clone();
+            let drawn_progress = view.has_progress().then_some(self.loading_progress);
+            let mut style = mod_api::LevelLoadingStyle::new();
+            self.native_level_loading_style(
+                mod_api::DimensionTransitionReason::Other,
+                drawn_progress,
+                &mut style,
+            );
             horizon_client::widgets::begin_screen(|| {
                 screen_info::level_loading(progress, &screen_info::tr)
             });
@@ -8662,20 +8683,13 @@ impl Game<'_> {
                     false,
                 );
                 // The chunk map and progress are the server thread's.
-                let view = self
-                    .integrated_starting
-                    .as_ref()
-                    .map(|s| s.handle.load_view().clone());
-                let status = |x: i32, z: i32| view.as_ref().and_then(|v| v.status(x, z));
-                let progress = view
-                    .as_ref()
-                    .is_some_and(|v| v.has_progress())
-                    .then_some(self.loading_progress);
+                let status = |x: i32, z: i32| view.status(x, z);
                 horizon_client::level_loading::draw(
                     &mut hud,
                     &self.gui.atlas,
                     Some(&status),
-                    progress,
+                    drawn_progress,
+                    &style,
                 );
                 pr.lap("pr_loading");
                 drop(prepare);
@@ -8683,7 +8697,7 @@ impl Game<'_> {
             }
             return Ok(false);
         }
-        if self.pending_entry.is_some() {
+        if self.pending_entry.is_some() && !self.graphics_api_shown() {
             if let (Some(renderer), Some(loader)) = (&mut self.renderer, &self.rest_loader) {
                 horizon_client::widgets::begin_screen(|| {
                     screen_info::level_loading(Some(loader.progress.fraction()), &screen_info::tr)
@@ -8823,7 +8837,7 @@ impl Game<'_> {
         let camera_alpha = self.clock.camera_fraction();
         self.apply_requested_camera_type();
         let vanilla = self.camera_view(camera_alpha as f32);
-        let mod_camera = !self.shows_panorama() && !self.studio.flying();
+        let mod_camera = !self.shows_panorama();
         let view = vanilla.map(|view| {
             if mod_camera {
                 self.native_camera_pose_now(camera_alpha as f32, view)
@@ -9047,11 +9061,7 @@ impl Game<'_> {
             Vec::new()
         };
         pr.lap("pr_native_visuals");
-        let view = if self.studio.flying() {
-            glam::Mat4::from_quat(self.camera_orientation().conjugate())
-        } else {
-            horizon_client::camera::view_matrix(view_yaw, view_pitch)
-        };
+        let view = horizon_client::camera::view_matrix(view_yaw, view_pitch);
         let at = camera.to_array();
         // GameRenderer.render3dHud: the debug crosshair, first person with the HUD shown.
         let mut crosshair = horizon_client::gizmos::Gizmos::default();
@@ -9186,7 +9196,7 @@ impl Game<'_> {
         } else {
             self.fov_degrees(camera_alpha as f32, camera.to_array())
         };
-        let camera_effects = fov::camera_effects_enabled(title, self.studio.flying());
+        let camera_effects = !title;
         let bob = if !camera_effects {
             glam::Mat4::IDENTITY
         } else {
@@ -9297,7 +9307,7 @@ impl Game<'_> {
                 }
                 let params = effect.params.map(|v| if v.is_finite() { v } else { 0.0 });
                 polytone_extras
-                    .get_or_insert_with(Default::default)
+                    .get_or_insert_default()
                     .mod_effects
                     .insert(effect.id.to_string(), params);
             }
@@ -9493,7 +9503,7 @@ impl Game<'_> {
             self.client_particle_geometry(camera, alpha, fov_degrees, &mut entities);
         }
         let mut world_geometry = self.world_geometry.take().expect("view storage");
-        let mut g = self.fill_world_geometry(
+        let g = self.fill_world_geometry(
             title,
             camera.to_array(),
             view,
@@ -9502,9 +9512,8 @@ impl Game<'_> {
             &mut entities,
         );
         // FishingHookRenderer's line, then DebugRenderer: chunk borders and
-        // hitboxes (F3+G, F3+B), studio and mod rims in their usual order.
+        // hitboxes (F3+G, F3+B) and mod rims in their usual order.
         let have_rims = lines.len() != fishing_end;
-        self.studio_camera_path(&mut g);
         let gizmo_count = g.lines.len();
         lines.extend(g.lines);
         if have_rims {
@@ -10109,7 +10118,8 @@ impl Game<'_> {
                 return;
             }
         }
-        if self.pending_entry.is_some()
+        let entering = self.pending_entry.is_some() && !self.graphics_api_shown();
+        if entering
             && matches!(&event, WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed
                     && event.physical_key == PhysicalKey::Code(KeyCode::Escape))
@@ -10119,7 +10129,7 @@ impl Game<'_> {
             self.perf.cancel_world_opening();
             return;
         }
-        if (self.pending_entry.is_some() || self.integrated_starting.is_some())
+        if (entering || self.integrated_starting.is_some())
             && !matches!(
                 &event,
                 WindowEvent::CloseRequested
@@ -10444,9 +10454,6 @@ impl Game<'_> {
                         let previous = self.cursor;
                         self.cursor = b.project(position);
                         let editor_active = self.active_editor_overlay().is_some();
-                        if !editor_active && self.studio_mouse_dragged(b.width) {
-                            return Ok(());
-                        }
                         match self.screen_mouse_dragged(previous, b) {
                             native_hooks::ScreenMousePre::Canceled => return Ok(()),
                             native_hooks::ScreenMousePre::Passed(post) => {
@@ -10815,7 +10822,7 @@ impl Game<'_> {
                         self.debug_keys
                             .mouse_button(&self.settings.keys, &name, false);
                     }
-                    if self.studio_mouse_input(pressed, button) {
+                    if self.replay_takes_click() {
                         return Ok(());
                     }
                     if matches!(self.screen, Screen::Inventory | Screen::Creative)
@@ -11302,7 +11309,6 @@ impl Game<'_> {
                     if advance_frame {
                         self.frame_ticks = elapsed.as_secs_f32() * 20.0;
                         self.upload_pace.frame(elapsed);
-                        self.studio_fly(elapsed);
                         // Arrow-key camera controls belong to gameplay; chat and
                         // other screens use the same keys for their own navigation.
                         if self.screen == Screen::Playing
@@ -11471,6 +11477,7 @@ impl Game<'_> {
                             self.native_client_pause_change_post(paused);
                         }
                     }
+                    self.service_integrated_lod_eviction();
                     if let Some(server) = &self.integrated {
                         server.set_paused(self.pause);
                         server.set_distances(
@@ -12314,7 +12321,6 @@ impl<'a> Game<'a> {
             local_chat_tree: None,
             last_server: Default::default(),
             replay: Default::default(),
-            studio: Default::default(),
             lan: None,
             integrated: None,
             level_shapes: Default::default(),
@@ -12628,6 +12634,9 @@ pub(crate) fn run_with(
     if let Some(api) = watchdog_api {
         early_settings.horizon.watchdog_api = Some(api);
         early_settings.horizon.watchdog_driver = None;
+    }
+    if let Some(dir) = &marker_dir {
+        graphics_api::try_chosen(dir, &mut early_settings);
     }
     let disabled = early_settings.mods.effective_disabled(&options.mods.native);
     options.mods.capture_code_switches(&disabled);

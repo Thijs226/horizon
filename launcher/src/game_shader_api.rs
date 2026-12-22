@@ -95,6 +95,18 @@ pub fn for_home(home: &Path) -> Operation {
     ))
 }
 
+/// [`for_home`], going by installed build `tag` instead of the one the folder's instance plays:
+/// what its mods will meet once it moves there.
+pub(crate) fn for_build(home: &Path, tag: &str) -> Operation {
+    let (lines, unsaid) = of_game(Some(tag.to_owned()), true);
+    begin((
+        Some(home.to_owned()),
+        lines,
+        Rc::new(Target::new(Some(tag.to_owned()))),
+        unsaid,
+    ))
+}
+
 fn begin(operation: Current) -> Operation {
     let outer = OPERATION.with(|current| current.borrow_mut().replace(operation));
     Operation { outer: Some(outer) }
@@ -464,8 +476,13 @@ pub mod tests {
 
     /// Runs `run` as an operation on a game that serves the shader API lines `lines`.
     pub fn with_game<T>(lines: &[&str], run: impl FnOnce() -> T) -> T {
+        with_target(lines, Rc::default(), run)
+    }
+
+    /// [`with_game`] for the installed version `target`.
+    pub(crate) fn with_target<T>(lines: &[&str], target: Rc<Target>, run: impl FnOnce() -> T) -> T {
         let lines = lines.iter().map(|line| (*line).to_owned()).collect();
-        let _game = begin((None, lines, Rc::default(), None));
+        let _game = begin((None, lines, target, None));
         run()
     }
 
