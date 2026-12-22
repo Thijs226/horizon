@@ -81,11 +81,12 @@ fn execute(
     }
     if matches!(incoming.body, Body::Work(_)) || incoming.receiver.thread == HandlerThread::Main {
         let epoch = incoming.epoch.clone();
-        // An ordered main queue keeps later inputs behind this handler. Only there
-        // can the connection's receiving turn leave the event and release the reader
-        // when publication finishes; configuration keeps the turn until the handler
-        // completes because its batch has no ordered per-connection inbox.
-        let turn = if main.keeps_main_order() {
+        // The client's ordered main stream keeps later inputs behind this handler.
+        // Only there can the connection's receiving turn leave the event and release
+        // the reader when publication finishes; server play and configuration keep
+        // the turn until the handler completes to protect the shared state behind
+        // their queues.
+        let turn = if main.releases_main_turn() {
             incoming.turn.take()
         } else {
             None
