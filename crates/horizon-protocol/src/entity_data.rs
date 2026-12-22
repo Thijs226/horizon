@@ -1716,7 +1716,6 @@ mod tests {
         assert_eq!(colour([2.0, -0.5, 0.0]) as u32, 0xFFFE_8000);
     }
 
-
     /// Every serializer the reader decodes reports the exact bytes of its value, and ignores what
     /// follows it.
     #[test]
