@@ -2353,6 +2353,11 @@ fn receive_play(
                 let _ = emit(send, &mut batch, Event::PackPop(p.id));
             }
             play::Clientbound::StartConfiguration(_) => {
+                // MAIN payloads received before this packet no longer hold the reader:
+                // let their handlers run before the epoch that owns them ends.
+                if let Some(epoch) = payloads.epoch() {
+                    epoch.wait_main();
+                }
                 payloads.begin_configuration();
                 let next_epoch = {
                     // The game encodes its answers by `configuring`, read under this
