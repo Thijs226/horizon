@@ -311,7 +311,7 @@ impl Launcher {
                 .w_full()
                 .gap(px(8.))
                 .child(field)
-                .child(
+                .child(crate::pad_nav::viewport_scope(
                     crate::glass::plate(radius::PANEL)
                         .id("settings-nav-strip")
                         .flex_none()
@@ -322,7 +322,7 @@ impl Launcher {
                         .gap(px(4.))
                         .p(px(6.))
                         .children(items),
-                )
+                ))
                 .into_any_element()
         };
         let sections = if found {
@@ -342,13 +342,14 @@ impl Launcher {
                         .child(tr("Try another word, or clear the search.")),
                 )]
         };
-        let pane = div()
-            .id("settings-pane")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.settings_pane)
+        let pane = crate::pad_nav::viewport_scope(
+            div()
+                .id("settings-pane")
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.settings_pane)
             // A scroll redraws the pane from its layer without rendering the page again, so the
             // list follows it here: on the next frame, once the offset has moved, and only when
             // the section changed.
@@ -362,9 +363,10 @@ impl Launcher {
             .rounded(px(radius::PANEL))
             .flex()
             .flex_col()
-            .gap(px(16.))
-            .pb(px(8.))
-            .children(sections);
+                .gap(px(16.))
+                .pb(px(8.))
+                .children(sections),
+        );
         let content = if wide {
             div()
                 .flex()

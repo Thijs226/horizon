@@ -263,11 +263,7 @@ impl Render for Launcher {
                 match k.key.as_str() {
                     "tab" => {
                         KEYBOARD.store(true, Ordering::Relaxed);
-                        if k.modifiers.shift {
-                            window.focus_prev(cx);
-                        } else {
-                            window.focus_next(cx);
-                        }
+                        crate::pad_nav::tab(k.modifiers.shift, window, cx);
                     }
                     "escape" if this.welcome_escape() => {}
                     "escape" if this.consent_escape() => {}

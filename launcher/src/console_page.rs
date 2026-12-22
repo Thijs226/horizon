@@ -716,10 +716,10 @@ impl Launcher {
             None => {}
         }
         let shown = lines.len().saturating_sub(LOG_LINES);
-        let body = self
-            .console
-            .log_box()
-            .h(px(320.))
+        let body = crate::pad_nav::viewport_scope(
+            self.console
+                .log_box()
+                .h(px(320.))
             .p(px(10.))
             .bg(t.well)
             .children(empty.map(|note| div().text_color(t.muted).child(note)))
@@ -730,7 +730,7 @@ impl Launcher {
                     _ => t.ink_soft,
                 };
                 div().text_color(color).child(line)
-            }));
+            })));
         Some((header, section.child(body)))
     }
 }
@@ -1007,10 +1007,10 @@ impl Launcher {
                     .text_color(white(ink::QUIET))
                     .child(title),
             );
-        let log = self
-            .console
-            .log_box()
-            .flex_1()
+        let log = crate::pad_nav::viewport_scope(
+            self.console
+                .log_box()
+                .flex_1()
             .min_h_0()
             .px(px(14.))
             .py(px(10.))
@@ -1042,7 +1042,7 @@ impl Launcher {
                         .h(px(14.))
                         .bg(ui::color(ui::look().accent)),
                 )
-            });
+            }));
         let terminal = div()
             .flex()
             .flex_col()
@@ -1084,10 +1084,12 @@ mod tests {
                     Level::All,
                 );
                 self.shown = view.lines.join("\n");
-                self.console.log_box().h(px(60.)).children(
-                    view.lines
-                        .into_iter()
-                        .map(|line| div().h(px(20.)).child(line)),
+                crate::pad_nav::viewport_scope(
+                    self.console.log_box().h(px(60.)).children(
+                        view.lines
+                            .into_iter()
+                            .map(|line| div().h(px(20.)).child(line)),
+                    ),
                 )
             }
         }

@@ -13,10 +13,10 @@
 //! again from the last one keeps places from before a scroll.
 
 use gpui::{
-    point, px, App, Bounds, Edges, Element, ElementId, FocusHandle, GlobalElementId, Hitbox,
-    HitboxBehavior, InspectorElementId, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, LayoutId,
-    Length, MouseMoveEvent, Pixels, PlatformInput, Point, Position, ScrollDelta, ScrollEvent,
-    ScrollSource, Style, TouchPhase, Window, WindowId,
+    point, px, AnyElement, App, Bounds, Edges, Element, ElementId, FocusHandle, GlobalElementId,
+    Hitbox, HitboxBehavior, InspectorElementId, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke,
+    LayoutId, Length, MouseMoveEvent, Pixels, PlatformInput, Point, Position, ScrollDelta,
+    ScrollEvent, ScrollSource, Style, TouchPhase, Window, WindowId,
 };
 use std::cell::{Cell, RefCell};
 
@@ -69,6 +69,8 @@ struct Drawn {
     bounds: Bounds<Pixels>,
     /// The part of the window its scroll areas and plates let it show in.
     clip: Bounds<Pixels>,
+    /// Enclosing scroll viewports recorded at paint time, outermost first, before inner cuts.
+    viewports: Vec<Bounds<Pixels>>,
 }
 
 impl Drawn {
@@ -92,6 +94,8 @@ pub(crate) enum Want {
     Move(Dir),
     /// A: press the focused control, or focus Play when nothing has the focus.
     Activate,
+    /// Tab: scroll the newly focused control into its list's view.
+    Reveal,
 }
 
 thread_local! {
@@ -104,11 +108,133 @@ thread_local! {
     static QUEUED: Cell<Option<Want>> = const { Cell::new(None) };
     /// Where the focus was put last, the right stick's point.
     static FOCUS_AT: Cell<Option<Point<Pixels>>> = const { Cell::new(None) };
+    /// Scroll viewports being painted, innermost last.
+    static VIEWPORT_STACK: RefCell<Vec<Bounds<Pixels>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Wraps a scroll container, recording its bounds as the viewport for the marks painted inside
+/// it. Inner cuts and plates can then clip a mark to an empty rectangle, while the recorded
+/// viewport still tells [`reveal`] where its list shows.
+pub(crate) struct ViewportScope {
+    child: Option<AnyElement>,
+    left: Pixels,
+    right: Pixels,
+    top: Pixels,
+    bottom: Pixels,
+}
+
+pub(crate) fn viewport_scope(child: impl IntoElement) -> ViewportScope {
+    viewport_scope_inset(child, px(0.), px(0.), px(0.), px(0.))
+}
+
+/// Like [`viewport_scope`], with the viewport shrunk by overlays on its edges (such as the
+/// nav strip's scroll arrows).
+pub(crate) fn viewport_scope_inset(
+    child: impl IntoElement,
+    left: Pixels,
+    right: Pixels,
+    top: Pixels,
+    bottom: Pixels,
+) -> ViewportScope {
+    ViewportScope {
+        child: Some(child.into_any_element()),
+        left,
+        right,
+        top,
+        bottom,
+    }
+}
+
+impl IntoElement for ViewportScope {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for ViewportScope {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let layout = self
+            .child
+            .as_mut()
+            .expect("ViewportScope::request_layout called once")
+            .request_layout(window, cx);
+        (layout, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let viewport = Bounds::new(
+            point(bounds.left() + self.left, bounds.top() + self.top),
+            gpui::size(
+                (bounds.size.width - self.left - self.right).max(px(0.)),
+                (bounds.size.height - self.top - self.bottom).max(px(0.)),
+            ),
+        );
+        VIEWPORT_STACK.with_borrow_mut(|stack| stack.push(viewport));
+        if let Some(child) = &mut self.child {
+            child.prepaint(window, cx);
+        }
+        VIEWPORT_STACK.with_borrow_mut(|stack| {
+            stack.pop();
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(child) = &mut self.child {
+            child.paint(window, cx);
+        }
+    }
 }
 
 /// Asks for `want` on the next frame drawn whole.
 pub(crate) fn ask(want: Want, window: &mut Window) {
     ask_with(want, true, window);
+}
+
+/// Moves the keyboard focus with Tab or Shift+Tab, then scrolls the newly focused control into
+/// its list's view after the next frame records the marks.
+pub(crate) fn tab(shift: bool, window: &mut Window, cx: &mut App) {
+    if shift {
+        window.focus_prev(cx);
+    } else {
+        window.focus_next(cx);
+    }
+    ask(Want::Reveal, window);
 }
 
 fn ask_with(want: Want, may_scroll: bool, window: &mut Window) {
@@ -152,12 +278,18 @@ fn answer(
         .as_ref()
         .and_then(|f| focused_mark(f, drawn, window));
     let Some(c) = current else {
-        if let Some(home) = start(drawn, window) {
-            focus(home, drawn, window, cx);
+        if !matches!(want, Want::Reveal) {
+            if let Some(home) = start(drawn, window) {
+                focus(home, drawn, window, cx);
+            }
         }
         return false;
     };
     match want {
+        Want::Reveal => {
+            let (scrolled, _) = reveal(&drawn[c], drawn, window, cx);
+            may_scroll && scrolled
+        }
         Want::Activate => {
             if drawn[c].field.is_some() {
                 steam_keyboard();
@@ -255,7 +387,7 @@ fn focus(i: usize, drawn: &[Drawn], window: &mut Window, cx: &mut App) -> bool {
     if focused {
         // The pointer follows: a row shows the buttons it shows under the pointer, and a tooltip
         // says what an icon does.
-        let at = reveal(target, window, cx);
+        let (_, at) = reveal(target, drawn, window, cx);
         window.dispatch_event(
             PlatformInput::MouseMove(MouseMoveEvent {
                 position: at,
@@ -299,39 +431,149 @@ fn focus_control(target: &Drawn, drawn: &[Drawn], window: &mut Window, cx: &mut 
     false
 }
 
-/// Scrolls the control's list so all of it shows, with a little room, as the wheel would. The
-/// control's middle after the scroll.
-fn reveal(d: &Drawn, window: &mut Window, cx: &mut App) -> Point<Pixels> {
-    let (b, clip) = (d.bounds, d.clip);
-    let room = px(16.);
-    let along = |lo: Pixels, hi: Pixels, view_lo: Pixels, view_hi: Pixels| {
-        if lo < view_lo || hi - lo > view_hi - view_lo {
-            // Above the view, or taller than it: its top at the view's top.
-            view_lo + room - lo
-        } else if hi > view_hi {
-            view_hi - hi - room
-        } else {
-            px(0.)
-        }
-    };
-    let by = point(
-        along(b.left(), b.right(), clip.left(), clip.right()),
-        along(b.top(), b.bottom(), clip.top(), clip.bottom()),
-    );
-    let at = point(
-        b.center()
-            .x
-            .clamp(clip.left() + px(1.), clip.right() - px(1.)),
-        b.center()
-            .y
-            .clamp(clip.top() + px(1.), clip.bottom() - px(1.)),
-    );
-    if by != Point::default() {
-        wheel(at, by, window, cx);
+/// Whether `clip` is large enough for clamping a point inside it.
+fn usable_clip(clip: Bounds<Pixels>) -> bool {
+    clip.size.width > px(2.) && clip.size.height > px(2.)
+}
+
+/// The scroll viewport that shows `d`, for its scroll math and synthetic wheel point. The
+/// viewport recorded at paint time is used even when an inner cut leaves the clip empty or
+/// partial. Marks painted outside a [`ViewportScope`] fall back to their usable clip, or borrow
+/// another mark's clip in the same column, excluding fixed bars whose root clip covers the whole
+/// window.
+fn reveal_clip(d: &Drawn, drawn: &[Drawn], window: &Window) -> Bounds<Pixels> {
+    if let Some(viewport) = d.viewports.iter().rev().copied().find(|v| usable_clip(*v)) {
+        return viewport;
     }
-    let after = point(at.x + by.x, at.y + by.y);
+    if usable_clip(d.clip) {
+        return d.clip;
+    }
+    let window_clip = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
+    let center_x = d.bounds.center().x;
+    let candidates: Vec<&Drawn> = drawn
+        .iter()
+        .filter(|m| m.window == d.window && usable_clip(m.clip))
+        .filter(|m| m.clip.left() <= center_x && center_x <= m.clip.right())
+        .filter(|m| {
+            m.clip.size.width < window_clip.size.width
+                || m.clip.size.height < window_clip.size.height
+        })
+        .collect();
+    let fits = candidates
+        .iter()
+        .copied()
+        .filter(|m| {
+            m.clip.size.width >= d.bounds.size.width && m.clip.size.height >= d.bounds.size.height
+        })
+        .min_by(|a, b| gap(a.clip, d.bounds).total_cmp(&gap(b.clip, d.bounds)));
+    if let Some(m) = fits {
+        return m.clip;
+    }
+    candidates
+        .into_iter()
+        .max_by(|a, b| {
+            area(a.clip)
+                .partial_cmp(&area(b.clip))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map_or(window_clip, |m| m.clip)
+}
+
+fn gap(a: Bounds<Pixels>, b: Bounds<Pixels>) -> f32 {
+    let dx = f32::from(a.left().max(b.left()) - a.right().min(b.right())).max(0.);
+    let dy = f32::from(a.top().max(b.top()) - a.bottom().min(b.bottom())).max(0.);
+    dx * dx + dy * dy
+}
+
+/// Scrolls the control's list so all of it shows, with a little room, as the wheel would. With
+/// nested scroll areas, the outermost one that clips the control scrolls this pass; the caller
+/// asks again on the next frame so the next container sees the moved control. True when a wheel
+/// step was sent.
+fn reveal(d: &Drawn, drawn: &[Drawn], window: &mut Window, cx: &mut App) -> (bool, Point<Pixels>) {
+    let b = d.bounds;
+    let mut views: Vec<Bounds<Pixels>> = d
+        .viewports
+        .iter()
+        .copied()
+        .filter(|v| usable_clip(*v))
+        .collect();
+    if views.is_empty() {
+        views.push(reveal_clip(d, drawn, window));
+    }
+    let mut scrolled = false;
+    let mut center = b.center();
+    for (i, view) in views.iter().enumerate().rev() {
+        let by = point(
+            along(b.left(), b.right(), view.left(), view.right()),
+            along(b.top(), b.bottom(), view.top(), view.bottom()),
+        );
+        if by == Point::default() {
+            continue;
+        }
+        // The visible part of this viewport, and a wheel point clear of deeper nested lists so
+        // the event reaches this container instead of scrolling one inside it.
+        let mut area = *view;
+        for outer in &views[..i] {
+            area = area.intersect(outer);
+        }
+        if !usable_clip(area) {
+            continue;
+        }
+        let at = wheel_point(area, &views[i + 1..], b.center());
+        wheel(at, by, window, cx);
+        center = point(center.x + by.x, center.y + by.y);
+        scrolled = true;
+        break;
+    }
+    let innermost = views.last().copied().unwrap_or_else(|| reveal_clip(d, drawn, window));
+    let after = point(
+        center.x.clamp(innermost.left() + px(1.), innermost.right() - px(1.)),
+        center.y.clamp(innermost.top() + px(1.), innermost.bottom() - px(1.)),
+    );
     FOCUS_AT.set(Some(after));
-    after
+    (scrolled, after)
+}
+
+/// A wheel point inside `area` that no deeper viewport covers, preferring the control's middle.
+fn wheel_point(area: Bounds<Pixels>, deeper: &[Bounds<Pixels>], prefer: Point<Pixels>) -> Point<Pixels> {
+    let inside = |p: Point<Pixels>, b: Bounds<Pixels>| {
+        b.left() <= p.x && p.x <= b.right() && b.top() <= p.y && p.y <= b.bottom()
+    };
+    let clamped = point(
+        prefer.x.clamp(area.left() + px(1.), area.right() - px(1.)),
+        prefer.y.clamp(area.top() + px(1.), area.bottom() - px(1.)),
+    );
+    if deeper.iter().all(|v| !inside(clamped, *v)) {
+        return clamped;
+    }
+    let xs = [area.left() + px(1.), area.center().x, area.right() - px(1.)];
+    let ys = [area.top() + px(1.), area.center().y, area.bottom() - px(1.)];
+    for &y in &ys {
+        for &x in &xs {
+            let p = point(x, y);
+            if inside(p, area) && deeper.iter().all(|v| !inside(p, *v)) {
+                return p;
+            }
+        }
+    }
+    clamped
+}
+
+/// How far to scroll one axis so the control's span `lo..hi` shows inside the viewport
+/// `view_lo..view_hi`, with a little room. A control that nearly fills the view keeps its
+/// leading edge visible; a smaller one keeps its trailing edge inside.
+fn along(lo: Pixels, hi: Pixels, view_lo: Pixels, view_hi: Pixels) -> Pixels {
+    let room = px(16.);
+    if lo < view_lo || (hi > view_hi && hi - lo + 2. * room > view_hi - view_lo) {
+        // Above or left of the view, or so large that both margins do not fit: leading edge
+        // just inside the view.
+        view_lo + room - lo
+    } else if hi > view_hi {
+        // Below or right of the view: its trailing edge inside, with room.
+        view_hi - hi - room
+    } else {
+        px(0.)
+    }
 }
 
 /// The right stick: scrolls the list under the focus (the window's middle before the D-pad put
@@ -538,6 +780,7 @@ impl Element for Mark {
             hitbox,
             bounds,
             clip: window.content_mask().bounds,
+            viewports: VIEWPORT_STACK.with_borrow(Clone::clone),
         };
         DRAWN.with_borrow_mut(|d| d.push(drawn));
     }
@@ -562,6 +805,542 @@ mod tests {
 
     fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
         Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+    }
+
+    use gpui::{div, prelude::*, Context, FocusHandle, Render, ScrollHandle};
+
+    struct ScrollList {
+        scroll: ScrollHandle,
+        first: Option<FocusHandle>,
+        second: Option<FocusHandle>,
+        spacer: f32,
+    }
+
+    impl Render for ScrollList {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let first = self
+                .first
+                .get_or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true))
+                .clone();
+            let second = self
+                .second
+                .get_or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true))
+                .clone();
+            div()
+                .relative()
+                .child(super::viewport_scope(
+                    div()
+                        .id("viewport")
+                        .debug_selector(|| "viewport".into())
+                        .w(px(300.))
+                        .h(px(300.))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .id("first")
+                                        .track_focus(&first)
+                                        .h(px(40.))
+                                        .child(super::mark(Kind::Control)),
+                                )
+                                .child(div().h(px(self.spacer)))
+                                .child(
+                                    div().overflow_x_hidden().child(
+                                        div()
+                                            .id("second")
+                                            .debug_selector(|| "second".into())
+                                            .track_focus(&second)
+                                            .h(px(40.))
+                                            .child(super::mark(Kind::Control)),
+                                    ),
+                                ),
+                        ),
+                ))
+                // A fixed bar's mark: its root clip must not be taken for the list's viewport.
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(0.))
+                        .top(px(300.))
+                        .w(px(300.))
+                        .h(px(40.))
+                        .child(super::mark(Kind::Control)),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn keyboard_tab_scrolls_the_focused_control_into_view(cx: &mut gpui::TestAppContext) {
+        let (view, visual) = cx.add_window_view(|_, _| ScrollList {
+            scroll: ScrollHandle::new(),
+            first: None,
+            second: None,
+            spacer: 500.,
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let first = view.read(cx).first.clone().expect("first focus handle");
+            window.focus(&first, cx);
+        });
+        visual.run_until_parked();
+        let viewport = visual.debug_bounds("viewport").expect("viewport bounds");
+        let second_before = visual.debug_bounds("second").expect("second bounds");
+        assert!(
+            second_before.top() >= viewport.bottom(),
+            "second starts below the viewport: {second_before:?} in {viewport:?}"
+        );
+        let pointer = std::cell::Cell::new(point(px(0.), px(0.)));
+        visual.update(|window, cx| {
+            assert_eq!(view.read(cx).scroll.offset().y, px(0.));
+            pointer.set(window.mouse_position());
+            super::tab(false, window, cx);
+        });
+        // Tab records the marks on one frame and answers on the next.
+        visual.update(|window, cx| {
+            let _ = window.simulate_next_frame(cx);
+            let _ = window.simulate_next_frame(cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let second = view.read(cx).second.clone().expect("second focus handle");
+            assert!(
+                second.is_focused(window),
+                "Tab moves focus to the second control"
+            );
+            assert_eq!(
+                window.mouse_position(),
+                pointer.get(),
+                "Tab leaves the mouse where it was"
+            );
+            let offset = view.read(cx).scroll.offset();
+            assert!(offset.y < px(0.), "Tab scrolls the list down: {offset:?}");
+            let at = super::FOCUS_AT.get().expect("right stick point");
+            assert!(
+                at.y >= viewport.top() && at.y <= viewport.bottom(),
+                "the right stick point stays in the viewport: {at:?} in {viewport:?}"
+            );
+        });
+        let viewport = visual.debug_bounds("viewport").expect("viewport bounds");
+        let bounds = visual.debug_bounds("second").expect("second bounds");
+        assert!(
+            bounds.top() >= viewport.top() && bounds.bottom() <= viewport.bottom(),
+            "focused control lies within the viewport: {bounds:?} in {viewport:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn keyboard_tab_scrolls_a_partly_clipped_control_into_view(cx: &mut gpui::TestAppContext) {
+        let (view, visual) = cx.add_window_view(|_, _| ScrollList {
+            scroll: ScrollHandle::new(),
+            first: None,
+            second: None,
+            spacer: 240.,
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let first = view.read(cx).first.clone().expect("first focus handle");
+            window.focus(&first, cx);
+        });
+        visual.run_until_parked();
+        let viewport = visual.debug_bounds("viewport").expect("viewport bounds");
+        let second_before = visual.debug_bounds("second").expect("second bounds");
+        assert!(
+            second_before.top() < viewport.bottom() && second_before.bottom() > viewport.bottom(),
+            "second starts partly clipped at the viewport edge: {second_before:?} in {viewport:?}"
+        );
+        visual.update(|window, cx| {
+            assert_eq!(view.read(cx).scroll.offset().y, px(0.));
+            super::tab(false, window, cx);
+        });
+        visual.update(|window, cx| {
+            let _ = window.simulate_next_frame(cx);
+            let _ = window.simulate_next_frame(cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let second = view.read(cx).second.clone().expect("second focus handle");
+            assert!(
+                second.is_focused(window),
+                "Tab moves focus to the second control"
+            );
+            let offset = view.read(cx).scroll.offset();
+            assert!(offset.y < px(0.), "Tab scrolls the list down: {offset:?}");
+        });
+        let viewport = visual.debug_bounds("viewport").expect("viewport bounds");
+        let bounds = visual.debug_bounds("second").expect("second bounds");
+        assert!(
+            bounds.top() >= viewport.top() && bounds.bottom() <= viewport.bottom(),
+            "focused control lies within the viewport: {bounds:?} in {viewport:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn keyboard_tab_scrolls_a_horizontally_clipped_control_into_view(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct RowList {
+            scroll: ScrollHandle,
+            first: Option<FocusHandle>,
+            second: Option<FocusHandle>,
+        }
+
+        impl Render for RowList {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let first = self
+                    .first
+                    .get_or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true))
+                    .clone();
+                let second = self
+                    .second
+                    .get_or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true))
+                    .clone();
+                div().relative().child(super::viewport_scope(
+                    div()
+                        .id("viewport")
+                        .debug_selector(|| "viewport".into())
+                        .w(px(300.))
+                        .h(px(300.))
+                        .overflow_x_scroll()
+                        .track_scroll(&self.scroll)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .w(px(400.))
+                                .child(
+                                    div()
+                                        .id("first")
+                                        .flex_none()
+                                        .track_focus(&first)
+                                        .w(px(40.))
+                                        .h(px(40.))
+                                        .child(super::mark(Kind::Control)),
+                                )
+                                .child(div().flex_none().w(px(280.)))
+                                .child(
+                                    div().overflow_x_hidden().child(
+                                        div()
+                                            .id("second")
+                                            .flex_none()
+                                            .debug_selector(|| "second".into())
+                                            .track_focus(&second)
+                                            .w(px(80.))
+                                            .h(px(40.))
+                                            .child(super::mark(Kind::Control)),
+                                    ),
+                                ),
+                        ),
+                ))
+            }
+        }
+
+        let (view, visual) = cx.add_window_view(|_, _| RowList {
+            scroll: ScrollHandle::new(),
+            first: None,
+            second: None,
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let first = view.read(cx).first.clone().expect("first focus handle");
+            window.focus(&first, cx);
+        });
+        visual.run_until_parked();
+        let viewport = visual.debug_bounds("viewport").expect("viewport bounds");
+        let second_before = visual.debug_bounds("second").expect("second bounds");
+        assert!(
+            second_before.left() >= viewport.right(),
+            "second starts right of the viewport: {second_before:?} in {viewport:?}"
+        );
+        visual.update(|window, cx| {
+            assert_eq!(view.read(cx).scroll.offset().x, px(0.));
+            super::tab(false, window, cx);
+        });
+        visual.update(|window, cx| {
+            let _ = window.simulate_next_frame(cx);
+            let _ = window.simulate_next_frame(cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let second = view.read(cx).second.clone().expect("second focus handle");
+            assert!(second.is_focused(window));
+            let offset = view.read(cx).scroll.offset();
+            assert!(offset.x < px(0.), "Tab scrolls the row left: {offset:?}");
+        });
+        let viewport = visual.debug_bounds("viewport").expect("viewport bounds");
+        let bounds = visual.debug_bounds("second").expect("second bounds");
+        assert!(
+            bounds.left() >= viewport.left() && bounds.right() <= viewport.right(),
+            "focused control lies within the viewport: {bounds:?} in {viewport:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn keyboard_tab_scrolls_an_enclosing_scroll_area(cx: &mut gpui::TestAppContext) {
+        struct NestedScroll {
+            outer: ScrollHandle,
+            inner: ScrollHandle,
+            first: Option<FocusHandle>,
+            second: Option<FocusHandle>,
+        }
+
+        impl Render for NestedScroll {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let first = self
+                    .first
+                    .get_or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true))
+                    .clone();
+                let second = self
+                    .second
+                    .get_or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true))
+                    .clone();
+                super::viewport_scope(
+                    div()
+                        .id("outer")
+                        .debug_selector(|| "outer".into())
+                        .w(px(300.))
+                        .h(px(200.))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.outer)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .id("first")
+                                        .track_focus(&first)
+                                        .h(px(40.))
+                                        .child(super::mark(Kind::Control)),
+                                )
+                                .child(div().h(px(110.)))
+                                .child(super::viewport_scope(
+                                    div()
+                                        .id("inner")
+                                        .debug_selector(|| "inner".into())
+                                        .w(px(300.))
+                                        .h(px(100.))
+                                        .overflow_y_scroll()
+                                        .track_scroll(&self.inner)
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .child(div().h(px(60.)))
+                                                .child(
+                                                    div()
+                                                        .id("second")
+                                                        .debug_selector(|| "second".into())
+                                                        .track_focus(&second)
+                                                        .h(px(30.))
+                                                        .child(super::mark(Kind::Control)),
+                                                )
+                                                .child(div().h(px(200.))),
+                                        ),
+                                ))
+                                .child(div().h(px(100.))),
+                        ),
+                )
+            }
+        }
+
+        let (view, visual) = cx.add_window_view(|_, _| NestedScroll {
+            outer: ScrollHandle::new(),
+            inner: ScrollHandle::new(),
+            first: None,
+            second: None,
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let first = view.read(cx).first.clone().expect("first focus handle");
+            window.focus(&first, cx);
+        });
+        visual.run_until_parked();
+        let outer = visual.debug_bounds("outer").expect("outer bounds");
+        let inner = visual.debug_bounds("inner").expect("inner bounds");
+        let second = visual.debug_bounds("second").expect("second bounds");
+        assert!(
+            second.top() >= inner.top() && second.bottom() <= inner.bottom(),
+            "second already fits inside the inner list: {second:?} in {inner:?}"
+        );
+        assert!(
+            second.top() >= outer.bottom(),
+            "second starts hidden below the outer scroll area: {second:?} in {outer:?}"
+        );
+        visual.update(|window, cx| {
+            super::tab(false, window, cx);
+        });
+        visual.update(|window, cx| {
+            for _ in 0..6 {
+                let _ = window.simulate_next_frame(cx);
+            }
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let second = view.read(cx).second.clone().expect("second focus handle");
+            assert!(second.is_focused(window));
+            assert!(
+                view.read(cx).outer.offset().y < px(0.),
+                "the enclosing scroll area scrolls down"
+            );
+            assert_eq!(
+                view.read(cx).inner.offset().y,
+                px(0.),
+                "the inner list stays where it was"
+            );
+        });
+        let outer = visual.debug_bounds("outer").expect("outer bounds");
+        let bounds = visual.debug_bounds("second").expect("second bounds");
+        assert!(
+            bounds.top() >= outer.top() && bounds.bottom() <= outer.bottom(),
+            "focused control lies within the outer scroll area: {bounds:?} in {outer:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn keyboard_tab_keeps_a_clipped_control_in_its_own_list(cx: &mut gpui::TestAppContext) {
+        struct TwoLists {
+            a_scroll: ScrollHandle,
+            b_scroll: ScrollHandle,
+            first: Option<FocusHandle>,
+            second: Option<FocusHandle>,
+        }
+
+        impl Render for TwoLists {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let first = self
+                    .first
+                    .get_or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true))
+                    .clone();
+                let second = self
+                    .second
+                    .get_or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true))
+                    .clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(super::viewport_scope(
+                        div()
+                            .id("list-a")
+                            .debug_selector(|| "list-a".into())
+                            .w(px(300.))
+                            .h(px(250.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.a_scroll)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .id("first")
+                                            .track_focus(&first)
+                                            .h(px(40.))
+                                            .child(super::mark(Kind::Control)),
+                                    )
+                                    .child(div().h(px(500.))),
+                            ),
+                    ))
+                    .child(super::viewport_scope(
+                        div()
+                            .id("list-b")
+                            .debug_selector(|| "list-b".into())
+                            .w(px(300.))
+                            .h(px(250.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.b_scroll)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .id("second")
+                                            .debug_selector(|| "second".into())
+                                            .track_focus(&second)
+                                            .h(px(40.))
+                                            .child(super::mark(Kind::Control)),
+                                    )
+                                    .child(div().h(px(500.))),
+                            ),
+                    ))
+            }
+        }
+
+        let (view, visual) = cx.add_window_view(|_, _| TwoLists {
+            a_scroll: ScrollHandle::new(),
+            b_scroll: ScrollHandle::new(),
+            first: None,
+            second: None,
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let first = view.read(cx).first.clone().expect("first focus handle");
+            window.focus(&first, cx);
+            let scroll = view.read(cx).b_scroll.clone();
+            scroll.set_offset(point(px(0.), px(-20.)));
+            view.update(cx, |_, cx| cx.notify());
+        });
+        visual.run_until_parked();
+        let list_b = visual.debug_bounds("list-b").expect("list-b bounds");
+        let second_before = visual.debug_bounds("second").expect("second bounds");
+        assert!(
+            second_before.top() < list_b.top() && second_before.bottom() > list_b.top(),
+            "second straddles the top edge of list B: {second_before:?} in {list_b:?}"
+        );
+        visual.update(|window, cx| {
+            super::tab(false, window, cx);
+        });
+        visual.update(|window, cx| {
+            let _ = window.simulate_next_frame(cx);
+            let _ = window.simulate_next_frame(cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let second = view.read(cx).second.clone().expect("second focus handle");
+            assert!(second.is_focused(window));
+            assert_eq!(
+                view.read(cx).a_scroll.offset().y,
+                px(0.),
+                "list A stays where it was"
+            );
+            assert_eq!(
+                view.read(cx).b_scroll.offset().y,
+                px(0.),
+                "list B scrolls its row fully into view"
+            );
+        });
+        let list_b = visual.debug_bounds("list-b").expect("list-b bounds");
+        let bounds = visual.debug_bounds("second").expect("second bounds");
+        assert!(
+            bounds.top() >= list_b.top() && bounds.bottom() <= list_b.bottom(),
+            "focused control lies within list B: {bounds:?} in {list_b:?}"
+        );
+    }
+
+    #[test]
+    fn a_nearly_full_control_keeps_its_leading_edge_in_view() {
+        let view = rect(0., 0., 300., 300.);
+        let target = rect(0., 280., 300., 290.);
+        let by = along(
+            target.top(),
+            target.bottom(),
+            view.top(),
+            view.bottom(),
+        );
+        assert!(
+            target.top() + by >= view.top(),
+            "the leading edge stays in view: {by:?}"
+        );
+        let small = rect(0., 280., 300., 40.);
+        let by = along(small.top(), small.bottom(), view.top(), view.bottom());
+        assert!(
+            small.top() + by >= view.top() && small.bottom() + by <= view.bottom(),
+            "a control that fits with its room stays fully in view: {by:?}"
+        );
     }
 
     #[test]
