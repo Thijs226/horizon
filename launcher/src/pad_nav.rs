@@ -96,8 +96,9 @@ pub(crate) enum Want {
     Activate,
     /// Tab: scroll the newly focused control into its list's view.
     Reveal,
-    /// D-pad follow-up: reveal through enclosing scroll areas and move the pointer with focus.
-    RevealPad,
+    /// D-pad follow-up: reveal through enclosing scroll areas and move the pointer with focus,
+    /// if Tab navigation has not happened since this generation.
+    RevealPad(u64),
 }
 
 thread_local! {
@@ -109,7 +110,11 @@ thread_local! {
     static WAITING: Cell<bool> = const { Cell::new(false) };
     static QUEUED: Cell<Option<Want>> = const { Cell::new(None) };
     /// A reveal follow-up requested by an internal focus scroll, kept apart from user input.
-    static REVEAL_AFTER: Cell<bool> = const { Cell::new(false) };
+    /// Holds the Tab generation when the pointer follow was requested.
+    static REVEAL_AFTER: Cell<Option<u64>> = const { Cell::new(None) };
+    /// Advanced by Tab/Shift+Tab so a pending controller pointer-follow does not move the pointer
+    /// after keyboard navigation took over focus.
+    static TAB_GEN: Cell<u64> = const { Cell::new(0) };
     /// Where the focus was put last, the right stick's point.
     static FOCUS_AT: Cell<Option<Point<Pixels>>> = const { Cell::new(None) };
     /// Scroll viewports being painted, innermost last.
@@ -235,7 +240,7 @@ pub(crate) fn ask(want: Want, window: &mut Window) {
 /// the end.
 fn scroll_passes(want: Want) -> u8 {
     match want {
-        Want::Reveal | Want::RevealPad => 4,
+        Want::Reveal | Want::RevealPad(_) => 4,
         Want::Move(_) => 1,
         Want::Activate => 0,
     }
@@ -244,6 +249,7 @@ fn scroll_passes(want: Want) -> u8 {
 /// Moves the keyboard focus with Tab or Shift+Tab, then scrolls the newly focused control into
 /// its list's view after the next frame records the marks.
 pub(crate) fn tab(shift: bool, window: &mut Window, cx: &mut App) {
+    TAB_GEN.set(TAB_GEN.get().wrapping_add(1));
     if shift {
         window.focus_prev(cx);
     } else {
@@ -274,21 +280,23 @@ fn ask_with(want: Want, passes_left: u8, window: &mut Window) {
             let reveal_after = REVEAL_AFTER.take();
             match (again, queued) {
                 (_, Some(next)) => {
-                    if reveal_after {
-                        REVEAL_AFTER.set(true);
+                    if let Some(gen) = reveal_after {
+                        REVEAL_AFTER.set(Some(gen));
                     }
                     ask_with(next, scroll_passes(next), window);
                 }
                 (true, None) => {
-                    if reveal_after {
-                        REVEAL_AFTER.set(true);
+                    if let Some(gen) = reveal_after {
+                        REVEAL_AFTER.set(Some(gen));
                     }
                     ask_with(want, passes_left.saturating_sub(1), window);
                 }
-                (false, None) if reveal_after => {
-                    ask_with(Want::RevealPad, scroll_passes(Want::RevealPad), window);
+                (false, None) => {
+                    if let Some(gen) = reveal_after {
+                        let want = Want::RevealPad(gen);
+                        ask_with(want, scroll_passes(want), window);
+                    }
                 }
-                (false, None) => {}
             }
         });
     });
@@ -308,7 +316,7 @@ fn answer(
         .as_ref()
         .and_then(|f| focused_mark(f, drawn, window));
     let Some(c) = current else {
-        if !matches!(want, Want::Reveal | Want::RevealPad) {
+        if !matches!(want, Want::Reveal | Want::RevealPad(_)) {
             if let Some(home) = start(drawn, window) {
                 focus(home, drawn, window, cx);
             }
@@ -316,9 +324,13 @@ fn answer(
         return false;
     };
     match want {
-        Want::Reveal | Want::RevealPad => {
+        Want::Reveal => {
+            let (scrolled, _) = reveal(&drawn[c], drawn, window, cx);
+            passes_left > 0 && scrolled
+        }
+        Want::RevealPad(gen) => {
             let (scrolled, after) = reveal(&drawn[c], drawn, window, cx);
-            if matches!(want, Want::RevealPad) {
+            if gen == TAB_GEN.get() {
                 move_pointer(after, window, cx);
             }
             passes_left > 0 && scrolled
@@ -427,9 +439,9 @@ fn focus(i: usize, drawn: &[Drawn], window: &mut Window, cx: &mut App) -> bool {
         // controller input that arrived meanwhile.
         if scrolled {
             if WAITING.get() {
-                REVEAL_AFTER.set(true);
+                REVEAL_AFTER.set(Some(TAB_GEN.get()));
             } else {
-                ask(Want::RevealPad, window);
+                ask(Want::RevealPad(TAB_GEN.get()), window);
             }
         }
     }
@@ -549,6 +561,7 @@ fn reveal(d: &Drawn, drawn: &[Drawn], window: &mut Window, cx: &mut App) -> (boo
         views.push(reveal_clip(d, drawn, window));
     }
     let mut scrolled = false;
+    let mut deeper_shift = Point::default();
     let mut center = b.center();
     for (i, view) in views.iter().enumerate().rev() {
         let by = point(
@@ -570,10 +583,20 @@ fn reveal(d: &Drawn, drawn: &[Drawn], window: &mut Window, cx: &mut App) -> (boo
         let at = wheel_point(area, &views[i + 1..], b.center());
         wheel(at, by, window, cx);
         center = point(center.x + by.x, center.y + by.y);
+        if i + 1 < views.len() {
+            deeper_shift = by;
+        }
         scrolled = true;
         break;
     }
     let innermost = views.last().copied().unwrap_or_else(|| reveal_clip(d, drawn, window));
+    let innermost = Bounds::new(
+        point(
+            innermost.origin.x + deeper_shift.x,
+            innermost.origin.y + deeper_shift.y,
+        ),
+        innermost.size,
+    );
     let after = point(
         center.x.clamp(innermost.left() + px(1.), innermost.right() - px(1.)),
         center.y.clamp(innermost.top() + px(1.), innermost.bottom() - px(1.)),
