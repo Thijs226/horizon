@@ -69,8 +69,9 @@ struct Drawn {
     bounds: Bounds<Pixels>,
     /// The part of the window its scroll areas and plates let it show in.
     clip: Bounds<Pixels>,
-    /// Enclosing scroll viewports recorded at paint time, outermost first, before inner cuts.
-    viewports: Vec<Bounds<Pixels>>,
+    /// Enclosing scroll viewports recorded at paint time (scope id, bounds), outermost first,
+    /// before inner cuts.
+    viewports: Vec<(u64, Bounds<Pixels>)>,
 }
 
 impl Drawn {
@@ -120,8 +121,19 @@ thread_local! {
     static TAB_REVEAL: Cell<bool> = const { Cell::new(false) };
     /// Where the focus was put last, the right stick's point.
     static FOCUS_AT: Cell<Option<Point<Pixels>>> = const { Cell::new(None) };
-    /// Scroll viewports being painted, innermost last.
-    static VIEWPORT_STACK: RefCell<Vec<Bounds<Pixels>>> = const { RefCell::new(Vec::new()) };
+    /// Scroll viewports being painted (scope id, bounds), innermost last.
+    static VIEWPORT_STACK: RefCell<Vec<(u64, Bounds<Pixels>)>> = const { RefCell::new(Vec::new()) };
+    /// Every scroll viewport painted on the recorded frame, with its window and parent scope.
+    static FRAME_VIEWPORTS: RefCell<Vec<FrameViewport>> = const { RefCell::new(Vec::new()) };
+    static NEXT_VIEWPORT_ID: Cell<u64> = const { Cell::new(0) };
+}
+
+#[derive(Clone, Copy)]
+struct FrameViewport {
+    window: WindowId,
+    id: u64,
+    parent: Option<u64>,
+    bounds: Bounds<Pixels>,
 }
 
 /// Wraps a scroll container, recording its bounds as the viewport for the marks painted inside
@@ -208,7 +220,20 @@ impl Element for ViewportScope {
                 (bounds.size.height - self.top - self.bottom).max(px(0.)),
             ),
         );
-        VIEWPORT_STACK.with_borrow_mut(|stack| stack.push(viewport));
+        let id = NEXT_VIEWPORT_ID.get();
+        NEXT_VIEWPORT_ID.set(id.wrapping_add(1));
+        let parent = VIEWPORT_STACK.with_borrow(|stack| stack.last().map(|(id, _)| *id));
+        VIEWPORT_STACK.with_borrow_mut(|stack| stack.push((id, viewport)));
+        if RECORDING.get() {
+            FRAME_VIEWPORTS.with_borrow_mut(|all| {
+                all.push(FrameViewport {
+                    window: window.window_handle().window_id(),
+                    id,
+                    parent,
+                    bounds: viewport,
+                });
+            });
+        }
         if let Some(child) = &mut self.child {
             child.prepaint(window, cx);
         }
@@ -278,6 +303,8 @@ fn ask_with(want: Want, passes_left: u8, window: &mut Window) {
     }
     WAITING.set(true);
     DRAWN.with_borrow_mut(Vec::clear);
+    FRAME_VIEWPORTS.with_borrow_mut(Vec::clear);
+    NEXT_VIEWPORT_ID.set(0);
     RECORDING.set(true);
     window.refresh();
     // Next-frame callbacks run before that frame is drawn: the second one runs after it.
@@ -528,7 +555,13 @@ fn usable_clip(clip: Bounds<Pixels>) -> bool {
 /// another mark's clip in the same column, excluding fixed bars whose root clip covers the whole
 /// window.
 fn reveal_clip(d: &Drawn, drawn: &[Drawn], window: &Window) -> Bounds<Pixels> {
-    if let Some(viewport) = d.viewports.iter().rev().copied().find(|v| usable_clip(*v)) {
+    if let Some((_, viewport)) = d
+        .viewports
+        .iter()
+        .rev()
+        .copied()
+        .find(|(_, v)| usable_clip(*v))
+    {
         return viewport;
     }
     if usable_clip(d.clip) {
@@ -577,15 +610,24 @@ fn gap(a: Bounds<Pixels>, b: Bounds<Pixels>) -> f32 {
 /// step was sent.
 fn reveal(d: &Drawn, drawn: &[Drawn], window: &mut Window, cx: &mut App) -> (bool, Point<Pixels>) {
     let b = d.bounds;
-    let mut views: Vec<Bounds<Pixels>> = d
-        .viewports
-        .iter()
-        .copied()
-        .filter(|v| usable_clip(*v))
-        .collect();
+    let mut views: Vec<Bounds<Pixels>> = Vec::new();
+    let mut view_ids: Vec<Option<u64>> = Vec::new();
+    for (id, view) in d.viewports.iter().copied() {
+        if usable_clip(view) {
+            views.push(view);
+            view_ids.push(Some(id));
+        }
+    }
     if views.is_empty() {
         views.push(reveal_clip(d, drawn, window));
+        view_ids.push(None);
     }
+    let frame: Vec<FrameViewport> = FRAME_VIEWPORTS.with_borrow(|all| {
+        all.iter()
+            .filter(|scope| scope.window == d.window)
+            .copied()
+            .collect()
+    });
     let mut scrolled = false;
     let mut deeper_shift = Point::default();
     let mut center = b.center();
@@ -597,8 +639,8 @@ fn reveal(d: &Drawn, drawn: &[Drawn], window: &mut Window, cx: &mut App) -> (boo
         if by == Point::default() {
             continue;
         }
-        // The visible part of this viewport, and a wheel point clear of deeper nested lists so
-        // the event reaches this container instead of scrolling one inside it.
+        // The visible part of this viewport, and a wheel point clear of every nested or sibling
+        // viewport so the event reaches this container instead of scrolling one inside it.
         let mut area = *view;
         for outer in &views[..i] {
             area = area.intersect(outer);
@@ -606,7 +648,30 @@ fn reveal(d: &Drawn, drawn: &[Drawn], window: &mut Window, cx: &mut App) -> (boo
         if !usable_clip(area) {
             continue;
         }
-        let at = wheel_point(area, &views[i + 1..], b.center());
+        let target = view_ids[i];
+        let mut descendants: Vec<u64> = Vec::new();
+        if let Some(target) = target {
+            descendants.push(target);
+            loop {
+                let before = descendants.len();
+                for scope in &frame {
+                    if let Some(parent) = scope.parent {
+                        if descendants.contains(&parent) && !descendants.contains(&scope.id) {
+                            descendants.push(scope.id);
+                        }
+                    }
+                }
+                if descendants.len() == before {
+                    break;
+                }
+            }
+        }
+        let blockers: Vec<Bounds<Pixels>> = frame
+            .iter()
+            .filter(|scope| Some(scope.id) != target && descendants.contains(&scope.id))
+            .map(|scope| scope.bounds)
+            .collect();
+        let at = wheel_point(area, &blockers, b.center());
         wheel(at, by, window, cx);
         center = point(center.x + by.x, center.y + by.y);
         if i + 1 < views.len() {
@@ -631,8 +696,9 @@ fn reveal(d: &Drawn, drawn: &[Drawn], window: &mut Window, cx: &mut App) -> (boo
     (scrolled, after)
 }
 
-/// A wheel point inside `area` that no deeper viewport covers, preferring the control's middle.
-fn wheel_point(area: Bounds<Pixels>, deeper: &[Bounds<Pixels>], prefer: Point<Pixels>) -> Point<Pixels> {
+/// A wheel point inside `area` that no nested or sibling viewport covers, preferring the
+/// control's middle.
+fn wheel_point(area: Bounds<Pixels>, blockers: &[Bounds<Pixels>], prefer: Point<Pixels>) -> Point<Pixels> {
     let inside = |p: Point<Pixels>, b: Bounds<Pixels>| {
         b.left() <= p.x && p.x <= b.right() && b.top() <= p.y && p.y <= b.bottom()
     };
@@ -640,7 +706,7 @@ fn wheel_point(area: Bounds<Pixels>, deeper: &[Bounds<Pixels>], prefer: Point<Pi
         prefer.x.clamp(area.left() + px(1.), area.right() - px(1.)),
         prefer.y.clamp(area.top() + px(1.), area.bottom() - px(1.)),
     );
-    if deeper.iter().all(|v| !inside(clamped, *v)) {
+    if blockers.iter().all(|v| !inside(clamped, *v)) {
         return clamped;
     }
     let xs = [area.left() + px(1.), area.center().x, area.right() - px(1.)];
@@ -648,7 +714,7 @@ fn wheel_point(area: Bounds<Pixels>, deeper: &[Bounds<Pixels>], prefer: Point<Pi
     for &y in &ys {
         for &x in &xs {
             let p = point(x, y);
-            if inside(p, area) && deeper.iter().all(|v| !inside(p, *v)) {
+            if inside(p, area) && blockers.iter().all(|v| !inside(p, *v)) {
                 return p;
             }
         }
@@ -1415,6 +1481,121 @@ mod tests {
         assert!(
             bounds.top() >= list_b.top() && bounds.bottom() <= list_b.bottom(),
             "focused control lies within list B: {bounds:?} in {list_b:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn keyboard_tab_avoids_a_sibling_scroll_area_when_scrolling_its_parent(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct SiblingList {
+            outer: ScrollHandle,
+            picker: ScrollHandle,
+            first: Option<FocusHandle>,
+            second: Option<FocusHandle>,
+        }
+
+        impl Render for SiblingList {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let first = self
+                    .first
+                    .get_or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true))
+                    .clone();
+                let second = self
+                    .second
+                    .get_or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true))
+                    .clone();
+                super::viewport_scope(
+                    div()
+                        .id("outer")
+                        .debug_selector(|| "outer".into())
+                        .w(px(300.))
+                        .h(px(200.))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.outer)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .id("first")
+                                        .track_focus(&first)
+                                        .h(px(40.))
+                                        .child(super::mark(Kind::Control)),
+                                )
+                                .child(super::viewport_scope(
+                                    div()
+                                        .id("picker")
+                                        .debug_selector(|| "picker".into())
+                                        .mt(px(80.))
+                                        .h(px(150.))
+                                        .flex_none()
+                                        .overflow_y_scroll()
+                                        .track_scroll(&self.picker)
+                                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                                        .child(div().h(px(400.))),
+                                ))
+                                .child(div().h(px(300.)))
+                                .child(
+                                    div()
+                                        .id("second")
+                                        .debug_selector(|| "second".into())
+                                        .track_focus(&second)
+                                        .h(px(40.))
+                                        .child(super::mark(Kind::Control)),
+                                ),
+                        ),
+                )
+            }
+        }
+
+        let (view, visual) = cx.add_window_view(|_, _| SiblingList {
+            outer: ScrollHandle::new(),
+            picker: ScrollHandle::new(),
+            first: None,
+            second: None,
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let first = view.read(cx).first.clone().expect("first focus handle");
+            window.focus(&first, cx);
+        });
+        visual.run_until_parked();
+        let outer = visual.debug_bounds("outer").expect("outer bounds");
+        let second = visual.debug_bounds("second").expect("second bounds");
+        assert!(
+            second.top() >= outer.bottom(),
+            "second starts hidden below the outer scroll area: {second:?} in {outer:?}"
+        );
+        visual.update(|window, cx| {
+            assert_eq!(view.read(cx).outer.offset().y, px(0.));
+            super::tab(false, window, cx);
+        });
+        visual.update(|window, cx| {
+            for _ in 0..4 {
+                let _ = window.simulate_next_frame(cx);
+            }
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let second = view.read(cx).second.clone().expect("second focus handle");
+            assert!(second.is_focused(window));
+            assert!(
+                view.read(cx).outer.offset().y < px(0.),
+                "the parent scroll area scrolls instead of the sibling picker"
+            );
+            assert_eq!(
+                view.read(cx).picker.offset().y,
+                px(0.),
+                "the sibling picker stays where it was"
+            );
+        });
+        let outer = visual.debug_bounds("outer").expect("outer bounds");
+        let bounds = visual.debug_bounds("second").expect("second bounds");
+        assert!(
+            bounds.top() >= outer.top() && bounds.bottom() <= outer.bottom(),
+            "focused control lies within the outer scroll area: {bounds:?} in {outer:?}"
         );
     }
 
