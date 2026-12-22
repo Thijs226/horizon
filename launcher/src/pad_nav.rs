@@ -223,7 +223,18 @@ impl Element for ViewportScope {
 
 /// Asks for `want` on the next frame drawn whole.
 pub(crate) fn ask(want: Want, window: &mut Window) {
-    ask_with(want, true, window);
+    ask_with(want, scroll_passes(want), window);
+}
+
+/// How many times a request may scroll a list and run again on the next recorded frame.
+/// Reveal steps through nested scroll areas; a D-pad move may scroll its list on by once at
+/// the end.
+fn scroll_passes(want: Want) -> u8 {
+    match want {
+        Want::Reveal => 4,
+        Want::Move(_) => 1,
+        Want::Activate => 0,
+    }
 }
 
 /// Moves the keyboard focus with Tab or Shift+Tab, then scrolls the newly focused control into
@@ -237,7 +248,7 @@ pub(crate) fn tab(shift: bool, window: &mut Window, cx: &mut App) {
     ask(Want::Reveal, window);
 }
 
-fn ask_with(want: Want, may_scroll: bool, window: &mut Window) {
+fn ask_with(want: Want, passes_left: u8, window: &mut Window) {
     if WAITING.get() {
         QUEUED.set(Some(want));
         return;
@@ -253,11 +264,11 @@ fn ask_with(want: Want, may_scroll: bool, window: &mut Window) {
             let drawn = DRAWN.take();
             let id = window.window_handle().window_id();
             let drawn: Vec<Drawn> = drawn.into_iter().filter(|d| d.window == id).collect();
-            let again = answer(want, may_scroll, &drawn, window, cx);
+            let again = answer(want, passes_left, &drawn, window, cx);
             WAITING.set(false);
             match (again, QUEUED.take()) {
-                (_, Some(next)) => ask_with(next, true, window),
-                (true, None) => ask_with(want, false, window),
+                (_, Some(next)) => ask_with(next, scroll_passes(next), window),
+                (true, None) => ask_with(want, passes_left.saturating_sub(1), window),
                 (false, None) => {}
             }
         });
@@ -268,7 +279,7 @@ fn ask_with(want: Want, may_scroll: bool, window: &mut Window) {
 /// may bring the next control into the list.
 fn answer(
     want: Want,
-    may_scroll: bool,
+    passes_left: u8,
     drawn: &[Drawn],
     window: &mut Window,
     cx: &mut App,
@@ -288,7 +299,7 @@ fn answer(
     match want {
         Want::Reveal => {
             let (scrolled, _) = reveal(&drawn[c], drawn, window, cx);
-            may_scroll && scrolled
+            passes_left > 0 && scrolled
         }
         Want::Activate => {
             if drawn[c].field.is_some() {
@@ -315,7 +326,7 @@ fn answer(
             let ranked = pick(here.bounds, &candidates, dir);
             if ranked.iter().any(|&next| focus(next, drawn, window, cx)) {
                 false
-            } else if may_scroll && here.clip.size.height < window.viewport_size().height {
+            } else if passes_left > 0 && here.clip.size.height < window.viewport_size().height {
                 // The list's end in view holds nothing further: scroll it on by most of a view,
                 // and look again (a long list draws only the rows near its view).
                 let by = match dir {
@@ -387,7 +398,7 @@ fn focus(i: usize, drawn: &[Drawn], window: &mut Window, cx: &mut App) -> bool {
     if focused {
         // The pointer follows: a row shows the buttons it shows under the pointer, and a tooltip
         // says what an icon does.
-        let (_, at) = reveal(target, drawn, window, cx);
+        let (scrolled, at) = reveal(target, drawn, window, cx);
         window.dispatch_event(
             PlatformInput::MouseMove(MouseMoveEvent {
                 position: at,
@@ -396,6 +407,11 @@ fn focus(i: usize, drawn: &[Drawn], window: &mut Window, cx: &mut App) -> bool {
             }),
             cx,
         );
+        // A controller move that scrolled an inner list may still be clipped by an enclosing
+        // scroll area; ask for a reveal pass on the next recorded frame.
+        if scrolled {
+            ask(Want::Reveal, window);
+        }
     }
     focused
 }
