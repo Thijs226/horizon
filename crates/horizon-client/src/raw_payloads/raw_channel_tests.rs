@@ -121,30 +121,22 @@ fn a_raw_channel_reaches_every_declaring_mod_in_load_order() {
                 },
             );
         }
-        let main = MainQueue::Server {
-            events,
-            endpoint: endpoint.clone(),
-            conn: Some(1),
-        };
+        // Each ordered server guest delivery publishes in its own main event;
+        // both are queued in the dispatch order before main runs either handler.
+        let turn = receiver.take_turn();
+        assert_eq!(turn.len(), 2, "both main deliveries are queued in order");
         let mut owners = Vec::new();
-        for _ in 0..2 {
-            let turn = receiver.take_turn();
-            assert_eq!(turn.len(), 1, "one main delivery per connection turn");
-            for receipt in turn {
-                match receipt.into_parts().0 {
-                    NetEvent::RawPayload(delivery) => {
-                        let Body::Payload(bytes) = &delivery.incoming.body else {
-                            panic!("a message, not work");
-                        };
-                        assert_eq!(bytes.0, vec![7; 5]);
-                        owners.push(delivery.incoming.receiver.owner());
-                    }
-                    _ => panic!("only raw deliveries were queued"),
+        for receipt in turn {
+            match receipt.into_parts().0 {
+                NetEvent::RawPayload(delivery) => {
+                    let Body::Payload(bytes) = &delivery.incoming.body else {
+                        panic!("a message, not work");
+                    };
+                    assert_eq!(bytes.0, vec![7; 5]);
+                    owners.push(delivery.incoming.receiver.owner());
                 }
+                _ => panic!("only raw deliveries were queued"),
             }
-            // Dropping the main delivery releases its receiving turn. The pooled
-            // receiver's maintenance turn, not that drop, dispatches the next one.
-            dispatch_pending(&endpoint, &main);
         }
         assert!(receiver.take_turn().is_empty());
         assert_eq!(owners, ["voicechat", "voicebridge"]);

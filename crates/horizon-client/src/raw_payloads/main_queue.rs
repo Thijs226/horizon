@@ -30,6 +30,13 @@ impl MainQueue {
     pub(crate) fn client_bundled(events: Producer<Event>, batch: Arc<Mutex<Vec<Event>>>) -> Self {
         Self::ClientBundled { events, batch }
     }
+    /// Whether main payloads published here wait behind earlier MAIN payloads'
+    /// root transactions: the ordered client event stream, a bundle batch, or a
+    /// placed guest's ordered inbox. The configuration batch (`conn: None`) has
+    /// no ordered per-connection inbox.
+    pub(crate) fn keeps_main_order(&self) -> bool {
+        !matches!(self, Self::Server { conn: None, .. })
+    }
 }
 pub(crate) enum PreparedMain {
     Client(Prepared<Event>),
