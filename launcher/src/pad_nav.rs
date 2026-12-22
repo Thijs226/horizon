@@ -312,11 +312,15 @@ fn ask_with(want: Want, passes_left: u8, window: &mut Window) {
                     ask_with(want, passes_left.saturating_sub(1), window);
                 }
                 (false, None) => {
-                    if tab_reveal {
-                        ask_with(Want::Reveal, scroll_passes(Want::Reveal), window);
-                    } else if let Some(gen) = reveal_after {
-                        let want = Want::RevealPad(gen);
+                    if let Some(gen) = reveal_after {
+                        let want = if gen == TAB_GEN.get() {
+                            Want::RevealPad(gen)
+                        } else {
+                            Want::Reveal
+                        };
                         ask_with(want, scroll_passes(want), window);
+                    } else if tab_reveal {
+                        ask_with(Want::Reveal, scroll_passes(Want::Reveal), window);
                     }
                 }
             }
