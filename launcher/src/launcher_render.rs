@@ -298,7 +298,10 @@ impl Render for Launcher {
                     cx.notify();
                 }
             }))
-            .capture_any_mouse_down(|_, _, _| KEYBOARD.store(false, Ordering::Relaxed))
+            .capture_any_mouse_down(|_, _, _| {
+                KEYBOARD.store(false, Ordering::Relaxed);
+                crate::pad_nav::cancel_pointer_follow();
+            })
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, window, cx| {
                 let size = window.viewport_size();
                 this.scene

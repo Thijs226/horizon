@@ -112,9 +112,12 @@ thread_local! {
     /// A reveal follow-up requested by an internal focus scroll, kept apart from user input.
     /// Holds the Tab generation when the pointer follow was requested.
     static REVEAL_AFTER: Cell<Option<u64>> = const { Cell::new(None) };
-    /// Advanced by Tab/Shift+Tab so a pending controller pointer-follow does not move the pointer
-    /// after keyboard navigation took over focus.
+    /// Advanced by Tab/Shift+Tab and mouse input so a pending controller pointer-follow does not
+    /// move the pointer after another input took over.
     static TAB_GEN: Cell<u64> = const { Cell::new(0) };
+    /// A Tab reveal requested while another request waits for its frame, kept apart from
+    /// controller input so it cannot replace a queued activation or move.
+    static TAB_REVEAL: Cell<bool> = const { Cell::new(false) };
     /// Where the focus was put last, the right stick's point.
     static FOCUS_AT: Cell<Option<Point<Pixels>>> = const { Cell::new(None) };
     /// Scroll viewports being painted, innermost last.
@@ -250,12 +253,22 @@ fn scroll_passes(want: Want) -> u8 {
 /// its list's view after the next frame records the marks.
 pub(crate) fn tab(shift: bool, window: &mut Window, cx: &mut App) {
     TAB_GEN.set(TAB_GEN.get().wrapping_add(1));
+    REVEAL_AFTER.set(None);
     if shift {
         window.focus_prev(cx);
     } else {
         window.focus_next(cx);
     }
-    ask(Want::Reveal, window);
+    if WAITING.get() {
+        TAB_REVEAL.set(true);
+    } else {
+        ask(Want::Reveal, window);
+    }
+}
+
+/// Stops a pending controller focus follow-up from moving the pointer after mouse input.
+pub(crate) fn cancel_pointer_follow() {
+    TAB_GEN.set(TAB_GEN.get().wrapping_add(1));
 }
 
 fn ask_with(want: Want, passes_left: u8, window: &mut Window) {
@@ -278,10 +291,14 @@ fn ask_with(want: Want, passes_left: u8, window: &mut Window) {
             WAITING.set(false);
             let queued = QUEUED.take();
             let reveal_after = REVEAL_AFTER.take();
+            let tab_reveal = TAB_REVEAL.take();
             match (again, queued) {
                 (_, Some(next)) => {
                     if let Some(gen) = reveal_after {
                         REVEAL_AFTER.set(Some(gen));
+                    }
+                    if tab_reveal {
+                        TAB_REVEAL.set(true);
                     }
                     ask_with(next, scroll_passes(next), window);
                 }
@@ -289,10 +306,15 @@ fn ask_with(want: Want, passes_left: u8, window: &mut Window) {
                     if let Some(gen) = reveal_after {
                         REVEAL_AFTER.set(Some(gen));
                     }
+                    if tab_reveal {
+                        TAB_REVEAL.set(true);
+                    }
                     ask_with(want, passes_left.saturating_sub(1), window);
                 }
                 (false, None) => {
-                    if let Some(gen) = reveal_after {
+                    if tab_reveal {
+                        ask_with(Want::Reveal, scroll_passes(Want::Reveal), window);
+                    } else if let Some(gen) = reveal_after {
                         let want = Want::RevealPad(gen);
                         ask_with(want, scroll_passes(want), window);
                     }
