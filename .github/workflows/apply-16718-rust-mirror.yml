@@ -1,0 +1,28 @@
+name: apply-16718-rust-mirror
+on:
+  push:
+    paths:
+      - .github/workflows/apply-16718-rust-mirror.yml
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Apply change to upstream main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git fetch --depth=1 https://github.com/horizon-rust/horizon.git main
+          git checkout --detach FETCH_HEAD
+          curl -fsSL https://raw.githubusercontent.com/Thijs226/horizon/main/apply-16718.py -o /tmp/apply-16718.py
+          python3 /tmp/apply-16718.py
+          git config user.name "Horizon Agent"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add launcher/src/rust_toolchain.rs launcher/src/rust_toolchain/tests.rs docs/modding/src/how-to/native-mods/04-what-the-launcher-does.md
+          git commit -m "feat(launcher): allow a Rust distribution mirror for native builds"
+          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/fix/16718-rust-dist-mirror
