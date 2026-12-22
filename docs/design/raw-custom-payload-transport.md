@@ -105,10 +105,14 @@ calls refuse immediately rather than waiting. This is the caller's contract, not
 queueing performed by the handler itself; it adds no detached retry worker.
 
 Busy retries retain the existing 16 MiB physical ingress reservations across work
-and main-thread moves. One connection-owned receiving turn spans MAIN root
-publication or rollback. Pooled server receivers retry on their existing tick;
-dedicated client and configuration receivers use timed condition-variable wakes,
-so progress requires neither another network frame nor a detached worker.
+and main-thread moves. A MAIN payload holds its connection-owned receiving turn
+until its event is published to the ordered main queue and then releases it: the
+main queue keeps later gameplay and MAIN inputs behind that handler's root
+transaction, and the ingress budget bounds payloads queued ahead of it. Only a
+Busy retry deferred on the connection keeps the receiving turn at the head until it
+completes. Pooled server receivers retry on their existing tick; dedicated client
+and configuration receivers use timed condition-variable wakes, so progress requires
+neither another network frame nor a detached worker.
 
 ## Acceptance and the amendment to arismoko/horizon#813
 

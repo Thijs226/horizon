@@ -177,6 +177,128 @@ fn queue(probe: &Probe, endpoint: &Endpoint) -> MainQueue {
     }
 }
 
+struct MainHandler(Arc<AtomicUsize>);
+impl IPayloadHandler for MainHandler {
+    fn handle(
+        &self,
+        _: PayloadBytes,
+        _: &mut dyn IPayloadContext,
+    ) -> Result<(), mod_api::PayloadHandleError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+struct MainRegistration(Arc<MainHandler>);
+#[mod_api::__subscriptions]
+impl Hooks for MainRegistration {
+    fn register(&self, registrar: &mut dyn Registrar, _: &mod_api::RegistrationContext) {
+        registrar
+            .payload_handlers()
+            .registrar("1")
+            .play_bidirectional(
+                PayloadId(CHANNEL.into()),
+                self.0.clone(),
+                Some(self.0.clone()),
+            );
+    }
+}
+
+#[test]
+fn main_payloads_are_queued_without_parking_the_receiver() {
+    let handler = Arc::new(MainHandler(Arc::new(AtomicUsize::new(0))));
+    let calls = handler.0.clone();
+    mod_platform::testing::with_mods(
+        vec![ModEntry::new(
+            "executor_probe",
+            Box::new(MainRegistration(handler)),
+        )]
+        .into(),
+        || {
+            mod_platform::__private::part_tests::install_parts_fixture(mod_api::__private::mods())
+                .unwrap();
+            let transport = Transport::capture(Side::Server).unwrap();
+            transport
+                .accept(transport.local.manifest.entries())
+                .unwrap();
+            transport.finish_configuration().unwrap();
+            let (sender, _out) = PlayerSender::payload_executor_test_sender(transport.clone());
+            let endpoint = Endpoint::server(sender);
+            let (events, receiver) = crate::lan::event_channel();
+            let stats = events.clone();
+            let incoming = |byte: u8| {
+                Incoming::new(
+                    &transport,
+                    negotiation::Phase::Play,
+                    horizon_protocol::packets::custom_payload::CustomPayload {
+                        channel: CHANNEL.into(),
+                        data: vec![byte],
+                    },
+                )
+                .unwrap()
+            };
+            let first = incoming(1);
+            let first_credit = Arc::downgrade(&first.lease);
+            let second = incoming(2);
+            let second_credit = Arc::downgrade(&second.lease);
+            let (done, completion) = mpsc::channel();
+            let worker = mod_api::testing::inherit_mods(move |_: &()| {
+                for incoming in [first, second] {
+                    // conn: None takes the receiver-parking path that a client uses.
+                    dispatch(
+                        incoming,
+                        endpoint.clone(),
+                        MainQueue::Server {
+                            events: events.clone(),
+                            endpoint: endpoint.clone(),
+                            conn: None,
+                        },
+                    );
+                }
+                done.send(()).unwrap();
+            });
+            let thread = std::thread::spawn(move || worker(&()));
+            if completion.recv_timeout(Duration::from_secs(2)).is_err() {
+                // Old behaviour: dispatch stays parked until main consumes the event.
+                let _ = receiver.take_turn();
+                transport.close();
+                let _ = receiver.take_turn();
+                thread.join().unwrap();
+                panic!("dispatch parked the receiver until main ran a main payload");
+            }
+            thread.join().unwrap();
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "main handlers never run on the receiver thread"
+            );
+            assert_eq!(stats.stats().queued_items, 2);
+            let turn = receiver.take_turn();
+            assert_eq!(turn.len(), 2);
+            let mut bodies = Vec::new();
+            for receipt in turn {
+                match receipt.into_parts().0 {
+                    NetEvent::RawPayload(delivery) => {
+                        assert!(delivery.conn.is_none());
+                        assert_eq!(delivery.incoming.receiver.thread, HandlerThread::Main);
+                        let Body::Payload(bytes) = &delivery.incoming.body else {
+                            panic!("a message, not work");
+                        };
+                        bodies.push(bytes.0.clone());
+                    }
+                    _ => panic!("only main payload deliveries were queued"),
+                }
+            }
+            assert_eq!(bodies, [vec![1], vec![2]]);
+            assert!(
+                first_credit.upgrade().is_none() && second_credit.upgrade().is_none(),
+                "dropping the queued events releases both ingress credits"
+            );
+            assert_eq!(stats.stats().queued_items, 0);
+            assert!(!transport.closed());
+        },
+    );
+}
+
 fn reply_count(snapshot: &dyn Fn() -> Vec<Vec<u8>>) -> usize {
     let reply = encode(
         negotiation::Phase::Play,
