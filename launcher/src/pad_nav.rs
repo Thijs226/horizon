@@ -106,6 +106,8 @@ thread_local! {
     /// A press waits for its frame, and the one that came meanwhile (later ones replace it).
     static WAITING: Cell<bool> = const { Cell::new(false) };
     static QUEUED: Cell<Option<Want>> = const { Cell::new(None) };
+    /// A reveal follow-up requested by an internal focus scroll, kept apart from user input.
+    static REVEAL_AFTER: Cell<bool> = const { Cell::new(false) };
     /// Where the focus was put last, the right stick's point.
     static FOCUS_AT: Cell<Option<Point<Pixels>>> = const { Cell::new(None) };
     /// Scroll viewports being painted, innermost last.
@@ -266,9 +268,24 @@ fn ask_with(want: Want, passes_left: u8, window: &mut Window) {
             let drawn: Vec<Drawn> = drawn.into_iter().filter(|d| d.window == id).collect();
             let again = answer(want, passes_left, &drawn, window, cx);
             WAITING.set(false);
-            match (again, QUEUED.take()) {
-                (_, Some(next)) => ask_with(next, scroll_passes(next), window),
-                (true, None) => ask_with(want, passes_left.saturating_sub(1), window),
+            let queued = QUEUED.take();
+            let reveal_after = REVEAL_AFTER.take();
+            match (again, queued) {
+                (_, Some(next)) => {
+                    if reveal_after {
+                        REVEAL_AFTER.set(true);
+                    }
+                    ask_with(next, scroll_passes(next), window);
+                }
+                (true, None) => {
+                    if reveal_after {
+                        REVEAL_AFTER.set(true);
+                    }
+                    ask_with(want, passes_left.saturating_sub(1), window);
+                }
+                (false, None) if reveal_after => {
+                    ask_with(Want::Reveal, scroll_passes(Want::Reveal), window);
+                }
                 (false, None) => {}
             }
         });
@@ -408,9 +425,14 @@ fn focus(i: usize, drawn: &[Drawn], window: &mut Window, cx: &mut App) -> bool {
             cx,
         );
         // A controller move that scrolled an inner list may still be clipped by an enclosing
-        // scroll area; ask for a reveal pass on the next recorded frame.
+        // scroll area; request a reveal pass on the next recorded frame without touching any
+        // controller input that arrived meanwhile.
         if scrolled {
-            ask(Want::Reveal, window);
+            if WAITING.get() {
+                REVEAL_AFTER.set(true);
+            } else {
+                ask(Want::Reveal, window);
+            }
         }
     }
     focused
