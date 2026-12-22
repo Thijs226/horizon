@@ -96,6 +96,8 @@ pub(crate) enum Want {
     Activate,
     /// Tab: scroll the newly focused control into its list's view.
     Reveal,
+    /// D-pad follow-up: reveal through enclosing scroll areas and move the pointer with focus.
+    RevealPad,
 }
 
 thread_local! {
@@ -233,7 +235,7 @@ pub(crate) fn ask(want: Want, window: &mut Window) {
 /// the end.
 fn scroll_passes(want: Want) -> u8 {
     match want {
-        Want::Reveal => 4,
+        Want::Reveal | Want::RevealPad => 4,
         Want::Move(_) => 1,
         Want::Activate => 0,
     }
@@ -284,7 +286,7 @@ fn ask_with(want: Want, passes_left: u8, window: &mut Window) {
                     ask_with(want, passes_left.saturating_sub(1), window);
                 }
                 (false, None) if reveal_after => {
-                    ask_with(Want::Reveal, scroll_passes(Want::Reveal), window);
+                    ask_with(Want::RevealPad, scroll_passes(Want::RevealPad), window);
                 }
                 (false, None) => {}
             }
@@ -306,7 +308,7 @@ fn answer(
         .as_ref()
         .and_then(|f| focused_mark(f, drawn, window));
     let Some(c) = current else {
-        if !matches!(want, Want::Reveal) {
+        if !matches!(want, Want::Reveal | Want::RevealPad) {
             if let Some(home) = start(drawn, window) {
                 focus(home, drawn, window, cx);
             }
@@ -314,8 +316,11 @@ fn answer(
         return false;
     };
     match want {
-        Want::Reveal => {
-            let (scrolled, _) = reveal(&drawn[c], drawn, window, cx);
+        Want::Reveal | Want::RevealPad => {
+            let (scrolled, after) = reveal(&drawn[c], drawn, window, cx);
+            if matches!(want, Want::RevealPad) {
+                move_pointer(after, window, cx);
+            }
             passes_left > 0 && scrolled
         }
         Want::Activate => {
@@ -416,14 +421,7 @@ fn focus(i: usize, drawn: &[Drawn], window: &mut Window, cx: &mut App) -> bool {
         // The pointer follows: a row shows the buttons it shows under the pointer, and a tooltip
         // says what an icon does.
         let (scrolled, at) = reveal(target, drawn, window, cx);
-        window.dispatch_event(
-            PlatformInput::MouseMove(MouseMoveEvent {
-                position: at,
-                pressed_button: None,
-                modifiers: window.modifiers(),
-            }),
-            cx,
-        );
+        move_pointer(at, window, cx);
         // A controller move that scrolled an inner list may still be clipped by an enclosing
         // scroll area; request a reveal pass on the next recorded frame without touching any
         // controller input that arrived meanwhile.
@@ -431,7 +429,7 @@ fn focus(i: usize, drawn: &[Drawn], window: &mut Window, cx: &mut App) -> bool {
             if WAITING.get() {
                 REVEAL_AFTER.set(true);
             } else {
-                ask(Want::Reveal, window);
+                ask(Want::RevealPad, window);
             }
         }
     }
@@ -467,6 +465,18 @@ fn focus_control(target: &Drawn, drawn: &[Drawn], window: &mut Window, cx: &mut 
         None => window.blur(cx),
     }
     false
+}
+
+/// Moves the pointer to `at`, as the D-pad does to follow the focus.
+fn move_pointer(at: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    window.dispatch_event(
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position: at,
+            pressed_button: None,
+            modifiers: window.modifiers(),
+        }),
+        cx,
+    );
 }
 
 /// Whether `clip` is large enough for clamping a point inside it.
