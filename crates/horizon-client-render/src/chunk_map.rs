@@ -937,6 +937,30 @@ impl crate::light::LightWorld for ChunkMap {
             .get(&chunk.dynamic_cell(x, y, z)?)
             .copied()
     }
+    fn sky_source(&self, cx: i32, cz: i32, col: usize) -> Option<i16> {
+        let chunk = self.get_chunk(cx, cz)?;
+        chunk.lit.then(|| chunk.sky_source(col)).flatten()
+    }
+    fn set_sky_source(&mut self, cx: i32, cz: i32, col: usize, source: i16) {
+        self.mutate_chunk_with((cx, cz), false, |chunk| {
+            let chunk = Arc::make_mut(chunk);
+            if chunk.lit {
+                chunk.set_sky_source(col, source);
+            }
+        });
+    }
+    fn update_sky_source(
+        &mut self,
+        tables: &crate::light::LightTables,
+        layout: crate::chunk::ColumnLayout,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) {
+        self.mutate_chunk_with((x >> 4, z >> 4), false, |chunk| {
+            crate::light::update_chunk_sky_source(chunk, tables, layout, x, y, z);
+        });
+    }
 }
 
 #[cfg(test)]

@@ -378,7 +378,7 @@ pub enum Done {
     /// A decorated region, the region indices of its final chunks and what
     /// decoration wrote into them.
     Decorated(i32, i32, Box<[Proto; 9]>, Vec<usize>, FinalWrites),
-    Lit(i32, i32, Vec<crate::chunk::Light>, u64),
+    Lit(i32, i32, Vec<crate::chunk::Light>, Option<[i16; 256]>, u64),
     Meshed(i32, i32, i32, SectionMesh, u64),
     Saved(Vec<((i32, i32), Proto)>),
     /// A proto chunk back from `Job::LightView`, with its view.
@@ -2034,18 +2034,14 @@ impl<G: ChunkGenerator> Jobs<G> {
             }
             Job::Light(x, z, region, seq, sky) => {
                 let scratch = light_scratch.get_or_insert_with(LightScratch::new);
-                Done::Lit(
-                    x,
-                    z,
-                    light_chunk_with_scratch(
-                        &borrow(&region),
-                        light,
-                        sky,
-                        scratch,
-                        horizon_simd::Isa::detect(),
-                    ),
-                    seq,
-                )
+                let sections = light_chunk_with_scratch(
+                    &borrow(&region),
+                    light,
+                    sky,
+                    scratch,
+                    horizon_simd::Isa::detect(),
+                );
+                Done::Lit(x, z, sections, scratch.take_sky_sources(), seq)
             }
             Job::Mesh(x, sy, z, region, model_data, seq, settings) => {
                 let context = shared.context.read().unwrap().clone();
@@ -3205,13 +3201,21 @@ impl Streaming {
                 Done::LightView(x, z, proto, view) => {
                     self.receive_light_view(x, z, proto, view, world)
                 }
-                Done::Lit(x, z, sections, seq) => {
+                Done::Lit(x, z, sections, sky_sources, seq) => {
                     if self.lighting.get(&(x, z)) != Some(&seq) {
+                        continue;
+                    }
+                    // A bulk edit queued a fresh full light job after this one
+                    // snapshotted its blocks. Its light and cached sky sources
+                    // are stale; let the queued job replace them.
+                    if world.dirty_light.contains(&(x, z)) {
+                        self.lighting.remove(&(x, z));
+                        self.light_snapshots.remove(&(x, z));
                         continue;
                     }
                     self.lighting.remove(&(x, z));
                     let snapshot = self.light_snapshots.remove(&(x, z)).unwrap_or(u64::MAX);
-                    self.apply_lit(world, x, z, sections, snapshot);
+                    self.apply_lit(world, x, z, sections, sky_sources, snapshot);
                 }
                 Done::Meshed(x, sy, z, mesh, seq) => {
                     if self.meshing.get(&(x, sy, z)) != Some(&seq) {
@@ -3983,9 +3987,20 @@ impl Streaming {
         world: &mut World,
         positions: Vec<(i32, i32, i32)>,
     ) -> Vec<(i32, i32, i32)> {
+        let edited: FxHashSet<(i32, i32)> = positions
+            .iter()
+            .map(|&(x, _, z)| (x >> 4, z >> 4))
+            .collect();
         let (columns, inline) = whole_relight_columns(positions, |x, z| {
             self.lit.contains(&(x, z)) && self.light_region_ready(world, x, z)
         });
+        for column in edited {
+            if columns.contains(&column) {
+                world.chunks.mutate_storage(column, |chunk| {
+                    Arc::make_mut(chunk).invalidate_sky_sources();
+                });
+            }
+        }
         world.dirty_light.extend(columns);
         inline
     }
@@ -7342,7 +7357,7 @@ mod tests {
     #[test]
     fn the_frame_takes_finished_jobs_without_waiting() {
         let mailbox = Mailbox::default();
-        let lit = |seq| Done::Lit(0, 0, Vec::new(), seq);
+        let lit = |seq| Done::Lit(0, 0, Vec::new(), None, seq);
         mailbox.send(lit(1));
         mailbox.send(lit(2));
         let mut finished = VecDeque::new();
@@ -7354,7 +7369,7 @@ mod tests {
         mailbox.take_into(&mut finished);
         assert!(matches!(
             finished.make_contiguous(),
-            [Done::Lit(_, _, _, 1), Done::Lit(_, _, _, 2)]
+            [Done::Lit(_, _, _, _, 1), Done::Lit(_, _, _, _, 2)]
         ));
         mailbox.take_into(&mut finished);
         assert!(finished.is_empty());
@@ -7370,7 +7385,7 @@ mod tests {
     #[test]
     fn mailbox_take_into_reuses_buffer_and_preserves_order() {
         let mailbox = Mailbox::default();
-        let lit = |seq| Done::Lit(0, 0, Vec::new(), seq);
+        let lit = |seq| Done::Lit(0, 0, Vec::new(), None, seq);
         mailbox.send(lit(10));
         mailbox.send(lit(20));
         let mut scratch = VecDeque::with_capacity(8);
@@ -7382,7 +7397,7 @@ mod tests {
         let seqs: Vec<u64> = scratch
             .drain(..)
             .map(|done| match done {
-                Done::Lit(_, _, _, seq) => seq,
+                Done::Lit(_, _, _, _, seq) => seq,
                 _ => unreachable!(),
             })
             .collect();

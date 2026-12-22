@@ -876,6 +876,9 @@ impl Clone for Heights {
 }
 /// Marks [`Heights::uniform`] as holding a height.
 const UNIFORM: u32 = 1 << 16;
+/// An uninitialized entry of [`Chunk::sky_sources`]: below any valid Y
+/// (`ColumnLayout::LOWEST_Y` is -2032).
+const SKY_SOURCE_UNKNOWN: i16 = i16::MIN;
 /// [`Heights::uniform`] for a map of these heights.
 fn uniform_height(mut heights: impl Iterator<Item = i16>) -> u32 {
     let first = heights.next().unwrap_or_default();
@@ -1043,6 +1046,13 @@ pub struct Chunk {
     surface: Heights,
     /// `Heightmap.Types.MOTION_BLOCKING` per column, kept like `surface`.
     motion_blocking: Heights,
+    /// Lowest sky-source Y per column (`z << 4 | x`) for incremental relights:
+    /// the Y of the upper block of the highest occluded edge, as
+    /// `ChunkSkyLightSources` keeps it. Installed from a full light job's sky
+    /// scan ([`crate::light::apply_lighting_with_sources`]) or filled lazily by
+    /// [`crate::light::relight`]; entries equal to `SKY_SOURCE_UNKNOWN` are not
+    /// cached yet.
+    sky_sources: Option<Box<[i16; 256]>>,
     pub lit: bool,
     /// Light read from a save with `isLightOn`: no light job is needed.
     pub light_loaded: bool,
@@ -1190,6 +1200,7 @@ impl Chunk {
             sections,
             surface: Heights::default(),
             motion_blocking: Heights::default(),
+            sky_sources: None,
             lit: false,
             light_loaded: false,
             fresh: false,
@@ -1219,6 +1230,35 @@ impl Chunk {
             horizon_core::nbt::Tag::Compound(starts) => Some(starts),
             _ => None,
         }
+    }
+    /// The cached lowest sky-source Y of column `i` (`z << 4 | x`), if known.
+    #[inline]
+    pub(crate) fn sky_source(&self, i: usize) -> Option<i16> {
+        let sources = self.sky_sources.as_ref()?;
+        let source = sources[i];
+        (source != SKY_SOURCE_UNKNOWN).then_some(source)
+    }
+    /// Store column `i`'s lowest sky-source Y in the cache.
+    pub(crate) fn set_sky_source(&mut self, i: usize, source: i16) {
+        let sources = self
+            .sky_sources
+            .get_or_insert_with(|| Box::new([SKY_SOURCE_UNKNOWN; 256]));
+        sources[i] = source;
+    }
+    /// Install all columns' lowest sky-source Ys, as a full light job scanned them.
+    pub(crate) fn install_sky_sources(&mut self, sources: [i16; 256]) {
+        self.sky_sources = Some(Box::new(sources));
+    }
+    /// Forget the cached sky source of local column (`x`, `z`) after a
+    /// stored-only block write the relighter did not see.
+    pub(crate) fn invalidate_sky_source(&mut self, x: i32, z: i32) {
+        if let Some(sources) = &mut self.sky_sources {
+            sources[column(x, z)] = SKY_SOURCE_UNKNOWN;
+        }
+    }
+    /// Forget every cached sky source after block edits whose light was deferred.
+    pub(crate) fn invalidate_sky_sources(&mut self) {
+        self.sky_sources = None;
     }
     /// The minimum block Y of the column.
     #[inline(always)]
@@ -1351,6 +1391,7 @@ impl Chunk {
         section.compact();
         self.surface = Heights::default();
         self.motion_blocking = Heights::default();
+        self.sky_sources = None;
     }
     /// `LevelChunk.replaceWithPacketData`'s heightmaps (`ChunkAccess.setHeightmap`): the
     /// packet's `WORLD_SURFACE` and `MOTION_BLOCKING` heights (absolute Ys, `z << 4 | x`)
@@ -1596,10 +1637,11 @@ impl Chunk {
         census.sections += self.sections.len();
         census.column_bytes += std::mem::size_of::<Self>()
             + self.sections.capacity() * std::mem::size_of::<Arc<Section>>();
-        census.heightmap_bytes += [&self.surface, &self.motion_blocking]
+        census.heightmap_bytes += ([&self.surface, &self.motion_blocking]
             .iter()
             .filter(|map| map.heights.get().is_some())
             .count()
+            + usize::from(self.sky_sources.is_some()))
             * std::mem::size_of::<[i16; 256]>();
         for section in &self.sections {
             if !seen.insert(Arc::as_ptr(section)) {
@@ -1814,6 +1856,18 @@ pub struct ChunkExtras {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn census_counts_the_sky_source_cache() {
+        let mut chunk = super::Chunk::empty(0, 0);
+        let mut census = super::ColumnCensus::default();
+        let mut seen = crate::fast_hash::FxHashSet::default();
+        chunk.census(&mut census, &mut seen);
+        let without = census.heightmap_bytes;
+        chunk.install_sky_sources([0; 256]);
+        chunk.census(&mut census, &mut seen);
+        assert_eq!(census.heightmap_bytes - without, 512);
+    }
+
     #[test]
     fn a_built_in_level_goes_by_the_type_its_stem_names() {
         let levels = super::LevelShapes::VANILLA;

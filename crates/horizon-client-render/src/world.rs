@@ -852,8 +852,13 @@ impl World {
         let Some(previous) = self
             .chunks
             .mutate_chunk((x >> 4, z >> 4), |chunk| {
+                let chunk = Arc::make_mut(chunk);
                 chunk.section_index(y)?;
-                Some(Arc::make_mut(chunk).set(x & 15, y, z & 15, state.0))
+                let previous = chunk.set(x & 15, y, z & 15, state.0);
+                if previous != state.0 {
+                    chunk.invalidate_sky_source(x & 15, z & 15);
+                }
+                Some(previous)
             })
             .flatten()
         else {
@@ -1714,6 +1719,19 @@ mod tests {
         world.chunks.insert((4, -2), Arc::new(Chunk::empty(4, -2)));
         world.mark_dirty((4, -2));
         assert!(world.modified.contains(&(4, -2)));
+    }
+
+    #[test]
+    fn stored_write_invalidates_only_its_column_sky_source() {
+        let mut chunk = Chunk::empty(0, 0);
+        chunk.lit = true;
+        chunk.install_sky_sources([42; 256]);
+        let mut world = World::new(BlockStateId(0), 0);
+        world.chunks.insert((0, 0), Arc::new(chunk));
+        assert!(world.set_stored(3, 64, 5, BlockStateId(1)));
+        let chunk = world.chunks.get_chunk(0, 0).expect("chunk in world");
+        assert_eq!(chunk.sky_source((5 << 4) | 3), None);
+        assert_eq!(chunk.sky_source(0), Some(42));
     }
 
     #[test]

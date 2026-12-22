@@ -16,6 +16,7 @@ impl Streaming {
         x: i32,
         z: i32,
         sections: Vec<Light>,
+        sky_sources: Option<[i16; 256]>,
         snapshot: u64,
     ) {
         let Some((first, mark_modified, changed)) = world.chunks.mutate_chunk((x, z), |chunk| {
@@ -30,6 +31,9 @@ impl Streaming {
                 apply_lighting(chunk, sections);
             } else {
                 apply_relighting(chunk, sections, &mut changed);
+            }
+            if let Some(sources) = sky_sources {
+                chunk.install_sky_sources(sources);
             }
             // Saved unlit (at the edge of what was loaded), or its light
             // changed: saved again.

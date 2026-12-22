@@ -20,7 +20,9 @@
 use horizon_client_render::{
     blocks::{BlockFacts, Fluid, RenderShape, Sounds, StateFacts},
     chunk::{Chunk, Light, MIN_Y},
-    light::{LightChanges, LightTables, apply_lighting, light_chunk, relight},
+    light::{
+        LightChanges, LightTables, apply_lighting_with_sources, light_chunk_with_sources, relight,
+    },
 };
 use horizon_world::registry::BlockStateId;
 use std::{
@@ -229,8 +231,10 @@ fn build_world(seed: u64, radius: i32) -> World {
                         .map(AsRef::as_ref)
                 })
             });
+            let (lights, sources) = light_chunk_with_sources(&region, &tables, true);
             let mut lit = (**chunk).clone();
-            apply_lighting(&mut lit, light_chunk(&region, &tables, true));
+            apply_lighting_with_sources(&mut lit, lights, sources);
+            lit.lit = true;
             ((cx, cz), Arc::new(lit))
         })
         .collect();
@@ -413,7 +417,7 @@ fn run_full_phase(cycles: usize, world: &World, tables: &LightTables) -> Result<
                         .map(AsRef::as_ref)
                 })
             });
-            retained.push(light_chunk(&region, tables, true));
+            retained.push(light_chunk_with_sources(&region, tables, true).0);
         }
     };
     let mut retained: Vec<Vec<Light>> = Vec::with_capacity(keys.len());

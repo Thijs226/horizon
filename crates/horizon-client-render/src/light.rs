@@ -398,6 +398,9 @@ pub(crate) struct LightScratch {
     section_flags: Vec<u8>,
     /// What `states_of` keeps between sections.
     section: SectionScratch,
+    /// The centre chunk's lowest sky-source Ys from the last `light_chunk`
+    /// call, when it had sky light.
+    sky_sources: Option<[i16; 256]>,
 }
 
 impl LightScratch {
@@ -410,7 +413,13 @@ impl LightScratch {
             lowest: vec![0; W * W],
             section_flags: Vec::new(),
             section: SectionScratch::new(),
+            sky_sources: None,
         }
+    }
+
+    /// Take the last `light_chunk` result's sky-source cache, if it had sky light.
+    pub(crate) fn take_sky_sources(&mut self) -> Option<[i16; 256]> {
+        self.sky_sources.take()
     }
 
     /// Clear buckets and shrink any bucket whose capacity exceeds the retention cap.
@@ -815,6 +824,16 @@ pub fn light_chunk(
     tables: &LightTables,
     sky_light: bool,
 ) -> Vec<Light> {
+    light_chunk_with_sources(region, tables, sky_light).0
+}
+
+/// [`light_chunk`], also returning the centre column's lowest sky-source Y per
+/// `z << 4 | x` when `sky_light` is true, for [`Chunk::install_sky_sources`].
+pub fn light_chunk_with_sources(
+    region: &[[Option<&Chunk>; 3]; 3],
+    tables: &LightTables,
+    sky_light: bool,
+) -> (Vec<Light>, Option<[i16; 256]>) {
     let mut scratch = take_scratch();
     let lit = light_chunk_with_scratch(
         region,
@@ -823,8 +842,9 @@ pub fn light_chunk(
         &mut scratch,
         horizon_simd::Isa::detect(),
     );
+    let sources = scratch.take_sky_sources();
     give_scratch(scratch);
-    lit
+    (lit, sources)
 }
 
 pub(crate) fn light_chunk_with_scratch(
@@ -834,6 +854,7 @@ pub(crate) fn light_chunk_with_scratch(
     scratch: &mut LightScratch,
     isa: horizon_simd::Isa,
 ) -> Vec<Light> {
+    scratch.sky_sources = None;
     let sections = region[1][1].expect("centre chunk").sections.len();
     // Highest occupied section per chunk bounds both block unpack and sky raycast.
     let mut chunk_top = [0usize; 9];
@@ -1132,6 +1153,18 @@ pub(crate) fn light_chunk_with_scratch(
             }
         }
 
+        // The centre chunk's lowest sky-source Y per column, for its
+        // incremental relight cache: absolute Y (`min_y + relative lowest`).
+        let min_y = region[1][1].expect("centre chunk").min_y();
+        let mut sources = [min_y as i16; 256];
+        for lz in 0..16 {
+            let row = (16 + lz) * W + 16;
+            for lx in 0..16 {
+                sources[lz * 16 + lx] = (min_y + lowest[row + lx]) as i16;
+            }
+        }
+        scratch.sky_sources = Some(sources);
+
         if max_lowest > 0 {
             {
                 let sky_top = &mut buckets[13];
@@ -1274,6 +1307,19 @@ pub fn apply_lighting(chunk: &mut Chunk, lights: Vec<Light>) {
         Arc::make_mut(section).light = light;
     }
     crate::chunk::share_uniform(&mut chunk.sections);
+}
+
+/// [`apply_lighting`], also installing the full light job's sky-source cache
+/// ([`light_chunk_with_sources`]) when the dimension has sky light.
+pub fn apply_lighting_with_sources(
+    chunk: &mut Chunk,
+    lights: Vec<Light>,
+    sky_sources: Option<[i16; 256]>,
+) {
+    apply_lighting(chunk, lights);
+    if let Some(sources) = sky_sources {
+        chunk.install_sky_sources(sources);
+    }
 }
 
 /// `apply_lighting` for a chunk lit before: writes only the sections whose
@@ -1511,6 +1557,21 @@ pub trait LightWorld {
     /// What a part answered for the `dynamic_light` cell at (x, y, z), if its chunk holds an
     /// answer (`Chunk::dynamic_emission`).
     fn dynamic_emission(&self, x: i32, y: i32, z: i32) -> Option<u8>;
+    /// Cached lowest sky-source Y of column `col` (`z << 4 | x`) in chunk
+    /// (cx, cz), for a loaded, lit chunk whose entry is known.
+    fn sky_source(&self, cx: i32, cz: i32, col: usize) -> Option<i16>;
+    /// Store column `col`'s lowest sky-source Y in chunk (cx, cz).
+    fn set_sky_source(&mut self, cx: i32, cz: i32, col: usize, source: i16);
+    /// Update column `col`'s cached sky source after the block at (x, y, z)
+    /// changed; does nothing when the cache is missing.
+    fn update_sky_source(
+        &mut self,
+        tables: &LightTables,
+        layout: ColumnLayout,
+        x: i32,
+        y: i32,
+        z: i32,
+    );
 }
 impl<S: std::hash::BuildHasher> LightWorld for HashMap<(i32, i32), Arc<Chunk>, S> {
     fn layout(&self) -> ColumnLayout {
@@ -1524,6 +1585,29 @@ impl<S: std::hash::BuildHasher> LightWorld for HashMap<(i32, i32), Arc<Chunk>, S
             .dynamic_emission
             .get(&chunk.dynamic_cell(x, y, z)?)
             .copied()
+    }
+    fn sky_source(&self, cx: i32, cz: i32, col: usize) -> Option<i16> {
+        let chunk = self.get(&(cx, cz))?;
+        chunk.lit.then(|| chunk.sky_source(col)).flatten()
+    }
+    fn set_sky_source(&mut self, cx: i32, cz: i32, col: usize, source: i16) {
+        if let Some(chunk) = self.get_mut(&(cx, cz))
+            && chunk.lit
+        {
+            Arc::make_mut(chunk).set_sky_source(col, source);
+        }
+    }
+    fn update_sky_source(
+        &mut self,
+        tables: &LightTables,
+        layout: ColumnLayout,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) {
+        if let Some(chunk) = self.get_mut(&(x >> 4, z >> 4)) {
+            update_chunk_sky_source(chunk, tables, layout, x, y, z);
+        }
     }
     fn section(&self, cx: i32, s: usize, cz: i32) -> Option<&Arc<Section>> {
         self.get(&(cx, cz))
@@ -1872,29 +1956,40 @@ fn classes_differing_light(old: &Light, new: &[u8; 4096]) -> u32 {
 }
 
 /// `ChunkSkyLightSources`: the Y of the upper block of the highest occluded
-/// edge in the column (every block at or above it is a sky source).
+/// edge in the column (every block at or above it is a sky source), looking
+/// at edges whose upper block is at or below `max_upper`.
 /// Reads sections directly from `world` without cloning `Arc<Section>` into
 /// `Region::slots`.
-fn lowest_sky_source(world: &Region<'_, '_>, tables: &LightTables, x: i32, z: i32) -> i32 {
-    let layout = world.layout;
+fn lowest_sky_source<W: LightWorld + ?Sized>(
+    world: &W,
+    tables: &LightTables,
+    layout: ColumnLayout,
+    x: i32,
+    z: i32,
+    max_upper: i32,
+) -> i32 {
     let (min_y, max_y) = (layout.min_y(), layout.max_y());
     let sections = layout.sections();
     if sections == 0 {
         return min_y;
     }
+    let max_upper = max_upper.min(max_y - 1);
+    if max_upper <= min_y {
+        return min_y;
+    }
     let (cx, cz) = (x >> 4, z >> 4);
     let col_i = (((z & 15) << 4) | (x & 15)) as usize;
-    let mut s = sections - 1;
-    let Some(mut section) = world.world.section(cx, s, cz) else {
+    let mut s = ((max_upper - min_y) >> 4) as usize;
+    let Some(mut section) = world.section(cx, s, cz) else {
         return min_y;
     };
-    let mut y = max_y - 1;
-    let mut top = tables.packed_of(section.get((15 << 8) | col_i) as usize);
+    let mut y = max_upper;
+    let mut top = tables.packed_of(section.get((((y & 15) as usize) << 8) | col_i) as usize);
     while y > min_y {
         let next_y = y - 1;
         let next_s = ((next_y - min_y) >> 4) as usize;
         if next_s != s {
-            let Some(sec) = world.world.section(cx, next_s, cz) else {
+            let Some(sec) = world.section(cx, next_s, cz) else {
                 break;
             };
             s = next_s;
@@ -1904,7 +1999,7 @@ fn lowest_sky_source(world: &Region<'_, '_>, tables: &LightTables, x: i32, z: i3
         // a tall column) holds no source edge: go to its bottom block.
         if section.blocks.bits() == 0 {
             let state = tables.packed_of(section.get(0) as usize);
-            if state == top && !tables.packed_edge_occluded(top, top) {
+            if state == top && !tables.packed_edge_occluded(top, state) {
                 y = layout.section_y(s);
                 continue;
             }
@@ -1918,6 +2013,160 @@ fn lowest_sky_source(world: &Region<'_, '_>, tables: &LightTables, x: i32, z: i3
         y = next_y;
     }
     min_y
+}
+
+/// The column's lowest sky-source Y, from the chunk's cache when known, else
+/// scanned from the top and cached.
+fn cached_sky_source(world: &mut Region<'_, '_>, tables: &LightTables, x: i32, z: i32) -> i32 {
+    let (cx, cz) = (x >> 4, z >> 4);
+    let col = (((z & 15) << 4) | (x & 15)) as usize;
+    if let Some(source) = world.world.sky_source(cx, cz, col) {
+        return i32::from(source);
+    }
+    let layout = world.layout;
+    let source = lowest_sky_source(&*world.world, tables, layout, x, z, layout.max_y() - 1);
+    world.world.set_sky_source(cx, cz, col, source as i16);
+    source
+}
+
+/// Whether the edge between `upper` and `upper - 1` occludes sky light, in
+/// one chunk's sections.
+fn chunk_edge_occluded(
+    chunk: &Chunk,
+    tables: &LightTables,
+    layout: ColumnLayout,
+    x: i32,
+    z: i32,
+    upper: i32,
+) -> bool {
+    let Some(s_top) = layout.section_index(upper) else {
+        return false;
+    };
+    let Some(s_bottom) = layout.section_index(upper - 1) else {
+        return false;
+    };
+    let (Some(top_section), Some(bottom_section)) =
+        (chunk.sections.get(s_top), chunk.sections.get(s_bottom))
+    else {
+        return false;
+    };
+    let top = top_section.get(index(x, upper, z));
+    let bottom = bottom_section.get(index(x, upper - 1, z));
+    tables.packed_edge_occluded(
+        tables.packed_of(top as usize),
+        tables.packed_of(bottom as usize),
+    )
+}
+
+/// [`lowest_sky_source`] reading one chunk's sections directly.
+fn chunk_lowest_sky_source(
+    chunk: &Chunk,
+    tables: &LightTables,
+    layout: ColumnLayout,
+    x: i32,
+    z: i32,
+    max_upper: i32,
+) -> i32 {
+    let (min_y, max_y) = (layout.min_y(), layout.max_y());
+    let sections = layout.sections();
+    if sections == 0 {
+        return min_y;
+    }
+    let max_upper = max_upper.min(max_y - 1);
+    if max_upper <= min_y {
+        return min_y;
+    }
+    let col_i = (((z & 15) << 4) | (x & 15)) as usize;
+    let mut s = ((max_upper - min_y) >> 4) as usize;
+    let Some(mut section) = chunk.sections.get(s) else {
+        return min_y;
+    };
+    let mut y = max_upper;
+    let mut top = tables.packed_of(section.get((((y & 15) as usize) << 8) | col_i) as usize);
+    while y > min_y {
+        let next_y = y - 1;
+        let next_s = ((next_y - min_y) >> 4) as usize;
+        if next_s != s {
+            let Some(sec) = chunk.sections.get(next_s) else {
+                break;
+            };
+            s = next_s;
+            section = sec;
+        }
+        if section.blocks.bits() == 0 {
+            let state = tables.packed_of(section.get(0) as usize);
+            if state == top && !tables.packed_edge_occluded(top, state) {
+                y = layout.section_y(s);
+                continue;
+            }
+        }
+        let bottom =
+            tables.packed_of(section.get((((next_y & 15) as usize) << 8) | col_i) as usize);
+        if tables.packed_edge_occluded(top, bottom) {
+            return y;
+        }
+        top = bottom;
+        y = next_y;
+    }
+    min_y
+}
+
+/// Update one column's cached sky source after a block edit, directly on the
+/// chunk's cache and sections (a single chunk lookup). Does nothing when the
+/// cache is missing; [`cached_sky_source`] then fills it from a full scan.
+pub(crate) fn update_chunk_sky_source(
+    chunk: &mut Arc<Chunk>,
+    tables: &LightTables,
+    layout: ColumnLayout,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    if !chunk.lit {
+        return;
+    }
+    let col = (((z & 15) << 4) | (x & 15)) as usize;
+    let Some(old) = chunk.sky_source(col) else {
+        return;
+    };
+    let old = i32::from(old);
+    if y + 1 < old {
+        return;
+    }
+    let mut source = old;
+    if y > old {
+        if chunk_edge_occluded(chunk, tables, layout, x, z, y + 1) {
+            source = y + 1;
+        } else if chunk_edge_occluded(chunk, tables, layout, x, z, y) {
+            source = y;
+        }
+    } else if y == old {
+        if chunk_edge_occluded(chunk, tables, layout, x, z, y + 1) {
+            source = y + 1;
+        } else if !chunk_edge_occluded(chunk, tables, layout, x, z, y) {
+            source = chunk_lowest_sky_source(chunk, tables, layout, x, z, y - 1);
+        }
+    } else if !chunk_edge_occluded(chunk, tables, layout, x, z, old) {
+        source = chunk_lowest_sky_source(chunk, tables, layout, x, z, old - 1);
+    }
+    if source != old {
+        Arc::make_mut(chunk).set_sky_source(col, source as i16);
+    }
+}
+
+/// Update the edited columns' cached sky-source Ys locally: a change below
+/// `source - 1` cannot move the highest occluded edge, changes above it only
+/// test the two edges the block borders, and a change at the cached edge
+/// scans down only when it removes it.
+fn update_sky_sources(world: &mut dyn LightWorld, tables: &LightTables, positions: &[Pos]) {
+    let layout = world.layout();
+    let (min_y, max_y) = (layout.min_y(), layout.max_y());
+    for &(x, y, z) in positions {
+        if y < min_y || y >= max_y {
+            continue;
+        }
+        world.update_sky_source(tables, layout, x, y, z);
+    }
 }
 /// Vanilla's `checkBlock` + `runLightUpdates` for changed positions on
 /// resident, lit chunks: clear the light that may have come through or from
@@ -1942,6 +2191,9 @@ pub fn relight(
             .iter()
             .filter(|&&(x, _, z)| matches!(x & 15, 0 | 15) || matches!(z & 15, 0 | 15)),
     );
+    if sky_light {
+        update_sky_sources(world, tables, positions);
+    }
     let mut run = |scratch: &mut RelightScratch| {
         scratch.clear();
         {
@@ -2053,7 +2305,7 @@ fn relight_region(
                 if queues.sources.contains_key(&(x, z)) {
                     continue;
                 }
-                let source = lowest_sky_source(world, tables, x, z);
+                let source = cached_sky_source(world, tables, x, z);
                 queues.sources.insert((x, z), source);
                 let (cx, cz) = (x >> 4, z >> 4);
                 let col_i = (((z & 15) << 4) | (x & 15)) as usize;
@@ -2279,7 +2531,7 @@ fn relight_layer(
                 } else {
                     let lowest = *sources
                         .entry((p.0, p.2))
-                        .or_insert_with(|| lowest_sky_source(world, tables, p.0, p.2));
+                        .or_insert_with(|| cached_sky_source(world, tables, p.0, p.2));
                     last_xz = (p.0, p.2);
                     last_lowest = lowest;
                     lowest
@@ -2498,7 +2750,8 @@ pub(crate) mod tests {
                     std::array::from_fn(|dx| chunks.get(&(x + dx as i32 - 1, z + dz as i32 - 1)))
                 });
                 let mut c = chunks[&(x, z)].clone();
-                apply_lighting(&mut c, light_chunk(&region, tables, true));
+                let (lights, sources) = light_chunk_with_sources(&region, tables, true);
+                apply_lighting_with_sources(&mut c, lights, sources);
                 c.lit = true;
                 ((x, z), Arc::new(c))
             })
