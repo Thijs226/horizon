@@ -759,8 +759,9 @@ pub trait LevelsBackend {
     fn level_dimension_shape(&self, level: LevelRef) -> Option<LevelDimensionShape>;
     /// Side: both.
     /// The level's dimension type (`Level.dimensionType()` and its gameplay attributes): coordinate
-    /// scale, ambient light, fixed time, infiniburn, monster spawn light, sky and the gameplay
-    /// switches a mod's `DimensionSettings` or a data pack sets. A level whose type neither gave
+    /// scale, ambient light, fixed time (and the time it holds, if it names one), infiniburn,
+    /// monster spawn light, sky and the gameplay switches a mod's `DimensionSettings` or a data
+    /// pack sets. A level whose type neither gave
     /// fields for has the Overworld's. None for a stale handle; on a client, the level it shows.
     #[access(WorldOnly)]
     fn level_dimension_type(&self, level: LevelRef) -> Option<LevelDimensionType>;
@@ -1327,6 +1328,23 @@ pub trait LevelsBackendMut {
         operation: u128,
         forced: bool,
         natural_spawning: bool,
+    ) -> bool;
+    /// Side: server.
+    /// `chunk_set_transient_forced` with natural spawning, for the chunk loader `loader` at a
+    /// block of this chunk: true when the controller's tickets changed. See [`ChunkLoader`] for
+    /// what a dedicated server does with a compact controller's ticket. A saved ticket whose
+    /// owner is a block in its chunk is a loader without this call, with monsters spawning. A
+    /// block outside the chunk counts as none. Release with `forced` false, or with
+    /// `chunk_set_transient_forced` and `natural_spawning` true. A ticket already held keeps its
+    /// loader: release it to change one.
+    #[access(WorldOnly)]
+    fn chunk_set_transient_loader(
+        &mut self,
+        chunk: ChunkRef,
+        controller: TicketController,
+        operation: u128,
+        loader: ChunkLoader,
+        forced: bool,
     ) -> bool;
     /// Side: server.
     /// The state `block` would take if placed with `context` (`Block.getStateForPlacement`),

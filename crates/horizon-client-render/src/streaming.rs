@@ -292,7 +292,8 @@ impl<G: ChunkGenerator> ProtoAccess for G {
 /// A streamer's hold on a chunk of a level that several streamers share ([`Streaming::own`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tenure {
-    /// Which stretch of holding the chunk this is: another number once any other streamer may have held it.
+    /// Which stretch of holding the chunk this is: another number once any other streamer may have held it, and
+    /// never one given before, by whatever [`Streaming::own`] was set.
     pub since: u64,
     /// Whether the chunk may be in this streamer's world now: not while the holder before still has it, nor
     /// while this one is giving it up.
@@ -301,14 +302,10 @@ pub struct Tenure {
 /// [`Streaming::own`]: what the streamer holds of a chunk, `None` for one that is not its own.
 pub type Own = Arc<dyn Fn(i32, i32) -> Option<Tenure> + Send + Sync>;
 trait Saves: LodSource + ProtoAccess {
-    fn is_saved(&self, x: i32, z: i32) -> bool;
     fn save_protos(&self, protos: &[&Proto]);
     fn save_finished(&self, chunk: Chunk);
 }
 impl<G: ChunkGenerator> Saves for G {
-    fn is_saved(&self, x: i32, z: i32) -> bool {
-        self.load(x, z).is_some()
-    }
     fn save_protos(&self, protos: &[&Proto]) {
         ChunkGenerator::save_protos(self, protos);
     }
@@ -345,6 +342,9 @@ enum Job {
     /// With the flag, another streamer may have finished and saved the chunk since the proto was made: a saved
     /// one is taken instead.
     Finish(Proto, (i32, i32), Option<u64>, bool),
+    /// A generated chunk that changed hands since its job was submitted, and the [`Tenure::since`] it is looked
+    /// for in the save under: the saved one is taken instead, if there is one.
+    Recheck(Chunk, Option<u64>),
     Light(i32, i32, Box<Region>, u64, bool),
     Mesh(
         i32,
@@ -1862,7 +1862,7 @@ impl<G: ChunkGenerator> Source for Jobs<G> {
             let kind = match &job.job {
                 Job::Generate(..) => 1,
                 Job::Decorate(..) => 2,
-                Job::Finish(..) => 3,
+                Job::Finish(..) | Job::Recheck(..) => 3,
                 Job::Light(..) => 4,
                 Job::Mesh(..) => 5,
                 _ => 6,
@@ -1879,7 +1879,7 @@ impl<G: ChunkGenerator> Source for Jobs<G> {
         let _tag = horizon_threads::heap_tag(match &job.job {
             Job::Generate(..) => "stream.generate",
             Job::Decorate(..) => "stream.decorate",
-            Job::Finish(..) => "stream.finish",
+            Job::Finish(..) | Job::Recheck(..) => "stream.finish",
             Job::Light(..) => "stream.light",
             Job::Mesh(..) => "stream.mesh",
             _ => "stream.other",
@@ -2012,6 +2012,12 @@ impl<G: ChunkGenerator> Jobs<G> {
                     chunk
                 };
                 Done::Generated(chunk, read)
+            }
+            Job::Recheck(chunk, read) => {
+                let saved = generator.load(chunk.x, chunk.z).inspect(|saved| {
+                    generator.prepare_loaded(&mut *worker, saved);
+                });
+                Done::Generated(saved.unwrap_or(chunk), read)
             }
             Job::Save(protos) => {
                 let refs: Vec<&Proto> = protos.iter().map(|p| &p.proto).collect();
@@ -2729,9 +2735,16 @@ impl Streaming {
         let foreign = !tenure.is_some_and(|t| t.open);
         // Its job began before this streamer held the chunk, or it did not hold it all the time since: another
         // one may have changed and saved it after the job read it. Read again once it is this one's; a
-        // generated one is good as long as nobody saved another.
+        // generated one is good as long as nobody saved another, which a worker finds out. That look is good for
+        // the hold it is made under, so there is one for each change of hands.
         let current = read.is_some() && tenure.map(|t| t.since) == read;
-        if !current && (foreign || !chunk.generated || self.saves.is_saved(key.0, key.1)) {
+        if !current && !foreign && chunk.generated {
+            self.finishing.insert(key);
+            let read = self.read_under(key.0, key.1);
+            self.submit(Some(key), 0, Job::Recheck(chunk, read));
+            return None;
+        }
+        if !current {
             if foreign {
                 self.foreign.insert(key);
             }
@@ -4077,7 +4090,7 @@ impl Streaming {
         self.waiting.clear();
         self.edge_since = None;
         self.meshing.clear();
-        self.lighting.clear();
+        // `lighting` stays: a save must know whose light is out of date (`owed_light`).
         self.jobs.notify_all();
     }
     /// `abort_generation` for a crash stop: a worker that panicked cannot
@@ -4175,6 +4188,30 @@ impl Streaming {
             || (!aborted
                 && !emergency
                 && (self.decorating > 0 || !self.finishing.is_empty() || !self.viewing.is_empty()))
+    }
+
+    /// The lit columns whose light is behind their blocks: a relight of theirs is queued or
+    /// running, or an edit near them has not been lit yet (light reaches up to 15 blocks, so
+    /// into the eight columns around it). A save writes them as not lit rather than wait.
+    pub fn owed_light(&self, world: &World) -> FxHashSet<(i32, i32)> {
+        let mut owed: FxHashSet<(i32, i32)> = world
+            .dirty_light
+            .iter()
+            .chain(self.lighting.keys())
+            .copied()
+            .collect();
+        let alias = world.chunks.alias();
+        for &((x, _, z), old, new) in &world.light_edits {
+            if self.light_tables.differs(old, new) {
+                for dz in -1..=1 {
+                    for dx in -1..=1 {
+                        owed.insert(alias.chunk((x >> 4) + dx, (z >> 4) + dz));
+                    }
+                }
+            }
+        }
+        owed.retain(|key| world.chunks.get(key).is_some_and(|c| c.lit));
+        owed
     }
 
     /// Check out the proto saves, yielding for late full saves first.
@@ -4677,6 +4714,23 @@ impl Streaming {
         }
         changed
     }
+    /// [`Self::set_transient_forced`]'s hold for a ticket that the loader block at `loader`
+    /// holds ([`crate::mod_chunk_tickets::CompactForced::loader`]). Released like any other.
+    pub fn hold_transient_loader(
+        &mut self,
+        ticket: crate::mod_chunk_tickets::TransientTicket,
+        footprint: crate::mod_chunk_tickets::TicketFootprint,
+        loader: mod_api::ChunkLoader,
+    ) -> bool {
+        let chunk = ticket.chunk;
+        let changed = self
+            .mod_tickets
+            .insert_transient_at(ticket, footprint, Some(loader));
+        if self.settle(chunk) {
+            self.rank_forced(chunk.0, chunk.1, chunk.0, chunk.1);
+        }
+        changed
+    }
     /// Bring `forced` and `compact_forced` in line with who holds `chunk`: true
     /// when it just became forced. The one writer of both sets, which are kept
     /// by stored chunk, as `commanded` is: a mod's ticket may be placed at any
@@ -4896,6 +4950,7 @@ fn compact_at_alias(
     if !alias.is_some() {
         return tickets.compact_at(key);
     }
+    use crate::mod_chunk_tickets::CenterLoader;
     let mut vanilla = false;
     let mut all: Option<crate::mod_chunk_tickets::CompactForced> = None;
     for (x, z) in tickets.chunks().filter(|&(x, z)| alias.chunk(x, z) == key) {
@@ -4907,6 +4962,8 @@ fn compact_at_alias(
         all.also_vanilla |= compact.also_vanilla;
         all.compact_1x1 |= compact.compact_1x1;
         all.compact_3x3 |= compact.compact_3x3;
+        // The stored chunk's loaders stand at its own blocks, not at the alias's.
+        all.loader = CenterLoader::preferred(all.loader, compact.loader.map(|l| l.stored(alias)));
     }
     if let Some(all) = &mut all {
         all.also_vanilla |= vanilla;
@@ -9012,6 +9069,25 @@ mod tests {
         assert!(!mod_holds_at(&tickets, &alias, 25, 0));
     }
 
+    /// Mobs measure from stored blocks: a loader named at a far alias must stand in its stored
+    /// chunk too.
+    #[test]
+    fn a_loader_at_a_far_alias_stands_in_its_stored_chunk() {
+        let alias = LevelAlias::new(Some(Arc::new(horizon_core::chunk_alias::RepeatX(64))));
+        let mut tickets = ModTickets::default();
+        assert!(tickets.insert_with_footprint(
+            ModTicket {
+                controller: 0,
+                owner: crate::mod_chunk_tickets::TicketOwner::Block([164248, 64, 8]),
+                chunk: (10265, 0),
+                natural_spawning: true,
+            },
+            crate::mod_chunk_tickets::TicketFootprint::Compact3x3,
+        ));
+        let loader = compact_at_alias(&tickets, &alias, (25, 0)).and_then(|c| c.loader);
+        assert_eq!(loader.map(|l| l.block), Some([408, 64, 8]));
+    }
+
     #[test]
     fn an_area_beside_an_aliased_edge_keeps_the_chunks_across_it() {
         let alias = LevelAlias::new(Some(Arc::new(horizon_core::chunk_alias::RepeatX(64))));
@@ -9708,6 +9784,32 @@ mod reload_tests {
         /// Reads of (1, 0) that found what was saved, and wait to hand it over while `closed`.
         read: std::sync::atomic::AtomicUsize,
         closed: std::sync::atomic::AtomicBool,
+        /// How often (1, 0) was finished from its proto chunk, which waits while `finish_closed`.
+        finished: std::sync::atomic::AtomicUsize,
+        finish_closed: std::sync::atomic::AtomicBool,
+        /// The thread that ticks: it reads nothing from the save.
+        tick: std::thread::ThreadId,
+    }
+    impl SharedLevel {
+        fn new(saved: Option<u32>, hold: Option<Tenure>, closed: bool) -> Self {
+            Self {
+                saved: std::sync::Mutex::new(saved),
+                hold: std::sync::Mutex::new(hold),
+                read: Default::default(),
+                closed: std::sync::atomic::AtomicBool::new(closed),
+                finished: Default::default(),
+                finish_closed: Default::default(),
+                tick: std::thread::current().id(),
+            }
+        }
+        fn wait_while(gate: &std::sync::atomic::AtomicBool) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while gate.load(std::sync::atomic::Ordering::SeqCst)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
     }
     impl ChunkGenerator for SharedLevel {
         type Worker = ();
@@ -9717,37 +9819,35 @@ mod reload_tests {
         }
         fn finish(&self, proto: Proto) -> Chunk {
             let (x, z) = *proto.downcast::<(i32, i32)>().unwrap();
+            if (x, z) == (1, 0) {
+                self.finished
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Self::wait_while(&self.finish_closed);
+            }
             Chunk::empty(x, z)
         }
         fn load(&self, x: i32, z: i32) -> Option<Chunk> {
             use std::sync::atomic::Ordering;
+            assert_ne!(
+                std::thread::current().id(),
+                self.tick,
+                "a chunk read from the save on the thread that ticks"
+            );
             let mut chunk = Chunk::empty(x, z);
             chunk.lit = true;
             chunk.light_loaded = true;
             if (x, z) == (1, 0) {
                 let block = *self.saved.lock().unwrap();
                 self.read.fetch_add(1, Ordering::SeqCst);
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-                while self.closed.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
+                Self::wait_while(&self.closed);
                 chunk.set(0, 64, 0, block?);
             }
             Some(chunk)
         }
     }
 
-    /// Streams a level of `saved` with `hold` on chunk (1, 0) until `until`, then hands the chunk over: the
-    /// holder before saved it with block 42, and it is this streamer's under `then`. The block it gets.
-    fn block_after_a_hand_over(
-        saved: Option<u32>,
-        hold: Option<Tenure>,
-        closed: bool,
-        until: impl Fn(&Streaming, &SharedLevel) -> bool,
-        then: Tenure,
-    ) -> u32 {
-        use horizon_world::registry::BlockStateId;
-        use std::time::{Duration, Instant};
+    /// A streamer of `level` that holds chunk (1, 0) as the level says, and has it asked for.
+    fn streamer_of(level: &Arc<SharedLevel>) -> Streaming {
         horizon_threads::jobs::configure(3);
         let (_scratch, assets, render, tables, biomes) = crate::mesher::source_tests::fixture();
         let context = Arc::new(WorkerContext {
@@ -9758,12 +9858,6 @@ mod reload_tests {
             light: Arc::new(crate::light::tests::tables()),
             hidden_states: Arc::from([]),
             part_tables: Default::default(),
-        });
-        let level = Arc::new(SharedLevel {
-            saved: std::sync::Mutex::new(saved),
-            hold: std::sync::Mutex::new(hold),
-            read: Default::default(),
-            closed: std::sync::atomic::AtomicBool::new(closed),
         });
         let mut streaming = Streaming::new(level.clone(), context, 2);
         streaming.mesh = false;
@@ -9780,6 +9874,22 @@ mod reload_tests {
                 })
             }
         })));
+        streaming
+    }
+
+    /// Streams a level of `saved` with `hold` on chunk (1, 0) until `until`, then hands the chunk over: the
+    /// holder before saved it with block 42, and it is this streamer's under `then`. The block it gets.
+    fn block_after_a_hand_over(
+        saved: Option<u32>,
+        hold: Option<Tenure>,
+        closed: bool,
+        until: impl Fn(&Streaming, &SharedLevel) -> bool,
+        then: Tenure,
+    ) -> u32 {
+        use horizon_world::registry::BlockStateId;
+        use std::time::{Duration, Instant};
+        let level = Arc::new(SharedLevel::new(saved, hold, closed));
+        let mut streaming = streamer_of(&level);
         let mut world = World::new(BlockStateId(0), 0);
         let deadline = Instant::now() + Duration::from_secs(20);
         while !until(&streaming, &level) {
@@ -9832,6 +9942,47 @@ mod reload_tests {
             open: true,
         };
         assert_eq!(block_after_a_hand_over(None, None, false, made, then), 42);
+    }
+
+    /// A chunk that changed hands while it was generated is looked for in the save by a worker, and once for each
+    /// change: what nobody saved is kept as it was generated, and what somebody did is taken instead.
+    #[test]
+    fn a_chunk_generated_across_a_hand_over_is_checked_off_the_tick_and_not_generated_again() {
+        use horizon_world::registry::BlockStateId;
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+        let held = |since| Some(Tenure { since, open: true });
+        for (name, saved, reads) in [("nobody saved it", None, 1), ("somebody did", Some(42), 2)] {
+            let level = Arc::new(SharedLevel::new(None, held(2), false));
+            level.finish_closed.store(true, Ordering::SeqCst);
+            let mut streaming = streamer_of(&level);
+            let mut world = World::new(BlockStateId(0), 0);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut run = |until: &dyn Fn(&World) -> bool| {
+                while !until(&world) {
+                    assert!(Instant::now() < deadline, "{name}: it never came");
+                    let _ = streaming.update(&mut world);
+                    streaming.wait(Duration::from_millis(5));
+                }
+                world.block(16, 64, 0).0
+            };
+            run(&|_| level.finished.load(Ordering::SeqCst) == 1);
+            let before = level.read.load(Ordering::SeqCst);
+            *level.hold.lock().unwrap() = held(4);
+            level.closed.store(true, Ordering::SeqCst);
+            level.finish_closed.store(false, Ordering::SeqCst);
+            run(&|_| level.read.load(Ordering::SeqCst) == before + 1);
+            // It changes hands once more under that look at the save.
+            if saved.is_some() {
+                *level.saved.lock().unwrap() = saved;
+                *level.hold.lock().unwrap() = held(6);
+            }
+            level.closed.store(false, Ordering::SeqCst);
+            let got = run(&|w| w.chunks.contains_key(&(1, 0)));
+            assert_eq!(got, saved.unwrap_or(0), "{name}");
+            assert_eq!(level.read.load(Ordering::SeqCst) - before, reads, "{name}");
+            assert_eq!(level.finished.load(Ordering::SeqCst), 1, "{name}");
+        }
     }
 
     #[test]

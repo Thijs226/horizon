@@ -330,6 +330,10 @@ pub struct Guest {
     /// The one-shot sidebar uses slot 1 or is waiting for the managed sidebar to clear.
     /// A world write to slot 1 ends that claim without removing the objective.
     pub sent_sidebar_claims_slot: bool,
+    /// The display slots whose per-viewer objective (`set_display_score`) this client already holds,
+    /// each with the holders that have a score on it.
+    /// It follows the connection across a hub hand-off and is gone when the connection ends.
+    pub display_objectives: crate::fast_hash::FxHashMap<u8, crate::fast_hash::FxHashSet<String>>,
     pub uuid: u128,
     pub name: String,
     /// The properties the player logged in with (`ServerPlayer.getGameProfile`).
@@ -532,9 +536,8 @@ pub struct Guest {
     /// It accepted a move since the last entity range checks
     /// (ServerChunkCache.move), which then check all of its pairs again.
     pub moved: bool,
-    /// The players a native mod hid from it (`Hub::hidden`) that its player
-    /// list no longer has.
-    pub tab_hidden: crate::fast_hash::FxHashSet<u128>,
+    /// Its client's player list (`Hub::sync_tab_list`).
+    pub(super) tab: super::hub::TabState,
     /// The client finished loading terrain (ServerboundPlayerLoadedPacket).
     pub loaded: bool,
     /// Since it joined or respawned, the client hasn't said it loaded the level
@@ -1095,6 +1098,7 @@ impl Guest {
             personal_sidebar: false,
             sent_sidebar_exists: false,
             sent_sidebar_claims_slot: false,
+            display_objectives: crate::fast_hash::FxHashMap::default(),
             uuid: j.uuid,
             name: j.name,
             properties: j.properties,
@@ -1182,7 +1186,7 @@ impl Guest {
             pings: Default::default(),
             new_player: Default::default(),
             moved: false,
-            tab_hidden: Default::default(),
+            tab: Default::default(),
             loaded: false,
             loading: true,
             load_timeout: CLIENT_LOADED_TIMEOUT,
@@ -4043,7 +4047,6 @@ mod tests {
 
     #[test]
     fn custom_potion_contents_reach_the_client() {
-        use horizon_protocol::buf::Writer;
         let synced_id = |registry: &str, name: &str| match (registry, name) {
             ("minecraft:mob_effect", "minecraft:speed") => Some(1),
             _ => None,

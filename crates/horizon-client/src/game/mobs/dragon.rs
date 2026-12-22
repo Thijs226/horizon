@@ -1183,11 +1183,20 @@ impl Dragon {
         let max_health = level
             .attributes()
             .map_or(MAX_HEALTH, |catalog| self.max_health(catalog));
-        if level
-            .reborrow()
-            .with_victim(self.living_body(max_health))
-            .incoming_canceled(hurting, victim, &mut container)
-        {
+        // The level does not own the dragon, so its hit hands the incoming hook the hurt
+        // entity's snapshot itself.
+        let mut hit_level = level.reborrow().with_victim(self.living_body(max_health));
+        if hit_level.hears_incoming_damage() {
+            hit_level.set_hit_entity(mod_api::HitEntity::new(
+                self.id as i32,
+                self.position,
+                self.health,
+                max_health,
+                0.0,
+                self.alive(),
+            ));
+        }
+        if hit_level.incoming_canceled(hurting, victim, &mut container) {
             return Hurt::Landed { full: false };
         }
         damage = container.new_damage();
@@ -1723,7 +1732,9 @@ impl Game<'_> {
 
     pub(super) fn fight_players(&self) -> Vec<FightPlayer> {
         let mut out = Vec::new();
-        if let Some(p) = self.player.as_ref() {
+        if let Some(p) = self.player.as_ref()
+            && !self.current_staff_vanished()
+        {
             out.push(FightPlayer {
                 who: FightWho::Host,
                 position: p.position,
@@ -1742,7 +1753,12 @@ impl Game<'_> {
             });
         }
         if let Some(h) = self.lan.as_ref() {
-            for g in h.hub.guests.iter().filter(|g| h.hub.here(g) && g.loaded) {
+            for g in h
+                .hub
+                .guests
+                .iter()
+                .filter(|g| h.hub.here(g) && g.loaded && !h.staff_vanished(g.uuid))
+            {
                 let [x, y, z] = g.position;
                 out.push(FightPlayer {
                     who: FightWho::Guest(g.conn),
@@ -1792,13 +1808,19 @@ impl Game<'_> {
         let near =
             |p: [f64; 3]| p[0].powi(2) + (p[1] - 128.0).powi(2) + p[2].powi(2) <= 192.0 * 192.0;
         let host = self.player.as_ref().is_some_and(|p| {
-            !p.health.dead_or_dying() && near([p.position.x, p.position.y, p.position.z])
+            !self.current_staff_vanished()
+                && !p.health.dead_or_dying()
+                && near([p.position.x, p.position.y, p.position.z])
         });
         host || self.lan.as_ref().is_some_and(|h| {
-            h.hub
-                .guests
-                .iter()
-                .any(|g| h.hub.here(g) && g.loaded && !g.dead && near(g.position))
+            // A view-only guest must not hold the arena's independent DRAGON ticket.
+            h.hub.guests.iter().any(|g| {
+                h.hub.here(g)
+                    && g.loaded
+                    && !g.dead
+                    && near(g.position)
+                    && !h.staff_vanished(g.uuid)
+            })
         })
     }
     /// `EnderDragonFight.tick` and the fight's entities, while the End is

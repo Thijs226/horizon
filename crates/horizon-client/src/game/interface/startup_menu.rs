@@ -210,6 +210,8 @@ impl StartupMenu {
             game.options_from_title = true;
             game.dragging = self.dragging;
         }
+        // After the Options the menu had open are back, so it isn't asked behind them.
+        game.show_graphics_api_notice();
         if let Some(focus) = self.key_focus.take() {
             game.key_focus_adopt(focus, self.key_slider_edit);
         }
@@ -650,7 +652,15 @@ impl Loading {
                 horizon_client::options_file::V::Bool(title.skip_multiplayer_warning),
             );
         }
-        self.settings.save(&Game::options_path());
+        let options = Game::options_path();
+        self.settings.save(&options);
+        if let Some(dir) = options.parent() {
+            horizon_client::gfx::api_trial::picked(
+                dir,
+                self.settings.horizon.api,
+                self.settings.startup_api,
+            );
+        }
     }
 
     fn open_menu_options(&mut self, page: Page) {
@@ -837,16 +847,6 @@ impl Loading {
                 | Event::ListMusicTracks
                 | Event::PlayMusicTrack(..)
                 | Event::Volume(..) => {}
-                Event::OpenStudioFolder => {
-                    let dir = std::path::PathBuf::from("recordings");
-                    let _ = std::fs::create_dir_all(&dir);
-                    packs::open_folder(&dir);
-                }
-                Event::OpenStudioReplay(path) => {
-                    self.menu.options_open = false;
-                    self.menu.dragging = false;
-                    self.menu.pending = Some(PendingWorldEntry::StudioReplay(path));
-                }
             }
         }
     }
@@ -1661,6 +1661,7 @@ pub(super) fn list_menu_mods(mods: &mut horizon_client::mod_list::ModList) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::native_entity_refs::tests::with_client_game;
 
     #[test]
     #[ignore = "daily"]
@@ -1718,7 +1719,7 @@ mod tests {
             mod_platform::testing::with_mods(
                 vec![ModEntry::new("splash_replacement", Box::new(replacement))].into(),
                 || {
-                    crate::game::native_entity_refs::tests::with_client_game(|game| {
+                    with_client_game(|game| {
                         use horizon_client::{options_file::V, title::Mode};
 
                         let draw = |game: &mut Game<'_>, expected: Option<&str>| {
@@ -2038,7 +2039,7 @@ mod tests {
         }
         let mods: mod_api::Mods = vec![mod_api::ModEntry::new("example", Box::new(Mod))].into();
         mod_platform::testing::with_mods(mods, || {
-            super::super::native_entity_refs::tests::with_client_game(|game| {
+            with_client_game(|game| {
                 let saves = std::env::temp_dir()
                     .join(format!("horizon-startup-rules-{}", std::process::id()));
                 let _ = std::fs::remove_dir_all(&saves);
@@ -2203,7 +2204,7 @@ mod tests {
         );
         assert!(loading.settings.resource_packs.is_empty());
 
-        super::super::native_entity_refs::tests::with_client_game(|game| {
+        with_client_game(|game| {
             game.title = Some(game.new_title(PathBuf::from("saves")));
             game.open_options_at(true, Page::Packs);
             // `MouseHandler.onDrop` logs the input with the framerate tracker,

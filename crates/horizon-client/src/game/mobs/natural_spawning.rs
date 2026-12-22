@@ -41,6 +41,9 @@ use {
 #[path = "natural_spawning/parallel.rs"]
 mod parallel;
 
+#[path = "natural_spawning/loader.rs"]
+mod loader;
+
 use horizon_client::spawn_chunk_order::{SpawnChunkTracker, shuffle_spawning_chunks};
 
 /// A level's natural spawning policy, as mods set it through its `LevelRef`
@@ -380,12 +383,7 @@ impl SpawnScratch {
     ) -> i32 {
         self.track(players);
         self.prepare(players);
-        let (dense, origin, w, h) = (
-            self.union_dense,
-            self.grid_origin,
-            self.grid_w,
-            self.grid_h,
-        );
+        let (dense, origin, w, h) = (self.union_dense, self.grid_origin, self.grid_w, self.grid_h);
         let Self {
             candidates,
             tracker,
@@ -445,16 +443,11 @@ impl SpawnScratch {
                 if dx < 0 || dx >= w || dz < 0 || dz >= h {
                     false
                 } else {
-                    match grid.get((dx * h + dz) as usize) {
-                        Some(&slot) if slot != u32::MAX => close[slot as usize],
-                        _ => false,
-                    }
+                    grid.get((dx * h + dz) as usize)
+                        .is_some_and(|&slot| slot != u32::MAX && close[slot as usize])
                 }
             } else {
-                match slot_index.get(&c) {
-                    Some(&slot) => close[slot as usize],
-                    None => false,
-                }
+                slot_index.get(&c).is_some_and(|&slot| close[slot as usize])
             };
             if (near || forced(c)) && keep(c) {
                 candidates.push(c);
@@ -1387,6 +1380,9 @@ impl<H: LevelHost> NaturalLevel for Level<'_, H> {
     fn structure_spawns(&self) -> &StructureSpawns {
         self.host.structure_spawns
     }
+    fn loader_distance_sqr(&self, pos: Vec3) -> Option<f64> {
+        self.w.loader_spawn_distance_sqr(pos)
+    }
     fn nearest_player_positions(&self) -> &[[f64; 3]] {
         &self.nearest
     }
@@ -1728,8 +1724,8 @@ impl<'a> Game<'a> {
             self.native_mobs_joined(self.mobs.len() - 1, true);
         }
     }
-    /// Every player in the level in place: the local player, and the LAN
-    /// guests or server players in it.
+    /// Players participating in level simulation, including ordinary spectators.
+    /// View-only staff still appear in the plugin roster (`level_player_uuids`).
     pub(super) fn level_players(&self) -> Vec<LevelPlayer> {
         self.level_players_iter().collect()
     }
@@ -1747,6 +1743,9 @@ impl<'a> Game<'a> {
             }))
     }
     fn local_level_player(&self) -> Option<LevelPlayer> {
+        if self.current_staff_vanished() {
+            return None;
+        }
         self.player_view().map(|p| LevelPlayer {
             uuid: horizon_client::lan::playerdata::ints_uuid(p.uuid),
             position: p.position,
@@ -1757,9 +1756,7 @@ impl<'a> Game<'a> {
         })
     }
     /// The UUIDs of the players in level `dimension`, for a query that only
-    /// names them: no `PlayerView`, so nothing is allocated per player. For the
-    /// level in place they are `level_players`', in its order; a parked level
-    /// has only its guests.
+    /// names them, including view-only staff. A parked level has only its guests.
     pub(super) fn level_player_uuids<'s>(
         &'s self,
         dimension: &'s str,
@@ -1776,6 +1773,7 @@ impl<'a> Game<'a> {
         self.lan
             .iter()
             .flat_map(|h| self.guests_placed_in(&h.hub.config.dimension))
+            .filter(|g| !self.staff_vanished(g.uuid))
     }
     /// The guests placed in level `dimension`, past the acting one.
     fn guests_placed_in<'s>(
@@ -1844,7 +1842,13 @@ impl<'a> Game<'a> {
         let levels = self.tickets.levels();
         scratch.collect(
             players,
-            |chunk| tickets.forces_natural_spawning(chunk),
+            |chunk| {
+                if self.is_dedicated_server() {
+                    tickets.forces_ordinary_spawning(chunk)
+                } else {
+                    tickets.forces_natural_spawning(chunk)
+                }
+            },
             |(cx, cz)| levels.loaded_ticking(cx, cz) && super::ticking_chunk(&self.world, cx, cz),
         )
     }
@@ -1999,6 +2003,7 @@ impl<'a> Game<'a> {
         }
         let mut laps = horizon_client::spans::laps();
         let players = self.spawning_players();
+        let loaders = self.spawn_loader_monsters(&players);
         let mut scratch = std::mem::take(&mut self.spawn_scratch);
         if players.is_empty() {
             // The last player left: the counter drops the chunks it held for
@@ -2065,7 +2070,10 @@ impl<'a> Game<'a> {
         let extras = {
             let level = self.natural_level();
             laps.lap("sn_level");
-            let counted = self.natural_counted();
+            let mut counted = self.natural_counted();
+            if !self.streaming.compact_forced.is_empty() {
+                counted.retain(|e| loaders.player_counted(e));
+            }
             scratch.spawn_players.clear();
             scratch
                 .spawn_players
@@ -2322,6 +2330,44 @@ mod tests {
             );
             assert_eq!(full(&game, x, range), near, "{x} {range}");
         }
+        let node = mod_api::PermissionNode::new(
+            "staff-tools.vanish.see",
+            mod_api::PermissionValueType::Boolean,
+        );
+        assert!(game.spawning_players().iter().any(|p| p.uuid == 4));
+        assert!(
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .set_node_hidden(4, Some(node.clone()))
+        );
+        assert!(!game.spawning_players().iter().any(|p| p.uuid == 4));
+        assert!(game.spawning_players().iter().any(|p| p.uuid == 2));
+        let trial_detects = |game: &Game| {
+            use horizon_client::mobs::trial_spawner::TrialSpawnerLevel;
+            TrialSpawnerLevel::players(&game.natural_level())
+                .iter()
+                .any(|p| horizon_client::lan::playerdata::ints_uuid(p.uuid) == 2)
+        };
+        assert!(trial_detects(&game));
+        let hub = &mut game.lan.as_mut().unwrap().hub;
+        assert!(hub.set_node_hidden(2, Some(node)));
+        assert!(!trial_detects(&game));
+        assert!(!game.spawning_players().iter().any(|p| p.uuid == 2));
+        assert!(!game.alive_player_near(20.5, 64.0, 0.5, -1.0));
+        assert!(!full(&game, 20.5, -1.0));
+        assert!(game.level_player_uuids(game.dim.id()).any(|uuid| uuid == 2));
+        let players = game.level_players();
+        assert_eq!(
+            NearestPlayers::new(&players)
+                .nearest(20.5, 64.0, 0.5)
+                .unwrap()
+                .uuid,
+            3
+        );
+        game.lan.as_mut().unwrap().hub.set_node_hidden(2, None);
+        assert!(game.alive_player_near(20.5, 64.0, 0.5, 1.0));
     }
 
     /// An End chunk read back from a save holds the table's first biome (badlands) in the
@@ -2372,24 +2418,23 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_level_lists_its_players_when_it_first_reads_them() {
-        use horizon_client::motion::PlayerMotion;
+        use horizon_client::{lan::playerdata::uuid_ints, motion::PlayerMotion};
+        use mod_api::{PermissionNode, PermissionValueType};
         use std::cell::LazyCell;
-        crate::game::native_entity_refs::tests::with_game(|game| {
-            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(8.5, 64.0, 8.5)).unwrap());
-            let expected = game.level_players();
-            assert!(!expected.is_empty(), "the fixture has its own player");
+
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
+            game.level.player_uuid = Some(uuid_ints(1));
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            let node = PermissionNode::new("staff-tools.vanish.see", PermissionValueType::Boolean);
+            hub.set_node_hidden(12, Some(node));
             let level = game.natural_level();
             assert!(LazyCell::get(&level.players).is_none());
             assert!(LazyCell::get(&level.nearest).is_none());
-            let positions: Vec<[f64; 3]> = expected
-                .iter()
-                .filter(|p| !p.spectator)
-                .map(|p| [p.position.x, p.position.y, p.position.z])
-                .collect();
-            assert_eq!(*level.nearest, positions);
+            assert_eq!(*level.nearest, [[0.5, 64.0, 0.5], [3.0, 64.0, 5.0]]);
             assert!(LazyCell::get(&level.players).is_none());
             let uuids: Vec<u128> = level.players.iter().map(|p| p.uuid).collect();
-            assert_eq!(uuids, expected.iter().map(|p| p.uuid).collect::<Vec<_>>());
+            assert_eq!(uuids, [1, 13]);
         });
     }
 

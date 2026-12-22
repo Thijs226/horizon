@@ -459,6 +459,35 @@ pub fn install(
     )
 }
 
+/// [`install`] for an update: a registry mod is never replaced by an older version of it.
+pub fn update(
+    source: &dyn Source,
+    project: &Project,
+    home: &Path,
+    progress: &dyn Fn(&str, f32),
+) -> Result<Vec<Entry>, String> {
+    let refusal = &|old: &Entry, number: &str| Some(super::horizon::only_older(old, number));
+    install_forward(source, project, true, home, refusal, progress)
+}
+
+/// [`install`], but where it would put an older version of a registry mod in place of the
+/// installed one, it stops with what `refusal` says.
+pub fn install_forward(
+    source: &dyn Source,
+    project: &Project,
+    everything: bool,
+    home: &Path,
+    refusal: super::horizon::Refusal<'_>,
+    progress: &dyn Fn(&str, f32),
+) -> Result<Vec<Entry>, String> {
+    if project.source == SourceId::Horizon && project.kind == Kind::Mod {
+        let _game = crate::game_shader_api::for_home(home);
+        let _lock = super::lock_home(home).map_err(|e| e.to_string())?;
+        return super::horizon::install_forward(project, home, refusal, progress);
+    }
+    install(source, project, everything, home, progress)
+}
+
 /// Downloads each step's file into `home`, in the folder `folder` names for its kind, and lists
 /// it: what was already there at that version is kept, an older version replaced.
 pub(super) fn put(
@@ -664,6 +693,35 @@ pub fn update_for(
     Ok(pick(project.kind, &versions, true)
         .filter(|v| v.id != entry.version)
         .cloned())
+}
+
+/// What [`update_for`] found for an installed mod or pack, as its row shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Offer {
+    pub number: String,
+    /// An older version, for a build the game refuses: the player goes back to it by that name.
+    /// Update all and `mods update` leave it alone.
+    pub back: bool,
+}
+
+impl Offer {
+    pub fn new(entry: &Entry, version: &Version) -> Self {
+        // Only the registry's versions have an order: elsewhere the source says what is newer.
+        let back = super::horizon::goes_back(entry, &version.id);
+        Offer {
+            number: version.number.clone(),
+            back,
+        }
+    }
+
+    /// Its button.
+    pub fn label(&self) -> String {
+        let version = [("version", self.number.as_str())];
+        match self.back {
+            true => crate::i18n::trf("Install {version} for this Horizon version", &version),
+            false => crate::i18n::trf("Update to {version}", &version),
+        }
+    }
 }
 
 /// Downloads a modpack's file, checked, into `folder` (kept there: the import reads it).

@@ -1481,13 +1481,12 @@ impl Game<'_> {
             self.record_refused_attack(gi, id);
             return Ok(false);
         }
-        // Reject attacks on players hidden from this attacker (`player_hide` / `player_hide_node` /
-        // per-viewer entity hiding) before range, hook, or combat processing.
+        // Reject hidden targets and vanished attackers before range checks or hooks.
         if host.hub.guests.iter().any(|g| {
             g.entity_id == id
                 && g.conn != conn
                 && host.hub.here(g)
-                && !host.hub.viewer_sees_guest(attacker, g)
+                && !host.hub.guests_can_melee(attacker, g)
         }) {
             self.record_refused_attack(gi, id);
             return Ok(false);
@@ -1552,7 +1551,7 @@ impl Game<'_> {
             .iter()
             .find(|g| g.entity_id == id && g.conn != conn && host.hub.here(g))
         {
-            if !host.hub.viewer_sees_guest(attacker, g) {
+            if !host.hub.guests_can_melee(attacker, g) {
                 if packet_reach {
                     self.record_refused_attack(gi, id);
                 }
@@ -1838,6 +1837,21 @@ fn provenance_menu_inputs(
 }
 
 #[cfg(test)]
+fn test_ledger() -> (
+    tempfile::TempDir,
+    std::sync::Arc<dyn horizon_core::provenance::Sink>,
+) {
+    use horizon_core::provenance::Loaded;
+    let dir = tempfile::tempdir().unwrap();
+    let Loaded::Active(sink) =
+        horizon_antidupe::load_from_server_toml("[antidupe]\nenabled=true\nlog=''", dir.path())
+    else {
+        panic!("expected ledger");
+    };
+    (dir, sink)
+}
+
+#[cfg(test)]
 mod provenance_tests {
     use super::*;
     use horizon_client::{
@@ -1850,12 +1864,7 @@ mod provenance_tests {
     #[test]
     #[ignore = "daily"]
     fn provenance_unchanged_nested_turn_does_not_allocate() {
-        let dir = tempfile::tempdir().unwrap();
-        let Loaded::Active(sink) =
-            horizon_antidupe::load_from_server_toml("[antidupe]\nenabled=true\nlog=''", dir.path())
-        else {
-            panic!("expected ledger")
-        };
+        let (_dir, sink) = test_ledger();
         crate::game::native_guest_turn_tests::with_guests(|game| {
             game.lan.as_mut().unwrap().hub.set_provenance(Some(sink));
             game.as_guest(12, |game| {
@@ -1878,12 +1887,7 @@ mod provenance_tests {
     #[ignore = "daily"]
     fn provenance_totem_use_consumes_the_offhand_identity() {
         use horizon_core::provenance::{Census, Origin};
-        let dir = tempfile::tempdir().unwrap();
-        let Loaded::Active(sink) =
-            horizon_antidupe::load_from_server_toml("[antidupe]\nenabled=true\nlog=''", dir.path())
-        else {
-            panic!("expected ledger")
-        };
+        let (_dir, sink) = test_ledger();
         crate::game::native_guest_turn_tests::with_guests(|game| {
             game.lan
                 .as_mut()
@@ -1943,12 +1947,7 @@ mod provenance_tests {
     #[ignore = "daily"]
     fn provenance_guest_disappearance_is_soft_and_attributed_uses_are_terminal() {
         use horizon_core::provenance::Origin;
-        let dir = tempfile::tempdir().unwrap();
-        let Loaded::Active(sink) =
-            horizon_antidupe::load_from_server_toml("[antidupe]\nenabled=true\nlog=''", dir.path())
-        else {
-            panic!("expected ledger");
-        };
+        let (_dir, sink) = test_ledger();
         crate::game::native_guest_turn_tests::with_guests(|game| {
             game.lan
                 .as_mut()
@@ -2164,12 +2163,7 @@ mod provenance_tests {
         use horizon_client::motion::PlayerMotion;
         use horizon_core::position::BlockPos;
         use horizon_core::provenance::{Census, Origin, StackId};
-        let dir = tempfile::tempdir().unwrap();
-        let Loaded::Active(sink) =
-            horizon_antidupe::load_from_server_toml("[antidupe]\nenabled=true\nlog=''", dir.path())
-        else {
-            panic!("expected ledger");
-        };
+        let (_dir, sink) = test_ledger();
         crate::game::native_guest_turn_tests::with_guests(|game| {
             game.lan
                 .as_mut()
@@ -3225,12 +3219,7 @@ mod display_provenance_tests {
         use crate::game::ItemEntity;
         use horizon_core::{geometry::Vec3, provenance::AlertKind};
         use horizon_protocol::packets::play;
-        let dir = tempfile::tempdir().unwrap();
-        let Loaded::Active(sink) =
-            horizon_antidupe::load_from_server_toml("[antidupe]\nenabled=true\nlog=''", dir.path())
-        else {
-            panic!("expected ledger")
-        };
+        let (_dir, sink) = test_ledger();
         crate::game::native_guest_turn_tests::with_guests(|game| {
             game.lan
                 .as_mut()
@@ -3301,12 +3290,7 @@ mod display_provenance_tests {
     fn provenance_hooked_grindstone_quick_move_does_not_inflate_count() {
         use crate::game::stations::Kind as StationKind;
         use horizon_protocol::packets::play;
-        let dir = tempfile::tempdir().unwrap();
-        let Loaded::Active(sink) =
-            horizon_antidupe::load_from_server_toml("[antidupe]\nenabled=true\nlog=''", dir.path())
-        else {
-            panic!("expected ledger")
-        };
+        let (_dir, sink) = test_ledger();
         crate::game::native_guest_turn_tests::with_guests(|game| {
             game.lan
                 .as_mut()
