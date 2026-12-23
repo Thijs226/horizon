@@ -2201,19 +2201,36 @@ impl Game<'_> {
             }
         }
         for mob in self.mobs.iter_mut() {
+            let id = mob.id;
+            let species = mob.species();
             let extra = &mut mob.extra;
             for (slot, item) in extra.equipment.iter_mut().enumerate() {
                 if let Some(item) = item {
-                    add(mob.id, slot as u16, item);
+                    add(id, slot as u16, item);
                 }
             }
             for (slot, item) in extra.items.iter_mut().enumerate() {
                 if let Some(item) = item {
-                    add(mob.id, 256 + slot as u16, item);
+                    add(id, 256 + slot as u16, item);
                 }
             }
             for (slot, item) in extra.inventory.iter_mut().enumerate() {
-                add(mob.id, 512 + slot as u16, item);
+                add(id, 512 + slot as u16, item);
+            }
+            if species == crate::mobs::Species::Villager
+                && let Some(ext) = extra.villager.as_mut()
+            {
+                for (slot, item) in ext.inventory.iter_mut().enumerate() {
+                    add(id, 512 + slot as u16, item);
+                }
+            }
+            if species == crate::mobs::Species::Allay
+                && let Some(item) = extra
+                    .allay
+                    .as_mut()
+                    .and_then(|state| state.inventory.as_mut())
+            {
+                add(id, 512, item);
             }
         }
         let max =
