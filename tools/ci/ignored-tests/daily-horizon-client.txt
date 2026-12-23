@@ -26,6 +26,7 @@ horizon-client game::commands::ride_tests::a_mounting_mob_drops_its_lead lib dai
 horizon-client game::commands::ride_tests::a_selector_matching_two_entities_mounts_nothing lib daily game-boot
 horizon-client game::commands::ride_tests::a_vehicle_in_another_level_is_the_wrong_dimension lib daily game-boot
 horizon-client game::commands::selector_bounds_tests::actual_selector_uses_body_overlap_but_distance_stays_at_the_origin lib daily game-boot
+horizon-client game::commands::team_chat_tests::a_guest_whisper_to_itself_captures_both_lines lib daily resources
 horizon-client game::commands::team_chat_tests::a_team_message_from_a_guest_reaches_the_guest_and_the_team lib daily resources
 horizon-client game::commands::team_chat_tests::a_team_message_reaches_every_member_and_the_sender lib daily resources
 horizon-client game::commands::team_chat_tests::a_whisper_names_its_target_on_the_sender_and_reaches_the_target lib daily resources
