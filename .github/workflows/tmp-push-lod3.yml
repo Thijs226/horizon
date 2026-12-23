@@ -1,0 +1,28 @@
+name: tmp-push-lod3
+on:
+  push:
+    paths: [.tmp-push-ready]
+permissions:
+  contents: write
+jobs:
+  push:
+    if: github.ref == 'refs/heads/tmp-push-lod3'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Push branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config user.name Thijs226
+          git config user.email 178910307+Thijs226@users.noreply.github.com
+          base64 -d < .tmp-push-lod3/delta.b64 | xz -d > /tmp/change.patch
+          git fetch --no-tags https://github.com/Thijs226/horizon.git 3c926960bd4ebf9a732c51587844015cdd522bc7
+          git checkout -B fix/lod-superflat FETCH_HEAD
+          git apply /tmp/change.patch
+          git add -A
+          git commit -m "fix(worldgen): expose flat_without_features on OverworldGenerator"
+          git push https://github.com/Thijs226/horizon.git HEAD:refs/heads/fix/lod-superflat
