@@ -26,7 +26,11 @@ jobs:
           cd /tmp/work
           git config user.name Thijs226
           git config user.email 178910307+Thijs226@users.noreply.github.com
-          git fetch --no-tags https://github.com/Thijs226/horizon.git "$target"
+          if git fetch --no-tags https://github.com/Thijs226/horizon.git "$target"; then
+            :
+          else
+            git fetch --no-tags https://github.com/horizon-rust/horizon.git main
+          fi
           git checkout -B "$target" FETCH_HEAD
           git apply /tmp/change.patch
           git add -A
