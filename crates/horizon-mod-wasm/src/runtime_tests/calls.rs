@@ -274,6 +274,39 @@ fn a_changed_export_is_never_called() {
     })
 }
 
+/// A hook that crosses under another name than its Rust one is told apart by that name: the game
+/// calls neither one the mod has in another form nor one it lacks.
+#[test]
+fn a_renamed_export_is_known_changed_or_missing_by_its_wire_name() {
+    let uses = ["BookScreen::add_text"].iter().collect();
+    let table: Vec<_> = (mod_api::call_layouts().into_iter())
+        .map(|(key, hash, export)| (key.to_owned(), hash, export))
+        .collect();
+    let hashing = crate::calls::of_core(*mod_api::wire::LAYOUT).unwrap();
+    let (_, game) = hashing.revision_of(&table);
+    for (owner, rust, wire) in [
+        ("BlockPart", "neighbor_changed", "neighbor_changed_v1"),
+        ("BlockPart", "neighbor_changed_v2", "neighbor_changed"),
+        ("ItemPart", "use_animation", "use_animation_v1"),
+        ("ItemPart", "use_animation_v2", "use_animation"),
+    ] {
+        let id = crate::boundary::export_id(owner, rust).unwrap();
+        let key = format!("{owner}::{wire}");
+        let at = table.iter().position(|(call, ..)| *call == key).unwrap();
+        let older = |table: &[(String, u64, bool)]| {
+            let none = Default::default();
+            let older = crate::calls::check(game, table, &none, &Default::default(), Some(&uses));
+            let older = older.unwrap();
+            (older.changed, older.missing)
+        };
+        let mut other = table.clone();
+        other[at].1 ^= 1;
+        assert_eq!(older(&other), (vec![id], vec![]), "{key} changed");
+        other.remove(at);
+        assert_eq!(older(&other), (vec![], vec![id]), "{key} missing");
+    }
+}
+
 /// Without the answer to what a part subscribes to, every callback of the part would be off with
 /// nothing said: the mod is refused, used or not.
 #[test]
@@ -347,7 +380,7 @@ fn a_mod_of_a_compatible_sdk_answers_calls_without_their_codecs() {
 fn compatible_cores_end_with_the_transport() {
     use crate::calls::of_core;
     let core = *mod_api::wire::LAYOUT;
-    assert_eq!(core, 0xfabf_4054_da41_2bad, "{core:#x}");
+    assert_eq!(core, 0xcf60_854d_a4c8_4b29, "{core:#x}");
     assert!(of_core(core).is_some());
     assert!(of_core(core ^ 1).is_none());
 }
@@ -372,6 +405,150 @@ fn a_call_whose_access_changed_is_refused_and_other_mods_load() {
         let unaffected = member(&[other], &[entry(crate::calls::key(other))], "unreachable");
         assert!(load(&[("test", &unaffected)]).is_ok());
     })
+}
+
+/// A call more phases may make than when the mod was built is the same call to it, whichever way
+/// its SDK hashes: with the codecs a call reaches or, a published one's, without.
+#[test]
+fn a_call_whose_access_widened_loads() {
+    crate::test_stack::on_guest_stack(|| {
+        let was = |name: &str| {
+            mod_api::call_layouts_of_narrower_access()
+                .into_iter()
+                .find(|(key, ..)| *key == crate::calls::key(name))
+                .unwrap()
+        };
+        let theirs = horizon_mod_package::manifest::WASM_COMPATIBLE_CORES[0].compiled;
+        let name = import(("ClientHost", "mod_screen_open"));
+        let (key, hash, codecs) = was(name);
+        assert_eq!(codecs, 0);
+        // What the published SDK 7ec3f5b4 answers for it, from before its access widened.
+        assert_eq!(hash, 0x68fc_0b9e_ba5a_300c);
+        let module = member_of(
+            theirs,
+            &[name],
+            &[(key.to_owned(), hash, false)],
+            "unreachable",
+        );
+        assert!(load(&[("test", &module)]).is_ok());
+
+        let name = import(("Backend", "data_map_value"));
+        let (key, hash, codecs) = was(name);
+        assert_ne!(codecs, 0, "`Identifier` crosses by a codec");
+        let now = mod_api::wire::layout_mix(hash, codecs);
+        for (core, hash, loads) in [
+            (*mod_api::wire::LAYOUT, now, true),
+            (*mod_api::wire::LAYOUT, hash, false),
+            (theirs, hash, true),
+            (theirs, now, false),
+        ] {
+            let module = member_of(
+                core,
+                &[name],
+                &[(key.to_owned(), hash, false)],
+                "unreachable",
+            );
+            assert_eq!(load(&[("test", &module)]).is_ok(), loads, "{core:x}");
+        }
+    })
+}
+
+/// A mod built when a type had fewer fields or cases hashes the calls that reach it as its SDK
+/// did. The game finds that SDK's revision and speaks it, and still refuses a call that differs.
+#[test]
+fn a_mod_built_before_a_type_grew_loads_and_is_spoken_to_as_then() {
+    crate::test_stack::on_guest_stack(|| {
+        let theirs = horizon_mod_package::manifest::WASM_COMPATIBLE_CORES[0].compiled;
+        // Its `PoseOp`s have had `Rotate` since revision 1.
+        let name = import(("DrawContext", "gui_paint"));
+        let key = crate::calls::key(name);
+        let at = |revision| {
+            mod_api::wire::layouts_of(revision, || {
+                (mod_api::call_layouts_before_codecs().into_iter())
+                    .find(|(call, ..)| *call == key)
+                    .map(|(_, hash, export)| (key.to_owned(), hash, export))
+                    .unwrap()
+            })
+        };
+        let first = at(0);
+        assert_ne!(first, at(mod_api::wire::REVISION));
+        let load = |call: (String, u64, bool)| {
+            load(&[("test", &member_of(theirs, &[name], &[call], "unreachable"))])
+        };
+        let revision = |mods: Vec<WasmMod>| {
+            (mods[0].running.group.lock().unwrap())
+                .store
+                .data()
+                .revision
+        };
+        let old = load(first.clone()).unwrap();
+        assert_eq!(revision(old), 0);
+        let now = load(at(mod_api::wire::REVISION)).unwrap();
+        assert_eq!(revision(now), mod_api::wire::REVISION);
+        let (key, hash, export) = first;
+        assert!(load((key, hash ^ 1, export)).is_err());
+    })
+}
+
+/// Hooks whose events got fields after the SDK of c666da0ce8 (revision 3) hash for its mods as that
+/// SDK's own table has them (the `wire_layouts` example at that commit).
+#[test]
+fn hooks_whose_events_grew_keep_the_hashes_of_the_published_sdk() {
+    let published = [
+        ("Hooks::living_heal", 0xdec3e9623d8548e3),
+        ("Hooks::living_jump_power", 0x5cebeda17e19bc88),
+        ("Hooks::living_speed", 0x58af219f62b8bfc5),
+        ("Hooks::living_flying_speed", 0x0060a059a5fa8881),
+        ("Hooks::entity_leave_level", 0x1504379738d542ad),
+    ];
+    let at = |revision| -> std::collections::HashMap<_, _> {
+        mod_api::wire::layouts_of(revision, mod_api::call_layouts_before_codecs)
+            .into_iter()
+            .map(|(call, hash, _)| (call, hash))
+            .collect()
+    };
+    let (then, now) = (at(3), at(mod_api::wire::REVISION));
+    for (call, hash) in published {
+        assert_eq!(then[call], hash, "{call}");
+        assert_ne!(now[call], hash, "{call}");
+    }
+}
+
+/// The generator's order of the access levels is what the phases allow.
+#[test]
+fn a_narrower_access_allows_no_phase_the_wider_one_does_not() {
+    use mod_api::__private::{LoadAccess, ModPhase, PhaseOwner, access_allowed};
+    mod_api::__private::initialize().unwrap();
+    let levels = [
+        ("WorldOnly", LoadAccess::WorldOnly),
+        ("Metadata", LoadAccess::Metadata),
+        ("ClientSetup", LoadAccess::ClientSetup),
+        ("PublishedResources", LoadAccess::PublishedResources),
+    ];
+    let allowed = |access| {
+        [
+            ModPhase::Packages,
+            ModPhase::Registration,
+            ModPhase::Setup,
+            ModPhase::Config,
+            ModPhase::World,
+            ModPhase::Reloading,
+        ]
+        .map(|phase| {
+            let _phase = PhaseOwner::scope(phase);
+            access_allowed("data_map_value", access)
+        })
+    };
+    for (name, access) in levels {
+        let listed = horizon_mod_api_gen::no_wider_than(name);
+        for (other, narrower) in levels.iter().filter(|(other, _)| *other != name) {
+            let within = allowed(*narrower)
+                .iter()
+                .zip(allowed(access))
+                .all(|(narrow, wide)| !narrow || wide);
+            assert_eq!(listed.contains(other), within, "{other} within {name}");
+        }
+    }
 }
 
 #[test]
@@ -513,4 +690,47 @@ fn a_std_with_another_group_state_is_refused() {
         );
         assert!(refused(&std("unreachable", "")).contains("doesn't say how much group state"));
     })
+}
+
+/// The hashes of these calls in the SDK published from c666da0ce8, read from its `wire_layouts`:
+/// the wasm mods built with it still find them, though the Rust names of the two hooks went back
+/// to their older forms and `PlacementContext` got its older fields again.
+#[test]
+fn the_published_sdks_hooks_and_placement_keep_their_wire_identity() {
+    let calls = mod_api::call_layouts_before_codecs();
+    for (key, layout, export) in [
+        ("BlockPart::neighbor_changed", 0xdb48_5b3c_1168_e93d, true),
+        ("ItemPart::use_animation", 0x285b_ad01_98ca_4668, true),
+        (
+            "BlockPart::state_for_placement",
+            0x1551_b7c1_0039_9a4d,
+            true,
+        ),
+        ("ItemPart::placement_context", 0x0eed_42b1_e89c_a2c2, true),
+        (
+            "BackendMut::level_state_for_placement",
+            0x5747_6964_ea68_50fe,
+            false,
+        ),
+    ] {
+        assert!(calls.contains(&(key, layout, export)), "{key}");
+    }
+    // The wider hook answers under the published name, the older form under one of its own.
+    let id = crate::boundary::export_id;
+    assert_ne!(
+        id("BlockPart", "neighbor_changed_v2"),
+        id("BlockPart", "neighbor_changed")
+    );
+    use mod_api::HookId;
+    for (sent, hook) in [
+        ("neighbor_changed", HookId::NeighborChangedV2),
+        ("neighbor_changed_v1", HookId::NeighborChanged),
+        ("use_animation", HookId::UseAnimationV2),
+        ("use_animation_v1", HookId::UseAnimation),
+    ] {
+        assert_eq!(
+            crate::boundary::hook_id(sent).map(|id| id as usize),
+            Some(hook as usize)
+        );
+    }
 }

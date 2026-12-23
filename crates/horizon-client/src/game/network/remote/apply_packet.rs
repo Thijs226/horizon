@@ -753,6 +753,13 @@ impl Game<'_> {
                                 t.silent = *silent;
                             }
                         }
+                        if let (
+                            horizon_protocol::general_entity::PICKABLE_DATA,
+                            Value::Bool(pickable),
+                        ) = (*index, value)
+                        {
+                            r.general_entities.set_pickable(p.id, *pickable);
+                        }
                     }
                 }
                 // Entity.DATA_SHARED_FLAGS_ID, DATA_CUSTOM_NAME and
@@ -1668,6 +1675,7 @@ impl Game<'_> {
                 // screen, whatever health was last sent, or `respawn()` at
                 // once when it is hidden.
                 if me && self.screen != Screen::Dead && self.player.is_some() {
+                    self.agent_player_died();
                     if self.remote.as_ref().is_none_or(|r| r.show_death_screen) {
                         self.close_dialogs();
                         self.set_screen(Screen::Dead);

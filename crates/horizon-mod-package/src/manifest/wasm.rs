@@ -57,14 +57,20 @@ impl WasmImports {
         if let Some(key) = self.refused_calls(uses).first() {
             return Some(format!("the current Wasm sandbox blocks {key}"));
         }
-        let used = |key: &str| uses.is_none_or(|uses| uses.may_use(key));
+        let uses = uses.map(|uses| {
+            let wrappers = target.wrappers.iter();
+            (uses.clone()).with_wrapped(wrappers.map(|(item, calls)| (item.as_str(), calls)))
+        });
+        let used = |key: &str| uses.as_ref().is_none_or(|uses| uses.may_use(key));
         let target: std::collections::BTreeMap<_, _> = target
             .calls
             .iter()
             .map(|call| (call.key.as_str(), call))
             .collect();
         let same = |now: &mod_surface::boundary::Call, was: &mod_surface::boundary::Call| {
-            (&now.signature, now.export, &now.owned) == (&was.signature, was.export, &was.owned)
+            now.takes(&was.signature)
+                && now.export == was.export
+                && now.takes_types(&was.owned)
                 && (listed || now.codecs == was.codecs)
         };
         // Asked whatever its source uses: without the answer every callback would be silently off.
@@ -480,6 +486,7 @@ mod fit_tests {
         .map(|(key, export)| Call {
             key: key.into(),
             signature: "1234".into(),
+            narrower: vec![],
             codecs: None,
             export,
             owned: vec![],
@@ -491,7 +498,9 @@ mod fit_tests {
                 core: "initial".into(),
                 core_owned: vec![],
                 calls: calls.into(),
+                wrappers: Default::default(),
                 loads: None,
+                revision: None,
             },
         )
     }
@@ -524,6 +533,7 @@ mod fit_tests {
         game.calls[0].owned.push(Owned {
             path: "Ticket".into(),
             shape: Some("abc".into()),
+            older: vec![],
         });
         assert!(
             imports
@@ -654,6 +664,51 @@ mod fit_tests {
         });
         assert_eq!(imports.mismatch("built", &built, &game, Some(&uses)), None);
         assert!(imports.mismatch("built", &built, &game, None).is_some());
+    }
+
+    /// A uses table names what the source writes: a function of the API, not the call it makes.
+    #[test]
+    fn a_changed_call_refuses_the_mods_that_make_it_through_the_api() {
+        let (imports, built) = fixture();
+        let uses = |id: &str| {
+            let entry = serde_json::json!({ "id": id, "hash": "00" });
+            let table = serde_json::json!({ "schema": 1, "made_for": "built", "entries": [entry] });
+            (mod_surface::uses::UsesTable::read(table.to_string().as_bytes()).unwrap()).calls()
+        };
+        let mut game = built.clone();
+        game.loads = Some(Loads {
+            sdks: vec![],
+            unused_calls: true,
+        });
+        let changed = game.calls[0].key.clone();
+        game.calls[0].signature = "abcd".into();
+        for id in [
+            "handle:payload::Sender<T>::send",
+            "fn:payload::quick",
+            "type:Sender",
+        ] {
+            assert_eq!(
+                imports.mismatch("built", &built, &game, Some(&uses(id))),
+                None
+            );
+        }
+        for item in ["Sender::send", "fn:quick", "type:Sender"] {
+            game.wrappers.insert(item.into(), vec![changed.clone()]);
+        }
+        for (id, refused) in [
+            ("handle:payload::Sender<T>::send", true),
+            ("fn:payload::quick", true),
+            ("type:Sender", true),
+            ("handle:payload::Other::send", false),
+            ("fn:payload::slow", false),
+        ] {
+            let why = imports.mismatch("built", &built, &game, Some(&uses(id)));
+            assert_eq!(
+                why.is_some_and(|why| why.contains(&changed)),
+                refused,
+                "{id}"
+            );
+        }
     }
 
     #[test]
