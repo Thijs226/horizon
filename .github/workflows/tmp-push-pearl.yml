@@ -1,0 +1,28 @@
+name: tmp-push-pearl
+on:
+  push:
+    paths: [.tmp-push-ready]
+permissions:
+  contents: write
+jobs:
+  push:
+    if: github.ref == 'refs/heads/tmp-push-pearl'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Push branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config user.name Thijs226
+          git config user.email 178910307+Thijs226@users.noreply.github.com
+          curl -fsSL https://github.com/horizon-rust/horizon/pull/21705.diff -o /tmp/change.patch
+          git fetch --no-tags https://github.com/horizon-rust/horizon.git 2f66f0a253c72703df62937b99bd89267b20e4ea
+          git checkout -B fix/ender-pearl-ticket FETCH_HEAD
+          git apply /tmp/change.patch
+          git add -A
+          git commit -m "fix(game): keep ender pearl chunks ticking"
+          git push --force https://github.com/Thijs226/horizon.git HEAD:refs/heads/fix/ender-pearl-ticket
