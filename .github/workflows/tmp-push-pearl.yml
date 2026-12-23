@@ -19,10 +19,10 @@ jobs:
           set -euo pipefail
           git config user.name Thijs226
           git config user.email 178910307+Thijs226@users.noreply.github.com
-          base64 -d < .tmp-push-pearl/delta.b64 | xz -d > /tmp/change.patch
+          base64 -d < .tmp-push-pearl/delta2.b64 | xz -d > /tmp/change.patch
           git fetch --no-tags https://github.com/Thijs226/horizon.git fix/ender-pearl-ticket
           git checkout -B fix/ender-pearl-ticket FETCH_HEAD
           git apply /tmp/change.patch
           git add -A
-          git commit -m "fix(game): carry pearl tickets across region merges and bind the parity server to loopback"
+          git commit -m "fix(game): refresh pearl tickets on the vanilla timer and chunk crossing"
           git push https://github.com/Thijs226/horizon.git HEAD:refs/heads/fix/ender-pearl-ticket
