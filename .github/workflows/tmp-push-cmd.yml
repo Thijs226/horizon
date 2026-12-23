@@ -12,17 +12,20 @@ jobs:
       - name: Push branch
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          DELTA_B64: '/Td6WFoAAATm1rRGAgAhARwAAAAQz1jM4BB4BTRdADIaSQnC/BF9UN4KT0fZUC4bORsIEWIFb3oaRtU5yLk7PiQ3i35Iz4EC0F0TreTyQ6F2dtMzwUjU8z+v/WpJI86WSsyrGUZgQROvx08srI8kSGbnUQ2pKN86kQgGXk2ZGCe6iW0ImExd4xYEdWVAvrSEk4cIxVofcMjbXkuw4bQtanzcPLmPeTIfCsqHObJxaXsOtDYEbQeFMISr6/cau34jNYcj28PuPkk8nQTrzv8TfWGCo9aYMq0wdDWe0kpptUisMYuQbNboWLStL88RIBHCtQK5yGcXQ4pPFwWo9KrZ8YEHmxm3HaD/rOT9YwcVh/D1CBVXl5/C3v3WF/8nJjOcv5hYVvF81riq4lQgI4jqDZRnX0fexdp/Ve3mQePN021m7mnZab/u1e7eZt6e2nBdMX3PHjXsbzy5qTTVRE7vygnHP0cw4DU8xdoLlvoyzI7NgHN/X8x3n/3DxYLy2Fa4YYz75LlZNB+e2/7qZC8nb0JPU8Vz4X6dJhe6lGxeLSuLIR4kwd1G0k1OAMHa9JBzGGn/ZTzsIB7TVq7V6H7pTZWU9367g1Uxu0Sr9wpjJTC1ro+2dmCGy6MgQ8qGIefAD8YRuTPYNk/6sIBFooaxLdXgygyHWBOlDzZJzGH4p3NpJs/DLu8Wi2+pGt57pC67Rfsds9WJv3RxTuvTJ0VWHr2myurC9jVKPj0prFzjdfT2cB/MITBLJFORO5ufrSTdrf7Z4z/PDcRgy1YJbW9vb9bwF8O3MKBT6Hq+cG1RrTKN3N0MWZ06ed4ee+XKCuODewNoKQSd53gJeD4IAfYF8sjltKYm8ZccuTHikOdFRf3JX+kKsVKhG3x/B2kcXrqWaXKsCAcnxv15RrCItZAI45e8e/89dl6J+vpe8D1QQqxLXb2BBSKP0JCRl97UwypqovFe4u6V+blqZm8z/abgGxkavyXxvI6p14S/cO9hM5Z8o97AZK5ogdGy4UyiextAD92OXUF5eRT6JTxXuuiU3aDR56THXN/4epJO/VNSJ2u+Pjg9j59Ru3Wt/yEzNqvj283Q0KH44BwqHwaW+rbcfynHP+jCJ5BFv5TnWZzBRnQmZMVwMuEyQwADMDgzKYy2ca1Vs0zOHjmNAtLxshgMa4WnFLhyMBiW8nzGM6n2WA3gE2npWiU1jSmytWx2hVcNVEiglR6ZfiqsBZ6l1y46Tpy0nhK9WKYuMZft3XLivHGSQ3OoEnZrpcUNd+ILWEuVbqb8pyB6pfk+yCN9fRQN/0IBZ4V2WbjuUymWWR4Mt8MDLjc/CD2el8iszPVyV+oPRWJsVJ2egwl0TmuCBkdJvVcJpkYlR3YPob73iZPYjUU1R2IXJxIWZB6TsKdmLVV8cpfMij9SP6rWMDlYqSi4GBMgs00b2CKPIseaVTzTIYJWxGjWDcRgr+B0YKnUqbuGLdMwvmfSIriUV9Qd7/QwD4pRIr8WyvgOaabhhntFM+C5CVK1Z4PRIQhcrRYYSpPoGn2CLnvrs5bG7EL8PYzSMbRPkwsFHbXzsLleWETIvseKdzCnehSISbRUnMuibG8eDSsPM3PxbxTRrU6LYwLiiRaSo80e1sVIFIzOt3uDTSxyMuHm0PWuR4CAExo3zIfcTsyCVytFmGHPmLKlO4Zt6czoPtamBIQjussJu/U2YZBT7n3PQH/2Y8WLnxY1db3iI6nJwl1BkBkikWUx7d7tQSjyprXfWcDjVcYn8u8M1QJVhzzWezjb0pmhiYwlOk+/xNpS1NPUZnv9n11didfiuHtcOAARV89pVQDLtwAB0Ar5IAAAns/4WLHEZ/sCAAAAAARZWg=='
         run: |
           set -euo pipefail
+          for i in 0 1; do
+            curl -fsSL "https://raw.githubusercontent.com/Thijs226/horizon/tmp-push-cmd/.tmp-cmd/p$i" -o "/tmp/p$i"
+          done
+          cat /tmp/p0 /tmp/p1 > /tmp/cmd.b64
+          base64 -d /tmp/cmd.b64 | xz -d > /tmp/change.patch
           git init /tmp/work
           cd /tmp/work
           git config user.name Thijs226
           git config user.email 178910307+Thijs226@users.noreply.github.com
-          echo "$DELTA_B64" | base64 -d | xz -d > /tmp/change.patch
-          git fetch --no-tags https://github.com/horizon-rust/horizon.git 52e56571986bfdae733ef1ba1e7f184779cc21ab
-          git checkout -B fix/cmd-reload-witness FETCH_HEAD
+          git fetch --no-tags https://github.com/horizon-rust/horizon.git main
+          git checkout -B fix/cmd-suggestion-tooltips FETCH_HEAD
           git apply /tmp/change.patch
           git add -A
-          git commit -m "test(commands): unfreeze dragon and minecart reload witnesses"
-          git push https://x-access-token:$GITHUB_TOKEN@github.com/Thijs226/horizon.git HEAD:refs/heads/fix/cmd-reload-witness
+          git commit -m "fix(protocol): convert command-suggestion tooltips when writing down"
+          git push https://x-access-token:$GITHUB_TOKEN@github.com/Thijs226/horizon.git HEAD:refs/heads/fix/cmd-suggestion-tooltips
