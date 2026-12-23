@@ -22,7 +22,7 @@ jobs:
           git fetch --no-tags --depth=1 "$fork" tmp-push-cmdp:refs/remotes/tmp-push
           target=$(git show refs/remotes/tmp-push:.tmp-target | tr -d '\r\n')
           message=$(git show refs/remotes/tmp-push:.tmp-message | tr -d '\r\n')
-          for i in 0 1 2 3; do
+          for i in $(seq 0 11); do
             if git show "refs/remotes/tmp-push:.tmp-cmdp/p$i" > "/tmp/p$i" 2>/dev/null; then :; else rm -f "/tmp/p$i"; break; fi
           done
           cat /tmp/p* > /tmp/delta.b64
