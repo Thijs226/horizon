@@ -71,6 +71,8 @@ pub(super) struct PlayerKit {
     pose: Option<horizon_client::pose::Pose>,
     mob_player: Option<(u32, u32)>,
     mob_state: Option<(u32, (i32, bool, Option<i32>))>,
+    /// This player's held commands, moved with them (`LanHost::deferred_commands`).
+    deferred_commands: Vec<(super::lan_actions::GuestCommand, u64, u64)>,
     pub combat: Option<super::combat::CombatTracker>,
 }
 
@@ -213,6 +215,8 @@ impl LanHost {
                 r.poses.insert(*conn, p);
             }
         }
+        let deferred = self.take_deferred_commands(conns);
+        r.deferred_commands.extend(deferred);
         let entity_ids: Vec<u32> = r.hub.guests.iter().map(|g| g.entity_id as u32).collect();
         let states = self.mob_state.entry(dim).or_default();
         let region_states = r.mob_state.entry(dim).or_default();
@@ -241,6 +245,7 @@ impl LanHost {
         let guest = self.hub.hand_guests(&[conn]).pop()?;
         self.hub.keep_scoreboard_away(&guest);
         let id = guest.entity_id as u32;
+        let deferred_commands = self.take_deferred_commands(&[conn]);
         Some(PlayerKit {
             play: self.play.remove(&conn),
             menus: self.menus.remove(&conn),
@@ -251,9 +256,22 @@ impl LanHost {
                 .get_mut(&dim)
                 .and_then(|s| s.remove(&id))
                 .map(|s| (id, s)),
+            deferred_commands,
             combat: None,
             guest,
         })
+    }
+
+    /// The held commands of the players `conns`, taken off this host to go with them.
+    fn take_deferred_commands(
+        &mut self,
+        conns: &[u32],
+    ) -> Vec<(super::lan_actions::GuestCommand, u64, u64)> {
+        let (moved, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.deferred_commands)
+            .into_iter()
+            .partition(|(c, _, _)| conns.contains(&c.conn));
+        self.deferred_commands = kept;
+        moved
     }
 
     /// A player taken out of another game's host by [`LanHost::take_player_kit`], joined to this one's.
@@ -274,6 +292,7 @@ impl LanHost {
         if let Some((id, s)) = kit.mob_state {
             self.mob_state.entry(dim).or_default().insert(id, s);
         }
+        self.deferred_commands.extend(kit.deferred_commands);
         kit.guest.trace_handoff("transfer");
         self.hub.guests.push(kit.guest);
         self.hub.restore_guest_order();
@@ -294,6 +313,7 @@ impl LanHost {
         }
         self.broken.append(&mut r.broken);
         self.commands.append(&mut r.commands);
+        self.deferred_commands.append(&mut r.deferred_commands);
         self.quiet.extend(r.quiet.drain(..));
         self.ender_pearls.append(&mut r.ender_pearls);
     }
@@ -3109,8 +3129,9 @@ impl Game<'_> {
             return;
         };
         host = back;
-        // A command left queued (a region's from its last tick) runs now, before the quiet lines.
-        if !host.commands.is_empty() {
+        // A command left queued (a region's from its last tick) runs now, before the quiet lines;
+        // a held command gets its next try on this tick too, even when nothing else is queued.
+        if !host.commands.is_empty() || !host.deferred_commands.is_empty() {
             self.lan = Some(host);
             horizon_client::spans::time("lan_guest_commands", || self.run_guest_commands());
             host = self

@@ -469,3 +469,121 @@ fn a_held_command_runs_with_no_more_than_the_players_level_now() {
         });
     });
 }
+
+/// A command held for another region's answer runs after its region merges into another, instead of being
+/// dropped with the merged shell.
+#[test]
+#[ignore = "daily"]
+fn a_held_command_runs_after_its_region_merges_into_another() {
+    crate::game::region_teleport_tests::on_server_stack(|| {
+        region_of_two_far_players(|a, spare, shared, spares| {
+            spares.give(spare);
+            let mut born = a
+                .region_topology()
+                .born
+                .into_iter()
+                .next()
+                .expect("a split region");
+            let link = a.regions.link.clone().unwrap();
+            born.game
+                .lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(13, |g| g.permission = 4)
+                .unwrap();
+            let before = level_of(&born.game, 13);
+            a.regions.tasks.tick();
+            // The moved player's command, held on the split region while it waits for another region.
+            let command = super::lan_actions::GuestCommand {
+                conn: 13,
+                command: "xp add @s 5 levels".to_owned(),
+                permission: 4,
+                integrated: false,
+                quiet: false,
+            };
+            born.game
+                .lan
+                .as_mut()
+                .unwrap()
+                .deferred_commands
+                .push((command, 0, 0));
+            // The split region merges back into the first one.
+            a.absorb_region(&mut born.game);
+            shared.map.reassign(born.id, link.id);
+            assert_eq!(
+                a.lan.as_ref().unwrap().deferred_commands.len(),
+                1,
+                "the merge keeps the held command"
+            );
+            a.run_guest_commands();
+            assert!(
+                a.lan.as_ref().unwrap().deferred_commands.is_empty(),
+                "ran"
+            );
+            assert_eq!(level_of(a, 13), before + 5);
+        });
+    });
+}
+
+/// A command held for another region's answer moves with its player when the player is handed to
+/// another region's host, and runs there instead of being dropped by the old host.
+#[test]
+#[ignore = "daily"]
+fn a_held_command_moves_with_its_player_to_another_region() {
+    crate::game::region_teleport_tests::on_server_stack(|| {
+        region_of_two_far_players(|a, spare, _shared, spares| {
+            spares.give(spare);
+            let mut born = a
+                .region_topology()
+                .born
+                .into_iter()
+                .next()
+                .expect("a split region");
+            born.game
+                .lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(13, |g| g.permission = 4)
+                .unwrap();
+            let before = level_of(&born.game, 13);
+            let dim = born.game.dim;
+            // The moved player's command, held on the split region while it waits for another region.
+            let command = super::lan_actions::GuestCommand {
+                conn: 13,
+                command: "xp add @s 5 levels".to_owned(),
+                permission: 4,
+                integrated: false,
+                quiet: false,
+            };
+            born.game
+                .lan
+                .as_mut()
+                .unwrap()
+                .deferred_commands
+                .push((command, 0, 0));
+            a.regions.tasks.tick();
+            let kit = born
+                .game
+                .take_player_kit(13, dim)
+                .expect("the player's kit");
+            assert!(
+                born.game.lan.as_ref().unwrap().deferred_commands.is_empty(),
+                "the old region keeps no held command for them"
+            );
+            a.lan.as_mut().unwrap().give_player_kit(kit, dim);
+            assert_eq!(
+                a.lan.as_ref().unwrap().deferred_commands.len(),
+                1,
+                "the held command moved with the player"
+            );
+            a.run_guest_commands();
+            assert!(
+                a.lan.as_ref().unwrap().deferred_commands.is_empty(),
+                "ran on the new host"
+            );
+            assert_eq!(level_of(a, 13), before + 5);
+        });
+    });
+}
