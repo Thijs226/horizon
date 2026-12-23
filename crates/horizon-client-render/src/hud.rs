@@ -4287,6 +4287,7 @@ pub struct HudRenderer {
     dynamic_groups: HashMap<u32, (u64, wgpu::BindGroup)>,
     dynamic_missing_group: Option<wgpu::BindGroup>,
     pub sprite_animations: Vec<(Rect, crate::sprites::SpriteAnimation, (usize, usize, u32))>,
+    gpu_animator: Option<animate::HudGpuAnimator>,
     animate_scratch: animate::AnimateScratch,
     /// The shared atlas texture, for run-time glyph uploads.
     pub atlas_texture: Option<wgpu::Texture>,
@@ -4613,6 +4614,7 @@ impl HudRenderer {
             dynamic_missing_group: None,
             atlas_texture: None,
             sprite_animations: Vec::new(),
+            gpu_animator: None,
             animate_scratch: animate::AnimateScratch::default(),
             pipeline,
             picture_pipeline,
