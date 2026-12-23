@@ -1,0 +1,31 @@
+name: tmp-push-limbo3
+on:
+  push:
+    paths: [.tmp-push-ready]
+permissions:
+  contents: write
+jobs:
+  push:
+    if: github.ref == 'refs/heads/tmp-push-limbo3'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Push branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          for i in 0 1; do
+            curl -fsSL "https://raw.githubusercontent.com/Thijs226/horizon/tmp-push-limbo3/.tmp-limbo/p$i" -o "/tmp/p$i"
+          done
+          cat /tmp/p0 /tmp/p1 > /tmp/delta.b64
+          base64 -d /tmp/delta.b64 | xz -d > /tmp/change.patch
+          git init /tmp/work
+          cd /tmp/work
+          git config user.name Thijs226
+          git config user.email 178910307+Thijs226@users.noreply.github.com
+          git fetch --no-tags https://github.com/Thijs226/horizon.git fix/limbo-entity-save
+          git checkout -B fix/limbo-entity-save FETCH_HEAD
+          git apply /tmp/change.patch
+          git add -A
+          git commit -m "fix(saves): canonicalize limbo chunks and census merged entities"
+          git push https://x-access-token:$GITHUB_TOKEN@github.com/Thijs226/horizon.git HEAD:refs/heads/fix/limbo-entity-save
