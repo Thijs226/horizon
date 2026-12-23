@@ -415,6 +415,11 @@ pub struct Projectile {
     /// (`deflect` refuses) until it has ticked 5 times. Not saved, so a
     /// loaded one starts again at 5.
     pub no_deflect_ticks: u8,
+    /// `ThrownEnderpearl.ticketTimer`: ticks until the next `ENDER_PEARL`
+    /// ticket refresh. `registerAndUpdateEnderPearlTicket` sets it to the
+    /// ticket timeout minus one (39); a new or loaded pearl starts at 0, so
+    /// its first surviving tick refreshes. Not saved.
+    pub ender_pearl_ticket_timer: i64,
     /// `Projectile.lastDeflectedBy`: the mob that last turned this
     /// projectile (`Entity.deflection`). A second hit on that same mob
     /// neither deflects again nor runs `onHit`. Not saved.
@@ -922,6 +927,7 @@ impl Projectile {
             acceleration,
             needs_sync: false,
             no_deflect_ticks,
+            ender_pearl_ticket_timer: 0,
             last_deflected_by: None,
             bubble_surfaces: Vec::new(),
             touching_water: false,

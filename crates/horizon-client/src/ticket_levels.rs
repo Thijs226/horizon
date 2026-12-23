@@ -65,6 +65,9 @@ const PORTAL_RADIUS: i32 = 3;
 const PORTAL_LEVEL: i32 = FULL as i32 - PORTAL_RADIUS;
 /// `TicketType.ENDER_PEARL`'s timeout, in ticks.
 const ENDER_PEARL_TIMEOUT: i64 = 40;
+/// `ServerPlayer.registerAndUpdateEnderPearlTicket`'s next timer value: the
+/// ticket timeout minus one (`placeEnderPearlTicket` returns the timeout).
+pub const ENDER_PEARL_TICKET_REFRESH: i64 = ENDER_PEARL_TIMEOUT - 1;
 /// `ServerPlayer.placeEnderPearlTicket`'s radius: `addTicketWithRadius(ENDER_PEARL, chunk, 2)`,
 /// level `FULL` (33) minus it, so the pearl's chunk entity ticks.
 const ENDER_PEARL_RADIUS: i32 = 2;

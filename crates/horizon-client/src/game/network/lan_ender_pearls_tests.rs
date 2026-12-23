@@ -203,8 +203,8 @@ fn a_joining_guests_pearls_come_back_with_a_ticket() {
     );
 }
 
-/// A live pearl refreshes its `ENDER_PEARL` ticket every level tick, keeping
-/// its distant chunk entity-ticking after its owner leaves.
+/// A live pearl refreshes its `ENDER_PEARL` ticket when its timer runs out,
+/// keeping its distant chunk entity-ticking after its owner leaves.
 #[test]
 #[ignore = "daily"]
 fn a_live_ender_pearl_keeps_refreshing_its_chunk_ticket() {
@@ -230,11 +230,87 @@ fn a_live_ender_pearl_keeps_refreshing_its_chunk_ticket() {
         .iter()
         .find(|ticket| ticket.chunk == chunk)
         .expect("the live pearl continues to hold an ender-pearl ticket");
-    assert_eq!(ticket.ticks_left, 40, "the live pearl resets the timeout");
+    assert_eq!(
+        ticket.ticks_left, 35,
+        "the live pearl renews on its 39-tick timer, not every tick"
+    );
     assert!(
         game.tickets.levels().entity_ticking(chunk.0, chunk.1),
         "the pearl keeps its chunk ticking beyond the owner's view"
     );
+}
+
+/// A resting pearl's ticket ends with its remaining timeout after the pearl is
+/// gone, instead of being refreshed again right before removal.
+#[test]
+#[ignore = "daily"]
+fn a_resting_pearl_ticket_expires_with_its_remaining_timeout() {
+    let mut resources = None;
+    let mut game = server_with_guest(&mut resources);
+    let chunk = (62, 125);
+    game.load_throwable(
+        pearl(1, OWNER, [1000.5, 101.0, 2000.5]),
+        Some([7, 7, 7, 1]),
+        None,
+    );
+    game.tickets.add_ender_pearl(chunk);
+    for _ in 0..30 {
+        game.tickets.tick_portal(|_| true);
+        game.update_chunk_tickets();
+        game.tick_projectiles_now().unwrap();
+    }
+    game.creatures.projectiles.clear();
+    // The pearl refreshed on its first tick, so 30 ticks later 11 ticks remain.
+    for _ in 0..11 {
+        game.tickets.tick_portal(|_| true);
+    }
+    assert!(
+        game.tickets
+            .ender_pearl_tickets()
+            .iter()
+            .any(|ticket| ticket.chunk == chunk),
+        "the ticket stays until its remaining timeout runs out"
+    );
+    game.tickets.tick_portal(|_| true);
+    assert!(
+        game.tickets
+            .ender_pearl_tickets()
+            .iter()
+            .all(|ticket| ticket.chunk != chunk),
+        "the ticket ends with its remaining timeout, not 40 ticks later"
+    );
+}
+
+/// A pearl that enters another chunk refreshes its ticket before the timer runs
+/// out, so the new chunk entity-ticks.
+#[test]
+#[ignore = "daily"]
+fn a_pearl_refreshes_its_ticket_when_it_crosses_a_chunk() {
+    let mut resources = None;
+    let mut game = server_with_guest(&mut resources);
+    let old_chunk = (62, 125);
+    let new_chunk = (63, 125);
+    game.load_throwable(
+        pearl(1, OWNER, [1007.4, 101.0, 2000.5]),
+        Some([7, 7, 7, 1]),
+        None,
+    );
+    game.creatures.projectiles.for_each_mut(|p| p.velocity.x = 0.5);
+    game.tickets.add_ender_pearl(old_chunk);
+    for _ in 0..2 {
+        game.tickets.tick_portal(|_| true);
+        game.update_chunk_tickets();
+        game.tick_projectiles_now().unwrap();
+    }
+    let at = game.creatures.projectiles.iter().next().unwrap().position;
+    assert_eq!(Game::chunk_of(at), new_chunk);
+    let ticket = game
+        .tickets
+        .ender_pearl_tickets()
+        .iter()
+        .find(|ticket| ticket.chunk == new_chunk)
+        .expect("crossing a chunk border places a ticket on the new chunk");
+    assert_eq!(ticket.ticks_left, 40, "the new chunk gets a fresh timeout");
 }
 
 /// A ticking pearl renews its ticket for an online owner, even when that owner

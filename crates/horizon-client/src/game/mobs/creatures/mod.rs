@@ -5619,6 +5619,8 @@ impl Game<'_> {
                     &mut winds,
                 );
             }
+            let pearl_chunk_before = matches!(projectiles[i].kind, ProjectileKind::EnderPearl)
+                .then(|| Self::chunk_of(at));
             let mut redirect = None;
             {
                 // A projectile's tick reads blocks, fluids and boxes, never the teams: their pass over
@@ -5852,11 +5854,26 @@ impl Game<'_> {
                     at,
                     keep_flags[i],
                 );
-            let pearl_ticket_chunk = if keep_flags[i]
+            // `ThrownEnderpearl.tick`: decrement the per-pearl ticket timer
+            // after a surviving tick, and refresh the radius-2 ticket only
+            // when the timer runs out or the pearl crossed a chunk border.
+            let pearl_ticket_refresh = if keep_flags[i]
                 && !self.options.execution_role.is_client()
-                && let Some(pearl) = projectiles.get(i)
-                && matches!(pearl.kind, ProjectileKind::EnderPearl)
-                && let Some(owner) = pearl.owner_uuid
+                && matches!(projectiles[i].kind, ProjectileKind::EnderPearl)
+            {
+                let chunk = Self::chunk_of(projectiles[i].position);
+                let chunk_before = pearl_chunk_before.unwrap_or(chunk);
+                let timer = projectiles.update(i, |pearl| {
+                    pearl.ender_pearl_ticket_timer =
+                        pearl.ender_pearl_ticket_timer.wrapping_sub(1);
+                    pearl.ender_pearl_ticket_timer
+                });
+                (timer <= 0 || chunk_before != chunk).then_some(chunk)
+            } else {
+                None
+            };
+            let pearl_ticket_chunk = if let Some(chunk) = pearl_ticket_refresh
+                && let Some(owner) = projectiles[i].owner_uuid
             {
                 let online =
                     online_player_uuids.get_or_insert_with(|| {
@@ -5887,9 +5904,15 @@ impl Game<'_> {
                         }
                         owners
                     });
-                online
-                    .contains(&owner)
-                    .then(|| Self::chunk_of(pearl.position))
+                if online.contains(&owner) {
+                    projectiles.update(i, |pearl| {
+                        pearl.ender_pearl_ticket_timer =
+                            horizon_client::ticket_levels::ENDER_PEARL_TICKET_REFRESH;
+                    });
+                    Some(chunk)
+                } else {
+                    None
+                }
             } else {
                 None
             };
