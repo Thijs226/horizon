@@ -1,0 +1,28 @@
+name: tmp-push-hud
+on:
+  push:
+    paths: [.tmp-push-ready]
+permissions:
+  contents: write
+jobs:
+  push:
+    if: github.ref == 'refs/heads/tmp-push-hud'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Push branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config user.name Thijs226
+          git config user.email 178910307+Thijs226@users.noreply.github.com
+          cat .tmp-hud/chunk.* | tr -d '\n' | base64 -d | xz -d > /tmp/change.patch
+          git fetch --no-tags https://github.com/horizon-rust/horizon.git e00ce40e2f385ff6f93c671497aef76a9ef65efa
+          git checkout -B perf/hud-sidebar-scan FETCH_HEAD
+          git apply /tmp/change.patch
+          git add -A
+          git commit -m "perf(hud): keep only the sidebar's top fifteen scores"
+          git push --force https://github.com/Thijs226/horizon.git HEAD:refs/heads/perf/hud-sidebar-scan
