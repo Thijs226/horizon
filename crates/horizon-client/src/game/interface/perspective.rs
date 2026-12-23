@@ -1513,14 +1513,38 @@ impl Game<'_> {
             return;
         };
         let sprites = &self.gui.atlas.sprites;
-        let rule = stack.and_then(|s| self.cit_worn_rule(horizon_client::cit::Kind::Elytra, s));
-        let rect = horizon_client::cit_armor::wings(rule, cape, |s| sprites.get(s));
-        let (Some(model), Some(rect)) = (
+        let layer_key = if baby {
+            "elytra_baby#main"
+        } else {
+            "elytra#main"
+        };
+        let cem = self
+            .res
+            .mob_data()
+            .cem
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let custom = match mob {
+            Some(m) if !cem.is_empty() => cem.layer_of(layer_key, m),
+            _ => cem.layer(layer_key),
+        };
+        let Some(model) = custom.map(|c| c.model.as_ref()).or_else(|| {
             assets
                 .player
-                .get(if baby { "elytra_baby" } else { "elytra" }),
-            rect.or_else(|| sprites.get(texture)),
-        ) else {
+                .get(if baby { "elytra_baby" } else { "elytra" })
+        }) else {
+            return;
+        };
+        let rule = stack.and_then(|s| self.cit_worn_rule(horizon_client::cit::Kind::Elytra, s));
+        let rule_rect = horizon_client::cit_armor::wings(rule, cape, |s| sprites.get(s));
+        let drawn_texture = custom
+            .and_then(|c| c.texture_for(texture))
+            .filter(|t| sprites.get(*t).is_some())
+            .unwrap_or(texture);
+        let Some(rect) = rule_rect
+            .or_else(|| sprites.get(drawn_texture))
+            .or_else(|| sprites.get(texture))
+        else {
             return;
         };
         let base = base * glam::Mat4::from_translation(glam::Vec3::new(0.0, 0.0, 0.125));
@@ -1539,14 +1563,14 @@ impl Game<'_> {
             }
             p
         };
-        // The elytra is an equipment model posed by this path alone: when a mod
-        // listens, pose it into a `Poses`, let `living_model_posed` edit it, and
-        // draw both the base and emissive passes from the accepted poses. With
-        // no listener (or no living wearer) nothing is built.
+        // The elytra is an equipment model posed by this path alone: a CEM layer
+        // runs its own animation after the vanilla wing pose, and when a mod
+        // listens, `living_model_posed` can edit the result. Draw both the base
+        // and emissive passes from the accepted poses.
+        let listened =
+            mob.is_some_and(|_| mod_api::__private::listened(mod_api::HookId::LivingModelPosed));
         let mut edited = None;
-        if let Some(mob) = mob
-            && mod_api::__private::listened(mod_api::HookId::LivingModelPosed)
-        {
+        if custom.is_some() || listened {
             let mut poses = horizon_client::mobs::anim::Poses::new(model);
             fn apply(
                 part: &horizon_client::mobs::Part,
@@ -1559,17 +1583,19 @@ impl Game<'_> {
                 }
             }
             apply(model, &mut poses, &pose);
-            horizon_client::mobs::render::fire_living_model_posed(
-                mob,
-                partial,
-                if baby {
-                    "elytra_baby#main"
-                } else {
-                    "elytra#main"
-                },
-                model,
-                &mut poses,
-            );
+            if let (Some(m), Some(c)) = (mob, custom) {
+                let s = horizon_client::mobs::anim::state(m, partial);
+                if let Some(animation) = c.animation.as_ref() {
+                    animation.run(m, &s, &mut poses);
+                }
+            }
+            if let Some(mob) = mob
+                && listened
+            {
+                horizon_client::mobs::render::fire_living_model_posed(
+                    mob, partial, layer_key, model, &mut poses,
+                );
+            }
             edited = Some(poses);
         }
         let draw_pose = |part: &horizon_client::mobs::Part| {
@@ -1599,7 +1625,7 @@ impl Game<'_> {
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 emissive
-                    .overlay(texture)
+                    .overlay(drawn_texture)
                     .and_then(|e| sprites.get(e))
                     .copied()
             })
@@ -1632,11 +1658,28 @@ impl Game<'_> {
         {
             return;
         }
-        let Some(rect) = m
-            .cape
-            .as_deref()
-            .and_then(|c| self.gui.atlas.sprites.get(c))
-        else {
+        let sprites = &self.gui.atlas.sprites;
+        let rect = {
+            let cem = self
+                .res
+                .mob_data()
+                .cem
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let custom = (!cem.is_empty())
+                .then(|| cem.layer_of("player#cape", m))
+                .flatten();
+            custom
+                .and_then(|c| {
+                    m.cape
+                        .as_deref()
+                        .and_then(|cape| c.texture_for(cape))
+                        .and_then(|texture| sprites.get(texture))
+                })
+                .or_else(|| m.cape.as_deref().and_then(|c| sprites.get(c)))
+                .map(|r| [r.u0, r.v0, r.u1, r.v1])
+        };
+        let Some(rect) = rect else {
             return;
         };
         if m.is_invisible() {
@@ -1663,15 +1706,7 @@ impl Game<'_> {
         if layers.is_some_and(|k| k.contains_key("humanoid")) {
             base *= glam::Mat4::from_translation(glam::Vec3::new(0.0, -0.053125, 0.06875));
         }
-        horizon_client::mobs::render::cape(
-            m,
-            partial,
-            base,
-            [rect.u0, rect.v0, rect.u1, rect.v1],
-            light,
-            self.res.mob_data(),
-            out,
-        );
+        horizon_client::mobs::render::cape(m, partial, base, rect, light, self.res.mob_data(), out);
     }
     /// `Deadmau5EarsLayer` (`AbstractClientPlayer.showExtraEars`): the ears
     /// of a player whose profile name is `deadmau5`, in the player's skin.
