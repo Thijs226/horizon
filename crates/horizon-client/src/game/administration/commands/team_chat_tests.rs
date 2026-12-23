@@ -112,9 +112,9 @@ fn a_team_message_from_a_guest_reaches_the_guest_and_the_team() {
     assert!(game.run_command("team join red Second"));
     let _ = chats(&rx);
     let _ = chats(&rx2);
-    // Both lines are bound chat, not command feedback. The command result
+    // The sender's own line travels with its captured command output; the
+    // other team member gets the incoming chat packet. The command result
     // still counts the sender, even when it is the guest in place.
-    let outgoing = chat_type(&game, "team_msg_command_outgoing");
     let (ok, lines) = game
         .run_guest_command_told(GuestCommand {
             conn: 2,
@@ -125,19 +125,11 @@ fn a_team_message_from_a_guest_reaches_the_guest_and_the_team() {
         })
         .unwrap();
     assert!(ok);
-    assert!(
-        lines.is_empty(),
-        "the sender must not get a second system line"
-    );
     assert_eq!(
-        chats(&rx),
-        [(
-            outgoing,
-            GUEST.to_owned(),
-            Some("[red]".into()),
-            "hello team".into()
-        )]
+        lines.iter().map(|line| line.plain()).collect::<Vec<_>>(),
+        [format!("-> [red] <{GUEST}> hello team")]
     );
+    assert_eq!(chats(&rx), []);
     assert_eq!(
         chats(&rx2),
         [(
@@ -194,6 +186,33 @@ fn a_whisper_names_its_target_on_the_sender_and_reaches_the_target() {
         chats(&rx),
         [(incoming, HOST.to_owned(), None, "hi".to_owned())]
     );
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_guest_whisper_to_itself_captures_both_lines() {
+    let mut resources = None;
+    let (mut game, rx) = game(&mut resources);
+    game.player = None;
+    let _ = chats(&rx);
+    let (ok, lines) = game
+        .run_guest_command_told(GuestCommand {
+            conn: 2,
+            command: "msg @s secret".into(),
+            permission: 4,
+            integrated: false,
+            quiet: false,
+        })
+        .unwrap();
+    assert!(ok);
+    assert_eq!(
+        lines.iter().map(|line| line.plain()).collect::<Vec<_>>(),
+        [
+            format!("You whisper to {GUEST}: secret"),
+            format!("{GUEST} whispers to you: secret"),
+        ]
+    );
+    assert!(chats(&rx).is_empty());
 }
 
 #[test]

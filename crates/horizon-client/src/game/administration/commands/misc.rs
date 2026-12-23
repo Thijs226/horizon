@@ -212,6 +212,13 @@ impl Game<'_> {
         let local = self.lan_acting.is_none()
             && self.player.is_some()
             && (entity == Target::Player || same_team(self.acting_player_name()));
+        let capture = self.chat_capture.is_some()
+            && match entity {
+                Target::Player => self.lan_acting.is_some(),
+                Target::Guest(conn) => self.lan_acting == Some(conn),
+                _ => false,
+            };
+        let capture_conn = if capture { self.lan_acting } else { None };
         let mut receivers = i32::from(local);
         let mut local_line = None;
         if let Some(host) = &mut self.lan {
@@ -248,6 +255,10 @@ impl Game<'_> {
                     continue;
                 }
                 receivers += 1;
+                // The acting guest's own line travels with its captured command output.
+                if sent && Some(guest.conn) == capture_conn {
+                    continue;
+                }
                 let bound = if sent { &outgoing } else { &incoming };
                 host.hub.send_command_chat(k, signed.as_ref(), bound, text);
             }
@@ -267,7 +278,14 @@ impl Game<'_> {
                 }
             }
         }
-        if local {
+        if capture_conn.is_some() {
+            if let Some(capture) = self.chat_capture.as_mut() {
+                capture.push(Text::translate(
+                    "chat.type.team.sent",
+                    &[team_name, sender, message],
+                ));
+            }
+        } else if local {
             self.player_message(local_line.unwrap_or_else(|| {
                 let key = if entity == Target::Player {
                     "chat.type.team.sent"

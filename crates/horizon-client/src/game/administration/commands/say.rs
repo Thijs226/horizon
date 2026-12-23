@@ -97,18 +97,55 @@ impl Game<'_> {
         // names) whispers as itself; any other source (the console, a command block, a mob
         // under `execute as`) is told the outgoing lines and its targets get the incoming one.
         if let Some(sender) = self.source_entity().and_then(|t| self.target_guest(t)) {
-            let guests: Vec<usize> = targets
+            let conn = self
+                .lan
+                .as_ref()
+                .and_then(|host| host.hub.guests.get(sender))
+                .map(|guest| guest.conn);
+            let capture = conn.is_some() && conn == self.lan_acting && self.chat_capture.is_some();
+            let guest_targets: Vec<(usize, Text)> = targets
                 .iter()
-                .filter_map(|&t| self.target_guest(t))
+                .filter_map(|&t| Some((self.target_guest(t)?, self.target_name(t))))
                 .collect();
+            let guests: Vec<usize> = guest_targets.iter().map(|(index, _)| *index).collect();
+            let hides_self = self
+                .lan
+                .as_ref()
+                .is_some_and(|host| host.hub.hides_whisper(sender));
             if let Some(host) = self.lan.as_mut() {
-                host.hub.whisper(
-                    sender,
-                    &guests,
-                    None,
-                    &Text::literal(message.plain()),
-                    false,
-                );
+                let plain = Text::literal(message.plain());
+                if let Some(conn) = conn.filter(|_| capture) {
+                    host.hub
+                        .whisper_captured(sender, &guests, None, &plain, false, conn);
+                } else {
+                    host.hub.whisper(sender, &guests, None, &plain, false);
+                }
+            }
+            if capture {
+                let mut lines = Vec::new();
+                for (index, display) in guest_targets {
+                    lines.push(
+                        Text::translate(
+                            "commands.message.display.outgoing",
+                            &[display, message.clone()],
+                        )
+                        .with_color(text::GRAY)
+                        .italic(),
+                    );
+                    if index == sender && !hides_self {
+                        lines.push(
+                            Text::translate(
+                                "commands.message.display.incoming",
+                                &[name.clone(), message.clone()],
+                            )
+                            .with_color(text::GRAY)
+                            .italic(),
+                        );
+                    }
+                }
+                if let Some(capture) = self.chat_capture.as_mut() {
+                    capture.extend(lines);
+                }
             }
             return Ok(targets.len() as i32);
         }
