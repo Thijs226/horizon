@@ -19,10 +19,10 @@ jobs:
           set -euo pipefail
           git config user.name Thijs226
           git config user.email 178910307+Thijs226@users.noreply.github.com
-          cat .tmp-jpm/chunk.* | tr -d '\n' | base64 -d | xz -d > /tmp/change.patch
-          git fetch --no-tags https://github.com/horizon-rust/horizon.git 2f66f0a253c72703df62937b99bd89267b20e4ea
+          base64 -d < .tmp-push-jpm/delta.b64 | xz -d > /tmp/change.patch
+          git fetch --no-tags https://github.com/Thijs226/horizon.git fix/cem-missing-jpm
           git checkout -B fix/cem-missing-jpm FETCH_HEAD
           git apply /tmp/change.patch
           git add -A
-          git commit -m "fix(optifine): keep CEM entries when a part file cannot be read"
-          git push --force https://github.com/Thijs226/horizon.git HEAD:refs/heads/fix/cem-missing-jpm
+          git commit -m "fix(optifine): preserve vanilla parts when a part file is over the byte budget"
+          git push https://github.com/Thijs226/horizon.git HEAD:refs/heads/fix/cem-missing-jpm
