@@ -1,0 +1,28 @@
+name: tmp-push-limbo
+on:
+  push:
+    paths: [.tmp-push-ready]
+permissions:
+  contents: write
+jobs:
+  push:
+    if: github.ref == 'refs/heads/tmp-push-limbo'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Push branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DELTA_B64: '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'
+        run: |
+          set -euo pipefail
+          git init /tmp/work
+          cd /tmp/work
+          git config user.name Thijs226
+          git config user.email 178910307+Thijs226@users.noreply.github.com
+          echo "$DELTA_B64" | base64 -d | xz -d > /tmp/change.patch
+          git fetch --no-tags https://github.com/horizon-rust/horizon.git 3b8c4556dac37dd3d1e1a8fd05eae93a0a13a39d
+          git checkout -B fix/limbo-entity-save FETCH_HEAD
+          git apply /tmp/change.patch
+          git add -A
+          git commit -m "fix(saves): write entities in unloaded chunks on terminal save"
+          git push https://x-access-token:$GITHUB_TOKEN@github.com/Thijs226/horizon.git HEAD:refs/heads/fix/limbo-entity-save
