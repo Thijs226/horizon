@@ -1107,7 +1107,10 @@ impl Replay {
         // and the body spins as the client's does (`Player.startAutoSpinAttack`: a third as
         // tall, it passes under what the standing body would hit).
         let mut lifting = false;
-        if let Some((strength, lift)) = tick.launch {
+        if let Some((strength, lift)) = tick
+            .launch
+            .filter(|&(strength, _)| strength.is_finite() && strength > 0.0)
+        {
             let launch = launch::Launch::new(strength, tick.yaw, tick.pitch, lift);
             let push = launch.push();
             self.body.velocity = self

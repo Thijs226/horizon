@@ -562,7 +562,7 @@ impl Game<'_> {
                 Some(self.trident_spin_strength_bounds(stack).1)
             })
             .unwrap_or(0.0);
-        let riptide = strength > 0.0;
+        let riptide = strength.is_finite() && strength > 0.0;
         let wet = riptide && self.guest_may_be_wet(conn);
         let Some(host) = self.lan.as_mut() else {
             return;
@@ -609,7 +609,7 @@ impl Game<'_> {
         let Some((low, high)) = bounds else {
             return;
         };
-        if low.is_nan() || high.is_nan() || high <= 0.0 || !self.guest_may_be_wet(conn) {
+        if !low.is_finite() || !high.is_finite() || high <= 0.0 || !self.guest_may_be_wet(conn) {
             return;
         }
         let Some(host) = self.lan.as_mut() else {
