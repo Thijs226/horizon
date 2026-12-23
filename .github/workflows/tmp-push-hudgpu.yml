@@ -1,0 +1,31 @@
+name: tmp-push-hudgpu
+on:
+  push:
+    paths: [.tmp-push-ready]
+permissions:
+  contents: write
+jobs:
+  push:
+    if: github.ref == 'refs/heads/tmp-push-hudgpu'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Push branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          for i in 0 1 2 3; do
+            if curl -fsSL "https://raw.githubusercontent.com/Thijs226/horizon/tmp-push-hudgpu/.tmp-hudgpu/p$i" -o "/tmp/p$i"; then :; else rm -f "/tmp/p$i"; break; fi
+          done
+          cat /tmp/p* > /tmp/delta.b64
+          base64 -d /tmp/delta.b64 | xz -d > /tmp/change.patch
+          git init /tmp/work
+          cd /tmp/work
+          git config user.name Thijs226
+          git config user.email 178910307+Thijs226@users.noreply.github.com
+          git fetch --no-tags https://github.com/Thijs226/horizon.git fix/hud-gpu-animate
+          git checkout -B fix/hud-gpu-animate FETCH_HEAD
+          git apply /tmp/change.patch
+          git add -A
+          git commit -m "perf(hud): animate shared atlas sprites on GPU"
+          git push https://x-access-token:$GITHUB_TOKEN@github.com/Thijs226/horizon.git HEAD:refs/heads/fix/hud-gpu-animate
