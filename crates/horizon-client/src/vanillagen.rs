@@ -364,6 +364,11 @@ impl VanillaTerrain {
     pub fn noise_ground(&self) -> bool {
         !self.flat && !self.mod_terrain
     }
+    /// Whether the far preview may draw the biome's trees: not on a superflat world with
+    /// `features` off, whose chunks never have them.
+    fn previews_vegetation(&self) -> bool {
+        !self.generator.flat_without_features()
+    }
     /// Whether a freshly generated chunk at `chunk` gets vanilla's creature packs
     /// (`spawnOriginalMobs`): the noise terrain's always (the settings may still turn them off,
     /// [`disable_mob_generation`](Self::disable_mob_generation)), a superflat world's never, and a

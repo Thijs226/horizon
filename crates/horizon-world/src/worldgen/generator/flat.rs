@@ -12,6 +12,8 @@ pub(super) struct FlatLayers {
     /// `layers.get(i) == null`: `getBaseHeight` skips it, `getBaseColumn` reads it as air, and
     /// `buildTerrain` leaves it for the `FillLayerFeature` that runs after the structures.
     pub(super) null: Vec<bool>,
+    /// [`FlatSettings::features`].
+    pub(super) features: bool,
 }
 /// A superflat world's generator settings (`FlatLevelGeneratorSettings`).
 #[derive(Clone, Debug)]
@@ -271,6 +273,7 @@ impl OverworldGenerator {
             min_y: level_min_y,
             states,
             null,
+            features: flat.features,
         });
         // `FlatLevelSource` decorates with `adjustGenerationSettings` of the biome.
         let adjust = super::super::generator_decoration::FlatDecoration::new(

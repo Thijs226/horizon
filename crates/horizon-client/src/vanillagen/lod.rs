@@ -796,9 +796,7 @@ impl VanillaLodSampler {
             let states = self.generator.generator.data().block_states();
             fill_under_surface(&mut column, |state| states.get(state).has_fluid());
         }
-        // A superflat world's far ring is its flat ground (`FlatTerrain::lod_surface`); a
-        // normal overworld rebuilt here would add hills, oceans and trees.
-        if self.generator.noise_ground() {
+        if self.generator.previews_vegetation() {
             self.vegetation.apply(&mut column, x, z, width, light);
         }
         self.islands.apply(&mut column, x, z, width, light);
@@ -850,8 +848,8 @@ mod tests {
     }
 
     use super::*;
-    /// A superflat world whose generator runs the structure pipeline (the classic flat preset
-    /// with structures on) still has flat far columns: no approximated plains trees on top.
+    /// Superflat far columns, with the structure pipeline running (the classic flat preset with
+    /// structures on): no trees with `features` off, the biome's trees with it on.
     #[test]
     #[ignore = "daily"]
     fn a_superflat_lod_column_draws_flat_ground_without_trees() -> crate::Result<()> {
@@ -873,7 +871,7 @@ mod tests {
             biomes: &biomes,
             item_data: &item_data,
         };
-        let flat = horizon_world::worldgen::generator::FlatSettings {
+        let mut flat = horizon_world::worldgen::generator::FlatSettings {
             structure_candidates: None,
             layers: vec![
                 ("minecraft:bedrock".into(), 1),
@@ -888,16 +886,18 @@ mod tests {
             features: false,
             lakes: false,
         };
-        let terrain = Arc::new(VanillaTerrain::for_flat(
-            resources,
-            &Default::default(),
-            1234,
-            &flat,
-            true,
-            &"minecraft:overworld".into(),
-        )?);
-        let mut sampler = VanillaLodSampler::new(terrain);
-        for column in sampler.grid(-32, -32, 1, 64) {
+        let columns = |flat: &horizon_world::worldgen::generator::FlatSettings| {
+            let terrain = VanillaTerrain::for_flat(
+                resources,
+                &Default::default(),
+                1234,
+                flat,
+                true,
+                &"minecraft:overworld".into(),
+            )?;
+            crate::Result::Ok(VanillaLodSampler::new(Arc::new(terrain)).grid(-32, -32, 1, 64))
+        };
+        for column in columns(&flat)? {
             for span in &column.spans {
                 let name = assets.registry.state(span.state).unwrap().name.as_str();
                 assert!(
@@ -910,6 +910,14 @@ mod tests {
                 .map(|s| assets.registry.state(s.state).unwrap().name.as_str());
             assert_eq!(surface, Some("minecraft:grass_block"));
         }
+        flat.biome = "minecraft:forest".into();
+        flat.features = true;
+        assert!(columns(&flat)?.iter().any(|column| {
+            column.spans.iter().any(|span| {
+                let name = assets.registry.state(span.state).unwrap().name.as_str();
+                name.ends_with("_log") || name.ends_with("_leaves")
+            })
+        }));
         Ok(())
     }
     /// What waits for the decoration threads shrinks with the memory left, and what is kept is
