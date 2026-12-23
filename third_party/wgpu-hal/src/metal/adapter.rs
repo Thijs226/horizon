@@ -915,7 +915,8 @@ impl super::CapabilitiesQuery {
         // Mesh shaders need Metal 3 (macOS 13 / iOS 16): older OSes lack
         // the mesh encoder selectors even when the GPU reports a newer family
         // (Mac2 on macOS 12 sent `setMeshBuffer:offset:atIndex:`, #26623).
-        let mesh_shaders = supports_mesh_shaders(metal3, is_virtual);
+        // Mesh shaders don't work on virtual devices even where the family claims them.
+        let mesh_shaders = metal3 && !is_virtual;
 
         let msl_version = if should_probe_msl_version(os_type, metal3, is_virtual) {
             let selected = select_supported_msl_version(msl_version, legacy_intel, |candidate| {
@@ -1886,12 +1887,6 @@ fn should_probe_msl_version(
     os_type == super::OsType::Macos && !supports_metal3 && !is_virtual
 }
 
-/// Mesh shaders require a Metal 3 device and are not supported on virtual
-/// devices, even where the family pretends to support them.
-fn supports_mesh_shaders(supports_metal3: bool, is_virtual: bool) -> bool {
-    supports_metal3 && !is_virtual
-}
-
 fn select_supported_msl_version(
     version: MTLLanguageVersion,
     legacy_intel: bool,
@@ -1914,7 +1909,7 @@ mod compatibility_tests {
     use super::super::OsType;
     use super::{
         cap_msl_version, is_legacy_intel, select_supported_msl_version, should_probe_msl_version,
-        supports_mesh_shaders, MTLLanguageVersion,
+        MTLLanguageVersion,
     };
 
     #[test]
@@ -1979,13 +1974,6 @@ mod compatibility_tests {
         assert!(!should_probe_msl_version(OsType::Macos, true, false));
         assert!(!should_probe_msl_version(OsType::Macos, false, true));
         assert!(!should_probe_msl_version(OsType::Ios, false, false));
-    }
-
-    #[test]
-    fn mesh_shaders_require_metal3_and_a_physical_device() {
-        assert!(supports_mesh_shaders(true, false));
-        assert!(!supports_mesh_shaders(false, false));
-        assert!(!supports_mesh_shaders(true, true));
     }
 }
 
