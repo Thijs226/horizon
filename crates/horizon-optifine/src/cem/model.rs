@@ -279,8 +279,9 @@ pub fn parse_jem(
         let emptied = bake.cut && !has_quads(&bone);
         bake.cut |= earlier;
         // A part file over the byte budget is left out when the entry has no geometry of its
-        // own: the vanilla part stays.
-        if emptied || (part_file_over_limit && !has_quads(&bone)) {
+        // own and would replace the vanilla part: the vanilla part stays. An attached entry
+        // never clears vanilla geometry and can still supply animations and item attachments.
+        if emptied || (part_file_over_limit && !attach && !has_quads(&bone)) {
             continue;
         }
         out.parts.push(PartModel {
@@ -1235,6 +1236,26 @@ mod tests {
         .unwrap();
         assert_eq!(model.parts.len(), 1);
         assert_eq!(model.parts[0].part, "body");
+        assert_eq!(model.warnings.len(), 1);
+        assert!(model.warnings[0].contains("larger"), "{:?}", model.warnings);
+        // An attached entry with no boxes keeps its inline animations and item attachments.
+        let model = parse_jem(
+            JEM,
+            r#"{"models": [{"part": "head", "model": "big.jpm", "attach": true,
+                "animations": [{"this.tx": 1}],
+                "attachments": {"right_handheld_item": [1, -2, 3]}}]}"#,
+            &mut |_| PartFile::Text(big.clone()),
+        )
+        .unwrap();
+        assert_eq!(model.parts.len(), 1);
+        let head = &model.parts[0];
+        assert_eq!((head.part.as_str(), head.attach), ("head", true));
+        assert_eq!(head.animations, [("this.tx".to_owned(), "1".to_owned())]);
+        assert_eq!(
+            head.bone.attachments,
+            [("right_handheld_item".to_owned(), [1.0, -2.0, 3.0])]
+        );
+        assert!(head.bone.quads.is_empty());
         assert_eq!(model.warnings.len(), 1);
         assert!(model.warnings[0].contains("larger"), "{:?}", model.warnings);
         // An entry with its own geometry keeps it when its part file is over the budget.
