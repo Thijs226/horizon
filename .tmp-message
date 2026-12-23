@@ -1,1 +1,1 @@
-fix(items): read trident spin strength from enchantment component
+fix(commands): respect guest chat visibility and bound chat types
