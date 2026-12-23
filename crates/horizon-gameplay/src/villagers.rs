@@ -370,6 +370,18 @@ pub fn villager_item_sense<L: VillagerLevel + ?Sized>(l: &mut L) {
     }
 }
 
+/// `Mob.aiStep`'s item reach: the mob's box grown by `ITEM_PICKUP_REACH` (1, 0, 1).
+/// An item is in reach when its own bounding box overlaps that box, not
+/// when its centre does: vanilla's item box is 0.25 wide, so an item lying
+/// on the edge gets the extra 0.125 blocks.
+fn villager_pickup_reach(m: &Mob) -> Aabb {
+    m.bounds().inflate(Vec3::new(1.0, 0.0, 1.0))
+}
+
+fn item_within_pickup_reach(reach: Aabb, e: &ItemEntity) -> bool {
+    reach.intersects(e.bounds())
+}
+
 /// `Mob.aiStep` item pickup for villagers (`InventoryCarrier`): food,
 /// seeds and what their profession wants, from within a block.
 pub fn villager_pickups<L: VillagerLevel + ?Sized>(l: &mut L) {
@@ -390,15 +402,10 @@ pub fn villager_pickups<L: VillagerLevel + ?Sized>(l: &mut L) {
         if m.species() != Species::Villager || !m.alive() || !p.ticked.contains(&m.id) {
             continue;
         }
-        let (id, pos, half) = (m.id, m.position, f64::from(m.width()) / 2.0 + 1.0);
-        let top = f64::from(m.height());
+        let (id, reach) = (m.id, villager_pickup_reach(m));
         if !l.entity_grief(id, griefing) {
             continue;
         }
-        let reach = horizon_core::geometry::Aabb::new(
-            Vec3::new(pos.x - half, pos.y - 0.25, pos.z - half),
-            Vec3::new(pos.x + half, pos.y + top, pos.z + half),
-        );
         let mut scan = {
             let p = l.parts();
             p.item_areas.scan(p.dropped, p.next_entity, reach)
@@ -414,11 +421,7 @@ pub fn villager_pickups<L: VillagerLevel + ?Sized>(l: &mut L) {
             let Some(e) = l.dropped().get(j) else {
                 break;
             };
-            let near = (e.position.x - pos.x).abs() <= half
-                && (e.position.z - pos.z).abs() <= half
-                && e.position.y >= pos.y - 0.25
-                && e.position.y <= pos.y + top;
-            if !near || e.pickup_delay > 0 {
+            if !item_within_pickup_reach(reach, e) || e.pickup_delay > 0 {
                 j += 1;
                 continue;
             }
@@ -816,5 +819,65 @@ mod tests {
         let second = std::mem::take(&mut villager::ext_mut(&mut villager_mob).pending_hurt_by);
         assert!(second.is_empty());
         assert_eq!(apply_hurt_gossip(&mut villager_mob, &[]), 0);
+    }
+
+    fn item_at(x: f64, y: f64, z: f64) -> ItemEntity {
+        let p = Vec3::new(x, y, z);
+        ItemEntity {
+            attachment_lifetime: Default::default(),
+            fall_distance: 0.0,
+            random: horizon_core::random::EntityRandom::own(
+                horizon_core::random::LegacyRandom::new(0),
+            ),
+            rotation: [0.0, 0.0],
+            join: Default::default(),
+            section_order: 0,
+            health: 5,
+            fire_ticks: 0,
+            id: 1,
+            stack: ItemStack::new("minecraft:bread", 1),
+            thrower: None,
+            target: None,
+            position: p,
+            previous: p,
+            velocity: Vec3::ZERO,
+            on_ground: true,
+            support: Default::default(),
+            age: 0,
+            pickup_delay: 0,
+            bob_offset: 0.0,
+            ticks: 0,
+            needs_sync: false,
+            stuck: Vec3::ZERO,
+            was_touching_water: false,
+            no_gravity: false,
+            vertical_collision: false,
+            horizontal_collision: false,
+            size_answer: None,
+        }
+    }
+
+    /// `Mob.aiStep` tests the item's box against the mob's box grown by one
+    /// block. An item whose centre is just past that grown box still meets
+    /// it while the item's own 0.25-wide box overlaps it (#18488).
+    #[test]
+    fn pickup_reach_includes_an_item_whose_box_clips_the_grown_box() {
+        let villager_mob = Mob::new(
+            1,
+            test_mob_type("minecraft:villager", Species::Villager),
+            Vec3::new(0.5, 64.0, 0.5),
+            0.0,
+        );
+        let reach = villager_pickup_reach(&villager_mob);
+        // Half the 0.6-wide villager plus one block puts the grown box's edge
+        // at x = 1.8. The item's box spans centre +-0.125 on x and z.
+        assert!(item_within_pickup_reach(reach, &item_at(1.9, 64.0, 0.5)));
+        assert!(item_within_pickup_reach(reach, &item_at(0.5, 64.0, 1.9)));
+        // Box min x = 1.805, past the grown box's 1.8 edge.
+        assert!(!item_within_pickup_reach(reach, &item_at(1.93, 64.0, 0.5)));
+        // Vertically the 0.25-high item box overlaps the villager's
+        // [64, 65.95] box from y = 63.75 up; its centre at 63.8 still reaches.
+        assert!(item_within_pickup_reach(reach, &item_at(0.5, 63.8, 0.5)));
+        assert!(!item_within_pickup_reach(reach, &item_at(0.5, 63.74, 0.5)));
     }
 }
