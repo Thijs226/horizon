@@ -972,14 +972,11 @@ mod report_tests {
         view.saved_entity_tree(&mut root);
         let held = view.finish();
         assert_eq!(held.len(), 1);
-        assert_eq!(
-            held[0].at,
-            Location::Entity {
-                uuid: super::super::playerdata::ints_uuid([0, 0, 0, 2]),
-                slot: 0,
-            }
-        );
-        assert_eq!(held[0].item, "minecraft:diamond");
+        assert!(held[0].at.same_slot(Location::Entity {
+            uuid: super::super::playerdata::ints_uuid([0, 0, 0, 2]),
+            slot: 0,
+        }));
+        assert_eq!(held[0].item.as_ref(), "minecraft:diamond");
     }
 
     #[test]
@@ -1001,12 +998,11 @@ mod report_tests {
             view.saved_entity_tree(&mut root);
             let held = view.finish();
             assert_eq!(held.len(), 1, "{kind}");
-            assert_eq!(
-                held[0].at,
-                Location::Entity {
+            assert!(
+                held[0].at.same_slot(Location::Entity {
                     uuid: super::super::playerdata::ints_uuid([0, 0, 0, 1]),
                     slot: 512,
-                },
+                }),
                 "{kind}"
             );
         }
