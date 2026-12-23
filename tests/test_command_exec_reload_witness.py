@@ -10,6 +10,8 @@ class ReloadWitnessTests(unittest.TestCase):
         cases = (
             (corpus.end_crystal_saved_motion(), '00003e7b', 5),
             (corpus.primed_tnt_base_fields(), '00004092', 3),
+            (corpus.loaded_dragon_health_above_max(), '00004154', 1),
+            (corpus.loaded_minecart_fire(), '00004160', 5),
         )
         for ops, prefix, count in cases:
             with self.subTest(entity_uuid_prefix=prefix):
