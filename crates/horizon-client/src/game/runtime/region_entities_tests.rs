@@ -1301,3 +1301,99 @@ fn list_command_includes_worker_region_players_and_respects_cross_region_vanish(
         });
     });
 }
+
+/// An ender pearl player 12 threw, hanging in the air at `x` in `game`.
+fn hanging_pearl(game: &mut Game<'_>, x: f64) {
+    let (tag, _) = horizon_core::nbt::parse_snbt(&format!(
+        "{{id:\"minecraft:ender_pearl\",Pos:[{x}d,101.0d,5.5d],Motion:[0d,0d,0d],NoGravity:1b,\
+         UUID:[I;7,7,7,1],Owner:[I;0,0,0,12]}}"
+    ))
+    .unwrap();
+    game.load_throwable(tag, Some([7, 7, 7, 1]), None);
+}
+
+/// The chunk and remaining ticks of each `ENDER_PEARL` ticket `game` holds.
+fn pearl_tickets(game: &Game<'_>) -> Vec<((i32, i32), i64)> {
+    game.tickets
+        .ender_pearl_tickets()
+        .iter()
+        .map(|t| (t.chunk, t.ticks_left))
+        .collect()
+}
+
+/// A tick of `game` as far as its tickets and projectiles go.
+fn tick_pearls(game: &mut Game<'_>) {
+    game.update_chunk_tickets();
+    game.tickets.tick_portal(|_| true);
+    game.tick_projectiles_now().unwrap();
+}
+
+/// A region that splits: the pearl's ticket goes with the pearl, survives the server's settings the new
+/// region gets before its first tick, and stays behind neither in the region it left nor, from the server's
+/// own tickets, in the new one.
+#[test]
+#[ignore = "daily"]
+fn a_split_takes_an_ender_pearls_ticket_along_and_leaves_no_copy() {
+    crate::game::region_teleport_tests::on_server_stack(|| {
+        region_of_two_far_players(|a, spare, _shared, spares| {
+            let mut server = super::regions::tests::spare_game(a);
+            hanging_pearl(a, FAR + 5.5);
+            a.tickets.add_ender_pearl((300, 0));
+            // The first tick renews: 40, then nine ticks run down.
+            for _ in 0..10 {
+                tick_pearls(a);
+            }
+            assert_eq!(pearl_tickets(a), [((300, 0), 31)]);
+
+            spares.give(spare);
+            let mut b = a.region_topology().born.into_iter().next().unwrap().game;
+            server.tickets.add_ender_pearl((0, 0));
+            b.copy_tick_settings_from(&server);
+            assert_eq!(pearl_tickets(&b), [((300, 0), 31)]);
+
+            a.hand_off_strays(None);
+            assert_eq!(pearl_tickets(a), [], "a stale copy stayed behind");
+        });
+    });
+}
+
+/// A pearl that flies over a border into ground no player is near goes on ticking there and renews its
+/// ticket, and its sender keeps none.
+#[test]
+#[ignore = "daily"]
+fn an_ender_pearl_goes_on_ticking_past_a_region_border_with_nobody_near() {
+    crate::game::region_teleport_tests::on_server_stack(|| {
+        region_of_two_far_players(|a, spare, _shared, spares| {
+            spares.give(spare);
+            let mut b = a.region_topology().born.into_iter().next().unwrap().game;
+            a.lan.as_ref().unwrap().hub.publish_roster();
+            b.lan.as_mut().unwrap().hub.guests.remove(0);
+            b.update_chunk_tickets();
+            assert!(!b.tickets.levels().entity_ticking(300, 0));
+
+            hanging_pearl(a, FAR - 0.3);
+            a.creatures
+                .projectiles
+                .for_each_mut(|p| p.velocity.x = 0.5);
+            a.tickets.add_ender_pearl((299, 0));
+            tick_pearls(a);
+            a.hand_off_strays(None);
+            assert_eq!(a.creatures.projectiles.iter().count(), 0);
+            assert_eq!(pearl_tickets(a), [], "the sender kept a ticket");
+
+            b.run_region_tasks();
+            assert_eq!(pearl_tickets(&b), [((300, 0), 40)]);
+            b.creatures.projectiles.for_each_mut(|p| p.velocity.x = 0.0);
+            // Longer than one ticket lasts.
+            for tick in 0..60 {
+                tick_pearls(&mut b);
+                b.update_chunk_tickets();
+                assert!(
+                    b.tickets.levels().entity_ticking(300, 0),
+                    "the pearl froze after {tick} ticks"
+                );
+            }
+            assert_eq!(b.creatures.projectiles.iter().count(), 1);
+        });
+    });
+}

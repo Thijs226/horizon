@@ -1154,17 +1154,47 @@ impl ChunkTickets {
     /// A chunk already ticketed keeps the longer timeout.
     pub fn absorb_ender_pearls(&mut self, from: &mut Self) {
         for ticket in from.ender_pearl.drain(..) {
-            match self
-                .ender_pearl
-                .iter_mut()
-                .find(|t| t.chunk == ticket.chunk && t.level == ticket.level)
+            self.carry_ender_pearl(ticket);
+        }
+    }
+    fn carry_ender_pearl(&mut self, ticket: PortalTicket) {
+        match self
+            .ender_pearl
+            .iter_mut()
+            .find(|t| t.chunk == ticket.chunk && t.level == ticket.level)
+        {
+            Some(existing) => {
+                existing.ticks_left = existing.ticks_left.max(ticket.ticks_left);
+            }
+            None => self.ender_pearl.push(ticket),
+        }
+    }
+    /// The tickets of the ender pearls among `projectiles`, which just came into this game from another one
+    /// (regions): each pearl's timer says what its ticket has left (timer + 1, as both count down once a
+    /// tick). One whose timer ran out has no ticket to bring.
+    pub fn adopt_ender_pearls<'a>(
+        &mut self,
+        projectiles: impl IntoIterator<Item = &'a crate::projectiles::Projectile>,
+    ) {
+        for p in projectiles {
+            if p.kind == crate::projectiles::ProjectileKind::EnderPearl
+                && p.ender_pearl_ticket_timer > 0
             {
-                Some(existing) => {
-                    existing.ticks_left = existing.ticks_left.max(ticket.ticks_left);
-                }
-                None => self.ender_pearl.push(ticket),
+                self.carry_ender_pearl(PortalTicket {
+                    chunk: (
+                        (p.position.x.floor() as i32) >> 4,
+                        (p.position.z.floor() as i32) >> 4,
+                    ),
+                    level: ENDER_PEARL_LEVEL,
+                    ticks_left: p.ender_pearl_ticket_timer + 1,
+                });
             }
         }
+    }
+    /// Drops the `ENDER_PEARL` tickets on chunks `keep` refuses: ground another game holds, where they
+    /// would never count down here.
+    pub fn retain_ender_pearls(&mut self, mut keep: impl FnMut((i32, i32)) -> bool) {
+        self.ender_pearl.retain(|t| keep(t.chunk));
     }
     /// `PrepareSpawnTask.Ready.keepAlive`: a `PLAYER_SPAWN` ticket of radius 3, which starts
     /// the timeout of one already on the chunk again.

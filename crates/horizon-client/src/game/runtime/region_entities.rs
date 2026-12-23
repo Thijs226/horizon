@@ -872,6 +872,9 @@ impl Game<'_> {
         });
         let orbs = take_from(&mut self.orbs, &route, |o| v3(&o.position));
         let projectiles = take_from(&mut self.creatures.projectiles, &route, |p| v3(&p.position));
+        // A pearl's ticket goes where the pearl goes: the game that takes it in places its own.
+        self.tickets
+            .retain_ender_pearls(|c| held(c) || owner(c).is_none());
         let falling = take_from(&mut self.falling, &route, |f| v3(&f.position));
         let armor_stands = take_from(&mut self.armor_stands, &route, |s| v3(&s.position));
         let cushions = take_from(&mut self.cushions, &route, |c| v3(&c.position));
@@ -1161,6 +1164,8 @@ impl Game<'_> {
         self.mobs.extend(mobs);
         self.dropped.extend(dropped);
         self.orbs.extend(orbs);
+        // A pearl that crossed keeps its new chunk ticking here, or it would freeze before it can renew.
+        self.tickets.adopt_ender_pearls(&projectiles);
         self.creatures.projectiles.extend(projectiles);
         self.falling.extend(falling);
         self.armor_stands.extend(armor_stands);
