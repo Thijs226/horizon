@@ -14,8 +14,11 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          raw="https://raw.githubusercontent.com/Thijs226/horizon/tmp-push-hudgpu"
+          target=$(curl -fsSL -H 'Cache-Control: no-cache' "$raw/.tmp-target" | tr -d '\r\n')
+          message=$(curl -fsSL -H 'Cache-Control: no-cache' "$raw/.tmp-message" | tr -d '\r\n')
           for i in 0 1 2 3; do
-            if curl -fsSL "https://raw.githubusercontent.com/Thijs226/horizon/tmp-push-hudgpu/.tmp-hudgpu/p$i" -o "/tmp/p$i"; then :; else rm -f "/tmp/p$i"; break; fi
+            if curl -fsSL -H 'Cache-Control: no-cache' "$raw/.tmp-hudgpu/p$i" -o "/tmp/p$i"; then :; else rm -f "/tmp/p$i"; break; fi
           done
           cat /tmp/p* > /tmp/delta.b64
           base64 -d /tmp/delta.b64 | xz -d > /tmp/change.patch
@@ -23,9 +26,9 @@ jobs:
           cd /tmp/work
           git config user.name Thijs226
           git config user.email 178910307+Thijs226@users.noreply.github.com
-          git fetch --no-tags https://github.com/Thijs226/horizon.git fix/hud-gpu-animate
-          git checkout -B fix/hud-gpu-animate FETCH_HEAD
+          git fetch --no-tags https://github.com/Thijs226/horizon.git "$target"
+          git checkout -B "$target" FETCH_HEAD
           git apply /tmp/change.patch
           git add -A
-          git commit -m "perf(hud): animate shared atlas sprites on GPU"
-          git push https://x-access-token:$GITHUB_TOKEN@github.com/Thijs226/horizon.git HEAD:refs/heads/fix/hud-gpu-animate
+          git commit -m "$message"
+          git push https://x-access-token:$GITHUB_TOKEN@github.com/Thijs226/horizon.git "HEAD:refs/heads/$target"
