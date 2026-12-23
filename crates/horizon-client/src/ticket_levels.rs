@@ -1147,6 +1147,22 @@ impl ChunkTickets {
             ENDER_PEARL_TIMEOUT,
         );
     }
+    /// Moves another game's live `ENDER_PEARL` tickets into this one (a merged or landed region).
+    /// A chunk already ticketed keeps the longer timeout.
+    pub fn absorb_ender_pearls(&mut self, from: &mut Self) {
+        for ticket in from.ender_pearl.drain(..) {
+            match self
+                .ender_pearl
+                .iter_mut()
+                .find(|t| t.chunk == ticket.chunk && t.level == ticket.level)
+            {
+                Some(existing) => {
+                    existing.ticks_left = existing.ticks_left.max(ticket.ticks_left);
+                }
+                None => self.ender_pearl.push(ticket),
+            }
+        }
+    }
     /// `PrepareSpawnTask.Ready.keepAlive`: a `PLAYER_SPAWN` ticket of radius 3, which starts
     /// the timeout of one already on the chunk again.
     pub fn add_player_spawn(&mut self, chunk: (i32, i32)) {
@@ -2282,6 +2298,33 @@ mod tests {
         assert!(direct(&t, 100).is_empty());
         t.update(Some(Sources::default()));
         assert!(!t.levels().block_ticking(100, -7));
+    }
+
+    #[test]
+    fn absorbed_ender_pearl_tickets_keep_ticking_and_their_longer_timeout() {
+        let mut a = ChunkTickets::default();
+        let mut b = ChunkTickets::default();
+        a.add_ender_pearl((0, 0));
+        b.add_ender_pearl((0, 0));
+        b.add_ender_pearl((40, 0));
+        for _ in 0..5 {
+            a.tick_portal(|_| true);
+        }
+        for _ in 0..10 {
+            b.tick_portal(|_| true);
+        }
+        a.absorb_ender_pearls(&mut b);
+        a.update(Some(Sources::default()));
+        assert!(b.ender_pearl_tickets().is_empty());
+        let tickets: Vec<_> = a
+            .ender_pearl_tickets()
+            .iter()
+            .map(|t| (t.chunk, t.ticks_left))
+            .collect();
+        assert_eq!(tickets, [((0, 0), 35), ((40, 0), 30)]);
+        let levels = a.levels();
+        assert!(levels.entity_ticking(0, 0));
+        assert!(levels.entity_ticking(40, 0));
     }
 
     /// `PrepareSpawnTask.Ready.keepAlive`'s `PLAYER_SPAWN` ticket of radius 3 (level 30,

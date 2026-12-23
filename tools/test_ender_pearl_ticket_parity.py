@@ -17,7 +17,9 @@ except ImportError:
     import test_locator_bar_parity as locator
 
 NAME = 'ender-pearl-ticket-parity'
-locator.PROPERTIES = dict(locator.PROPERTIES, **{'enable-command-block': 'true'})
+locator.PROPERTIES = dict(
+    locator.PROPERTIES, **{'server-ip': '127.0.0.1', 'enable-command-block': 'true'}
+)
 
 X = Z = 1032  # chunk (64, 64), well away from world spawn
 OWNER_UUID = uuid.UUID(

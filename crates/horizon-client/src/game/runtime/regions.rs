@@ -1781,6 +1781,8 @@ impl Game<'_> {
         // What the region remembers of entities that died there dies with them, before it is handed back: a
         // stale record would outlive its id and be inherited by whichever entity reuses it.
         w.prune_entity_memory();
+        // Live pearls moved here keep their ticking ticket across the merge or landing.
+        self.tickets.absorb_ender_pearls(&mut w.tickets);
         self.merge_region_scores(w);
         self.take_maps_back(w);
         self.take_raids_back(w);
