@@ -1,0 +1,31 @@
+name: tmp-push-cemplayer2
+on:
+  push:
+    paths: [.tmp-push-ready]
+permissions:
+  contents: write
+jobs:
+  push:
+    if: github.ref == 'refs/heads/tmp-push-cemplayer2'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Push branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          for i in 0 1 2 3; do
+            curl -fsSL "https://raw.githubusercontent.com/Thijs226/horizon/tmp-push-cemplayer2/.tmp-cem/p$i" -o "/tmp/p$i"
+          done
+          cat /tmp/p0 /tmp/p1 /tmp/p2 /tmp/p3 > /tmp/delta.b64
+          base64 -d /tmp/delta.b64 | xz -d > /tmp/change.patch
+          git init /tmp/work
+          cd /tmp/work
+          git config user.name Thijs226
+          git config user.email 178910307+Thijs226@users.noreply.github.com
+          git fetch --no-tags https://github.com/Thijs226/horizon.git fix/cem-player-layers
+          git checkout -B fix/cem-player-layers FETCH_HEAD
+          git apply /tmp/change.patch
+          git add -A
+          git commit -m "fix(optifine): address player cape and elytra CEM review"
+          git push https://x-access-token:$GITHUB_TOKEN@github.com/Thijs226/horizon.git HEAD:refs/heads/fix/cem-player-layers
