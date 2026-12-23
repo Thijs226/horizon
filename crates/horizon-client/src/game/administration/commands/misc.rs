@@ -218,9 +218,21 @@ impl Game<'_> {
                 Target::Guest(conn) => self.lan_acting == Some(conn),
                 _ => false,
             };
-        let capture_conn = if capture { self.lan_acting } else { None };
+        let capture_conn = if capture {
+            self.lan_acting.filter(|&conn| {
+                self.lan.as_ref().is_some_and(|host| {
+                    host.hub
+                        .guests
+                        .iter()
+                        .any(|g| g.conn == conn && g.info.chat_visibility == 0)
+                })
+            })
+        } else {
+            None
+        };
         let mut receivers = i32::from(local);
         let mut local_line = None;
+        let mut captured_line = None;
         if let Some(host) = &mut self.lan {
             let team = component_nbt(&team_name.component_view());
             let name = component_nbt(&sender.component_view());
@@ -242,6 +254,19 @@ impl Game<'_> {
                     .hub
                     .sync_data()
                     .pack_chat(bound, || message.component());
+            }
+            if capture_conn.is_some() {
+                captured_line = Some(
+                    host.hub
+                        .sync_data()
+                        .pack_chat(&outgoing, || message.component())
+                        .unwrap_or_else(|| {
+                            Text::translate(
+                                "chat.type.team.sent",
+                                &[team_name.clone(), sender.clone(), message.clone()],
+                            )
+                        }),
+                );
             }
             let text = || component_nbt(&message.component_view());
             for k in 0..host.hub.guests.len() {
@@ -278,12 +303,9 @@ impl Game<'_> {
                 }
             }
         }
-        if capture_conn.is_some() {
+        if let Some(line) = captured_line {
             if let Some(capture) = self.chat_capture.as_mut() {
-                capture.push(Text::translate(
-                    "chat.type.team.sent",
-                    &[team_name, sender, message],
-                ));
+                capture.push(line);
             }
         } else if local {
             self.player_message(local_line.unwrap_or_else(|| {

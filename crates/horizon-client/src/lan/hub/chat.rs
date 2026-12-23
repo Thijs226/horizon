@@ -793,7 +793,8 @@ impl Hub {
         if targets.is_empty() {
             return;
         }
-        let capture_sender = captured_conn == Some(self.guests[i].conn);
+        let capture_sender =
+            captured_conn == Some(self.guests[i].conn) && self.guests[i].info.chat_visibility == 0;
         let msg = shown(text, parts);
         let message = message.map(|mut m| {
             if parts {

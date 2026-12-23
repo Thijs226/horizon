@@ -217,6 +217,66 @@ fn a_guest_whisper_to_itself_captures_both_lines() {
 
 #[test]
 #[ignore = "daily"]
+fn a_guest_that_hides_chat_gets_no_captured_messages_but_teams_still_hear_it() {
+    let mut resources = None;
+    let (mut game, rx) = game(&mut resources);
+    let rx2 = second_guest(&mut game);
+    game.player = None;
+    let incoming = chat_type(&game, "team_msg_command_incoming");
+    game.lan
+        .as_mut()
+        .unwrap()
+        .hub
+        .update_guest(2, |g| g.info.chat_visibility = 1)
+        .unwrap();
+    assert!(game.run_command("team add red"));
+    assert!(game.run_command(&format!("team join red {GUEST}")));
+    assert!(game.run_command("team join red Second"));
+    let _ = chats(&rx);
+    let _ = chats(&rx2);
+    let (ok, lines) = game
+        .run_guest_command_told(GuestCommand {
+            conn: 2,
+            command: "msg @s secret".into(),
+            permission: 4,
+            integrated: false,
+            quiet: false,
+        })
+        .unwrap();
+    assert!(ok);
+    assert!(
+        lines.is_empty(),
+        "hidden chat must not become command feedback"
+    );
+    assert!(chats(&rx).is_empty());
+    let (ok, lines) = game
+        .run_guest_command_told(GuestCommand {
+            conn: 2,
+            command: "teammsg hello team".into(),
+            permission: 4,
+            integrated: false,
+            quiet: false,
+        })
+        .unwrap();
+    assert!(ok);
+    assert!(
+        lines.is_empty(),
+        "hidden team chat must not become command feedback"
+    );
+    assert!(chats(&rx).is_empty());
+    assert_eq!(
+        chats(&rx2),
+        [(
+            incoming,
+            GUEST.to_owned(),
+            Some("[red]".into()),
+            "hello team".into()
+        )]
+    );
+}
+
+#[test]
+#[ignore = "daily"]
 fn an_emote_from_a_source_that_is_not_a_player_is_broadcast() {
     let mut resources = None;
     let (mut game, rx) = game(&mut resources);

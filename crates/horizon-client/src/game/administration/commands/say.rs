@@ -103,6 +103,15 @@ impl Game<'_> {
                 .and_then(|host| host.hub.guests.get(sender))
                 .map(|guest| guest.conn);
             let capture = conn.is_some() && conn == self.lan_acting && self.chat_capture.is_some();
+            // `Hub::send_disguised` gives lines only to players who show chat; the captured
+            // copies must not bring them back as command feedback.
+            let shows_chat = self.lan.as_ref().is_some_and(|host| {
+                host.hub
+                    .guests
+                    .get(sender)
+                    .is_some_and(|g| g.info.chat_visibility == 0)
+            });
+            let capture = capture && shows_chat;
             let guest_targets: Vec<(usize, Text)> = targets
                 .iter()
                 .filter_map(|&t| Some((self.target_guest(t)?, self.target_name(t))))
@@ -122,25 +131,54 @@ impl Game<'_> {
                 }
             }
             if capture {
+                use horizon_client::lan::data::component_nbt;
                 let mut lines = Vec::new();
                 for (index, display) in guest_targets {
-                    lines.push(
-                        Text::translate(
-                            "commands.message.display.outgoing",
-                            &[display, message.clone()],
-                        )
-                        .with_color(text::GRAY)
-                        .italic(),
-                    );
-                    if index == sender && !hides_self {
-                        lines.push(
+                    let line = self
+                        .lan
+                        .as_ref()
+                        .and_then(|host| {
+                            let bound = host.hub.bind_chat_type(
+                                "msg_command_outgoing",
+                                component_nbt(&name.component_view()),
+                                Some(component_nbt(&display.component_view())),
+                            );
+                            host.hub
+                                .sync_data()
+                                .pack_chat(&bound, || message.component())
+                        })
+                        .unwrap_or_else(|| {
                             Text::translate(
-                                "commands.message.display.incoming",
-                                &[name.clone(), message.clone()],
+                                "commands.message.display.outgoing",
+                                &[display, message.clone()],
                             )
                             .with_color(text::GRAY)
-                            .italic(),
-                        );
+                            .italic()
+                        });
+                    lines.push(line);
+                    if index == sender && !hides_self {
+                        let line = self
+                            .lan
+                            .as_ref()
+                            .and_then(|host| {
+                                let bound = host.hub.bind_chat_type(
+                                    "msg_command_incoming",
+                                    component_nbt(&name.component_view()),
+                                    None,
+                                );
+                                host.hub
+                                    .sync_data()
+                                    .pack_chat(&bound, || message.component())
+                            })
+                            .unwrap_or_else(|| {
+                                Text::translate(
+                                    "commands.message.display.incoming",
+                                    &[name.clone(), message.clone()],
+                                )
+                                .with_color(text::GRAY)
+                                .italic()
+                            });
+                        lines.push(line);
                     }
                 }
                 if let Some(capture) = self.chat_capture.as_mut() {
