@@ -1258,6 +1258,7 @@ pub fn allowed_in_peaceful(kind: &str) -> bool {
             | "enderman"
             | "endermite"
             | "evoker"
+            | "frostbite"
             | "ghast"
             | "giant"
             | "guardian"
@@ -3203,6 +3204,14 @@ pub fn villager_type(biome: &str) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peaceful_type_check_rejects_frostbite_but_not_passive_mobs() {
+        assert!(!allowed_in_peaceful("minecraft:frostbite"));
+        assert!(!allowed_in_peaceful("frostbite"));
+        assert!(allowed_in_peaceful("minecraft:pig"));
+        assert!(allowed_in_peaceful("chicken"));
+    }
 
     /// A mod's replacement of a game sound file in the resource root is the
     /// winning file, so its sounds are the entry's; the game's own files
