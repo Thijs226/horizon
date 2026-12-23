@@ -428,6 +428,19 @@ impl Menu {
         if placement.impossible() {
             return PostPlace::Nothing;
         }
+        // A recipe with no variant that fits the open grid (a 3x3 recipe in
+        // the inventory's 2x2) is refused outright, as the recipe book refuses
+        // to show it (`Entry::fits`). Otherwise it would fill only the slots
+        // it can and leave the grid wrong. A variable-arity transmute recipe
+        // is allowed when its smallest variant fits, even when its largest
+        // has more ingredients than the grid has cells.
+        if placement.min_ingredients > grid.inputs.len()
+            || placement
+                .shaped
+                .is_some_and(|(w, h)| w > grid.width || h > grid.height)
+        {
+            return PostPlace::Nothing;
+        }
         if !allow_drop && !self.test_clear_grid(env, &grid) {
             return PostPlace::Nothing;
         }

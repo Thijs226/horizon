@@ -49,6 +49,9 @@ pub struct Placement {
     pub slots: Vec<i32>,
     /// A `ShapedRecipe`'s width and height (the others fill the grid).
     pub shaped: Option<(usize, usize)>,
+    /// The fewest ingredients any displayed variant uses; `ingredients.len()`
+    /// except for variable-arity recipes (a transmute recipe's smaller counts).
+    pub min_ingredients: usize,
 }
 impl Placement {
     /// `PlacementInfo.createFromOptionals` (and `create` with no empty slots).
@@ -67,6 +70,7 @@ impl Placement {
                 None => out.slots.push(-1),
             }
         }
+        out.min_ingredients = out.ingredients.len();
         out
     }
     pub fn impossible(&self) -> bool {
@@ -2439,12 +2443,15 @@ impl Recipes {
             Recipe::Special(Special::Transmute {
                 input,
                 material,
+                min,
                 max,
                 ..
             }) => {
                 let mut list = vec![Some(input.clone())];
                 list.extend(std::iter::repeat_n(Some(material.clone()), *max));
-                Placement::of(list, None)
+                let mut placement = Placement::of(list, None);
+                placement.min_ingredients = 1 + *min;
+                placement
             }
             Recipe::Special(Special::Dye { target, dye, .. }) => {
                 Placement::of(vec![Some(target.clone()), Some(dye.clone())], None)

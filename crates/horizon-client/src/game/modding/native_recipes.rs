@@ -375,6 +375,20 @@ impl Game<'_> {
                 "recipe {book_id} is not in the player's recipe book"
             ));
         }
+        match self.mod_recipe_fits(book_id) {
+            Some(true) => {}
+            Some(false) => {
+                let size = self.open_craft_size();
+                return Err(format!(
+                    "recipe {book_id} does not fit the {size}x{size} grid"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "recipe {book_id} is not in the player's recipe book"
+                ));
+            }
+        }
         self.mod_place_recipe(book_id, all);
         Ok(())
     }
@@ -1350,6 +1364,75 @@ mod tests {
                     start.elapsed().as_secs_f64() * 1e6 / f64::from(CALLS)
                 );
             }
+        });
+    }
+
+    /// A variable-count transmute recipe (map cloning, 1..8 materials) shown
+    /// with a display that fits the inventory's 2x2 grid places through the
+    /// mod API, instead of being refused because its largest placement needs
+    /// nine ingredients.
+    #[test]
+    #[ignore = "daily"]
+    fn recipe_place_accepts_a_fitting_transmute_variant_in_the_inventory_grid() {
+        with_game(|game| {
+            game.set_mode(horizon_client::command::args::GameMode::Survival);
+            game.screen = crate::game::Screen::Inventory;
+            game.craft_size = 2;
+            game.creative = false;
+            game.level
+                .recipe_book
+                .recipes
+                .insert("minecraft:map_cloning".into());
+            let entries = game.recipe_book_entries();
+            let smallest = entries
+                .iter()
+                .filter(|e| e.id == "minecraft:map_cloning" && e.display_id >= 0)
+                .min_by_key(|e| e.requirements().len())
+                .expect("map cloning in the recipe book");
+            assert_eq!(
+                smallest.requirements().len(),
+                2,
+                "the smallest map cloning variant is a filled map and one map"
+            );
+            let largest = entries
+                .iter()
+                .filter(|e| e.id == "minecraft:map_cloning" && e.display_id >= 0)
+                .max_by_key(|e| e.requirements().len())
+                .expect("map cloning in the recipe book");
+            assert!(game.recipe_place(largest.display_id, false).is_err());
+            let display = smallest.display_id;
+            for slot in &mut game.inventory {
+                *slot = None;
+            }
+            for k in 0..9 {
+                *game.slot_mut(100 + k) = None;
+            }
+            game.inventory[0] =
+                Some(horizon_client::items::ItemStack::new("minecraft:filled_map", 1));
+            game.inventory[1] = Some(horizon_client::items::ItemStack::new("minecraft:map", 8));
+            game.recipe_place(display, false)
+                .expect("the fitting display is placed");
+            let grid: Vec<_> = (0..4)
+                .map(|k| {
+                    game.slot_mut(100 + k)
+                        .as_ref()
+                        .map(|s| (s.item.clone(), s.count))
+                })
+                .collect();
+            assert_eq!(
+                grid.iter()
+                    .filter(|s| s.as_ref().is_some_and(|(i, _)| &**i == "minecraft:filled_map"))
+                    .count(),
+                1,
+                "the filled map is in the inventory grid: {grid:?}"
+            );
+            assert_eq!(
+                grid.iter()
+                    .filter(|s| s.as_ref().is_some_and(|(i, _)| &**i == "minecraft:map"))
+                    .count(),
+                3,
+                "the map materials fill the rest of the 2x2 grid: {grid:?}"
+            );
         });
     }
 
