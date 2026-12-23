@@ -100,8 +100,9 @@ fn read_part(root: &ResourceSource, path: &str) -> PartFile {
             .map(PartFile::Text)
             .unwrap_or(PartFile::Missing),
         Err(e)
-            if e.kind() == std::io::ErrorKind::InvalidData
-                && e.to_string().contains("exceeds the size limit") =>
+            if e.kind() == std::io::ErrorKind::FileTooLarge
+                || (e.kind() == std::io::ErrorKind::InvalidData
+                    && e.to_string().contains("exceeds the size limit")) =>
         {
             PartFile::TooLarge
         }

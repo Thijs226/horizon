@@ -24,7 +24,10 @@
 
 use super::json::{Json, get};
 use crate::paths;
-use std::{collections::HashMap, rc::Rc};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 /// One face of a box, as `horizon_client::mobs::Polygon` holds it: `[x, y, z, u, v]` vertices
 /// in model pixels, UV a fraction of the texture, and the outward normal.
@@ -210,6 +213,8 @@ pub fn parse_jem(
     let mut bytes = text.len();
     // The first entry with an id is the one `baseId` finds.
     let mut by_id: HashMap<String, Layers> = HashMap::new();
+    // Ids whose own part file was refused for size; descendants inherit that refusal.
+    let mut over_limit_ids: HashSet<String> = HashSet::new();
     for (n, entry) in objects(root.get("models")).enumerate() {
         if n == MAX_ENTRIES {
             out.warnings
@@ -237,6 +242,9 @@ pub fn parse_jem(
         }
         // `baseId`: the named entry's properties, under this one's and its `.jpm`'s.
         if let Some(base) = get(entry, "baseId").and_then(Json::as_str) {
+            if over_limit_ids.contains(base) {
+                part_file_over_limit = true;
+            }
             match by_id.get(base) {
                 // A base sharing this entry's `.jpm` adds it once: of this entry's layers only
                 // that one can be among the base's.
@@ -256,6 +264,9 @@ pub fn parse_jem(
         if let Some(id) = string(layers.key("id"), &mut bake)
             && !by_id.contains_key(id)
         {
+            if part_file_over_limit {
+                over_limit_ids.insert(id.to_owned());
+            }
             by_id.insert(id.to_owned(), layers.clone());
         }
         let Some(part) = layers.key("part").and_then(Json::as_str) else {
@@ -1281,6 +1292,29 @@ mod tests {
         assert_eq!(model.parts[0].part, "body");
         assert_eq!(model.warnings.len(), 1);
         assert!(model.warnings[0].contains("larger"), "{:?}", model.warnings);
+        // A descendant of an over-limit base with no geometry of its own is left out too, while
+        // a base with its own boxes still passes them to its descendant.
+        let model = parse_jem(
+            JEM,
+            r#"{"models": [
+                {"id": "empty", "model": "huge.jpm"},
+                {"part": "head", "baseId": "empty"},
+                {"id": "solid", "model": "huge.jpm",
+                    "boxes": [{"coordinates": [0, 0, 0, 1, 1, 1], "textureOffset": [0, 0]}]},
+                {"part": "body", "baseId": "solid"}
+            ]}"#,
+            &mut |_| PartFile::TooLarge,
+        )
+        .unwrap();
+        assert_eq!(model.parts.len(), 1);
+        assert_eq!(model.parts[0].part, "body");
+        assert_eq!(model.parts[0].bone.quads.len(), 6);
+        assert_eq!(model.warnings.len(), 2);
+        assert!(
+            model.warnings.iter().all(|w| w.contains("larger")),
+            "{:?}",
+            model.warnings
+        );
         // The files count together: two that fit alone don't fit both, and one read again from
         // the cache counts once.
         let half = padded(
