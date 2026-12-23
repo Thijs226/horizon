@@ -1,0 +1,29 @@
+name: tmp-push-limbo2
+on:
+  push:
+    paths: [.tmp-push-ready]
+permissions:
+  contents: write
+jobs:
+  push:
+    if: github.ref == 'refs/heads/tmp-push-limbo2'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Push branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          curl -fsSL https://raw.githubusercontent.com/Thijs226/horizon/tmp-push-limbo/.github/workflows/tmp-push-limbo.yml -o /tmp/old.yml
+          DELTA_B64=$(grep -o "DELTA_B64: '[^']*'" /tmp/old.yml | head -1 | cut -d"'" -f2)
+          echo "$DELTA_B64" | base64 -d | xz -d > /tmp/change.patch
+          git init /tmp/work
+          cd /tmp/work
+          git config user.name Thijs226
+          git config user.email 178910307+Thijs226@users.noreply.github.com
+          git fetch --no-tags https://github.com/horizon-rust/horizon.git 52e56571986bfdae733ef1ba1e7f184779cc21ab
+          git checkout -B fix/limbo-entity-save FETCH_HEAD
+          git apply /tmp/change.patch
+          git add -A
+          git commit -m "fix(saves): write entities in unloaded chunks on terminal save"
+          git push https://x-access-token:$GITHUB_TOKEN@github.com/Thijs226/horizon.git HEAD:refs/heads/fix/limbo-entity-save
