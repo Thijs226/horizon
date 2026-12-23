@@ -5417,7 +5417,7 @@ impl Game<'_> {
         }
     }
 
-    pub(super) fn tick_projectiles_now(&mut self) -> Result<()> {
+    pub(in crate::game) fn tick_projectiles_now(&mut self) -> Result<()> {
         if self.creatures.projectiles.is_empty() {
             self.flush_lan_explosions();
             return self.flush_wind_bursts();
@@ -5476,6 +5476,8 @@ impl Game<'_> {
         } else {
             Vec::new()
         };
+        // Resolve online owners only if a surviving pearl needs a ticket.
+        let mut online_player_uuids: Option<horizon_client::fast_hash::FxHashSet<[i32; 4]>> = None;
         let mut hits = Vec::new();
         // Shulker bullets a fire hurt destroyed in their tick.
         let mut burned = Vec::new();
@@ -5850,6 +5852,50 @@ impl Game<'_> {
                     at,
                     keep_flags[i],
                 );
+            let pearl_ticket_chunk = if keep_flags[i]
+                && !self.options.execution_role.is_client()
+                && let Some(pearl) = projectiles.get(i)
+                && matches!(pearl.kind, ProjectileKind::EnderPearl)
+                && let Some(owner) = pearl.owner_uuid
+            {
+                let online =
+                    online_player_uuids.get_or_insert_with(|| {
+                        let mut owners = horizon_client::fast_hash::FxHashSet::default();
+                        // A local host has a player body but no guest connection.
+                        // Do not use the saved world owner's UUID when no host is present.
+                        if self.player.is_some()
+                            && self.lan_acting.is_none()
+                            && let Some(uuid) = self.level.player_uuid
+                        {
+                            owners.insert(uuid);
+                        }
+                        if let Some(host) = self.lan.as_ref() {
+                            owners.extend(
+                                host.hub
+                                    .guests
+                                    .iter()
+                                    .filter(|guest| guest.participates_online())
+                                    .map(|guest| {
+                                        horizon_client::lan::playerdata::uuid_ints(guest.uuid)
+                                    }),
+                            );
+                            // Other region games own their guests, but this level
+                            // still ticks pearls that entered its chunks.
+                            owners.extend(host.hub.roster_others_list().into_iter().map(|entry| {
+                                horizon_client::lan::playerdata::uuid_ints(entry.uuid)
+                            }));
+                        }
+                        owners
+                    });
+                online
+                    .contains(&owner)
+                    .then(|| Self::chunk_of(pearl.position))
+            } else {
+                None
+            };
+            if let Some(chunk) = pearl_ticket_chunk {
+                self.tickets.add_ender_pearl(chunk);
+            }
             if each_here {
                 let proj_changed = self.projectile_yield_each(
                     &mut projectiles,
