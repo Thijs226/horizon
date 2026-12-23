@@ -135,7 +135,9 @@ impl Game<'_> {
         let holds = m.extra.main_hand_id().is_some();
         if !holds && let Some(mut given) = item.cloned() {
             // `Allay.mobInteract` hands over one item, its components and all.
-            if given.count > 1 {
+            // In creative the hand keeps its stack, so the allay's item is a
+            // copy even when the hand holds only one.
+            if self.creative || given.count > 1 {
                 self.provenance_rekey_copy(&mut given);
             }
             let m = &mut self.mobs[index];
