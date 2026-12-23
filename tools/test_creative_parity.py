@@ -18,8 +18,8 @@ twice: as a player without permissions, then as an operator with the Operator It
 (CreativeModeInventoryScreen.hasPermissions), where the operator tab and its
 stacks in the search tab appear.
 
-Middle-click display copies are compared when the oracle supplies them. The
-26.4 oracle leaves that SlotWidget click branch to the screen harness.
+Middle-click display copies are compared by exercising the vanilla screen's
+SlotWidget click branch without opening a window.
 
   test_creative_parity.py [--detail N]
 """
@@ -148,9 +148,6 @@ def compare(args, build, classes, dependencies, queries, run, mode):
 
 def compare_display_copies(vanilla, rust):
     """Check the input sequence, vanilla counts and complete canonical copies."""
-    if not vanilla:
-        print('DISPLAY COPIES: skipped (26.4 SlotWidget clicks belong to the screen harness)')
-        return 0
     stacks = [*DISPLAY_COUNTS, REMOVED_STACK_LIMIT]
     if [v['stack'] for v in vanilla] != stacks or [r['stack'] for r in rust] != stacks:
         print('DISPLAY COPIES: the probes did not replay all display stacks in order')
