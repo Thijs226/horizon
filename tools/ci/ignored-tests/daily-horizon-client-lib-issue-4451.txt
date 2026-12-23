@@ -164,6 +164,7 @@ horizon-client-lib save::loot_tests::generated_structure_chest_stays_pending_aft
 horizon-client-lib save::tests::a_chunk_from_before_1_17_loads_the_entities_it_keeps lib daily resources
 horizon-client-lib save::tests::loaded_chunk_uses_saved_monument_from_its_referenced_start_chunk lib daily resources
 horizon-client-lib vanillagen::lod::tests::decorated_lod_refines_real_seed_canopies_and_all_dimensions lib daily resources
+horizon-client-lib vanillagen::lod::tests::a_superflat_lod_column_draws_flat_ground_without_trees lib daily resources
 horizon-client-lib vanillagen::lod::tests::end_far_columns_keep_real_chorus_plants lib daily resources
 horizon-client-lib vanillagen::lod::tests::end_small_islands_are_estimated_over_the_void lib daily resources
 horizon-client-lib vanillagen::lod::tests::end_small_islands_from_decoration_survive_far_columns lib daily resources
