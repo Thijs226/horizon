@@ -1,0 +1,28 @@
+name: tmp-push-lod
+on:
+  push:
+    paths: [.tmp-push-ready]
+permissions:
+  contents: write
+jobs:
+  push:
+    if: github.ref == 'refs/heads/tmp-push-lod'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Push branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config user.name Thijs226
+          git config user.email 178910307+Thijs226@users.noreply.github.com
+          base64 -d < .tmp-push-lod/delta.b64 | xz -d > /tmp/change.patch
+          git fetch --no-tags https://github.com/horizon-rust/horizon.git 52e56571986bfdae733ef1ba1e7f184779cc21ab
+          git checkout -B fix/lod-superflat FETCH_HEAD
+          git apply /tmp/change.patch
+          git add -A
+          git commit -m "fix(render): keep superflat far terrain free of trees"
+          git push https://github.com/Thijs226/horizon.git HEAD:refs/heads/fix/lod-superflat
