@@ -360,7 +360,10 @@ impl Game<'_> {
                 .riptide_charge
                 .filter(|_| item_use.is_some())
                 .map(|charge| {
-                    format!("minecraft:trident (the client's, riptide {})", charge.level)
+                    format!(
+                        "minecraft:trident (the client's, riptide {})",
+                        charge.strength
+                    )
                 }),
         }
         .unwrap_or_else(|| "none".to_owned());
@@ -539,7 +542,7 @@ impl Game<'_> {
     /// sends no second use: one that was refused sends the next four ticks later, and the charge
     /// starts again from it).
     pub(super) fn guest_riptide_used(&mut self, conn: u32, off_hand: bool) {
-        let level = self
+        let stack = self
             .lan
             .as_ref()
             .and_then(|host| host.hub.guest(conn))
@@ -553,17 +556,21 @@ impl Game<'_> {
             .filter(|stack| {
                 &*stack.item == "minecraft:trident" && !self.trident_next_damage_will_break(stack)
             })
-            .map_or(0, |stack| stack.enchantment_level("minecraft:riptide"));
-        let wet = level > 0 && self.guest_may_be_wet(conn);
+            .cloned();
+        let strength = stack
+            .as_ref()
+            .map_or(0.0, |stack| self.trident_spin_strength(stack));
+        let riptide = strength > 0.0;
+        let wet = riptide && self.guest_may_be_wet(conn);
         let Some(host) = self.lan.as_mut() else {
             return;
         };
         let _ = host.hub.update_guest(conn, |g| {
             // Counted from the tick the hub heard the use in.
             let since = g.record.as_deref().and_then(|record| record.used_at());
-            g.riptide_charge = since.filter(|_| level > 0).map(|since| Charge {
+            g.riptide_charge = since.filter(|_| riptide).map(|since| Charge {
                 since,
-                level: level.min(255) as u8,
+                strength: f64::from(strength),
                 off_hand,
                 wet,
             });
@@ -585,15 +592,18 @@ impl Game<'_> {
         else {
             return;
         };
-        let level = self
+        let stack = self
             .lan
             .as_ref()
             .and_then(|host| host.hub.guest(conn))
             .filter(|g| charge.wet && g.vehicle.is_none())
             .and_then(|g| Self::charged_trident(g, &charge))
             .filter(|stack| !self.trident_next_damage_will_break(stack))
-            .map_or(0, |stack| stack.enchantment_level("minecraft:riptide"));
-        if level == 0 || !self.guest_may_be_wet(conn) {
+            .cloned();
+        let strength = stack
+            .as_ref()
+            .map_or(0.0, |stack| self.trident_spin_strength(stack));
+        if !(strength > 0.0) || !self.guest_may_be_wet(conn) {
             return;
         }
         let Some(host) = self.lan.as_mut() else {
@@ -605,16 +615,16 @@ impl Game<'_> {
                 return;
             };
             if charge.full(at) {
-                let (level, lift) = (level.min(255) as u8, g.on_ground);
+                let (strength, lift) = (f64::from(strength), g.on_ground);
                 g.riptide_launch = Some(Told {
                     at,
-                    level,
+                    strength,
                     lift,
                     from: g.position,
                     look: None,
                 });
                 if let Some(record) = g.record.as_deref_mut() {
-                    record.launched(level, lift);
+                    record.launched(strength, lift);
                 }
             }
         });

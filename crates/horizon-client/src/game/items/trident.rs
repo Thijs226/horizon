@@ -18,7 +18,7 @@ use horizon_client::{
 use horizon_core::{
     geometry::{Aabb, Vec3, traverse_blocks},
     position::BlockPos,
-    random::RandomSource,
+    random::{EntityRandom, LegacyRandom, RandomSource},
 };
 use mod_api::SoundSource;
 
@@ -94,6 +94,34 @@ impl Game<'_> {
     fn trident_sound(&self, stack: &ItemStack) -> String {
         trident_sound(self.item_enchantments(), stack)
     }
+    /// `EnchantmentHelper.getTridentSpinAttackStrength`: the stack's
+    /// `minecraft:trident_spin_attack_strength` effects over 0. A read-only
+    /// preview clones the player's random so a query never advances it.
+    pub(in crate::game) fn trident_spin_strength(&self, stack: &ItemStack) -> f32 {
+        let mut random = self.player.as_ref().map_or_else(
+            || EntityRandom::own(LegacyRandom::new(0)),
+            |p| p.random.clone(),
+        );
+        self.item_enchantments().modify_unfiltered_value(
+            stack,
+            "minecraft:trident_spin_attack_strength",
+            &mut random,
+            0.0,
+        )
+    }
+    /// The same read on a player's live random, as `use` and `releaseUsing` draw it.
+    fn trident_spin_strength_live(&mut self, stack: &ItemStack) -> f32 {
+        let enchantments = self.item_enchantments().clone();
+        let Some(player) = self.player.as_mut() else {
+            return 0.0;
+        };
+        enchantments.modify_unfiltered_value(
+            stack,
+            "minecraft:trident_spin_attack_strength",
+            &mut player.random,
+            0.0,
+        )
+    }
     /// `TridentItem.use`: start the throw unless one more use would break it.
     /// Returns false for `InteractionResult.FAIL` (about to break, or Riptide
     /// while dry) so callers neither dip the hand nor consume the click.
@@ -103,7 +131,7 @@ impl Game<'_> {
         {
             return false;
         }
-        let riptide = stack.enchantment_level("minecraft:riptide") > 0;
+        let riptide = self.trident_spin_strength_live(stack) > 0.0;
         if self.trident_next_damage_will_break(stack) || (riptide && !self.in_water_or_rain()) {
             return false;
         }
@@ -203,9 +231,10 @@ impl Game<'_> {
         let Some(eye) = self.eye_position() else {
             return;
         };
-        let riptide = stack.enchantment_level("minecraft:riptide");
+        let strength = self.trident_spin_strength_live(&stack);
+        let riptide = strength > 0.0;
         // `releaseUsing` checks the wet/passenger conditions, then nextDamageWillBreak again.
-        if riptide > 0 && (!self.in_water_or_rain() || self.riding.is_some()) {
+        if riptide && (!self.in_water_or_rain() || self.riding.is_some()) {
             return;
         }
         if self.trident_next_damage_will_break(&stack) {
@@ -221,16 +250,14 @@ impl Game<'_> {
         if self.remote.is_none() {
             self.award_stat("used", "minecraft:trident", 1);
         }
-        if riptide > 0 {
+        if riptide {
             // `hurtWithoutBreaking` and the sound belong to the server; a server's
             // client only launches.
             let server_client = self.remote.is_some();
             if !server_client {
                 self.hurt_held_without_breaking(1);
             }
-            // trident_spin_attack_strength: 1.5 + 0.75 per level above the first.
             let spin_stack = self.held().cloned();
-            let strength = 1.5 + 0.75 * (riptide as f32 - 1.0);
             let push = horizon_world::view_direction::riptide_push(self.pitch, self.yaw, strength);
             if let Some(p) = self.player.as_mut() {
                 p.velocity = p.velocity.add_vector(push);
@@ -2604,6 +2631,23 @@ mod tests {
             trident.pickup = super::Pickup::Allowed;
             assert!(game.trident_taken(&trident, &creative));
             assert!(game.dropped.is_empty());
+        });
+    }
+
+    /// `EnchantmentHelper.getTridentSpinAttackStrength`: a plain trident has no spin, Riptide
+    /// I gives 1.5 and Riptide III gives 3.0 through the real vanilla definitions.
+    #[test]
+    #[ignore = "daily"]
+    fn trident_spin_strength_comes_from_the_component() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            let plain = super::ItemStack::new("minecraft:trident", 1);
+            assert_eq!(game.trident_spin_strength(&plain), 0.0);
+            let mut one = plain.clone();
+            one.enchant("minecraft:riptide", 1);
+            assert_eq!(game.trident_spin_strength(&one), 1.5);
+            let mut three = plain;
+            three.enchant("minecraft:riptide", 3);
+            assert_eq!(game.trident_spin_strength(&three), 3.0);
         });
     }
 
