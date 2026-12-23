@@ -1248,6 +1248,24 @@ impl Enchantments {
         value
     }
 
+    /// Bounds of [`Self::modify_unfiltered_value`] over every random draw of the
+    /// component's effects: equal for deterministic effects, and widened where a
+    /// `remove_binomial` can change the value. Reads no random stream.
+    pub fn modify_unfiltered_value_bounds(
+        &self,
+        stack: &ItemStack,
+        component: &str,
+        value: f32,
+    ) -> (f32, f32) {
+        let (mut lo, mut hi) = (value, value);
+        for (id, level) in stack.all_enchantments().iter() {
+            if let Some(effect) = self.get(id).and_then(|e| e.effects.get(component)) {
+                (lo, hi) = value_effect_bounds(effect, *level, (lo, hi));
+            }
+        }
+        (lo, hi)
+    }
+
     /// `EnchantmentHelper.pickHighestLevel`: choose the highest-level
     /// enchantment providing the component, then clamp the level to its list.
     /// The lookup reads the stack's own enchantment component.
@@ -1714,6 +1732,44 @@ pub fn level_value(v: &Value, level: u32) -> f32 {
         _ => 0.0,
     }
 }
+/// Bounds of a value effect's result over every random outcome, for an input
+/// known only to be in `value`: contains every value [`apply_value_effect`] can
+/// return for any random state.
+fn value_effect_bounds(effect: &Value, level: u32, value: (f32, f32)) -> (f32, f32) {
+    let (lo, hi) = value;
+    let span = |c: f32| {
+        let (a, b) = (lo * c, hi * c);
+        if a <= b { (a, b) } else { (b, a) }
+    };
+    match effect["type"].as_str().unwrap_or("") {
+        "minecraft:add" => {
+            let c = level_value(&effect["value"], level);
+            (lo + c, hi + c)
+        }
+        "minecraft:multiply" => span(level_value(&effect["factor"], level)),
+        "minecraft:set" => {
+            let c = level_value(&effect["value"], level);
+            (c, c)
+        }
+        "minecraft:remove_binomial" => {
+            // `remove_binomial` keeps `n - removed`: a negative `n` is unchanged,
+            // and for a non-negative `n` the result is between 0 and `n`.
+            let p = level_value(&effect["chance"], level);
+            if p <= 0.0 || hi < 0.0 {
+                (lo, hi)
+            } else {
+                (lo.min(0.0), hi)
+            }
+        }
+        "minecraft:all_of" => effect["effects"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .fold(value, |v, e| value_effect_bounds(e, level, v)),
+        _ => value,
+    }
+}
+
 /// `EnchantmentValueEffect.process`.
 pub fn apply_value_effect(
     effect: &Value,
@@ -1758,6 +1814,43 @@ pub fn apply_value_effect(
 pub mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn unfiltered_value_bounds_are_tight_for_deterministic_effects_and_widen_random_ones() {
+        let component = "minecraft:trident_spin_attack_strength";
+        let fixed = json!({"effects":{"minecraft:trident_spin_attack_strength":{
+            "type":"minecraft:all_of","effects":[
+                {"type":"minecraft:set","value":{"type":"minecraft:linear","base":1.5,"per_level_above_first":0.75}},
+                {"type":"minecraft:add","value":0.5}
+            ]
+        }}});
+        let random_effect = json!({"effects":{"minecraft:trident_spin_attack_strength":{
+            "type":"minecraft:all_of","effects":[
+                {"type":"minecraft:set","value":4.0},
+                {"type":"minecraft:remove_binomial","chance":0.5}
+            ]
+        }}});
+        let data = Enchantments::default()
+            .with_entries([("test:fixed", &fixed), ("test:random", &random_effect)])
+            .unwrap()
+            .unwrap();
+        let mut stack = ItemStack::new("minecraft:trident", 1);
+        stack
+            .data_mut()
+            .enchantments
+            .extend([("test:fixed".into(), 3)]);
+        assert_eq!(
+            data.modify_unfiltered_value_bounds(&stack, component, 0.0),
+            (3.5, 3.5)
+        );
+        let mut stack = ItemStack::new("minecraft:trident", 1);
+        stack
+            .data_mut()
+            .enchantments
+            .extend([("test:random".into(), 1)]);
+        let (lo, hi) = data.modify_unfiltered_value_bounds(&stack, component, 0.0);
+        assert!(lo <= 0.0 && hi >= 4.0, "{lo}..={hi}");
+    }
 
     #[test]
     fn level_value_clamping_uses_the_lower_bound_first() {

@@ -542,24 +542,26 @@ impl Game<'_> {
     /// sends no second use: one that was refused sends the next four ticks later, and the charge
     /// starts again from it).
     pub(super) fn guest_riptide_used(&mut self, conn: u32, off_hand: bool) {
-        let stack = self
+        // Bounds of the guest's spin strength, not a sample of any player's random: the guest
+        // client draws its own stream, so a random-valued effect cannot be previewed from one
+        // draw here. The upper bound decides whether the item is a Riptide trident.
+        let strength = self
             .lan
             .as_ref()
             .and_then(|host| host.hub.guest(conn))
             .and_then(|g| {
-                if off_hand {
-                    g.offhand.as_ref()
+                let stack = if off_hand {
+                    g.offhand.as_ref()?
                 } else {
-                    g.inventory.get(g.selected)?.as_ref()
+                    g.inventory.get(g.selected)?.as_ref()?
+                };
+                if &*stack.item != "minecraft:trident" || self.trident_next_damage_will_break(stack)
+                {
+                    return None;
                 }
+                Some(self.trident_spin_strength_bounds(stack).1)
             })
-            .filter(|stack| {
-                &*stack.item == "minecraft:trident" && !self.trident_next_damage_will_break(stack)
-            })
-            .cloned();
-        let strength = stack
-            .as_ref()
-            .map_or(0.0, |stack| self.trident_spin_strength(stack));
+            .unwrap_or(0.0);
         let riptide = strength > 0.0;
         let wet = riptide && self.guest_may_be_wet(conn);
         let Some(host) = self.lan.as_mut() else {
@@ -592,18 +594,22 @@ impl Game<'_> {
         else {
             return;
         };
-        let stack = self
+        let bounds = self
             .lan
             .as_ref()
             .and_then(|host| host.hub.guest(conn))
             .filter(|g| charge.wet && g.vehicle.is_none())
-            .and_then(|g| Self::charged_trident(g, &charge))
-            .filter(|stack| !self.trident_next_damage_will_break(stack))
-            .cloned();
-        let strength = stack
-            .as_ref()
-            .map_or(0.0, |stack| self.trident_spin_strength(stack));
-        if !(strength > 0.0) || !self.guest_may_be_wet(conn) {
+            .and_then(|g| {
+                let stack = Self::charged_trident(g, &charge)?;
+                if self.trident_next_damage_will_break(stack) {
+                    return None;
+                }
+                Some(self.trident_spin_strength_bounds(stack))
+            });
+        let Some((low, high)) = bounds else {
+            return;
+        };
+        if low.is_nan() || high.is_nan() || high <= 0.0 || !self.guest_may_be_wet(conn) {
             return;
         }
         let Some(host) = self.lan.as_mut() else {
@@ -615,7 +621,8 @@ impl Game<'_> {
                 return;
             };
             if charge.full(at) {
-                let (strength, lift) = (f64::from(strength), g.on_ground);
+                let (strength, lift) = (f64::from(high), g.on_ground);
+                // The hub's speed bound uses the upper bound, which any honest draw obeys.
                 g.riptide_launch = Some(Told {
                     at,
                     strength,
@@ -623,7 +630,11 @@ impl Game<'_> {
                     from: g.position,
                     look: None,
                 });
-                if let Some(record) = g.record.as_deref_mut() {
+                // A launch is only recorded for the replay when the component's value is
+                // certain; a random-valued component is not authorized from one preview draw.
+                if low == high
+                    && let Some(record) = g.record.as_deref_mut()
+                {
                     record.launched(strength, lift);
                 }
             }

@@ -94,20 +94,38 @@ impl Game<'_> {
     fn trident_sound(&self, stack: &ItemStack) -> String {
         trident_sound(self.item_enchantments(), stack)
     }
-    /// `EnchantmentHelper.getTridentSpinAttackStrength`: the stack's
-    /// `minecraft:trident_spin_attack_strength` effects over 0. A read-only
-    /// preview clones the player's random so a query never advances it.
+    /// `EnchantmentHelper.getTridentSpinAttackStrength` over `random`: the stack's
+    /// `minecraft:trident_spin_attack_strength` effects, starting at 0.
+    pub(in crate::game) fn trident_spin_strength_with(
+        &self,
+        stack: &ItemStack,
+        random: &mut EntityRandom,
+    ) -> f32 {
+        self.item_enchantments().modify_unfiltered_value(
+            stack,
+            "minecraft:trident_spin_attack_strength",
+            random,
+            0.0,
+        )
+    }
+    /// Bounds of the spin strength over every random draw of the component's
+    /// effects, reading no random stream. Equal for the stock effect; wider for
+    /// a data pack whose effect can consume randomness.
+    pub(in crate::game) fn trident_spin_strength_bounds(&self, stack: &ItemStack) -> (f32, f32) {
+        self.item_enchantments().modify_unfiltered_value_bounds(
+            stack,
+            "minecraft:trident_spin_attack_strength",
+            0.0,
+        )
+    }
+    /// The same read for a preview: clones the player's random so a query never
+    /// advances it.
     pub(in crate::game) fn trident_spin_strength(&self, stack: &ItemStack) -> f32 {
         let mut random = self.player.as_ref().map_or_else(
             || EntityRandom::own(LegacyRandom::new(0)),
             |p| p.random.clone(),
         );
-        self.item_enchantments().modify_unfiltered_value(
-            stack,
-            "minecraft:trident_spin_attack_strength",
-            &mut random,
-            0.0,
-        )
+        self.trident_spin_strength_with(stack, &mut random)
     }
     /// The same read on a player's live random, as `use` and `releaseUsing` draw it.
     fn trident_spin_strength_live(&mut self, stack: &ItemStack) -> f32 {
