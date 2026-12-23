@@ -1,0 +1,28 @@
+name: tmp-push-cem
+on:
+  push:
+    paths: [.tmp-push-ready]
+permissions:
+  contents: write
+jobs:
+  push:
+    if: github.ref == 'refs/heads/tmp-push-cem'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Push branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config user.name Thijs226
+          git config user.email 178910307+Thijs226@users.noreply.github.com
+          cat .tmp-cem/chunk.* | tr -d '\n' | base64 -d | xz -d > /tmp/change.patch
+          git fetch --no-tags https://github.com/horizon-rust/horizon.git e00ce40e2f385ff6f93c671497aef76a9ef65efa
+          git checkout -B fix/cem-is-gliding FETCH_HEAD
+          git apply /tmp/change.patch
+          git add -A
+          git commit -m "fix(client): read the is_gliding EMF parameter"
+          git push --force https://github.com/Thijs226/horizon.git HEAD:refs/heads/fix/cem-is-gliding
