@@ -273,6 +273,14 @@ fn main_payloads_are_queued_without_parking_the_receiver() {
                 "main handlers never run on the receiver thread"
             );
             assert_eq!(stats.stats().queued_items, 2);
+            // The reader's end (a disconnect or reconfiguration) still waits for both handlers.
+            let (ended, end) = mpsc::channel();
+            let reader = transport.clone();
+            std::thread::spawn(move || {
+                reader.wait_main();
+                ended.send(()).unwrap();
+            });
+            assert!(end.recv_timeout(Duration::from_millis(100)).is_err());
             let turn = receiver.take_turn();
             assert_eq!(turn.len(), 2);
             let mut bodies = Vec::new();
@@ -295,6 +303,7 @@ fn main_payloads_are_queued_without_parking_the_receiver() {
             );
             assert_eq!(stats.stats().queued_items, 0);
             assert!(!transport.closed());
+            end.recv_timeout(Duration::from_secs(2)).unwrap();
         },
     );
 }
