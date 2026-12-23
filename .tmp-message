@@ -1,1 +1,1 @@
-fix(commands): respect guest chat visibility and bound chat types
+test(commands): move guest whisper daily row to focused file
