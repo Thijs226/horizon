@@ -1,0 +1,28 @@
+name: tmp-push-villager
+on:
+  push:
+    paths: [.tmp-push-ready]
+permissions:
+  contents: write
+jobs:
+  push:
+    if: github.ref == 'refs/heads/tmp-push-villager'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Push branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config user.name Thijs226
+          git config user.email 178910307+Thijs226@users.noreply.github.com
+          cat .tmp-villager/chunk.* | tr -d '\n' | base64 -d | xz -d > /tmp/change.patch
+          git fetch --no-tags https://github.com/horizon-rust/horizon.git 419338afb6e5d2f7f77be0db973762ea5d913c3f
+          git checkout -B fix/villager-pickup-reach FETCH_HEAD
+          git apply /tmp/change.patch
+          git add -A
+          git commit -m "fix(mobs): use item box overlap for villager pickup reach"
+          git push --force https://github.com/Thijs226/horizon.git HEAD:refs/heads/fix/villager-pickup-reach
