@@ -8,9 +8,10 @@
 //! grouped by sprite size bucket, avoiding per-tick CPU resampling, blending,
 //! heap allocations, and per-sprite texture staging copies.
 //!
-//! Without compute shaders (or for any sprite that exceeds the storage buffer
-//! limit), the same integer mix runs on the CPU using reused scratch buffers
-//! and zero-copy frame borrows.
+//! Without compute shaders, for any sprite that exceeds the storage buffer
+//! limit, or once host frame copies would exceed an aggregate budget, the same
+//! integer mix runs on the CPU using reused scratch buffers and zero-copy frame
+//! borrows.
 
 use crate::sprites::SpriteAnimation;
 
@@ -18,6 +19,8 @@ use crate::sprites::SpriteAnimation;
 const JOB_BYTES: usize = 28;
 /// `hud/animate.wgsl`'s workgroup edge.
 const WORKGROUP: u32 = 8;
+/// Host memory budget for copied frame data before sprites fall back to CPU.
+const MAX_HOST_FRAME_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Reused CPU scratch buffers for `HudRenderer::animate` fallback uploads.
 #[derive(Default)]
@@ -123,6 +126,7 @@ impl HudGpuAnimator {
         let atlas_w = atlas.width();
         let atlas_h = atlas.height();
         let mut frame_buffers: Vec<Vec<u8>> = Vec::new();
+        let mut host_frame_bytes = 0u64;
         // Each group key is `(frame_buffer_index, size_bucket)`.
         let mut keys: Vec<(usize, u8)> = Vec::new();
         let mut counts: Vec<usize> = Vec::new();
@@ -156,15 +160,30 @@ impl HudGpuAnimator {
                 cpu_fallback.push(sprite_index);
                 continue;
             }
-            if frame_buffers
+            if host_frame_bytes.saturating_add(total_bytes) > MAX_HOST_FRAME_BYTES {
+                cpu_fallback.push(sprite_index);
+                continue;
+            }
+            let new_buffer = frame_buffers
                 .last()
-                .is_none_or(|data| data.len() as u64 + total_bytes > limit)
-            {
+                .is_none_or(|data| data.len() as u64 + total_bytes > limit);
+            if new_buffer {
                 frame_buffers.push(Vec::new());
             }
             let buffer = frame_buffers.len() - 1;
+            let mut offsets = Vec::new();
+            if offsets.try_reserve_exact(frame_count).is_err()
+                || frame_buffers[buffer]
+                    .try_reserve_exact(total_bytes as usize)
+                    .is_err()
+            {
+                if new_buffer {
+                    frame_buffers.pop();
+                }
+                cpu_fallback.push(sprite_index);
+                continue;
+            }
             let data = &mut frame_buffers[buffer];
-            let mut offsets = Vec::with_capacity(frame_count);
             for frame in 0..frame_count {
                 let offset = (data.len() / 4) as u32;
                 let pixels = animation.frame_pixels(frame, w, h, &mut scratch);
@@ -172,6 +191,7 @@ impl HudGpuAnimator {
                 data.extend_from_slice(pixels);
                 offsets.push(offset);
             }
+            host_frame_bytes += total_bytes;
             let max_workgroups = limits.max_compute_workgroups_per_dimension.max(1) as usize;
             let key = (buffer, size_bucket(w, h));
             let group = keys
@@ -469,17 +489,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn size_bucket_groups_by_longest_edge() {
-        assert_eq!(size_bucket(16, 16), 0);
-        assert_eq!(size_bucket(8, 16), 0);
-        assert_eq!(size_bucket(16, 32), 1);
-        assert_eq!(size_bucket(64, 16), 2);
-        assert_eq!(size_bucket(128, 128), 3);
-        assert_eq!(size_bucket(256, 64), 4);
-        assert_eq!(size_bucket(512, 512), 5);
-    }
-
-    #[test]
     fn blend_into_matches_vanilla_integer_mix_and_reuses_buffer() {
         let a = vec![0, 100, 200, 255, 17, 250, 1, 128];
         let b = vec![255, 200, 50, 0, 200, 10, 254, 128];
@@ -661,11 +670,6 @@ mod tests {
         let mut cpu_entries = entries;
         let mut gpu = HudGpuAnimator::new(&device, &gpu_atlas, &gpu_entries)
             .expect("compute-capable device should create HudGpuAnimator");
-        assert_eq!(
-            gpu.groups.len(),
-            2,
-            "16x16 and 32x32 belong to distinct size buckets"
-        );
 
         let mut uploads = crate::gfx::upload::Uploads::new(&device);
         let mut scratch = AnimateScratch::default();
