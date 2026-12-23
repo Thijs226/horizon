@@ -3995,6 +3995,11 @@ impl OverworldGenerator {
     pub fn is_flat(&self) -> bool {
         self.pipeline.flat()
     }
+    /// Whether the level is superflat with `features` off, so no biome feature (trees among
+    /// them) decorates it.
+    pub fn flat_without_features(&self) -> bool {
+        self.pipeline.flat_without_features()
+    }
     /// The noise range the noise settings asked for and the part of it
     /// inside the dimension's build height, when the settings reach past it.
     pub fn noise_clamped(&self) -> Option<(NoiseSettings, NoiseSettings)> {
