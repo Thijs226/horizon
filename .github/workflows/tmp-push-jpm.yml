@@ -19,10 +19,10 @@ jobs:
           set -euo pipefail
           git config user.name Thijs226
           git config user.email 178910307+Thijs226@users.noreply.github.com
-          base64 -d < .tmp-push-jpm/delta2.b64 | xz -d > /tmp/change.patch
+          base64 -d < .tmp-push-jpm/delta3.b64 | xz -d > /tmp/change.patch
           git fetch --no-tags https://github.com/Thijs226/horizon.git fix/cem-part-budget
           git checkout -B fix/cem-part-budget FETCH_HEAD
           git apply /tmp/change.patch
           git add -A
-          git commit -m "fix(optifine): keep geometry-free attached entries over the byte budget"
+          git commit -m "fix(optifine): propagate part-size refusals through bases and archive limits"
           git push https://github.com/Thijs226/horizon.git HEAD:refs/heads/fix/cem-part-budget
