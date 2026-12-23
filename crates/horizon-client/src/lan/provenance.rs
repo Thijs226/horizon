@@ -767,6 +767,26 @@ impl<'a> View<'a> {
         maybe_disk_codec(true, || self.vehicle_tree(tag));
     }
 
+    /// Census every item a saved entity tag holds, including single-item entities
+    /// (dropped items and item frames) and a vehicle tree's passengers.
+    pub fn saved_entity_tree(&mut self, tag: &mut horizon_core::nbt::Tag) {
+        maybe_disk_codec(true, || {
+            let held_item = crate::save::text(tag.get("id")).is_some_and(|id| {
+                matches!(
+                    id.as_ref(),
+                    "minecraft:item" | "minecraft:item_frame" | "minecraft:glow_item_frame"
+                )
+            });
+            if held_item
+                && let Some(uuid) = crate::entity_nbt::uuid(tag).map(super::playerdata::ints_uuid)
+                && let Some(item) = tag.get_mut("Item")
+            {
+                self.saved_entity_stack(uuid, 0, item);
+            }
+            self.vehicle_tree(tag);
+        });
+    }
+
     fn vehicle_tree(&mut self, tag: &mut horizon_core::nbt::Tag) {
         use horizon_core::nbt::Tag;
         let uuid = crate::entity_nbt::uuid(tag).map(super::playerdata::ints_uuid);
