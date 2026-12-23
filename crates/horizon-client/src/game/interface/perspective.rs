@@ -1211,7 +1211,9 @@ impl Game<'_> {
         let chest = self.armor[1].as_ref().map(|s| &*s.item);
         let name = self.own_profile_name();
         if !self.own_invisible() {
-            self.player_cape_geometry(&m, chest, camera, 1.0, 240 | 240 << 8, &mut verts);
+            horizon_client::mobs::cem_anim::in_gui(|| {
+                self.player_cape_geometry(&m, chest, camera, 1.0, 240 | 240 << 8, &mut verts);
+            });
         }
         self.player_ears_geometry(&m, &name, camera, 1.0, 240 | 240 << 8, &mut verts);
         let picture = horizon_hooks::players::Pass::Picture;
@@ -1228,7 +1230,9 @@ impl Game<'_> {
         // wings' faces show from both sides (the elytra texture is empty on
         // the face that looks at the body).
         let wings_start = verts.len();
-        self.player_elytra_geometry(&m, chest, camera, 1.0, 240 | 240 << 8, &mut verts);
+        horizon_client::mobs::cem_anim::in_gui(|| {
+            self.player_elytra_geometry(&m, chest, camera, 1.0, 240 | 240 << 8, &mut verts);
+        });
         let wings = wings_start..verts.len();
         let mut redrawn = Vec::new();
         self.shoulder_parrots_geometry(&m, camera, 1.0, 240 | 240 << 8, &mut verts);
@@ -1524,9 +1528,10 @@ impl Game<'_> {
             .cem
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Without a wearer (an armor stand) there is no animation context: keep vanilla wings.
         let custom = match mob {
             Some(m) if !cem.is_empty() => cem.layer_of(layer_key, m),
-            _ => cem.layer(layer_key),
+            _ => None,
         };
         let Some(model) = custom.map(|c| c.model.as_ref()).or_else(|| {
             assets
@@ -1566,54 +1571,46 @@ impl Game<'_> {
         // The elytra is an equipment model posed by this path alone: a CEM layer
         // runs its own animation after the vanilla wing pose, and when a mod
         // listens, `living_model_posed` can edit the result. Draw both the base
-        // and emissive passes from the accepted poses.
-        let listened =
-            mob.is_some_and(|_| mod_api::__private::listened(mod_api::HookId::LivingModelPosed));
-        let mut edited = None;
-        if custom.is_some() || listened {
-            let mut poses = horizon_client::mobs::anim::Poses::new(model);
-            fn apply(
-                part: &horizon_client::mobs::Part,
-                poses: &mut horizon_client::mobs::anim::Poses,
-                pose: &dyn Fn(&horizon_client::mobs::Part) -> [f32; 9],
-            ) {
-                poses.get(&part.name).copy_from_slice(&pose(part));
-                for child in &part.children {
-                    apply(child, poses, pose);
-                }
+        // and emissive passes from the complete poses so CEM visibility holds.
+        let mut poses = horizon_client::mobs::anim::Poses::new(model);
+        fn apply(
+            part: &horizon_client::mobs::Part,
+            poses: &mut horizon_client::mobs::anim::Poses,
+            pose: &dyn Fn(&horizon_client::mobs::Part) -> [f32; 9],
+        ) {
+            poses.get(&part.name).copy_from_slice(&pose(part));
+            for child in &part.children {
+                apply(child, poses, pose);
             }
-            apply(model, &mut poses, &pose);
-            if let (Some(m), Some(c)) = (mob, custom) {
-                let s = horizon_client::mobs::anim::state(m, partial);
-                if let Some(animation) = c.animation.as_ref() {
-                    animation.run(m, &s, &mut poses);
-                }
-            }
-            if let Some(mob) = mob
-                && listened
-            {
-                horizon_client::mobs::render::fire_living_model_posed(
-                    mob, partial, layer_key, model, &mut poses,
-                );
-            }
-            edited = Some(poses);
         }
-        let draw_pose = |part: &horizon_client::mobs::Part| {
-            edited
-                .as_ref()
-                .and_then(|poses| poses.pose_of(&part.name))
-                .unwrap_or_else(|| pose(part))
-        };
-        horizon_client::mobs::render_model(
+        apply(model, &mut poses, &pose);
+        if let (Some(m), Some(c)) = (mob, custom) {
+            let s = horizon_client::mobs::anim::state(m, partial);
+            if let Some(animation) = c.animation.as_ref() {
+                animation.run(m, &s, &mut poses);
+            }
+        }
+        if let Some(mob) = mob {
+            horizon_client::mobs::render::fire_living_model_posed(
+                mob, partial, layer_key, model, &mut poses,
+            );
+        }
+        horizon_client::mobs::render::draw(
             model,
             base,
-            &draw_pose,
+            &poses,
             [rect.u0, rect.v0, rect.u1, rect.v1],
+            0xFFFF_FFFF,
             light,
             overlay,
             out,
         );
         // The elytra texture's OptiFine emissive overlay (not a cape's), full bright.
+        let emissive_texture: &str = if rule_rect.is_some() {
+            texture
+        } else {
+            drawn_texture
+        };
         let glow = cape
             .and_then(|c| sprites.get(c))
             .is_none()
@@ -1625,17 +1622,18 @@ impl Game<'_> {
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 emissive
-                    .overlay(drawn_texture)
+                    .overlay(emissive_texture)
                     .and_then(|e| sprites.get(e))
                     .copied()
             })
             .flatten();
         if let Some(g) = glow {
-            horizon_client::mobs::render_model(
+            horizon_client::mobs::render::draw(
                 model,
                 base,
-                &draw_pose,
+                &poses,
                 [g.u0, g.v0, g.u1, g.v1],
+                0xFFFF_FFFF,
                 horizon_client::mobs::render::FULL_BRIGHT,
                 0,
                 out,
@@ -1706,7 +1704,16 @@ impl Game<'_> {
         if layers.is_some_and(|k| k.contains_key("humanoid")) {
             base *= glam::Mat4::from_translation(glam::Vec3::new(0.0, -0.053125, 0.06875));
         }
-        horizon_client::mobs::render::cape(m, partial, base, rect, light, self.res.mob_data(), out);
+        horizon_client::mobs::render::cape(
+            m,
+            partial,
+            base,
+            rect,
+            light,
+            self.res.mob_data(),
+            &|name| sprites.get(name).map(|r| [r.u0, r.v0, r.u1, r.v1]),
+            out,
+        );
     }
     /// `Deadmau5EarsLayer` (`AbstractClientPlayer.showExtraEars`): the ears
     /// of a player whose profile name is `deadmau5`, in the player's skin.

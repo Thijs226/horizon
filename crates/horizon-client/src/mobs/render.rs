@@ -2275,6 +2275,7 @@ pub fn cape(
     uv: [f32; 4],
     light: u32,
     data: &MobData,
+    uv_of: &dyn Fn(&str) -> Option<[f32; 4]>,
     out: &mut Vec<Vertex>,
 ) {
     // Read the upper-body bend before holding the CEM read guard (upper_body reads it too).
@@ -2322,8 +2323,29 @@ pub fn cape(
     if let Some(animation) = custom.and_then(|c| c.animation.as_ref()) {
         animation.run(m, &s, &mut poses);
     }
-    // RenderTypes.entitySolid with OverlayTexture.NO_OVERLAY.
-    draw(model, base, &poses, uv, 0xFFFF_FFFF, light, 0, out);
+    fire_living_model_posed(m, alpha, "player#cape", model, &mut poses);
+    // A `.jem`'s bones with a texture of their own draw in it, as other CEM layers do.
+    let textured = if custom.is_some_and(|c| !c.borrowed) {
+        part_textures(custom, &|t| uv_of(t).map(|uv| (uv, None)))
+    } else {
+        Vec::new()
+    };
+    if textured.is_empty() {
+        // RenderTypes.entitySolid with OverlayTexture.NO_OVERLAY.
+        draw(model, base, &poses, uv, 0xFFFF_FFFF, light, 0, out);
+        return;
+    }
+    let mut layer_painters = Vec::new();
+    painters(model, &textured, &mut layer_painters);
+    let mut main = Poses::pooled();
+    only_painted_by(model, &layer_painters, None, &poses, &mut main);
+    draw(model, base, &main, uv, 0xFFFF_FFFF, light, 0, out);
+    let mut painted = Poses::pooled();
+    for (j, bone) in textured.iter().enumerate() {
+        let Some(bone_uv) = bone.uv else { continue };
+        only_painted_by(model, &layer_painters, Some(j), &poses, &mut painted);
+        draw(model, base, &painted, bone_uv, 0xFFFF_FFFF, light, 0, out);
+    }
 }
 /// The matrix (in blocks) of the upper half of `m`'s body in the body's space when a mod bent it
 /// at the waist (`set_player_pose`), for what hangs from the shoulders: the elytra's wings.
@@ -7154,7 +7176,7 @@ mod texture_table_tests {
         let types = [(kind.id.clone(), kind)].into_iter().collect();
         let cem = crate::mobs::cem::CemModels::load(&source, &types);
         std::fs::remove_dir_all(&root).unwrap();
-        let mut data = super::empty_mob_data();
+        let data = super::empty_mob_data();
         *data.cem.write().unwrap() = Arc::new(cem);
         let mut out = Vec::new();
         super::cape(
@@ -7164,6 +7186,7 @@ mod texture_table_tests {
             [0.0, 0.0, 1.0, 1.0],
             0xF0_00F0,
             &data,
+            &|_| None,
             &mut out,
         );
         assert_eq!(out.len(), 24, "the jem's box replaces the vanilla quad");
