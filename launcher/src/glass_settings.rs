@@ -350,19 +350,19 @@ impl Launcher {
                 .h_full()
                 .overflow_y_scroll()
                 .track_scroll(&self.settings_pane)
-            // A scroll redraws the pane from its layer without rendering the page again, so the
-            // list follows it here: on the next frame, once the offset has moved, and only when
-            // the section changed.
-            .on_scroll(cx.listener(|_, _: &gpui::ScrollEvent, window, cx| {
-                cx.on_next_frame(window, |this, _, cx| {
-                    if this.settings_section(SECTIONS.len()) != this.settings_marked {
-                        cx.notify();
-                    }
-                });
-            }))
-            .rounded(px(radius::PANEL))
-            .flex()
-            .flex_col()
+                // A scroll redraws the pane from its layer without rendering the page again, so the
+                // list follows it here: on the next frame, once the offset has moved, and only when
+                // the section changed.
+                .on_scroll(cx.listener(|_, _: &gpui::ScrollEvent, window, cx| {
+                    cx.on_next_frame(window, |this, _, cx| {
+                        if this.settings_section(SECTIONS.len()) != this.settings_marked {
+                            cx.notify();
+                        }
+                    });
+                }))
+                .rounded(px(radius::PANEL))
+                .flex()
+                .flex_col()
                 .gap(px(16.))
                 .pb(px(8.))
                 .children(sections),

@@ -649,7 +649,9 @@ impl Launcher {
     ) -> Option<crate::pad_nav::ViewportScope> {
         let t = self.theme;
         if t.glass {
-            return self.glass_instance_dialog(cx).map(crate::pad_nav::viewport_scope);
+            return self
+                .glass_instance_dialog(cx)
+                .map(crate::pad_nav::viewport_scope);
         }
         // The blocky look's dialog closes at once.
         self.instances.leaving = None;

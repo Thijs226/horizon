@@ -231,11 +231,7 @@ impl Launcher {
 
     /// The sidebar, from the top of the window: the wordmark, Horizon and the imported modpacks,
     /// the player's servers, then the launcher's own update, the community links and its version.
-    pub(crate) fn sidebar(
-        &mut self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    pub(crate) fn sidebar(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let n = t.night;
         self.load_packs();
@@ -466,14 +462,14 @@ impl Launcher {
             shell::sidebar_plate(&t)
                 .id("sidebar")
                 .flex()
-            .flex_col()
-            .flex_none()
-            .w(px(theme::SIDEBAR))
-            .h_full()
-            .px(px(10.))
-            .pb(px(12.))
-            .overflow_y_scroll()
-            .children(brand)
+                .flex_col()
+                .flex_none()
+                .w(px(theme::SIDEBAR))
+                .h_full()
+                .px(px(10.))
+                .pb(px(12.))
+                .overflow_y_scroll()
+                .children(brand)
                 .child(list)
                 .child(foot),
         )

@@ -357,13 +357,7 @@ fn ask_with(want: Want, passes_left: u8, window: &mut Window) {
 
 /// Does `want` with the marks a whole frame drew. True to ask once more after a scroll that
 /// may bring the next control into the list.
-fn answer(
-    want: Want,
-    passes_left: u8,
-    drawn: &[Drawn],
-    window: &mut Window,
-    cx: &mut App,
-) -> bool {
+fn answer(want: Want, passes_left: u8, drawn: &[Drawn], window: &mut Window, cx: &mut App) -> bool {
     let focused = window.focused(cx);
     let current = focused
         .as_ref()
@@ -609,7 +603,8 @@ fn gap(a: Bounds<Pixels>, b: Bounds<Pixels>) -> f32 {
 /// asks again on the next frame so the next container sees the moved control. True when a wheel
 /// step was sent.
 fn reveal(d: &Drawn, drawn: &[Drawn], window: &mut Window, cx: &mut App) -> (bool, Point<Pixels>) {
-    let b = d.bounds;
+    // Where the control is, or will be once the scroll areas inside the next one have scrolled.
+    let mut b = d.bounds;
     let mut views: Vec<Bounds<Pixels>> = Vec::new();
     let mut view_ids: Vec<Option<u64>> = Vec::new();
     for (id, view) in d.viewports.iter().copied() {
@@ -630,7 +625,7 @@ fn reveal(d: &Drawn, drawn: &[Drawn], window: &mut Window, cx: &mut App) -> (boo
     });
     let mut scrolled = false;
     let mut deeper_shift = Point::default();
-    let mut center = b.center();
+    let mut center = d.bounds.center();
     for (i, view) in views.iter().enumerate().rev() {
         let by = point(
             along(b.left(), b.right(), view.left(), view.right()),
@@ -646,6 +641,8 @@ fn reveal(d: &Drawn, drawn: &[Drawn], window: &mut Window, cx: &mut App) -> (boo
             area = area.intersect(outer);
         }
         if !usable_clip(area) {
+            // This list is out of sight: bring the place its control will have into view.
+            b.origin += by;
             continue;
         }
         let target = view_ids[i];
@@ -671,7 +668,7 @@ fn reveal(d: &Drawn, drawn: &[Drawn], window: &mut Window, cx: &mut App) -> (boo
             .filter(|scope| Some(scope.id) != target && descendants.contains(&scope.id))
             .map(|scope| scope.bounds)
             .collect();
-        let at = wheel_point(area, &blockers, b.center());
+        let at = wheel_point(area, &blockers, d.bounds.center());
         wheel(at, by, window, cx);
         center = point(center.x + by.x, center.y + by.y);
         if i + 1 < views.len() {
@@ -680,7 +677,10 @@ fn reveal(d: &Drawn, drawn: &[Drawn], window: &mut Window, cx: &mut App) -> (boo
         scrolled = true;
         break;
     }
-    let innermost = views.last().copied().unwrap_or_else(|| reveal_clip(d, drawn, window));
+    let innermost = views
+        .last()
+        .copied()
+        .unwrap_or_else(|| reveal_clip(d, drawn, window));
     let innermost = Bounds::new(
         point(
             innermost.origin.x + deeper_shift.x,
@@ -689,8 +689,12 @@ fn reveal(d: &Drawn, drawn: &[Drawn], window: &mut Window, cx: &mut App) -> (boo
         innermost.size,
     );
     let after = point(
-        center.x.clamp(innermost.left() + px(1.), innermost.right() - px(1.)),
-        center.y.clamp(innermost.top() + px(1.), innermost.bottom() - px(1.)),
+        center
+            .x
+            .clamp(innermost.left() + px(1.), innermost.right() - px(1.)),
+        center
+            .y
+            .clamp(innermost.top() + px(1.), innermost.bottom() - px(1.)),
     );
     FOCUS_AT.set(Some(after));
     (scrolled, after)
@@ -698,7 +702,11 @@ fn reveal(d: &Drawn, drawn: &[Drawn], window: &mut Window, cx: &mut App) -> (boo
 
 /// A wheel point inside `area` that no nested or sibling viewport covers, preferring the
 /// control's middle.
-fn wheel_point(area: Bounds<Pixels>, blockers: &[Bounds<Pixels>], prefer: Point<Pixels>) -> Point<Pixels> {
+fn wheel_point(
+    area: Bounds<Pixels>,
+    blockers: &[Bounds<Pixels>],
+    prefer: Point<Pixels>,
+) -> Point<Pixels> {
     let inside = |p: Point<Pixels>, b: Bounds<Pixels>| {
         b.left() <= p.x && p.x <= b.right() && b.top() <= p.y && p.y <= b.bottom()
     };
@@ -1599,16 +1607,102 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    fn keyboard_tab_brings_back_a_list_scrolled_out_of_its_parent(cx: &mut gpui::TestAppContext) {
+        struct PickerAbove {
+            outer: ScrollHandle,
+            inner: ScrollHandle,
+            row: Option<FocusHandle>,
+            below: Option<FocusHandle>,
+        }
+
+        impl Render for PickerAbove {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let row = self
+                    .row
+                    .get_or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true))
+                    .clone();
+                let below = self
+                    .below
+                    .get_or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true))
+                    .clone();
+                let picker = div()
+                    .id("inner")
+                    .debug_selector(|| "inner".into())
+                    .flex_none()
+                    .w(px(300.))
+                    .h(px(100.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.inner)
+                    .child(div().h(px(200.)))
+                    .child(
+                        div()
+                            .id("row")
+                            .debug_selector(|| "row".into())
+                            .track_focus(&row)
+                            .h(px(40.))
+                            .child(super::mark(Kind::Control)),
+                    );
+                super::viewport_scope(
+                    div()
+                        .id("outer")
+                        .debug_selector(|| "outer".into())
+                        .flex()
+                        .flex_col()
+                        .w(px(300.))
+                        .h(px(200.))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.outer)
+                        .child(super::viewport_scope(picker))
+                        .child(div().flex_none().h(px(500.)))
+                        .child(
+                            div()
+                                .id("below")
+                                .flex_none()
+                                .track_focus(&below)
+                                .h(px(40.))
+                                .child(super::mark(Kind::Control)),
+                        ),
+                )
+            }
+        }
+
+        let (view, visual) = cx.add_window_view(|_, _| PickerAbove {
+            outer: ScrollHandle::new(),
+            inner: ScrollHandle::new(),
+            row: None,
+            below: None,
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            view.read(cx).outer.set_offset(point(px(0.), px(-440.)));
+            let below = view.read(cx).below.clone().expect("focus handle below");
+            window.focus(&below, cx);
+            window.refresh();
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| super::tab(true, window, cx));
+        for _ in 0..10 {
+            visual.update(|window, cx| {
+                let _ = window.simulate_next_frame(cx);
+            });
+            visual.run_until_parked();
+        }
+        let outer = visual.debug_bounds("outer").expect("outer bounds");
+        let inner = visual.debug_bounds("inner").expect("inner bounds");
+        let row = visual.debug_bounds("row").expect("row bounds");
+        let shown = inner.intersect(&outer);
+        assert!(
+            row.top() >= shown.top() && row.bottom() <= shown.bottom(),
+            "the row shows in both lists: {row:?} in {shown:?}"
+        );
+    }
+
     #[test]
     fn a_nearly_full_control_keeps_its_leading_edge_in_view() {
         let view = rect(0., 0., 300., 300.);
         let target = rect(0., 280., 300., 290.);
-        let by = along(
-            target.top(),
-            target.bottom(),
-            view.top(),
-            view.bottom(),
-        );
+        let by = along(target.top(), target.bottom(), view.top(), view.bottom());
         assert!(
             target.top() + by >= view.top(),
             "the leading edge stays in view: {by:?}"
