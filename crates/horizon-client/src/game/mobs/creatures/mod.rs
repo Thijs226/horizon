@@ -7797,10 +7797,7 @@ impl Game<'_> {
         } else {
             false
         };
-        let cannot = self
-            .res
-            .mob_data()
-            .entity_has("minecraft:cannot_be_age_locked", &m.kind.id);
+        let cannot = self.entity_type_is("minecraft:cannot_be_age_locked", &m.kind.id);
         horizon_client::mobs::ai::can_use_golden_dandelion(
             item,
             baby,
@@ -11818,6 +11815,8 @@ mod damage_type_tests {
             water_slowdown: 0.8,
             air_speed: 0.02,
             baby_scale: 0.5,
+            always_baby: false,
+            experience_multiplier: 1.0,
             head_rot_speed: 10.0,
             max_head_x_rot: 40.0,
             max_head_y_rot: 75.0,
