@@ -8,6 +8,8 @@ use crate::browser::horizon::next_build::{self, NotInstalled, Started};
 pub use crate::browser::horizon::next_build::{Fitting, Mods, Unfit};
 use crate::i18n::{tr, trf};
 use crate::instances::{self, Instance};
+use crate::native_mods::BackUp;
+use crate::native_status;
 use crate::worlds::{self, World};
 use crate::{backend, nightly};
 use std::path::Path;
@@ -24,6 +26,17 @@ pub struct Check {
 }
 
 impl Check {
+    /// What moving `home` from `on` to `to` does. Workers only.
+    pub(crate) fn of(home: &Path, on: &str, to: &str) -> Result<Self, String> {
+        let mods = next_build::check(home, to)?;
+        Ok(Check {
+            on: on.to_owned(),
+            to: to.to_owned(),
+            worlds: at_stake(home, &mods)?,
+            mods,
+        })
+    }
+
     /// The same move doing `mods` to them.
     fn with(&self, home: &Path, mods: Mods) -> Result<Self, String> {
         Ok(Check {
@@ -56,8 +69,9 @@ pub struct Waiting {
     pub state: State,
 }
 
-/// Holds the followers with mods on the builds they play, before build `tag` is installed. When
-/// that can't be saved, the build must not be installed: they would move to it unasked.
+/// Holds the followers with mods on the builds they play, before build `tag` is downloaded and
+/// again right before it is there. When that can't be saved, the build must not be installed: they
+/// would move to it unasked.
 pub(crate) fn before_install(tag: &str) -> Result<(), String> {
     let has_mods = |i: &Instance| {
         let on = crate::browser::java::mods_list(&i.home);
@@ -98,7 +112,7 @@ fn settle_with(check: impl Fn(&Path, &str) -> Result<Mods, String>) -> Vec<Waiti
                 Err(why) => State::Unknown(why),
                 Ok(check) if nothing_new(i, &check.mods) => {
                     return match let_go(&i.id, &on, &to, None) {
-                        Ok(()) => None,
+                        Ok(_) => None,
                         Err(why) => Some(waiting(i, on, to, State::Unknown(why))),
                     };
                 }
@@ -184,26 +198,97 @@ fn nothing_new(i: &Instance, mods: &Mods) -> bool {
     mods.fitting.is_empty() && mods.unfit.iter().all(|m| i.held.without.contains(&left(m)))
 }
 
-/// Ends the hold for a move from `on` to `to`, `without` these mods. A build installed since the
-/// check wasn't checked: the instance is then held on `to`.
-fn let_go(id: &str, on: &str, to: &str, without: Option<Vec<String>>) -> Result<(), String> {
-    let selected = backend::Settings::load().selected;
-    let installed = backend::installed_checked()?;
-    if !installed.iter().any(|t| t == to) {
+/// Moves the hold from `on` to `to`, `without` these mods. The instance stays held on `to`: a newer
+/// build, even one being installed right now, wasn't checked. False, and nothing changes, when the
+/// player chose another version or channel meanwhile.
+fn let_go(id: &str, on: &str, to: &str, without: Option<Vec<String>>) -> Result<bool, String> {
+    if !backend::installed_checked()?.iter().any(|t| t == to) {
         return Err(backend::version_gone(to));
     }
-    let channel = instances::find(id)?.channel;
-    let newest = nightly::latest_for(channel, &installed, selected.as_deref());
+    let mut moved = false;
     instances::edit(id, |meta| {
-        // Changed meanwhile: the player's own choice stands.
+        // Any such choice ends the hold.
         if meta.held.on.as_deref() != Some(on) {
             return;
         }
-        meta.held.on = newest.filter(|n| n != to).map(|_| to.to_owned());
+        moved = true;
+        meta.held.on = Some(to.to_owned());
         meta.held.stayed = None;
         if let Some(without) = without {
             meta.held.without = without;
         }
+    })
+    .map(|_| moved)
+}
+
+/// Refuses an update of `was` once another version or channel was chosen for it, or it is gone.
+pub fn unchanged(was: &Instance) -> Result<(), String> {
+    let now = instances::find_id(&was.id)?;
+    let same = now.home == was.home
+        && now.version == was.version
+        && now.channel == was.channel
+        && now.held.on == was.held.on;
+    same.then_some(()).ok_or_else(|| other_version(was))
+}
+
+fn other_version(instance: &Instance) -> String {
+    trf(
+        "The version of {instance} was changed meanwhile, so nothing was updated.",
+        &[("instance", &instance.name)],
+    )
+}
+
+/// `instance` plays native build `built` from now on. False, and nothing changes, when the player
+/// chose another version or channel since.
+pub(crate) fn play_native(instance: &Instance, built: &str) -> Result<bool, String> {
+    let mut moved = false;
+    instances::edit_id(&instance.id, |meta| {
+        moved = meta.version == instance.version
+            && meta.channel.unwrap_or_default() == instance.channel;
+        if moved {
+            meta.version = Some(built.to_owned());
+        }
+    })
+    .map(|_| moved)
+}
+
+/// Takes back [`let_go`] or [`play_native`]: the instance plays what it did, unless the player
+/// chose a version since.
+fn go_back(id: &str, started: &Started) -> Result<(), String> {
+    // In one write: a crash can't leave the old version without its hold.
+    instances::edit(id, |meta| take_back(meta, started)).map(|_| ())
+}
+
+fn take_back(meta: &mut instances::Meta, started: &Started) {
+    if let Some((from, built)) = &started.build {
+        if meta.version.as_ref() != Some(built) {
+            return;
+        }
+        meta.version = from.clone();
+    }
+    if meta.version.is_none() && meta.held.on != started.held.on {
+        meta.held = started.held.clone();
+    }
+}
+
+/// Moves the instance to the build whose mods are in place, should that not have been kept, unless
+/// the player chose a version since or the build is gone.
+fn go_on(id: &str, started: &Started) -> Result<(), String> {
+    let installed = backend::installed_checked()?;
+    let there = |tag: &String| installed.contains(tag);
+    instances::edit(id, |meta| match (&started.build, &started.then) {
+        (Some((from, built)), _) => {
+            if meta.version == *from && there(built) {
+                meta.version = Some(built.clone());
+            }
+        }
+        (None, Some(then)) => {
+            let as_before = meta.version.is_none() && meta.held.on == started.held.on;
+            if as_before && then.on.as_ref().is_some_and(there) {
+                meta.held = then.clone();
+            }
+        }
+        (None, None) => {}
     })
     .map(|_| ())
 }
@@ -307,10 +392,11 @@ pub fn changed() -> &'static str {
 }
 
 /// Updates anyway, once the player agreed to `check`: plans it once more, and when nothing differs
-/// does exactly that. The versions that fit are installed, with the worlds at stake backed up right
-/// before, then the instance is let go. A mod with none stays installed, and the game or the build
-/// leaves it out. Err when a world can't be backed up, the mods can't be checked or a change can't
-/// be saved. Workers only.
+/// does exactly that. The worlds at stake are backed up and the instance is let go right before the
+/// versions that fit are put in place; when they can't be, it is held again. A mod with none stays
+/// installed, and the game or the build leaves it out. Err when a world can't be backed up, the
+/// mods can't be checked, the instance's version was changed meanwhile or a change can't be saved.
+/// Workers only.
 pub fn update(id: &str, check: &Check, progress: &dyn Fn(&str, f32)) -> Result<Outcome, String> {
     update_with(id, check, |home, mods, before| {
         next_build::install_fitting(home, &check.to, mods, before, progress)
@@ -322,23 +408,156 @@ fn update_with(
     check: &Check,
     install: impl Fn(&Path, &Mods, Before<'_>) -> Result<(), NotInstalled>,
 ) -> Result<Outcome, String> {
-    let home = &instances::find(id)?.home;
+    let instance = instances::find(id)?;
+    carry_out(&instance, check, Goal::Held, install)
+}
+
+/// The native mods of an instance as they are once an update is done, in a folder of their own: the
+/// build is made and allowed from it before anything of the instance changes.
+pub struct NativeAfter {
+    pub home: tempfile::TempDir,
+    /// Those turned on, as they were put there.
+    mods: Vec<native_status::Mod>,
+}
+
+/// [`NativeAfter`] of `instance` once `check` is done. Workers only.
+pub fn native_after(instance: &Instance, check: &Check) -> Result<NativeAfter, String> {
+    let out = tempfile::tempdir().map_err(|e| e.to_string())?;
+    match next_build::native_after(&instance.home, &check.to, &check.mods, out.path()) {
+        Ok(mods) => Ok(NativeAfter { home: out, mods }),
+        Err(NotInstalled::Stopped(why)) => Err(why),
+        Err(NotInstalled::Changed(_)) => Err(changed().into()),
+        Err(NotInstalled::Failed(failed)) => {
+            Err(Failed::of(&instance.home, check, &failed)?.said.join("\n"))
+        }
+    }
+}
+
+/// Moves `instance`, as it was when its build was started, to native build `built` of `after`
+/// together with the mods of `check`, or changes nothing. The worlds of `agreed` are backed up with
+/// those at stake. Workers only.
+pub fn switch_native(
+    instance: &Instance,
+    check: &Check,
+    after: &NativeAfter,
+    agreed: &BackUp,
+    built: &str,
+) -> Result<(), String> {
+    switch_native_with(
+        instance,
+        check,
+        after,
+        agreed,
+        built,
+        |home, mods, before| next_build::install_fitting(home, &check.to, mods, before, &|_, _| {}),
+    )
+}
+
+fn switch_native_with(
+    instance: &Instance,
+    check: &Check,
+    after: &NativeAfter,
+    agreed: &BackUp,
+    built: &str,
+    install: impl Fn(&Path, &Mods, Before<'_>) -> Result<(), NotInstalled>,
+) -> Result<(), String> {
+    let goal = Goal::Native {
+        built,
+        agreed,
+        mods: &after.mods,
+    };
+    match carry_out(instance, check, goal, install)? {
+        Outcome::Done => Ok(()),
+        Outcome::Changed(_) => Err(changed().into()),
+        Outcome::Failed(failed) => Err(failed.said.join("\n")),
+    }
+}
+
+/// What the instance plays once an update is done.
+#[derive(Clone, Copy)]
+enum Goal<'a> {
+    /// The build it was held back from.
+    Held,
+    /// This native build, which has to have been made of these mods, with the worlds of `agreed`
+    /// backed up too.
+    Native {
+        built: &'a str,
+        agreed: &'a BackUp,
+        mods: &'a [native_status::Mod],
+    },
+}
+
+/// Whether native build `built` was made of `mods`, and `home` has the same ones turned on but for
+/// those that change with `plan`.
+fn same_native(home: &Path, plan: &Mods, built: &str, mods: &[native_status::Mod]) -> bool {
+    let sorted = |mods: &[native_status::Mod], all: bool| {
+        let changes = |id: &str| plan.fitting.iter().any(|m| m.id == id);
+        let mut kept: Vec<_> = (mods.iter())
+            .filter(|(id, ..)| all || !changes(id))
+            .cloned()
+            .collect();
+        kept.sort();
+        kept
+    };
+    let made_of = native_status::built(built);
+    made_of.is_some_and(|made_of| sorted(&made_of, true) == sorted(mods, true))
+        && sorted(&native_status::enabled_now(home), false) == sorted(mods, false)
+}
+
+fn carry_out(
+    instance: &Instance,
+    check: &Check,
+    goal: Goal<'_>,
+    install: impl Fn(&Path, &Mods, Before<'_>) -> Result<(), NotInstalled>,
+) -> Result<Outcome, String> {
+    let (id, home) = (instance.id.as_str(), &instance.home);
     let started = Started {
-        on: check.on.clone(),
-        to: check.to.clone(),
-        without: check.mods.unfit.iter().map(left).collect(),
+        held: instance.held.clone(),
         mods: (check.mods.fitting.iter())
             .map(|m| (m.id.clone(), m.to.clone()))
             .collect(),
+        build: match goal {
+            Goal::Held => None,
+            Goal::Native { built, .. } => Some((instance.version.clone(), built.to_owned())),
+        },
+        then: matches!(goal, Goal::Held).then(|| instances::Held {
+            on: Some(check.to.clone()),
+            stayed: None,
+            without: check.mods.unfit.iter().map(left).collect(),
+        }),
     };
+    let moved = std::cell::Cell::new(false);
+    // Under the folder's lock, right before the first file changes.
     let before = |mods: &Mods| {
+        match goal {
+            Goal::Held => {
+                let now = instances::find_id(id).map_err(NotInstalled::Stopped)?;
+                if now.held.on.as_deref() != Some(check.on.as_str()) {
+                    return Err(NotInstalled::Stopped(other_version(instance)));
+                }
+            }
+            Goal::Native { .. } => unchanged(instance).map_err(NotInstalled::Stopped)?,
+        }
+        if let Goal::Native {
+            built, mods: of, ..
+        } = goal
+        {
+            if !same_native(home, mods, built, of) {
+                return Err(NotInstalled::Changed(mods.clone()));
+            }
+        }
         // As they are now: one can have been made, or saved with such a mod, since the check.
-        let worlds = at_stake(home, mods).map_err(NotInstalled::Stopped)?;
+        let mut worlds = at_stake(home, mods).map_err(NotInstalled::Stopped)?;
         let folders = |worlds: &[World]| -> std::collections::BTreeSet<_> {
             worlds.iter().map(|w| w.path.clone()).collect()
         };
         if folders(&worlds) != folders(&check.worlds) {
             return Err(NotInstalled::Changed(mods.clone()));
+        }
+        if let Goal::Native { agreed, .. } = goal {
+            let known = folders(&worlds);
+            let more = worlds::list(home).into_iter();
+            worlds.extend(more.filter(|w| agreed.names(&w.path) && !known.contains(&w.path)));
         }
         for world in &worlds {
             worlds::backup(home, world).map_err(|why| {
@@ -348,28 +567,40 @@ fn update_with(
                 ))
             })?;
         }
-        match mods.fitting.is_empty() {
-            true => Ok(()),
-            false => started.save(home).map_err(NotInstalled::Stopped),
+        if !mods.fitting.is_empty() {
+            started.save(home).map_err(NotInstalled::Stopped)?;
         }
+        let went = match goal {
+            Goal::Held => {
+                let without = mods.unfit.iter().map(left).collect();
+                let_go(id, &check.on, &check.to, Some(without))
+            }
+            Goal::Native { built, .. } => play_native(instance, built),
+        };
+        // One that failed can be saved all the same.
+        moved.set(!matches!(went, Ok(false)));
+        went.map_err(NotInstalled::Stopped)?;
+        (moved.get().then_some(())).ok_or_else(|| NotInstalled::Stopped(other_version(instance)))
     };
-    match install(home, &check.mods, &before) {
-        Ok(()) => {}
-        Err(NotInstalled::Stopped(why)) => return Err(why),
-        Err(NotInstalled::Changed(mods)) => return check.with(home, mods).map(Outcome::Changed),
-        Err(NotInstalled::Failed(failed)) => {
-            return Failed::of(home, check, &failed).map(Outcome::Failed)
-        }
-    }
-    let_go(id, &check.on, &check.to, Some(started.without.clone()))?;
-    if let Err(e) = started.forget(home) {
+    let done = install(home, &check.mods, &before);
+    let back = match moved.get() && done.is_err() {
+        true => go_back(id, &started),
+        false => Ok(()),
+    };
+    // What couldn't be taken back is tried again at the next check or start.
+    if let Err(e) = back.and_then(|()| started.forget(home)) {
         eprintln!("{e}");
     }
-    Ok(Outcome::Done)
+    match done {
+        Ok(()) => Ok(Outcome::Done),
+        Err(NotInstalled::Stopped(why)) => Err(why),
+        Err(NotInstalled::Changed(mods)) => check.with(home, mods).map(Outcome::Changed),
+        Err(NotInstalled::Failed(failed)) => Failed::of(home, check, &failed).map(Outcome::Failed),
+    }
 }
 
-/// Ends the updates a crash or a failed write left between their mod files and their instance:
-/// with the new files in place the instance follows, otherwise nothing had changed. At every
+/// Ends the updates a crash or a failed write left between their instance and their mod files:
+/// with the new files in place the instance goes on with them, otherwise it is as before. At every
 /// start, before anything can play an instance.
 pub fn finish_started() {
     for i in instances::list() {
@@ -383,10 +614,9 @@ fn finish(i: &Instance) -> Result<(), String> {
     let Some((started, in_place)) = Started::left_in(&i.home)? else {
         return Ok(());
     };
-    // A build that is gone can't be played: the next check decides about the mods.
-    if in_place && backend::installed_checked()?.contains(&started.to) {
-        let without = Some(started.without.clone());
-        let_go(&i.id, &started.on, &started.to, without)?;
+    match in_place {
+        true => go_on(&i.id, &started)?,
+        false => go_back(&i.id, &started)?,
     }
     started.forget(&i.home)
 }
@@ -444,19 +674,8 @@ pub fn lines(w: &Waiting) -> Vec<String> {
         State::Unknown(why) => out.push(unknown(&to, why)),
         State::Ask(check) | State::Stayed(check) => {
             out.push(headline(check));
-            out.extend(check.mods.fitting.iter().map(|m| match added(m) {
-                Some(added) => format!("{}: {added}", m.name),
-                None => trf(
-                    "{mod}: {from} is replaced with {to}, which fits",
-                    &[("mod", &m.name), ("from", &m.from), ("to", &m.to)],
-                ),
-            }));
-            out.extend(check.mods.unfit.iter().map(|m| {
-                trf(
-                    "{mod}: left out. {why}",
-                    &[("mod", &m.name), ("why", &sentence(&m.why))],
-                )
-            }));
+            out.extend(check.mods.fitting.iter().map(replaced));
+            out.extend(check.mods.unfit.iter().map(left_out));
         }
     }
     out.push(match w.state {
@@ -464,6 +683,25 @@ pub fn lines(w: &Waiting) -> Vec<String> {
         _ => how(&w.name),
     });
     out
+}
+
+/// What happens to the file of `m`.
+pub fn replaced(m: &Fitting) -> String {
+    match added(m) {
+        Some(added) => format!("{}: {added}", m.name),
+        None => trf(
+            "{mod}: {from} is replaced with {to}, which fits",
+            &[("mod", &m.name), ("from", &m.from), ("to", &m.to)],
+        ),
+    }
+}
+
+/// That `m` is left out, and why.
+pub fn left_out(m: &Unfit) -> String {
+    trf(
+        "{mod}: left out. {why}",
+        &[("mod", &m.name), ("why", &sentence(&m.why))],
+    )
 }
 
 /// What is said of a library that wasn't installed, or was turned off; None for a replaced mod.

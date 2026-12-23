@@ -105,6 +105,9 @@ fn players_to_strike(
 
 #[cfg(test)]
 impl Bolt {
+    pub(in crate::game) fn life(&self) -> i32 {
+        self.life
+    }
     /// A spent bolt at `at`, for tests that call `thunder_hit` directly.
     pub(in crate::game) fn struck_at(id: u32, at: [f64; 3]) -> Self {
         Self {
@@ -158,68 +161,72 @@ impl Game<'_> {
         self.thunder_pass(&chunks);
     }
     /// `ServerChunkCache.tickSpawningChunk`'s thunder rolls over `chunks`
-    /// (the spawning pass's shuffled candidates, already filtered to
-    /// random-ticking chunks), drawing from the level random in chunk
-    /// order, so a strike and its trap draw take their vanilla place in
-    /// that stream and land before the pass's spawns. The per-chunk
-    /// interleave with spawning itself stays grouped: the pass's spawns
-    /// run as one loop after every chunk's roll here.
+    /// (already filtered to random-ticking chunks), drawing from the level
+    /// random in chunk order. Used when no serial spawn attempts interleave
+    /// with the rolls (`spawn_mobs` off, the parallel pass, or a region game).
     pub(super) fn thunder_pass(&mut self, chunks: &[(i32, i32)]) {
         let spawned_from = self.bolts.len();
         for &(cx, cz) in chunks {
             if self.world.random.next_int_bound(100_000).unwrap_or(1) != 0 {
                 continue;
             }
-            // getBlockRandomPos(minX, 0, minZ, 15)
-            let (x, z) = thunder_strike_column(&mut self.block_ticks, cx, cz);
-            let Some(pos) = self.lightning_target(x, z) else {
-                continue;
-            };
-            let p = BlockPos::new(pos[0], pos[1], pos[2]);
-            if !self.with_level(|b, level, _| b.is_raining_at(level, p)) {
-                continue;
-            }
-            // Skeleton trap: the local effective difficulty / 100
-            // (`getCurrentDifficultyAt(pos)`).
-            let difficulty = f64::from(
-                self.local_difficulty([f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])])
-                    .effective,
-            );
-            let below = &self
-                .res
-                .facts()
-                .get(self.world.block(pos[0], pos[1] - 1, pos[2]))
-                .name;
-            let trap = self
-                .ui
-                .rules
-                .bool_at(horizon_client::gamerules::vanilla::SPAWN_MOBS)
-                && self.world.random.next_double() < difficulty * 0.01
-                && !below.ends_with("lightning_rod");
-            if !self.lightning_strike_allowed(None, pos, "weather") {
-                continue;
-            }
-            if trap {
-                let at = [f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])];
-                // ServerLevel.tickChunk: a trap horse waits for a player.
-                if let Some(id) = self.spawn_mob_raw("minecraft:skeleton_horse", at, false)
-                    && let Some(h) = self.mobs.iter_mut().find(|m| m.id == id)
-                {
-                    h.extra.trap = true;
-                    h.extra.age = 0;
-                }
-            }
-            let at = [
-                f64::from(pos[0]) + 0.5,
-                f64::from(pos[1]),
-                f64::from(pos[2]) + 0.5,
-            ];
-            self.spawn_bolt(at, trap);
+            self.thunder_strike_chunk(cx, cz);
         }
-        // A weather bolt joins before this tick's entity ticks, so its
-        // first tick (sound, fire, rod) is this tick's, not the next:
-        // tick the bolts this pass spawned now, under the same lease
-        // `tick_bolts` takes.
+        self.tick_fresh_bolts(spawned_from);
+    }
+    /// The strike half of `ServerLevel.tickThunder` after the 1-in-100,000
+    /// roll for chunk `(cx, cz)` succeeds.
+    pub(super) fn thunder_strike_chunk(&mut self, cx: i32, cz: i32) {
+        // getBlockRandomPos(minX, 0, minZ, 15)
+        let (x, z) = thunder_strike_column(&mut self.block_ticks, cx, cz);
+        let Some(pos) = self.lightning_target(x, z) else {
+            return;
+        };
+        let p = BlockPos::new(pos[0], pos[1], pos[2]);
+        if !self.with_level(|b, level, _| b.is_raining_at(level, p)) {
+            return;
+        }
+        // Skeleton trap: the local effective difficulty / 100
+        // (`getCurrentDifficultyAt(pos)`).
+        let difficulty = f64::from(
+            self.local_difficulty([f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])])
+                .effective,
+        );
+        let below = &self
+            .res
+            .facts()
+            .get(self.world.block(pos[0], pos[1] - 1, pos[2]))
+            .name;
+        let trap = self
+            .ui
+            .rules
+            .bool_at(horizon_client::gamerules::vanilla::SPAWN_MOBS)
+            && self.world.random.next_double() < difficulty * 0.01
+            && !below.ends_with("lightning_rod");
+        if !self.lightning_strike_allowed(None, pos, "weather") {
+            return;
+        }
+        if trap {
+            let at = [f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])];
+            // ServerLevel.tickChunk: a trap horse waits for a player.
+            if let Some(id) = self.spawn_mob_raw("minecraft:skeleton_horse", at, false)
+                && let Some(h) = self.mobs.iter_mut().find(|m| m.id == id)
+            {
+                h.extra.trap = true;
+                h.extra.age = 0;
+            }
+        }
+        let at = [
+            f64::from(pos[0]) + 0.5,
+            f64::from(pos[1]),
+            f64::from(pos[2]) + 0.5,
+        ];
+        self.spawn_bolt(at, trap);
+    }
+    /// A weather bolt joins before this tick's entity ticks, so its first
+    /// tick (sound, fire, rod) is this tick's, not the next: tick the bolts
+    /// spawned since `spawned_from`, under the same lease `tick_bolts` takes.
+    pub(super) fn tick_fresh_bolts(&mut self, spawned_from: usize) {
         if self.bolts.len() > spawned_from {
             let _save_lease = horizon_client::join_seq::visibility::PassLease::enter();
             let mut fresh: Vec<Bolt> = self.bolts.drain(spawned_from..).collect();
@@ -637,6 +644,114 @@ impl Game<'_> {
     /// `CHANNELED_LIGHTNING` counts them. Boats, minecarts and experience
     /// orbs are hit too (`VehicleEntity.hurtServer` adds 5 x 10 > 40 and
     /// destroys them; an orb has 5 health).
+    /// `Entity.thunderHit` for the living mob `id` as hit by bolt `bolt`
+    /// striking at `at`: None when the entity is not live before or after
+    /// `entity_struck_by_lightning`, Some(false) when that hook cancelled the
+    /// hit, Some(true) when the hit ran. `converted` and `powered` hold the
+    /// bolt's once-per-bolt conversions and charged creepers; with `burn`
+    /// false, fire ticks the base hit added are restored.
+    pub(in crate::game) fn thunder_hit_mob(
+        &mut self,
+        id: u32,
+        bolt: u32,
+        at: [f64; 3],
+        converted: &mut Vec<u32>,
+        powered: &mut Vec<u32>,
+        burn: bool,
+    ) -> Option<bool> {
+        self.mobs.iter().position(|m| m.id == id && m.alive())?;
+        if !self.lightning_may_strike(id, bolt) {
+            return Some(false);
+        }
+        let index = self.mobs.iter().position(|m| m.id == id && m.alive())?;
+        let peaceful = self.ui.difficulty == 0;
+        // LivingConversionEvent.Pre: a canceled conversion leaves the mob to
+        // the lightning's fire and damage, as `super.thunderHit`.
+        let outcome = match self.mobs[index].species() {
+            Species::Pig if !peaceful => Some("minecraft:zombified_piglin"),
+            Species::Villager if !peaceful => Some("minecraft:witch"),
+            _ => None,
+        };
+        if let Some(outcome) = outcome {
+            let old = self.mobs[index].clone();
+            let params = horizon_client::mobs::conversion::Params {
+                keep_equipment: false,
+                preserve_can_pick_up_loot: old.species() == Species::Pig,
+            };
+            if let Some(new_id) = self.convert_to(&old, outcome, params, false, |_, _| {}) {
+                if !burn && let Some(new) = self.mobs.iter_mut().find(|m| m.id == new_id) {
+                    new.fire_ticks = old.fire_ticks;
+            }
+                return Some(true);
+        }
+        }
+        let index = self.mobs.iter().position(|m| m.id == id && m.alive())?;
+        let damage = Damage {
+            kind: DamageKind::LightningBolt,
+            attacker: None,
+            from: Some(at),
+            attacker_species: None,
+            direct: false,
+            direct_on_fire: false,
+        };
+        let m = &mut self.mobs[index];
+        let mob_at = [m.position.x, m.position.y, m.position.z];
+        match m.species() {
+            Species::Mooshroom => {
+                if !converted.contains(&m.id) {
+                    converted.push(m.id);
+                    m.extra.variant = 1 - m.extra.variant.min(1);
+                    self.audio
+                        .play("minecraft:entity.mooshroom.convert", Some(mob_at), 2.0, 1.0);
+                }
+                return Some(true);
+            }
+            Species::Turtle => {
+                m.damage(
+                    crate::game::entity::damage_level_of!(self),
+                    f32::MAX,
+                    damage,
+                );
+                return Some(true);
+            }
+            Species::Creeper => {
+                m.extra.charged = true;
+                powered.push(m.id);
+            }
+            // CopperGolem.thunderHit (after Entity.thunderHit's fire and
+            // damage): once per bolt, an oxidized golem goes back one step
+            // and its weathering timer (or wax, -2) is reset to -1.
+            Species::CopperGolem if !converted.contains(&m.id) => {
+                converted.push(m.id);
+                if m.extra.variant > 0 {
+                    m.extra.vector[0] = -1.0;
+                    m.extra.variant =
+                        horizon_client::mobs::copper_golem::weather_previous(m.extra.variant);
+                    self.persist.force_meta(m.id, 16);
+                }
+            }
+            _ => {}
+        }
+        // Entity.thunderHit: burning (8 seconds) and 5 lightning damage.
+        let fire_ticks = m.fire_ticks;
+        m.fire_ticks += 1;
+        if m.fire_ticks == 0 {
+            m.ignite_for_ticks(160);
+        }
+        m.damage(crate::game::entity::damage_level_of!(self), 5.0, damage);
+        self.settle_creaking_hurt(id);
+        if !burn && let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
+            m.fire_ticks = fire_ticks;
+        }
+        Some(true)
+    }
+
+    /// `thunderHit` for entities whose box meets the strike box, 3 blocks
+    /// around and up to 9 above (`getEntities(this, AABB)` tests boxes, not
+    /// positions). Returns the mobs in that box before the hit, as
+    /// `CHANNELED_LIGHTNING` counts them. Boats, minecarts and experience
+    /// orbs are hit too (`VehicleEntity.hurtServer` adds 5 x 10 > 40 and
+    /// destroys them; an orb has 5 health).
     pub(in crate::game) fn thunder_hit(&mut self, b: &mut Bolt) -> Vec<EntityView> {
         let at = b.at;
         let strike = Aabb::new(
@@ -651,18 +766,9 @@ impl Game<'_> {
                 Vec3::new(p[0] + w, p[1] + h, p[2] + w),
             ))
         };
-        let damage = Damage {
-            kind: DamageKind::Generic,
-            attacker: None,
-            from: Some(b.at),
-            attacker_species: None,
-            direct: false,
-            direct_on_fire: false,
-        };
         let bolt = b.id;
         let mut struck = Vec::new();
         let mut powered = Vec::new();
-        let peaceful = self.ui.difficulty == 0;
         let mut left = self.thunder_count(strike, ThunderHit::Mob);
         for h in self.entity_handles() {
             if left == 0 {
@@ -673,78 +779,10 @@ impl Game<'_> {
                 continue;
             }
             left -= 1;
+            let id = self.mobs[i].id;
             struck.push(self.mob_entity(&self.mobs[i]));
-            // LivingConversionEvent.Pre: a canceled conversion leaves the
-            // mob to the lightning's fire and damage, as `super.thunderHit`.
-            let outcome = match self.mobs[i].species() {
-                Species::Pig if !peaceful => Some("minecraft:zombified_piglin"),
-                Species::Villager if !peaceful => Some("minecraft:witch"),
-                _ => None,
-            };
-            b.hit.push(self.mobs[i].id);
-            if !self.lightning_may_strike(self.mobs[i].id, bolt) {
-                continue;
-            }
-            if let Some(outcome) = outcome {
-                let old = self.mobs[i].clone();
-                let params = horizon_client::mobs::conversion::Params {
-                    keep_equipment: false,
-                    preserve_can_pick_up_loot: old.species() == Species::Pig,
-                };
-                if self
-                    .convert_to(&old, outcome, params, false, |_, _| {})
-                    .is_some()
-                {
-                    continue;
-                }
-            }
-            let m = &mut self.mobs[i];
-            let at = [m.position.x, m.position.y, m.position.z];
-            match m.species() {
-                Species::Mooshroom => {
-                    if !b.converted.contains(&m.id) {
-                        b.converted.push(m.id);
-                        m.extra.variant = 1 - m.extra.variant.min(1);
-                        self.audio
-                            .play("minecraft:entity.mooshroom.convert", Some(at), 2.0, 1.0);
-                    }
-                    continue;
-                }
-                Species::Turtle => {
-                    m.damage(
-                        crate::game::entity::damage_level_of!(self),
-                        f32::MAX,
-                        damage,
-                    );
-                    continue;
-                }
-                Species::Creeper => {
-                    m.extra.charged = true;
-                    powered.push(m.id);
-                }
-                // CopperGolem.thunderHit (after Entity.thunderHit's fire and
-                // damage): once per bolt, an oxidized golem goes back one step
-                // and its weathering timer (or wax, -2) is reset to -1.
-                Species::CopperGolem if !b.converted.contains(&m.id) => {
-                    b.converted.push(m.id);
-                    if m.extra.variant > 0 {
-                        m.extra.vector[0] = -1.0;
-                        m.extra.variant =
-                            horizon_client::mobs::copper_golem::weather_previous(m.extra.variant);
-                        self.persist.force_meta(m.id, 16);
-                    }
-                }
-                _ => {}
-            }
-            // Entity.thunderHit: burning (8 seconds) and 5 lightning damage.
-            m.fire_ticks += 1;
-            if m.fire_ticks == 0 {
-                m.ignite_for_ticks(160);
-            }
-
-            let id = m.id;
-            m.damage(crate::game::entity::damage_level_of!(self), 5.0, damage);
-            self.settle_creaking_hurt(id);
+            b.hit.push(id);
+            let _ = self.thunder_hit_mob(id, bolt, at, &mut b.converted, &mut powered, true);
         }
         for entity in powered {
             self.native_creeper_power(entity, [at[0], at[1], at[2]]);
@@ -906,7 +944,7 @@ impl Game<'_> {
     /// `EntityStruckByLightningEvent`, before `thunderHit` on entity `entity`
     /// from bolt `bolt`: false when a mod cancelled the hit. The entity still
     /// counts as struck (`hitEntities`).
-    fn lightning_may_strike(&mut self, entity: u32, bolt: u32) -> bool {
+    pub(in crate::game) fn lightning_may_strike(&mut self, entity: u32, bolt: u32) -> bool {
         if !self.native_authoritative()
             || !mod_api::__private::listened(mod_api::HookId::EntityStruckByLightning)
         {
@@ -1503,6 +1541,8 @@ mod tests {
                 water_slowdown: 0.8,
                 air_speed: 0.02,
                 baby_scale: 0.5,
+                always_baby: false,
+                experience_multiplier: 1.0,
                 head_rot_speed: 10.0,
                 max_head_x_rot: 40.0,
                 max_head_y_rot: 75.0,
