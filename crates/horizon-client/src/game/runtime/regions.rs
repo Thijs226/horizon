@@ -2931,7 +2931,7 @@ impl Game<'_> {
     }
 
     /// Whether region multithreading or region state is active for this game.
-    /// When false (single-threaded mode with `[regions]` off), saves skip region entity
+    /// When false (single-threaded mode with `[regions]` off), live saves skip region entity
     /// reconciliation and inventory scans completely for zero overhead.
     pub(super) fn regions_active(&self) -> bool {
         self.regions.worker

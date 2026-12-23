@@ -628,6 +628,49 @@ fn limbo_entity_in_unheld_chunk_survives_terminal_save_without_clobbering_live_l
     });
 }
 
+/// #27355: an entity teleported from a loaded chunk into an unloaded one survives a terminal
+/// save even when no region worker is active; a live save still leaves unloaded chunks alone.
+#[test]
+#[ignore = "daily"]
+fn terminal_save_writes_teleported_entity_in_unloaded_chunk_with_no_active_regions() {
+    crate::game::native_guest_turn_tests::with_guests(|game| {
+        assert!(
+            !game.regions_active(),
+            "precondition: the single-region path is active"
+        );
+        game.world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+        );
+        let cow = game.res.mob_types().get("minecraft:cow").unwrap().clone();
+        let uuid = [9, 7, 0, 0];
+        let at = Vec3::new(100000.5, 64.0, 4.5);
+        let far_chunk = ((at.x.floor() as i32) >> 4, 0);
+        let mut mob = Mob::new(999, cow, at, 0.0);
+        mob.previous = at;
+        game.mobs.push(mob);
+        game.persist.uuids.insert(999, uuid);
+
+        game.save_entities(true).unwrap();
+        assert_eq!(
+            saved_copies_in(game, uuid, &[far_chunk]),
+            0,
+            "a live save must not write an entity in an unloaded chunk"
+        );
+        game.save_entities_with(true, true).unwrap();
+        assert_eq!(
+            saved_copies_in(game, uuid, &[far_chunk]),
+            1,
+            "a terminal save must write the entity into its unloaded chunk"
+        );
+        assert_eq!(
+            saved_copies_in(game, uuid, &[(0, 0)]),
+            0,
+            "the old loaded chunk must not keep the teleported entity"
+        );
+    });
+}
+
 /// B2: server game with 0 local entities + 2 lent entities does NOT trigger false-positive
 /// `save lost entities`, while a genuine partial loss IS flagged with per-entity diagnostics.
 #[test]

@@ -2625,8 +2625,9 @@ impl Game<'_> {
     /// in that chunk so unloaded entities are never clobbered).
     ///
     /// `terminal` must only be `true` on real shutdown / level close / `stop_region`, never on
-    /// live `save-all` or autosave passes. When no regions are active (`!self.regions_active()`),
-    /// region save reconciliation and inventory scans are skipped completely for zero overhead.
+    /// live `save-all` or autosave passes. Live saves with no active regions
+    /// (`!self.regions_active()`) skip region save reconciliation and inventory scans completely
+    /// for zero overhead.
     pub(super) fn save_entities_with(&mut self, wait: bool, terminal: bool) -> Result<()> {
         if !self.region_write_allowed() {
             return Err(super::region_saves::RegionAbandoned.into());
@@ -2635,30 +2636,22 @@ impl Game<'_> {
         self.sweep_removals_before_save();
         self.unique_entity_uuids();
         let held_keys: HashSet<(i32, i32)> = self.world.chunks.keys().copied().collect();
-        if !self.regions_active() {
+        let regions_active = self.regions_active();
+        if !regions_active {
             self.regions.entities_before_save = None;
-            let census = self.collect_entity_provenance(&held_keys);
-            let chunks = self.entity_chunks(&held_keys, false);
-            if !self.region_write_allowed() {
-                return Err(super::region_saves::RegionAbandoned.into());
-            }
-            self.prune_entity_memory();
-            let fence = self.regions.abandoned.as_deref();
-            if !wait && census.is_some() {
-                self.save
-                    .save_entities_for_census(chunks, &held_keys, fence)?;
-            } else {
-                self.save.save_entities_fenced(chunks, wait, fence)?;
-            }
-            if let Some(census) = census {
-                self.publish_provenance_census(horizon_core::provenance::Pass::Save, &census);
-            }
-            return Ok(());
         }
         // Build the save index once so both the entity inventory (`save_vehicle_of`) and
         // `entity_chunks_with_ids` share the same O(1) lookup tables in a single O(N) pass.
-        let indexed = self.begin_save_index();
-        let inventory = self.collect_save_entity_inventory();
+        let indexed = if regions_active || terminal {
+            self.begin_save_index()
+        } else {
+            false
+        };
+        let inventory = if regions_active || terminal {
+            self.collect_save_entity_inventory()
+        } else {
+            Vec::new()
+        };
         let mut keys = held_keys.clone();
         let mut extra_unheld: HashSet<(i32, i32)> = HashSet::new();
         if terminal {
@@ -2673,7 +2666,11 @@ impl Game<'_> {
             }
         }
         let census = self.collect_entity_provenance(&keys);
-        let (mut chunks, mut written_ids) = self.entity_chunks_with_ids(&keys, false);
+        let (mut chunks, mut written_ids) = if regions_active || terminal {
+            self.entity_chunks_with_ids(&keys, false)
+        } else {
+            (self.entity_chunks(&held_keys, false), Default::default())
+        };
         self.end_save_index(indexed);
         let mut limbo_read_failures: Vec<(i32, i32)> = Vec::new();
         if !extra_unheld.is_empty() {
@@ -2720,29 +2717,32 @@ impl Game<'_> {
                 written_ids.retain(|_, root_chunk| !limbo_read_failures.contains(root_chunk));
             }
         }
-        let audit = self.reconcile_entity_save(&inventory, &held_keys, &written_ids, terminal);
-        let before = self.regions.entities_before_save.take();
-        let dropped_since_before = before.is_some_and(|b| b > audit.expected && b > audit.written);
-        if audit.has_loss(terminal) || dropped_since_before {
-            log::warn!(
-                "regions: save lost entities in {}: expected={} written={} missing={} before={:?} \
-                 worker={} terminal={} chunks={} held_parcels={} waiting_parcels={} \
-                 unheld_chunk={} lent_chunk={} non_saveable={} sample={:?}",
-                self.dim.id(),
-                audit.expected,
-                audit.written,
-                audit.missing,
-                before,
-                self.regions.worker,
-                terminal,
-                held_keys.len(),
-                audit.held_parcels,
-                audit.waiting_parcels,
-                audit.unheld_chunk,
-                audit.lent_chunk,
-                audit.non_saveable,
-                audit.sample
-            );
+        if regions_active {
+            let audit = self.reconcile_entity_save(&inventory, &held_keys, &written_ids, terminal);
+            let before = self.regions.entities_before_save.take();
+            let dropped_since_before =
+                before.is_some_and(|b| b > audit.expected && b > audit.written);
+            if audit.has_loss(terminal) || dropped_since_before {
+                log::warn!(
+                    "regions: save lost entities in {}: expected={} written={} missing={} before={:?} \
+                     worker={} terminal={} chunks={} held_parcels={} waiting_parcels={} \
+                     unheld_chunk={} lent_chunk={} non_saveable={} sample={:?}",
+                    self.dim.id(),
+                    audit.expected,
+                    audit.written,
+                    audit.missing,
+                    before,
+                    self.regions.worker,
+                    terminal,
+                    held_keys.len(),
+                    audit.held_parcels,
+                    audit.waiting_parcels,
+                    audit.unheld_chunk,
+                    audit.lent_chunk,
+                    audit.non_saveable,
+                    audit.sample
+                );
+            }
         }
         if !self.region_write_allowed() {
             return Err(super::region_saves::RegionAbandoned.into());
