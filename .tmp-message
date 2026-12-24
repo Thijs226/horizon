@@ -1,1 +1,1 @@
-fix(trident): ignore non-finite launch strengths in replay
+feature(mod-api): allow display counts through 9999 on native chest menu icons
