@@ -1,1 +1,1 @@
-bug(mod-api): keep packet selections cfg-aware and fix lint
+feature(mod-api): add sampler options for dynamic textures
