@@ -1,1 +1,1 @@
-fix(regions): address review findings in region tick duties
+fix(regions): defer region splits during active game tests
