@@ -1,1 +1,1 @@
-fix(launcher): isolate the proxy test and keep the deletion handle
+feature(mod-api): add DrawContext::sprite_quad
