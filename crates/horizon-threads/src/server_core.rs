@@ -323,17 +323,18 @@ pub fn apply_dedicated_worker_limit() {
         if state.generation == generation {
             return;
         }
-        let (target, next_gen) = {
-            let limit = WORKER_LIMIT.lock().unwrap_or_else(|e| e.into_inner());
-            (limit.clone(), WORKER_LIMIT_GEN.load(Ordering::Relaxed))
-        };
-        match target.and_then(|quota| Some((quota.cpus?, quota.restore))) {
+        let limit = WORKER_LIMIT.lock().unwrap_or_else(|e| e.into_inner());
+        let next_gen = WORKER_LIMIT_GEN.load(Ordering::Relaxed);
+        let target = limit
+            .as_ref()
+            .and_then(|quota| Some((quota.cpus.as_deref()?, quota.restore.as_slice())));
+        match target {
             Some((cpus, restore)) => match &mut state.previous {
                 None => {
-                    state.previous = os::pin_quota(&cpus, &restore);
+                    state.previous = os::pin_quota(cpus, restore);
                 }
                 Some(prev) => {
-                    os::repin_quota(prev, &cpus);
+                    os::repin_quota(prev, cpus);
                 }
             },
             None => {
@@ -1605,6 +1606,38 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_quota_drop_serializes_with_apply() {
+        use std::sync::mpsc::channel;
+        let _test = RESERVATION_TEST.lock().unwrap();
+        let _ = crate::worker_count();
+        let original = os::affinity(0).unwrap();
+        if original.len() < 3 {
+            return;
+        }
+        let quota = take_worker_quota_for(2).unwrap();
+        // Hold WORKER_LIMIT while simulating drop completing before the worker acquires it.
+        let (entered, seen) = channel::<()>();
+        let (send, result) = channel();
+        let mut limit = WORKER_LIMIT.lock().unwrap();
+        let worker = std::thread::spawn(move || {
+            entered.send(()).unwrap();
+            apply_dedicated_worker_limit();
+            send.send(os::affinity(0).unwrap()).unwrap();
+        });
+        seen.recv().unwrap();
+        // Simulate WorkerQuota::drop clearing the slot and advancing generation before releasing.
+        *limit = None;
+        WORKER_LIMIT_GEN.fetch_add(1, Ordering::Relaxed);
+        os::restore_all_quota_pinned();
+        drop(limit);
+        // The worker must observe the cleared slot and keep its original mask.
+        assert_eq!(result.recv().unwrap(), original);
+        worker.join().unwrap();
+        drop(quota);
     }
 
     #[test]
