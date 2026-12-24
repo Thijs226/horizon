@@ -313,6 +313,75 @@ fn a_menus_items_are_replaced_in_one_packet_without_reopening() {
     });
 }
 
+/// A count above the item's limit is only shown: the client gets the number, and take-all,
+/// shift-click and a mod's own transaction get no more than the real stack.
+#[test]
+#[ignore = "daily"]
+fn a_shown_menu_count_is_never_a_stack_count() {
+    with_game(|game| {
+        let rx = watched_guest(game);
+        let stone = ItemStack::new("minecraft:stone", 9999)
+            .try_into_api()
+            .unwrap();
+        let host: &mut dyn ServerHost = game;
+        let window = host
+            .open_menu(
+                123,
+                1,
+                mod_api::Text::literal("shop"),
+                vec![Some(stone.clone())],
+                MenuReplace::CloseFirst,
+            )
+            .unwrap()
+            .unwrap();
+        let count_sent = |packets: &[C]| {
+            packets.iter().find_map(|packet| match packet {
+                C::ContainerSetContent(content) => {
+                    Some(content.items[0].as_ref().map(|item| item.count))
+                }
+                _ => None,
+            })
+        };
+        assert_eq!(count_sent(&sent(&rx)), Some(Some(9999)));
+        // PICKUP, then QUICK_MOVE: the click is the mod's to answer, and the menu goes back.
+        for input in [0, 1] {
+            game.lan_guest_packet(
+                1,
+                S::ContainerClick(play::ContainerClick {
+                    container: window,
+                    state: 1,
+                    slot: 0,
+                    button: 0,
+                    input,
+                    changed: Vec::new(),
+                    carried: None,
+                }),
+            );
+            assert_eq!(count_sent(&sent(&rx)), Some(Some(9999)));
+        }
+        let guest = &game.lan.as_ref().unwrap().hub.guests[0];
+        assert_eq!(guest.carried, None);
+        assert!(guest.inventory.iter().all(Option::is_none));
+        assert_eq!(guest.native_menu[0].as_ref().map(|s| s.count), Some(64));
+        let resource = mod_api::ItemResource::of(&stone);
+        let host: &mut dyn ServerHost = game;
+        let menu = host.menu(123, window).unwrap();
+        let slot = ItemPlace::MenuSlot { menu, slot: 0 };
+        let taken =
+            host.transaction(|host, tx| Ok::<_, ()>(slot.extract(host, tx, &resource, 9999)));
+        assert_eq!(taken, Ok(64));
+        game.lan.as_mut().unwrap().hub.sync_containers(&game.world);
+        let cleared = sent(&rx);
+        assert!(
+            cleared.iter().any(|packet| matches!(
+                packet,
+                C::ContainerSetSlot(set) if set.slot == 0 && set.item.is_none()
+            )),
+            "{cleared:?}"
+        );
+    });
+}
+
 /// Each refusal has its own name and sends and changes nothing: another window or none
 /// open, no such player, a stack the game refuses, and a client.
 #[test]

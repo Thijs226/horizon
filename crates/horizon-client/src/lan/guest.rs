@@ -673,6 +673,9 @@ pub struct Guest {
     pub ender_items: Vec<Option<ItemStack>>,
     /// What a native mod's menu shows (`Slots::Native`), while one is open.
     pub native_menu: Vec<Option<ItemStack>>,
+    /// Slot by slot, a count that menu shows in place of the stack's own, kept with the
+    /// stack it was set over. Only the packet carries it; see [`super::containers::MenuIcons`].
+    pub native_menu_counts: Vec<Option<(ItemStack, u32)>>,
     pub health: f32,
     /// The saved `AbsorptionAmount`, until the player's first body on the
     /// server takes it (the body holds the live amount).
@@ -1282,6 +1285,7 @@ impl Guest {
             craft_result: None,
             ender_items: vec![None; 27],
             native_menu: Vec::new(),
+            native_menu_counts: Vec::new(),
             health: 20.0,
             saved_absorption: None,
             food: 20,
