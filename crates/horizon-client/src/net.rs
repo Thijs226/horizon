@@ -4348,15 +4348,59 @@ mod tests {
         // Each brand's configuration completes and reinstalls the
         // process-global synced looks: keep it out of the looks tests.
         let _looks = crate::mobs::pack_variants::looks_test_guard();
-        for (server_brand, expected_mods) in [
-            ("vanilla", false),
-            ("vanilla (Velocity)", false),
-            ("horizon (custom)", false),
-            ("horizon (Proxy)", false),
-            ("horizon", true),
-            ("horizon (Velocity)", true),
+        #[derive(Clone, Copy)]
+        enum ModListReply {
+            Ignored,
+            Echo,
+            Incompatible,
+        }
+        for (case, server_brand, expected_mods, mod_list_reply, matching_mods) in [
+            ("vanilla", "vanilla", false, ModListReply::Ignored, false),
+            (
+                "vanilla-velocity",
+                "vanilla (Velocity)",
+                false,
+                ModListReply::Ignored,
+                false,
+            ),
+            (
+                "horizon-custom",
+                "horizon (custom)",
+                false,
+                ModListReply::Ignored,
+                false,
+            ),
+            (
+                "horizon-proxy",
+                "horizon (Proxy)",
+                false,
+                ModListReply::Ignored,
+                false,
+            ),
+            ("horizon", "horizon", true, ModListReply::Echo, true),
+            (
+                "horizon-velocity",
+                "horizon (Velocity)",
+                true,
+                ModListReply::Echo,
+                true,
+            ),
+            (
+                "horizon-no-reply",
+                "horizon",
+                true,
+                ModListReply::Ignored,
+                false,
+            ),
+            (
+                "horizon-incompatible",
+                "horizon",
+                true,
+                ModListReply::Incompatible,
+                false,
+            ),
         ] {
-            let (root, data) = empty_item_data(&format!("mod-list-{server_brand}"));
+            let (root, data) = empty_item_data(&format!("mod-list-{case}"));
             let (client, server) = horizon_protocol::connection::Pipe::pair();
             let (mut reader, writer) = Connection::local(client).split();
             reader
@@ -4461,17 +4505,47 @@ mod tests {
                         if p.channel == horizon_protocol::mod_list::CHANNEL =>
                     {
                         declared_mods = true;
-                        // A matching list from a Horizon server enables predicted mod movement.
-                        server
-                            .send(&cfg::Clientbound::CustomPayload(p).encode())
-                            .unwrap();
+                        let reply = match mod_list_reply {
+                            ModListReply::Ignored => None,
+                            ModListReply::Echo => Some(p.data.clone()),
+                            ModListReply::Incompatible => {
+                                use horizon_protocol::mod_list::{Entry, Side};
+                                let mut list = horizon_protocol::mod_list::local();
+                                if let Some(first) = list.iter_mut().find(|e| e.side == Side::Both)
+                                {
+                                    first.version = if first.version == "incompatible" {
+                                        "other".into()
+                                    } else {
+                                        "incompatible".into()
+                                    };
+                                } else {
+                                    list.push(Entry {
+                                        id: "incompatible".into(),
+                                        version: "1".into(),
+                                        side: Side::Both,
+                                    });
+                                }
+                                Some(horizon_protocol::mod_list::encode(&list))
+                            }
+                        };
+                        if let Some(data) = reply {
+                            server
+                                .send(
+                                    &cfg::Clientbound::CustomPayload(cfg::CustomPayload {
+                                        channel: p.channel,
+                                        data,
+                                    })
+                                    .encode(),
+                                )
+                                .unwrap();
+                        }
                     }
                     cfg::Serverbound::SelectKnownPacks(_) => break,
                     _ => {}
                 }
             }
-            assert_eq!(declared_mods, expected_mods, "{server_brand}");
-            assert_eq!(saw_offer, expected_mods, "{server_brand}");
+            assert_eq!(declared_mods, expected_mods, "{case}");
+            assert_eq!(saw_offer, expected_mods, "{case}");
             server
                 .send(&cfg::Clientbound::FinishConfiguration(Empty).encode())
                 .unwrap();
@@ -4484,7 +4558,7 @@ mod tests {
                 .join()
                 .unwrap()
                 .unwrap_or_else(|reason| panic!("configuration failed: {}", reason.text));
-            assert_eq!(registries.matching_mods, expected_mods, "{server_brand}");
+            assert_eq!(registries.matching_mods, matching_mods, "{case}");
             drop(shared_writer);
             std::fs::remove_dir_all(root).unwrap();
         }
