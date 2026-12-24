@@ -311,6 +311,11 @@ fn take_worker_quota_for(limit: usize) -> Option<WorkerQuota> {
     })
 }
 
+#[cfg(all(test, target_os = "linux"))]
+type BeforePinHook = fn();
+#[cfg(all(test, target_os = "linux"))]
+static BEFORE_PIN_HOOK: Mutex<Option<BeforePinHook>> = Mutex::new(None);
+
 /// Pin this dedicated region worker to the active [`WorkerQuota`] set, or restore its previous
 /// mask once the quota ends. When no quota has ever been published, this is a single relaxed load.
 pub fn apply_dedicated_worker_limit() {
@@ -331,6 +336,10 @@ pub fn apply_dedicated_worker_limit() {
         match target {
             Some((cpus, restore)) => match &mut state.previous {
                 None => {
+                    #[cfg(all(test, target_os = "linux"))]
+                    if let Some(hook) = *BEFORE_PIN_HOOK.lock().unwrap_or_else(|e| e.into_inner()) {
+                        hook();
+                    }
                     state.previous = os::pin_quota(cpus, restore);
                 }
                 Some(prev) => {
@@ -1611,33 +1620,79 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn worker_quota_drop_serializes_with_apply() {
-        use std::sync::mpsc::channel;
+        use std::sync::{
+            OnceLock,
+            mpsc::{Receiver, Sender, channel},
+        };
+        struct HookState {
+            entered: Mutex<Sender<()>>,
+            release: Mutex<Receiver<()>>,
+        }
+        static HOOK: OnceLock<HookState> = OnceLock::new();
+        fn pause_before_pin() {
+            let Some(state) = HOOK.get() else {
+                return;
+            };
+            let _ = state.entered.lock().unwrap().send(());
+            let _ = state.release.lock().unwrap().recv();
+        }
+        struct ResetHook;
+        impl Drop for ResetHook {
+            fn drop(&mut self) {
+                *BEFORE_PIN_HOOK.lock().unwrap() = None;
+            }
+        }
+
         let _test = RESERVATION_TEST.lock().unwrap();
         let _ = crate::worker_count();
         let original = os::affinity(0).unwrap();
         if original.len() < 3 {
             return;
         }
-        let quota = take_worker_quota_for(2).unwrap();
-        // Hold WORKER_LIMIT while simulating drop completing before the worker acquires it.
-        let (entered, seen) = channel::<()>();
-        let (send, result) = channel();
-        let mut limit = WORKER_LIMIT.lock().unwrap();
-        let worker = std::thread::spawn(move || {
-            entered.send(()).unwrap();
-            apply_dedicated_worker_limit();
-            send.send(os::affinity(0).unwrap()).unwrap();
+        let (entered_tx, entered_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        let _ = HOOK.set(HookState {
+            entered: Mutex::new(entered_tx),
+            release: Mutex::new(release_rx),
         });
-        seen.recv().unwrap();
-        // Simulate WorkerQuota::drop clearing the slot and advancing generation before releasing.
-        *limit = None;
-        WORKER_LIMIT_GEN.fetch_add(1, Ordering::Relaxed);
-        os::restore_all_quota_pinned();
-        drop(limit);
-        // The worker must observe the cleared slot and keep its original mask.
-        assert_eq!(result.recv().unwrap(), original);
+        *BEFORE_PIN_HOOK.lock().unwrap() = Some(pause_before_pin);
+        let _reset = ResetHook;
+
+        let (ready_tx, ready_rx) = channel();
+        let (drop_go_tx, drop_go_rx) = channel();
+        let (drop_done_tx, drop_done_rx) = channel();
+        let owner = std::thread::spawn(move || {
+            let quota = take_worker_quota_for(2).unwrap();
+            ready_tx.send(()).unwrap();
+            drop_go_rx.recv().unwrap();
+            drop(quota);
+            drop_done_tx.send(()).unwrap();
+        });
+        ready_rx.recv().unwrap();
+
+        let (check_tx, check_rx) = channel();
+        let (mask_tx, mask_rx) = channel();
+        let worker = std::thread::spawn(move || {
+            apply_dedicated_worker_limit();
+            check_rx.recv().unwrap();
+            mask_tx.send(os::affinity(0).unwrap()).unwrap();
+        });
+        // Worker has read the active quota and is paused immediately before calling `pin_quota`.
+        entered_rx.recv().unwrap();
+        drop_go_tx.send(()).unwrap();
+        // With `WORKER_LIMIT` held across `pin_quota`, drop must wait instead of returning early.
+        assert!(
+            drop_done_rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err()
+        );
+        release_tx.send(()).unwrap();
+        drop_done_rx.recv().unwrap();
+        owner.join().unwrap();
+        // Once drop finishes, the worker's mask must already be restored to `original`.
+        check_tx.send(()).unwrap();
+        assert_eq!(mask_rx.recv().unwrap(), original);
         worker.join().unwrap();
-        drop(quota);
     }
 
     #[test]
