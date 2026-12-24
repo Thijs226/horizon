@@ -434,23 +434,29 @@ fn lookup(netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
 
 /// The agent for mclo.gs: the launcher's user agent, the player's proxy, and timeouts, so a host
 /// that stops answering cannot leave the window on "Sharing…".
-fn agent(url: &str) -> ureq::Agent {
-    crate::proxy::agent(
-        ureq::AgentBuilder::new()
-            .user_agent(&format!("horizon-launcher/{}", crate::backend::VERSION))
-            .resolver(lookup)
-            .timeout_connect(std::time::Duration::from_secs(15))
-            .timeout(std::time::Duration::from_secs(60)),
-        url,
-    )
-    .build()
+fn agent(url: &str) -> Result<ureq::Agent, String> {
+    let mut builder = ureq::AgentBuilder::new()
+        .user_agent(&format!("horizon-launcher/{}", crate::backend::VERSION))
+        .resolver(lookup)
+        .redirects(0)
+        .timeout_connect(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(60));
+    // A configured but unusable proxy must never turn a private upload into a direct request.
+    if let Some(spec) = crate::proxy::spec_for(url) {
+        if let Some(reason) = crate::proxy::refuse(&spec) {
+            return Err(reason);
+        }
+        let proxy = horizon_port_pack::net::parse(&spec).expect("validated proxy");
+        builder = builder.proxy(proxy);
+    }
+    Ok(crate::proxy::tls_config(builder).build())
 }
 
 /// Uploads `text` (already [`private`]) and returns its link.
 pub fn share(text: &str) -> Result<Shared, String> {
     let body = serde_json::json!({ "content": fit(text), "source": "Horizon launcher" });
     let url = format!("{}/log", api());
-    let answer: serde_json::Value = agent(&url)
+    let answer: serde_json::Value = agent(&url)?
         .post(&url)
         .send_json(body)
         .map_err(|e| format!("mclo.gs didn't take the log: {e}"))?
@@ -474,11 +480,14 @@ pub fn share(text: &str) -> Result<Shared, String> {
 /// Deletes a log shared from here.
 pub fn unshare(shared: &Shared) -> Result<(), String> {
     let url = format!("{}/log/{}", api(), shared.id);
-    agent(&url)
+    let response = agent(&url)?
         .delete(&url)
         .set("Authorization", &format!("Bearer {}", shared.token))
         .call()
         .map_err(|e| format!("mclo.gs didn't delete it: {e}"))?;
+    if !(200..300).contains(&response.status()) {
+        return Err(crate::i18n::tr("The log service did not confirm deletion.").into());
+    }
     Ok(())
 }
 

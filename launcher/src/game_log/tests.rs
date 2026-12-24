@@ -350,6 +350,7 @@ impl Drop for ProxyOff {
 #[test]
 fn shares_and_deletes_through_the_paste_api() {
     let _env = SHARE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _saved = SavedEnv::take(&[PASTE_ENV]);
     let (url, served) =
         stub(r#"{"success":true,"id":"Ab12","url":"https://mclo.gs/Ab12","token":"t0k"}"#);
     std::env::set_var(PASTE_ENV, &url);
@@ -401,7 +402,7 @@ fn shares_and_deletes_through_the_players_proxy() {
     let (proxy, served) =
         stub(r#"{"success":true,"id":"Ab12","url":"https://mclo.gs/Ab12","token":"t0k"}"#);
     crate::proxy::announce(Some(proxy), None);
-    std::env::set_var(PASTE_ENV, "http://mclo.gs/1");
+    std::env::set_var(PASTE_ENV, "http://paste.invalid/1");
 
     let shared = share("[main/INFO]: hello\n").unwrap();
     let request = served.join().unwrap();
@@ -412,12 +413,24 @@ fn shares_and_deletes_through_the_players_proxy() {
 
     assert_eq!(shared.id, "Ab12");
     assert!(
-        request.starts_with("POST http://mclo.gs/1/log "),
+        request.starts_with("POST http://paste.invalid/1/log "),
         "sharing does not use the proxy: {request}"
     );
     assert_eq!(deleted, Ok(()));
     assert!(
-        delete_request.starts_with("DELETE http://mclo.gs/1/log/Ab12 "),
+        delete_request.starts_with("DELETE http://paste.invalid/1/log/Ab12 "),
         "deleting does not use the proxy: {delete_request}"
     );
+}
+
+#[test]
+fn an_invalid_proxy_cannot_fall_back_to_direct_log_sharing() {
+    let _env = SHARE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _tls = crate::proxy::TLS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _proxy_off = ProxyOff;
+    let _saved = SavedEnv::take(&["NO_PROXY", "no_proxy"]);
+    crate::proxy::announce(Some("http://".into()), None);
+    assert!(agent("https://paste.invalid/1/log").is_err());
 }

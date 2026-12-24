@@ -10,6 +10,7 @@
   "1 of your {count} mods doesn't work with {build} yet.": "1 of your {count} mods doesn't work with {build} yet.",
   "1 pack in {name}": "1 pack in {name}",
   "Not adjusted to this Nightly: it uses the name {name} for something of its own.": "Not adjusted to this Nightly: it uses the name {name} for something of its own.",
+  "The log service did not confirm deletion.": "The log service did not confirm deletion.",
   "The name {name} inside the macro {macro} stays as written.": "The name {name} inside the macro {macro} stays as written.",
   "{name} is back": "{name} is back",
   "1 screenshot": "1 screenshot",
