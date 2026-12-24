@@ -1592,29 +1592,24 @@ impl Game<'_> {
                 self.inventory[i] = Some(item);
             }
         }
-        let held: Vec<i32> = [Some(self.selected), Some(super::shield::OFFHAND_SLOT)]
-            .into_iter()
-            .flatten()
-            .filter_map(|i| self.stack_in(i).and_then(map_id))
-            .collect();
-        let carried: Vec<(i32, Vec<StaticDecoration>)> = self
-            .inventory
-            .iter()
-            .chain(std::iter::once(&self.offhand))
-            .flatten()
-            .filter_map(|s| Some((map_id(s)?, static_decorations(s))))
-            .collect();
-        // No map carried or held: nothing below has anything to do, and the tag lookup for the map
-        // invisibility (a hash of its name) is for the carried maps alone.
-        if carried.is_empty() && held.is_empty() {
-            return;
-        }
+        let held =
+            [self.selected, super::shield::OFFHAND_SLOT].map(|i| self.stack_in(i).and_then(map_id));
         let (yaw, dim) = (self.yaw, self.dimension_id());
         let game_time = self.world.game_time;
-        let invisible = self.map_invisibility_worn(&self.armor);
         // The guest whose turn it is, else the host.
         let me = self.lan_acting.unwrap_or(HOST);
-        for (id, targets) in carried {
+        // The tag lookup is for carried maps alone; do it once on the first one, not on idle ticks.
+        let mut invisible = None;
+        // Map updates do not change the inventory. Read one stack at a time (offhand last),
+        // ending its borrow before loading the map, rather than collecting a temporary list.
+        for slot in 0..=self.inventory.len() {
+            let Some(stack) = self.inventory.get(slot).unwrap_or(&self.offhand).as_ref() else {
+                continue;
+            };
+            let Some(id) = map_id(stack) else { continue };
+            let targets = static_decorations(stack);
+            let invisible =
+                *invisible.get_or_insert_with(|| self.map_invisibility_worn(&self.armor));
             let Some(mut m) = self.map(id) else { continue };
             let h = m.holder(me);
             h.carried = game_time;
@@ -1637,7 +1632,7 @@ impl Game<'_> {
             m.hide_invisible(me);
             m.add_item_decorations(targets, game_time);
         }
-        for id in held {
+        for id in held.into_iter().flatten() {
             self.update_map(id);
         }
     }
