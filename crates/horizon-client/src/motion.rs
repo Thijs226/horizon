@@ -160,6 +160,17 @@ pub fn native_player_stays_on_ground_surface(
     crate::native_client_hooks::player_stays_on_ground_surface(context, entity, staying);
 }
 
+pub fn powder_snow_walkable(context: &LoopContext, id: u32, pos: BlockPos, can_walk: &mut bool) {
+    if let Some(epoch) = context.prediction_epoch {
+        native_powder_snow_walkable(
+            context,
+            mod_api::EntityRef::new(mod_api::WorldEpoch::new(epoch), id),
+            pos,
+            can_walk,
+        );
+    }
+}
+
 /// Whether `entity` can walk on the powder snow block at `pos`
 /// (`PowderSnowBlock.canEntityWalkOnPowderSnow`; beyond NeoForge: there is no
 /// counterpart). Mods may change `can_walk`. Fires on replayed ticks too, so a
@@ -167,7 +178,7 @@ pub fn native_player_stays_on_ground_surface(
 #[inline(never)]
 pub fn native_powder_snow_walkable(
     context: &LoopContext,
-    entity: u32,
+    entity: mod_api::EntityRef,
     pos: BlockPos,
     can_walk: &mut bool,
 ) {
@@ -657,6 +668,8 @@ pub struct PlayerMotion {
     /// `Entity.isInPowderSnow` / `wasInPowderSnow`.
     pub in_powder_snow: bool,
     pub was_in_powder_snow: bool,
+    /// Last powder snow contact, retained for the next tick's lift after movement.
+    pub powder_snow_contact: Option<BlockPos>,
     /// `Entity.DATA_TICKS_FROZEN`.
     pub ticks_frozen: i32,
     /// Leather boots on the feet (`PowderSnowBlock.canEntityWalkOnPowderSnow`).
@@ -1230,8 +1243,8 @@ impl MotionWorld<'_, '_, '_> {
     ) -> crate::collisions::PowderSnowSubject<'a> {
         player.powder_snow_subject().with_walkable(
             loop_context,
-            u32::try_from(player.entity_id).unwrap_or(0),
-            native_powder_snow_walkable,
+            player.entity_id as u32,
+            powder_snow_walkable,
         )
     }
     fn collisions(&self) -> SceneCollisions<'_, '_> {
@@ -1546,6 +1559,11 @@ impl MotionWorld<'_, '_, '_> {
             .border
             .as_ref()
             .is_some_and(|b| b.distance_to_border(pos.x, pos.z) <= f64::from(width) * 0.5 + 1.0)
+        {
+            return false;
+        }
+        if self.loop_context.prediction_epoch.is_some()
+            && mod_api::__private::listened(mod_api::HookId::PowderSnowWalkable)
         {
             return false;
         }
@@ -4238,6 +4256,7 @@ impl crate::block_contact::InsideWalk for PlayerInside<'_, '_, '_, '_> {
                 } else {
                     self.m.powder_snow_inside(p)?;
                 }
+                self.m.player.powder_snow_contact = Some(p);
                 effects.apply(mod_api::InsideEffect::Freeze);
                 effects.apply(mod_api::InsideEffect::Extinguish);
                 // The burning player melts the snow it is told about, at the

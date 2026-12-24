@@ -51,7 +51,7 @@ pub struct NativeClientHooks {
         fn(&LoopContext, BlockStateId, BlockPos, BlockStateId, &mut bool),
     pub friction: fn(&LoopContext, u32, &str, BlockPos, BlockStateId, &mut f32),
     pub player_stays_on_ground_surface: fn(&LoopContext, u32, &mut bool),
-    pub powder_snow_walkable: fn(&LoopContext, u32, BlockPos, &mut bool),
+    pub powder_snow_walkable: fn(&LoopContext, mod_api::EntityRef, BlockPos, &mut bool),
     pub ender_entity_teleport: fn(&LoopContext, u32, &str, [f64; 3], &mut [f64; 3], &mut bool),
     pub fluid_flow: fn(&LoopContext, &str, BlockPos, &mut [f64; 3]),
     pub sound_type: fn(
@@ -431,7 +431,7 @@ pub(crate) fn player_stays_on_ground_surface(
 
 pub(crate) fn powder_snow_walkable(
     context: &LoopContext,
-    entity: u32,
+    entity: mod_api::EntityRef,
     pos: BlockPos,
     can_walk: &mut bool,
 ) {

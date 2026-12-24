@@ -99,7 +99,7 @@ impl ItemEntity {
                     .with_walkable(
                         context,
                         self.id,
-                        crate::motion::native_powder_snow_walkable,
+                        crate::motion::powder_snow_walkable,
                     ),
                 ),
             };

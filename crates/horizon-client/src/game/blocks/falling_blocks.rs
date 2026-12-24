@@ -275,18 +275,11 @@ impl Game<'_> {
             blocks: collisions::SceneCollisions {
                 world: &self.world,
                 binding: self.collision,
-                subject: Some(
-                    collisions::PowderSnowSubject {
-                        fall_distance: f.fall_distance,
-                        falling_block: true,
-                        ..Default::default()
-                    }
-                    .with_walkable(
-                        &self.loop_context,
-                        f.id,
-                        horizon_client::motion::native_powder_snow_walkable,
-                    ),
-                ),
+                subject: Some(collisions::PowderSnowSubject {
+                    fall_distance: f.fall_distance,
+                    falling_block: true,
+                    ..Default::default()
+                }),
             },
             entities,
             border: Some((self.border.geometry(), [from.x, from.z])),
@@ -363,18 +356,11 @@ impl Game<'_> {
         let scene = collisions::SceneCollisions {
             world: &self.world,
             binding: self.collision,
-            subject: Some(
-                collisions::PowderSnowSubject {
-                    fall_distance: f.fall_distance,
-                    falling_block: true,
-                    ..Default::default()
-                }
-                .with_walkable(
-                    &self.loop_context,
-                    f.id,
-                    horizon_client::motion::native_powder_snow_walkable,
-                ),
-            ),
+            subject: Some(collisions::PowderSnowSubject {
+                fall_distance: f.fall_distance,
+                falling_block: true,
+                ..Default::default()
+            }),
         };
         // Entity.isDescending: only sneaking entities descend through
         // scaffolding. Falling blocks do not sneak, so descending is always
@@ -712,18 +698,11 @@ impl Game<'_> {
                 scene: collisions::SceneCollisions {
                     world: &self.world,
                     binding: self.collision,
-                    subject: Some(
-                        collisions::PowderSnowSubject {
-                            fall_distance: f.fall_distance,
-                            falling_block: true,
-                            ..Default::default()
-                        }
-                        .with_walkable(
-                            &self.loop_context,
-                            f.id,
-                            horizon_client::motion::native_powder_snow_walkable,
-                        ),
-                    ),
+                    subject: Some(collisions::PowderSnowSubject {
+                        fall_distance: f.fall_distance,
+                        falling_block: true,
+                        ..Default::default()
+                    }),
                 },
                 context,
                 clip_data: None,

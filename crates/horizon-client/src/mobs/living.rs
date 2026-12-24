@@ -913,7 +913,7 @@ impl Mob {
             subject: Some(self.collision_subject().with_walkable(
                 w.loop_context,
                 self.id,
-                crate::motion::native_powder_snow_walkable,
+                crate::motion::powder_snow_walkable,
             )),
         };
         // Entity.collide: the world border's walls stop the mob too, and so

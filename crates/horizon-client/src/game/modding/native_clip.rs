@@ -359,8 +359,8 @@ impl Game<'_> {
             return Ok(empty);
         };
         let loop_context = self.loop_context.as_ref();
-        let hook = crate::motion::native_powder_snow_walkable;
-        let network_id = u32::try_from(entity.id()).unwrap_or(0);
+        let hook = crate::motion::powder_snow_walkable;
+        let network_id = entity.id();
         if let Target::Mob(id) = target {
             let Some(mob) = self.mobs.iter().find(|m| m.id == id && !m.removed) else {
                 return Ok(empty);
@@ -436,16 +436,21 @@ impl Game<'_> {
                 });
                 (EntityContextKind::Item, None, subject)
             }
+            Target::Tnt(id) => (
+                EntityContextKind::Other,
+                None,
+                self.tnts
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| t.powder_snow_subject(loop_context)),
+            ),
             Target::Falling(_) => (
                 EntityContextKind::Other,
                 None,
-                Some(
-                    PowderSnowSubject {
-                        falling_block: true,
-                        ..Default::default()
-                    }
-                    .with_walkable(loop_context, network_id, hook),
-                ),
+                Some(PowderSnowSubject {
+                    falling_block: true,
+                    ..Default::default()
+                }),
             ),
             _ => (EntityContextKind::Other, None, None),
         };

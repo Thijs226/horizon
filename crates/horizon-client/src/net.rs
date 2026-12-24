@@ -2795,6 +2795,7 @@ fn configure(
 ) -> Result<Dynamic, Reason> {
     let mut registries = Dynamic::default();
     let mut content_verified = false;
+    let mut announced_mods = false;
     let mut reset_chat = false;
     payloads.begin_configuration();
     crate::chunk_ref_net::close();
@@ -2937,6 +2938,7 @@ fn configure(
                         channel: "minecraft:brand".into(),
                         data: w.data,
                     }))?;
+                    announced_mods = true;
                     // Announce before replying to known packs, even when the
                     // server has no mods. Never disclose this to vanilla servers.
                     reply(cfg::Serverbound::CustomPayload(cfg::CustomPayload {
@@ -2952,6 +2954,11 @@ fn configure(
                             data,
                         }))?;
                     }
+                }
+                if announced_mods && p.channel == horizon_protocol::mod_list::CHANNEL {
+                    use horizon_protocol::mod_list;
+                    registries.matching_mods = mod_list::decode(&p.data)
+                        .is_ok_and(|mods| mod_list::compare(&mods, &mod_list::local()).is_empty());
                 }
                 receive_brand(&p, send);
             }
@@ -4454,6 +4461,10 @@ mod tests {
                         if p.channel == horizon_protocol::mod_list::CHANNEL =>
                     {
                         declared_mods = true;
+                        // A matching list from a Horizon server enables predicted mod movement.
+                        server
+                            .send(&cfg::Clientbound::CustomPayload(p).encode())
+                            .unwrap();
                     }
                     cfg::Serverbound::SelectKnownPacks(_) => break,
                     _ => {}
@@ -4469,10 +4480,11 @@ mod tests {
                 cfg::Serverbound::decode(id, &body).unwrap(),
                 cfg::Serverbound::FinishConfiguration(Empty)
             );
-            thread
+            let registries = thread
                 .join()
                 .unwrap()
                 .unwrap_or_else(|reason| panic!("configuration failed: {}", reason.text));
+            assert_eq!(registries.matching_mods, expected_mods, "{server_brand}");
             drop(shared_writer);
             std::fs::remove_dir_all(root).unwrap();
         }

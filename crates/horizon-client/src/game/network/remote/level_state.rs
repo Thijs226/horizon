@@ -146,6 +146,7 @@ impl Game<'_> {
             r.registries = registries;
             r.resolve_clocks();
         }
+        self.refresh_prediction_epoch();
         self.sync_enchantment_registries();
         self.invalidate_tagged_shader_ids();
         Ok(())
