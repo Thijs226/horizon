@@ -515,11 +515,11 @@ def analyze(results_dir: Path, cfg: dict) -> dict:
         m = RUN_RE.match(path.name)
         if not m:
             continue
-        pair, side = int(m.group(1)), m.group(2)
+        pair, side, repeat = int(m.group(1)), m.group(2), int(m.group(3))
         stem = path.name[: -len(".out")]
         exit_file = runs_dir / f"{stem}.exit"
         rc = int(exit_file.read_text().strip()) if exit_file.is_file() else None
-        entry = {"stem": stem, "exit": rc}
+        entry = {"stem": stem, "repeat": repeat, "exit": rc}
         # Failed executions are invalid evidence, never faster samples:
         # their metric/checksum are not accepted at all.
         if rc != 0:
@@ -554,6 +554,7 @@ def analyze(results_dir: Path, cfg: dict) -> dict:
             vals = [e["metric"] for e in entries if "metric" in e]
             row[side] = vals
             row[f"{side}_valid"] = len(entries)
+            row[f"{side}_valid_repeats"] = sorted(e["repeat"] for e in entries)
             (base_vals if side == "base" else branch_vals).extend(vals)
             valid_runs += len(entries)
             for e in entries:
@@ -579,8 +580,9 @@ def analyze(results_dir: Path, cfg: dict) -> dict:
     expected_pairs = int(cfg.get("pairs") or len(pairs_out))
     # Offline analysis accepts smoke runs, but a win needs at least four pairs
     # and every requested pair number (1..n), covering both ABBA and BAAB orders.
+    # Each side must have its two actual repetitions, not just two valid files.
     complete = expected_pairs >= 4 and len(pairs_out) == expected_pairs and all(
-        r["pair"] == number and r.get("base_valid") == 2 and r.get("branch_valid") == 2
+        r["pair"] == number and r["base_valid_repeats"] == [1, 2] and r["branch_valid_repeats"] == [1, 2]
         and r.get("delta_pct") is not None
         for number, r in enumerate(pairs_out, 1)
     )
@@ -615,7 +617,7 @@ def analyze(results_dir: Path, cfg: dict) -> dict:
         evidence = (
             "incomplete evidence: failed/missing runs excluded, WIN requires "
             "at least four pairs, every requested pair number (1..n) "
-            "with both repetitions per side"
+            "with exactly repetitions 1 and 2 valid per side"
         )
     elif verdict == "INCONCLUSIVE (checksum oracle mismatch)":
         evidence = "checksum oracle readings differ across valid runs; a faster run that changes output is not a win"

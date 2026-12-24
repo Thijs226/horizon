@@ -171,6 +171,42 @@ class CompareAnalyzeTests(unittest.TestCase):
                 self.assertTrue(summary['oracle_checksum_identical'])
                 self.assertTrue(summary['binaries_differ'])
 
+    def test_analyze_cli_requires_repetitions_one_and_two_on_both_sides(self):
+        cases = (
+            ("complete", "branch", (1, 2), (), "WIN", 16),
+            ("wrong branch repeat", "branch", (1, 3), (), "INCONCLUSIVE (incomplete evidence)", 16),
+            ("wrong base repeat", "base", (0, 2), (), "INCONCLUSIVE (incomplete evidence)", 16),
+            ("missing repeat", "branch", (1,), (), "INCONCLUSIVE (incomplete evidence)", 15),
+            ("failed repeat replaced", "branch", (1, 2, 3), (2,), "INCONCLUSIVE (incomplete evidence)", 16),
+            ("duplicate repeat", "base", (1, "01"), (), "INCONCLUSIVE (incomplete evidence)", 16),
+            ("extra valid repeat", "branch", (1, 2, 3), (), "INCONCLUSIVE (incomplete evidence)", 17),
+        )
+        for name, changed_side, repeat_ids, failed, verdict, valid_runs in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "config.json").write_text(json.dumps(compare_cfg()), encoding="utf-8")
+                for pair in range(1, 5):
+                    for side, metric in (("base", 100), ("branch", 90)):
+                        changed = pair == 2 and side == changed_side
+                        for n in repeat_ids if changed else (1, 2):
+                            write_compare_run(root / "runs", pair, side, n, metric,
+                                              exit_code=int(changed and n in failed))
+                result = subprocess.run([sys.executable, compare.__file__, "--analyze-only", root],
+                                        cwd=root, capture_output=True, encoding="utf-8", timeout=20)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                summary = json.loads((root / "summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(summary["verdict"], verdict, result.stdout)
+                self.assertEqual(summary["complete_evidence"], verdict == "WIN")
+                self.assertEqual(summary["valid_runs"], valid_runs)
+                self.assertEqual(summary["failed_runs"], [f"pair2-{changed_side}-{n}" for n in failed])
+                self.assertTrue(summary["oracle_checksum_identical"])
+                changed = summary["pairs"][1]
+                self.assertEqual(changed[f"{changed_side}_valid_repeats"],
+                                 sorted(int(n) for n in repeat_ids if n not in failed))
+                self.assertEqual(changed[f"{changed_side}_valid"], len(repeat_ids) - len(failed))
+                other = "base" if changed_side == "branch" else "branch"
+                self.assertEqual(changed[f"{other}_valid_repeats"], [1, 2])
+
     def test_analyze_cli_reports_a_zero_baseline_without_a_percent_delta(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = write_compare_results(Path(tmp), base_by_pair={1: 0})
