@@ -204,7 +204,13 @@ impl Hub {
                 requested.push(*sub);
             }
         }
-        self.guests.update(i, |g| g.debug_subscriptions = requested);
+        self.guests.update(i, |g| {
+            g.debug_subscriptions.clear();
+            g.debug_subscriptions.extend_from_slice(&requested);
+        });
+        self.lan
+            .shared
+            .roster_set_debug_subscriptions(conn, &requested);
     }
 
     /// `ServerDebugSubscribers.hasRequiredPermissions`: an op (an ops entry
@@ -240,6 +246,31 @@ impl Hub {
             .filter(|g| self.debug_subscriptions(g).contains(&subscription))
             .map(|g| g.conn)
             .collect()
+    }
+
+    /// `ServerDebugSubscribers.getSubscribersFor` across every hub: local guests and
+    /// players held by resident regions (through the shared roster), permission gate
+    /// included.
+    pub fn debug_subscriber_targets(&self, subscription: i32) -> Vec<(u32, super::PlayerSender)> {
+        let mut targets: Vec<(u32, super::PlayerSender)> = self
+            .guests
+            .iter()
+            .filter(|g| self.debug_subscriptions(g).contains(&subscription))
+            .map(|g| (g.conn, g.sender.clone()))
+            .collect();
+        for (conn, uuid, permission, sender) in self
+            .lan
+            .shared
+            .roster_debug_targets(subscription, |c| self.guest(c).is_some())
+        {
+            if permission >= 2
+                || self.ops.contains_key(&uuid)
+                || self.singleplayer_owner == Some(uuid)
+            {
+                targets.push((conn, sender));
+            }
+        }
+        targets
     }
 
     /// `ServerDebugSubscribers.hasAnySubscriberFor`.

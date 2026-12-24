@@ -3828,11 +3828,13 @@ impl Game<'_> {
     /// `HORIZON_TERRAIN_TIERS=0` keeps every column as it is.
     fn tier_terrain(&mut self) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let integrated = self.serving.is_some();
-        if !(integrated
-            || self.serving_flags.is_some()
-            || self.is_dedicated_server()
-            || self.regions.worker)
+        let flags = self
+            .serving
+            .as_ref()
+            .map(integrated::Serving::debug_flags)
+            .or_else(|| self.serving_flags.clone());
+        let integrated = flags.is_some();
+        if !(integrated || self.is_dedicated_server() || self.regions.worker)
             || !*ON.get_or_init(|| std::env::var("HORIZON_TERRAIN_TIERS").as_deref() != Ok("0"))
         {
             return;
@@ -3855,7 +3857,11 @@ impl Game<'_> {
                 .filter(|g| g.address == horizon_client::lan::conn::MEMORY_ADDRESS && !g.is_fake())
                 .count()
         });
-        let swaps = (integrated && windows <= 1).then(|| &*horizon_client::lan::handoff::SWAPS);
+        let split_players = flags
+            .as_ref()
+            .is_some_and(|flags| flags.has_split_players());
+        let swaps = (integrated && windows <= 1 && !split_players)
+            .then(|| &*horizon_client::lan::handoff::SWAPS);
         self.terrain_tiers
             .tick(self.ticks, &mut self.world.chunks, reach, swaps);
     }

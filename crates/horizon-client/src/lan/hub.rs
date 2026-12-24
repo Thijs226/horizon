@@ -1340,6 +1340,7 @@ impl Hub {
         for (k, v) in peer.item_ids.drain() {
             self.item_ids.entry(k).or_insert(v);
         }
+        self.pending_kicks.append(&mut peer.pending_kicks);
         self.restore_guest_order();
     }
 
@@ -1370,6 +1371,7 @@ impl Hub {
         for (k, v) in region.item_ids.drain() {
             self.item_ids.entry(k).or_insert(v);
         }
+        self.pending_kicks.append(&mut region.pending_kicks);
     }
 
     pub fn new(
@@ -1681,6 +1683,7 @@ impl Hub {
             info: self.player_info(g.uuid, &g.name, g.game_mode, 0),
             latency: g.latency.clone(),
             permission: g.permission,
+            debug_subscriptions: g.debug_subscriptions.clone(),
             chat_visibility: g.info.chat_visibility,
             scoreboard: None,
             place: Some(super::RosterPlace {
@@ -3560,7 +3563,9 @@ impl Hub {
     /// and kick a silent connection. The singleplayer owner answers no keep-alives, so
     /// it reads its kick reason instead. Shared by the server's hub and a region's.
     fn keep_connections_alive(&mut self) {
-        if !self.ticks.is_multiple_of(20) {
+        // A region's poll runs once per own tick; its `ticks` can jump with the server's copy,
+        // so it checks every poll instead of gating on a coordinator counter it does not advance.
+        if !self.region_shell && !self.ticks.is_multiple_of(20) {
             return;
         }
         for g in &self.guests {
@@ -4013,6 +4018,7 @@ impl Hub {
         // The connection's debug subscriptions die with it, as
         // `ServerDebugSubscribers.tick` prunes a gone player's entries.
         g.debug_subscriptions.clear();
+        self.lan.shared.roster_set_debug_subscriptions(g.conn, &[]);
         self.lan.shared.terrain.remove_player(g.conn);
         super::chunk_watch::unwatch_all(&mut self.chunk_watches, &mut g);
         if let Some(m) = g
@@ -5478,6 +5484,7 @@ impl Hub {
     /// assignments.
     pub fn reset_region_shell(&mut self) {
         self.ticks = 0;
+        self.pending_kicks.clear();
         self.encoder.forget_cache();
         self.clear_terrain_cache();
         self.entities.clear();
@@ -10031,6 +10038,7 @@ mod guest_lookup_and_tab_list_tests {
                 },
                 latency: Arc::new(std::sync::atomic::AtomicI32::new(10)),
                 permission: 0,
+                debug_subscriptions: Vec::new(),
                 chat_visibility: 0,
                 scoreboard: None,
                 place: None,

@@ -2517,13 +2517,13 @@ impl Game<'_> {
         if !self.is_dedicated_server() {
             return;
         }
-        let conns = match self.lan.as_ref() {
-            Some(host) => host.hub.debug_subscriber_conns(
+        let targets = match self.lan.as_ref() {
+            Some(host) => host.hub.debug_subscriber_targets(
                 horizon_protocol::packets::play::debug_subscription::DEDICATED_SERVER_TICK_TIME,
             ),
             None => Vec::new(),
         };
-        if conns.is_empty() {
+        if targets.is_empty() {
             // Logging is disabled, but vanilla still advances the full-tick
             // clock (`logFullTickTime`'s `lastTickNanos`), so the next
             // subscribed sample does not span the whole unsubscribed gap.
@@ -2540,10 +2540,9 @@ impl Game<'_> {
                 kind: horizon_protocol::packets::play::remote_debug_sample_type::TICK_TIME,
             },
         );
-        if let Some(host) = self.lan.as_ref() {
-            for conn in conns {
-                host.hub.send_to(conn, &packet);
-            }
+        let body = packet.encode();
+        for (_, sender) in targets {
+            sender.send(body.clone());
         }
     }
 

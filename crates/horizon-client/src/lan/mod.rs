@@ -1076,6 +1076,8 @@ pub struct RosterEntry {
     pub info: play::PlayerInfo,
     pub latency: Arc<std::sync::atomic::AtomicI32>,
     pub permission: u8,
+    /// The debug sample subscriptions the player asked for, kept for emitters on other hubs.
+    pub debug_subscriptions: Vec<i32>,
     /// The player's client chat visibility (`0` = full chat, `1` = system only, `2` = hidden).
     pub chat_visibility: i32,
     /// The scoreboard as this player's client has it, while the player is in another hub than the one whose tick
@@ -1284,6 +1286,36 @@ impl Shared {
                 self.roster_revision.fetch_add(1, Ordering::Release);
             }
         }
+    }
+    /// Replaces the debug sample subscriptions kept for a player in the roster.
+    pub fn roster_set_debug_subscriptions(&self, conn: u32, subscriptions: &[i32]) {
+        let mut roster = self.roster.lock().unwrap();
+        if let Some(entry) = roster.iter_mut().find(|entry| entry.conn == conn) {
+            entry.debug_subscriptions.clear();
+            entry.debug_subscriptions.extend_from_slice(subscriptions);
+        }
+    }
+    /// Subscribers of `subscription` held by other hubs, before the permission gate:
+    /// `(conn, uuid, permission, sender)`.
+    pub fn roster_debug_targets(
+        &self,
+        subscription: i32,
+        own: impl Fn(u32) -> bool,
+    ) -> Vec<(u32, u128, u8, PlayerSender)> {
+        self.roster
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|entry| !own(entry.conn) && entry.debug_subscriptions.contains(&subscription))
+            .map(|entry| {
+                (
+                    entry.conn,
+                    entry.uuid,
+                    entry.permission,
+                    entry.sender.clone(),
+                )
+            })
+            .collect()
     }
     pub fn roster_has(&self, conn: u32) -> bool {
         self.roster.lock().unwrap().iter().any(|e| e.conn == conn)

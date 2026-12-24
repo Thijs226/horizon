@@ -580,6 +580,9 @@ impl Spares {
         // in its host shell (taken back first: `Game::take_waiting_pearls_back` at the give sites
         // that end a region's life, and by the take-backs that empty the shell on a landing or a
         // merge). A shell that rides into the pool with pearls strands them between levels.
+        // A recycled shell runs no old tests: clear them and any active test environment.
+        game.reset_game_tests_on_recycle();
+        game.debug_charts.reset();
         // Replace the level's streamer with a dormant placeholder and tear down the old streamer
         // (generator workers, protos, light views, in-flight job registration) off the server thread.
         let dormant = game.streaming.dormant();
@@ -2027,6 +2030,8 @@ impl Game<'_> {
         self.lan_global_events.append(&mut w.lan_global_events);
         self.level_teleports.append(&mut w.level_teleports);
         self.server_trips.append(&mut w.server_trips);
+        // The region's running game tests move with its chunks and its test block.
+        self.take_game_tests_back(w);
         std::mem::take(&mut w.rand_sequences)
     }
 }
@@ -3550,7 +3555,6 @@ impl Game<'_> {
     /// What still gets through is refused where it would reach another game or the disk.
     pub(super) fn tick_region_phases(&mut self) -> Result<()> {
         use super::region_profile::{Phase, detail_lap, lap};
-        let began = std::time::Instant::now();
         let mut steps = horizon_client::spans::laps();
         // Keep `change_cause::active()` synced on the worker thread before any tasks, hooks,
         // player packets, or block ticks run (including tick 1).
@@ -3654,8 +3658,6 @@ impl Game<'_> {
         detail_lap(Phase::Save);
         steps.lap("region_save");
         self.publish_server_debug(self.dim);
-        let tick_method = began.elapsed();
-        self.emit_dedicated_tick_sample(began, tick_method);
         Ok(())
     }
 }
@@ -4213,6 +4215,18 @@ impl Game<'_> {
             // A command one of them has run and the other has still queued would run twice for the entities of
             // the first: the merge waits for the other's next tick.
             if self.regions.tasks.merge_would_repeat(a, b) {
+                continue;
+            }
+            // Two active test runners cannot share one game: keep both regions ticking until one finishes.
+            if set.games[ia]
+                .game
+                .as_ref()
+                .is_some_and(|g| g.has_active_game_tests())
+                && set.games[ib]
+                    .game
+                    .as_ref()
+                    .is_some_and(|g| g.has_active_game_tests())
+            {
                 continue;
             }
             let now = std::time::Instant::now();
@@ -7130,7 +7144,7 @@ pub(super) mod tests {
 
     #[test]
     #[ignore = "daily"]
-    fn worker_region_emits_dedicated_tick_sample() {
+    fn worker_region_does_not_emit_dedicated_tick_sample() {
         use horizon_protocol::packets::play::debug_subscription::DEDICATED_SERVER_TICK_TIME;
         with_worker_region(Dim::Overworld, |game, _| {
             game.options.execution_role = crate::game::execution_role::ExecutionRole::DedicatedServer;
@@ -7140,8 +7154,8 @@ pub(super) mod tests {
             game.tick_region_phases().unwrap();
             assert_eq!(
                 game.debug_charts.tick_times.len(),
-                1,
-                "a worker region tick logged its dedicated tick-time sample"
+                0,
+                "a worker region tick must not log a region-scoped tick-time sample"
             );
         });
     }
@@ -7162,6 +7176,54 @@ pub(super) mod tests {
 
     #[test]
     #[ignore = "daily"]
+    fn worker_region_invalidates_and_clears_unloaded_server_debug_values() {
+        with_worker_region(Dim::Overworld, |game, _| {
+            game.share_debug_request_for_test([8, 64, 8], false);
+            game.tick_region_phases().unwrap();
+            assert!(game.shared_debug_has_heights_for_test());
+
+            // Moving F3 to another chunk drops the old response before the next tick.
+            game.change_shared_debug_request_for_test(Some([648, 64, 8]), false);
+            assert!(
+                !game.shared_debug_has_heights_for_test(),
+                "a changed request must not show the previous chunk's values"
+            );
+            game.tick_region_phases().unwrap();
+            assert!(
+                !game.shared_debug_has_heights_for_test(),
+                "a worker that owns no requested chunk must not publish stale values"
+            );
+
+            // A non-owning worker sharing the flags must not clear another worker's valid response.
+            game.change_shared_debug_request_for_test(Some([8, 64, 8]), false);
+            game.tick_region_phases().unwrap();
+            assert!(game.shared_debug_has_heights_for_test());
+            let mut other = spare_game(game);
+            other.dim = game.dim;
+            other.regions.worker = true;
+            other.world.chunks.clear();
+            let mut link = game.regions.link.as_ref().unwrap().clone();
+            link.id = 8;
+            other.regions.link = Some(link);
+            other.copy_shared_debug_flags_for_test(game);
+            other.publish_server_debug_for_test();
+            assert!(
+                game.shared_debug_has_heights_for_test(),
+                "a non-owning worker must not clear another worker's response"
+            );
+
+            // The owning worker clears old values when its requested chunk unloads.
+            game.world.chunks.remove(&(0, 0));
+            game.tick_region_phases().unwrap();
+            assert!(
+                !game.shared_debug_has_heights_for_test(),
+                "an owning worker publishes the unloaded fallback for its own unloaded chunk"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn worker_region_ticks_game_tests() {
         with_worker_region(Dim::Overworld, |game, _| {
             game.install_region_game_test();
@@ -7171,6 +7233,93 @@ pub(super) mod tests {
                 game.region_game_test_passed(),
                 "a worker region tick must progress its game tests"
             );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn guest_started_game_test_survives_region_merge_and_reports_once() {
+        crate::game::region_teleport_tests::on_server_stack(|| {
+            region_of_two_far_players(|a, spare, shared, spares| {
+                let world = tempfile::tempdir().unwrap();
+                a.world_root = world.path().to_path_buf();
+                spares.give(spare);
+                a.streaming.paused = true;
+                let mut born = a.region_topology().born.into_iter().next().unwrap();
+                born.game.streaming.paused = true;
+                born.game.build_registries();
+                born.game.ensure_datapacks();
+                born.game.snapshot_test_defs().unwrap();
+                let hub = &mut born.game.lan.as_mut().unwrap().hub;
+                hub.config.guest_commands = true;
+                hub.update_guest(13, |g| {
+                    g.permission = 2;
+                    g.placed = true;
+                    g.loaded = true;
+                })
+                .unwrap();
+                assert!(
+                    born.game.run_guest_command(crate::game::lan_actions::GuestCommand {
+                        conn: 13,
+                        command: "test run minecraft:always_pass".into(),
+                        permission: 2,
+                        integrated: false,
+                        quiet: false,
+                    }),
+                    "the guest starts a game test in its region"
+                );
+                assert!(born.game.region_has_active_game_tests_for_test());
+                assert!(!a.region_has_active_game_tests_for_test());
+
+                let id = a.regions.link.as_ref().unwrap().id;
+                shared.map.reassign(born.id, id);
+                a.absorb_region(&mut born.game);
+                assert!(
+                    born.game.region_game_tests_empty_for_test(),
+                    "the absorbed shell keeps no test runner"
+                );
+                assert!(
+                    a.region_has_active_game_tests_for_test(),
+                    "the active runner moves to the absorbing region with its test block"
+                );
+
+                let mut result_lines = Vec::new();
+                let mut passed = false;
+                for _ in 0..20 {
+                    a.tick_region_phases().unwrap();
+                    result_lines.extend(a.region_game_test_result_lines_for_test());
+                    if a.region_game_test_passed() {
+                        passed = true;
+                        break;
+                    }
+                }
+                assert!(passed, "the merged region finishes the guest's test");
+                for _ in 0..3 {
+                    a.tick_region_phases().unwrap();
+                    result_lines.extend(a.region_game_test_result_lines_for_test());
+                }
+                assert_eq!(
+                    result_lines
+                        .iter()
+                        .filter(|line| line.contains("passed!"))
+                        .count(),
+                    1,
+                    "the test result is reported exactly once: {result_lines:?}"
+                );
+
+                // Spares::give also clears a stale runner and the tick-chart clock.
+                let mut dirty = spare_game(a);
+                dirty.install_region_game_test();
+                dirty
+                    .debug_charts
+                    .log_tick(std::time::Instant::now(), std::time::Duration::from_millis(1));
+                assert_eq!(dirty.debug_charts.tick_times.len(), 1);
+                spares.give(dirty);
+                let recycled = spares.take().unwrap();
+                assert!(recycled.region_game_tests_empty_for_test());
+                assert_eq!(recycled.debug_charts.tick_times.len(), 0);
+                spares.give(recycled);
+            });
         });
     }
 

@@ -578,6 +578,24 @@ pub(super) struct GameTests {
 }
 
 impl GameTests {
+    /// Whether tests are still running or waiting to run (a stopped runner and pending
+    /// output are not active work).
+    fn has_active_work(&self) -> bool {
+        self.runner.as_ref().is_some_and(|r| !r.stopped) || !self.ticker.is_empty()
+    }
+
+    /// Whether the shell holds any test state at all.
+    fn has_state(&self) -> bool {
+        self.runner.is_some()
+            || self.environment.is_some()
+            || !self.ticker.is_empty()
+            || !self.outbox.is_empty()
+            || !self.failed.is_empty()
+            || self.command_start
+            || self.ticking
+            || self.halting
+    }
+
     /// A test of the runner (placed or still to place) is in `dim`.
     pub(super) fn has_tests_in(&self, dim: Dim) -> bool {
         self.ticker.iter().any(|i| i.dim == dim)
@@ -636,6 +654,46 @@ impl Game<'_> {
         self.track_and_start_batches(batches, options);
     }
     // ---- GameTestRunner / GameTestTicker ----
+
+    /// Whether this game has a test runner in flight or tests waiting to run.
+    pub(in crate::game) fn has_active_game_tests(&self) -> bool {
+        self.game_tests.has_active_work()
+    }
+
+    /// Moves a retreating region's game tests and runner state into this game with its chunks.
+    /// Region merges with two active runners wait; a landing with a busy destination keeps the
+    /// destination's runner and moves the completed output and failures across.
+    pub(in crate::game) fn take_game_tests_back(&mut self, source: &mut Game<'_>) {
+        if !source.game_tests.has_state() {
+            return;
+        }
+        let mut incoming = std::mem::take(&mut source.game_tests);
+        self.game_tests.next_id = self.game_tests.next_id.max(incoming.next_id);
+        self.game_tests.outbox.append(&mut incoming.outbox);
+        self.game_tests.failed.append(&mut incoming.failed);
+        if self.game_tests.has_active_work() {
+            if incoming.has_active_work() {
+                log::warn!(
+                    "region with an active game-test runner merged into a game with one already active"
+                );
+            }
+            return;
+        }
+        if incoming.has_active_work() {
+            self.game_tests.ticker.extend(incoming.ticker.drain(..));
+            self.game_tests.runner = incoming.runner.take();
+            self.game_tests.ticking = incoming.ticking;
+            self.game_tests.halting = incoming.halting;
+            self.game_tests.command_start = incoming.command_start;
+            self.game_tests.environment = incoming.environment.take();
+        }
+    }
+
+    /// Clears every test field and active environment before a shell goes back to the spares pool.
+    pub(in crate::game) fn reset_game_tests_on_recycle(&mut self) {
+        self.end_test_environment();
+        self.game_tests = GameTests::default();
+    }
 
     /// `GameTestTicker.clear`: a pass in progress halts at its end.
     pub(super) fn clear_game_tests(&mut self) {
@@ -1819,6 +1877,28 @@ impl Game<'_> {
             && self.game_tests.runner.as_ref().is_some_and(|r| {
                 r.tracked.len() == 1 && r.tracked[0].done && !r.tracked[0].failed
             })
+    }
+
+    /// Whether tests are still running or waiting to run.
+    pub(in crate::game) fn region_has_active_game_tests_for_test(&self) -> bool {
+        self.has_active_game_tests()
+    }
+
+    /// Whether a shell kept no test runner, ticker, output or failed-test list.
+    pub(in crate::game) fn region_game_tests_empty_for_test(&self) -> bool {
+        !self.game_tests.has_state()
+    }
+
+    /// The player-visible lines queued for the next test-output flush.
+    pub(in crate::game) fn region_game_test_result_lines_for_test(&self) -> Vec<String> {
+        self.game_tests
+            .outbox
+            .iter()
+            .filter_map(|out| match out {
+                Out::Players(text) => Some(text.plain()),
+                _ => None,
+            })
+            .collect()
     }
 }
 
