@@ -179,9 +179,11 @@ impl SaveRounds {
             self.resave |= other.resave;
             self.last_save_error = None;
         } else {
-            // Landing back into the server game: keep any pending resave without clobbering the
-            // server's own `asked`/`completed` counters.
-            self.resave |= other.resave;
+            // Landing back into the server game: keep any pending resave (or a deferred/failed
+            // region save obligation) without clobbering the server's `asked`/`completed` counters.
+            // Dirty chunks remain dirty in the merged world, and `arrivals_region_home` retains
+            // unfinished arrival saves.
+            self.resave |= other.resave || other.due.is_some();
         }
         *other = SaveRounds::default();
     }
@@ -947,5 +949,16 @@ mod tests {
         assert_eq!(deferred.due, Some((2, true)));
         assert_eq!(deferred.due_at, None);
         assert!(!deferred.is_deferred(now));
+
+        // Landing a region with a still-pending save (e.g. after a failed flush) keeps `resave`.
+        let mut server = SaveRounds::default();
+        let mut failed_worker = SaveRounds {
+            saved: 1,
+            due: Some((2, false)),
+            due_at: None,
+            ..SaveRounds::default()
+        };
+        server.absorb(&mut failed_worker, false);
+        assert!(server.resave);
     }
 }
