@@ -187,6 +187,25 @@ class StateDumpDiffTest(unittest.TestCase):
                 found = diffs([tick(0, [a])], [tick(0, [b])])
                 self.assertEqual([(x, y) for _, _, _, x, y in found], [(a, None), (None, b)])
 
+    def test_disjoint_known_uuids_do_not_rescan_left_entities(self):
+        class CountedEntity(dict):
+            uuid_reads = 0
+
+            def get(self, key, default=None):
+                if key == 'uuid':
+                    CountedEntity.uuid_reads += 1
+                return super().get(key, default)
+
+        size = 100
+        left = [CountedEntity(entity(uuid=f'left-{i}')) for i in range(size)]
+        right = [entity(uuid=f'right-{i}') for i in range(size)]
+        found = state_dump.diff_tick(tick(0, left), tick(0, right), False)
+        self.assertEqual([(x, y) for _, x, y in found],
+                         [(entity, None) for entity in left] + [(None, entity) for entity in right])
+        # Every left entity should be inspected a bounded number of times, not
+        # once for every incompatible right entity. No wall-clock threshold.
+        self.assertLessEqual(CountedEntity.uuid_reads, 10 * size)
+
     def test_fallback_prefers_known_to_anonymous_before_two_anonymous(self):
         known_a = entity()
         known_b = entity(uuid='00000000-0000-0000-0000-000000000002')

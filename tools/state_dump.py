@@ -117,14 +117,23 @@ def diff_tick(a, b, strict):
     # with anonymous entities in both directions before matching two anonymous
     # entities, which would otherwise steal the only eligible match for a known UUID.
     # Within each pass, retain input order and never pair two different known UUIDs.
+    # Partition unmatched candidates once, avoiding a scan of all known UUIDs
+    # for every unmatched known UUID when neither dump contains anonymous entities.
+    a_by_known = {False: [], True: []}
+    for entity in a_entities:
+        if id(entity) not in matched_a:
+            a_by_known[bool(entity.get('uuid'))].append(entity)
     for a_known, b_known in ((False, True), (True, False), (False, False)):
+        candidates = a_by_known[a_known]
+        if not candidates:
+            continue
         remaining = []
         for entity in leftover_b:
             if bool(entity.get('uuid')) != b_known:
                 remaining.append(entity)
                 continue
-            match = next((e for e in a_entities
-                          if id(e) not in matched_a and bool(e.get('uuid')) == a_known
+            match = next((e for e in candidates
+                          if id(e) not in matched_a
                           and e.get('type') == entity.get('type') and e.get('pos') == entity.get('pos')), None)
             if match is None:
                 remaining.append(entity)
