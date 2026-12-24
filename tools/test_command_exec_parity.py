@@ -758,7 +758,7 @@ def main():
               'commands': total, 'mismatches': len(mismatches), 'groups': summary,
               'comparison_overrides': [
                   {'cmd': op['cmd'], 'comparison': op['comparison'],
-                   'vanilla_results': v['results'], 'rust_results': r['results']}
+                   'vanilla_results': v.get('results'), 'rust_results': r.get('results')}
                   for op, v, r in zip(recorded_ops, vanilla, rust) if op.get('comparison')],
               'vanilla_help_projection': {
                   'excluded_native_roots': sorted(HORIZON_ONLY_COMMAND_ROOTS),
@@ -1053,7 +1053,9 @@ def compare(v, r, comparison=None):
 
 def render(record):
     lines = [''.join(span[0] for span in m) for m in record['messages']]
-    return json.dumps({'messages': lines, 'styles': [[span[1] for span in m] for m in record['messages']], 'results': record['results']}, ensure_ascii=False)
+    # Missing callback fields are already mismatches; keep reporting them. The
+    # untouched raw rows in mismatches.jsonl retain missing versus explicit null.
+    return json.dumps({'messages': lines, 'styles': [[span[1] for span in m] for m in record['messages']], 'results': record.get('results')}, ensure_ascii=False)
 
 
 if __name__ == '__main__':

@@ -1,7 +1,17 @@
 """Per-operation presence gates keep raw random counts and strict defaults."""
 import copy
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from contextlib import redirect_stdout
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
+from tools import test_command_exec_parity as harness
 from tools.test_command_exec_parity import compare, compare_strict, unordered_attributes
 
 
@@ -113,6 +123,100 @@ class CommandComparisonTests(unittest.TestCase):
         wrong_style['messages'][0][0][1][1] = True
         self.assertEqual(compare(saved, wrong_style), 'messages')
         self.assertEqual(compare(finalized, {**finalized, 'results': [[True, 0]]}), 'results')
+
+class CommandReportTests(unittest.TestCase):
+    def run_report(self, build, vanilla, rust, comparison=None, strict=False, limit=40,
+                   expect_mismatch=True, allow_gaps=False):
+        op = {'op': 'cmd', 'cmd': vanilla['cmd']}
+        if comparison:
+            op['comparison'] = comparison
+        groups = [('report fixture', [op])]
+        lock = {'minecraft': {'version': '26.4.1', 'java_major': '25'}}
+
+        # Substitute just the external compiler/game capture producers. The
+        # actual main function reads these files, compares, prints and writes reports.
+        def java(command, **_):
+            if command[0] == 'java':
+                Path(command[-2]).write_text(json.dumps(vanilla) + '\n', encoding='utf-8')
+            elif command[0] != 'javac':
+                self.fail(f'unexpected subprocess: {command}')
+            return SimpleNamespace(returncode=0)
+
+        def native(_, **kwargs):
+            Path(kwargs['env']['HORIZON_COMMAND_OUTPUT']).write_text(json.dumps(rust) + '\n', encoding='utf-8')
+            return SimpleNamespace(returncode=0)
+
+        args = ['command_exec', '--work-dir', str(build), '--binary', harness.__file__,
+                '--only', 'report fixture', '--limit', str(limit)]
+        if strict:
+            args.append('--merchant-gate-fixture')
+        if allow_gaps:
+            args.append('--allow-gaps')
+        output = io.StringIO()
+        with patch.object(harness.base, 'verify_artifacts', return_value=(lock, {'server': build / 'unused.jar'}, [])), \
+                patch.object(harness.corpus_module, 'groups', return_value=groups), \
+                patch.object(harness.corpus_module, 'group_setup', return_value=[]), \
+                patch.dict(sys.modules, {'merchant_gate_corpus': SimpleNamespace(cases=lambda: [op])}), \
+                patch.object(harness, 'subprocess', SimpleNamespace(run=java, STDOUT=subprocess.STDOUT)), \
+                patch.object(harness, 'run_game', side_effect=native), patch.object(sys, 'argv', args), redirect_stdout(output):
+            if expect_mismatch and not allow_gaps:
+                with self.assertRaisesRegex(SystemExit, '1 command execution mismatches'):
+                    harness.main()
+            else:
+                harness.main()
+        return output.getvalue()
+
+    def test_missing_results_writes_mismatch_and_report(self):
+        expected = CommandComparisonTests.record(1)
+        cases = ((None, False, 40, 'results'), (None, True, 40, 'strict_record'),
+                 ('positive_result', False, 0, 'positive_result'),
+                 ('positive_result', False, 40, 'positive_result'),
+                 ('vanilla_help', False, 0, 'vanilla_help'))
+        for comparison, strict, limit, kind in cases:
+            for missing_side in ('vanilla', 'rust'):
+                with self.subTest(comparison=comparison, strict=strict, limit=limit, missing=missing_side), \
+                        tempfile.TemporaryDirectory() as tmp:
+                    build = Path(tmp)
+                    valid = copy.deepcopy(expected)
+                    if comparison == 'vanilla_help':
+                        valid['cmd'] = '/help'
+                        valid['messages'] = [[['/say text', [None, False, False, False, False, False]]]]
+                        # If the raw vanilla result is absent, exact validation still classifies it as results.
+                        actual_kind = 'results' if missing_side == 'vanilla' else 'vanilla_help'
+                    else:
+                        actual_kind = kind
+                    missing = {key: value for key, value in valid.items() if key != 'results'}
+                    vanilla, rust = (missing, valid) if missing_side == 'vanilla' else (valid, missing)
+                    output = self.run_report(build, vanilla, rust, comparison, strict, limit)
+                    mismatch = json.loads((build / 'mismatches.jsonl').read_text(encoding='utf-8'))
+                    self.assertEqual(mismatch['kind'], actual_kind)
+                    self.assertEqual((mismatch['vanilla'], mismatch['rust']), (vanilla, rust))
+                    report = json.loads((build / 'report.json').read_text(encoding='utf-8'))
+                    self.assertEqual((report['commands'], report['mismatches']), (1, 1))
+                    if comparison:
+                        self.assertEqual(report['comparison_overrides'], [{
+                            'cmd': valid['cmd'], 'comparison': comparison,
+                            'vanilla_results': vanilla.get('results'), 'rust_results': rust.get('results'),
+                        }])
+                    else:
+                        self.assertEqual(report['comparison_overrides'], [])
+                    self.assertIn('total: 0/1 commands match', output)
+                    if limit:
+                        self.assertIn('"results": null', output)
+                        self.assertIn('"results": [[true, 1]]', output)
+
+    def test_report_keeps_raw_callbacks_for_valid_and_null_inputs(self):
+        valid = CommandComparisonTests.record(1)
+        for rust, mismatch in ((valid, False), ({**valid, 'results': None}, True)):
+            with self.subTest(rust=rust), tempfile.TemporaryDirectory() as tmp:
+                build = Path(tmp)
+                self.run_report(build, valid, rust, 'positive_result',
+                                expect_mismatch=mismatch, allow_gaps=mismatch)
+                report = json.loads((build / 'report.json').read_text(encoding='utf-8'))
+                self.assertEqual(report['mismatches'], int(mismatch))
+                self.assertEqual(report['comparison_overrides'][0]['vanilla_results'], valid['results'])
+                self.assertEqual(report['comparison_overrides'][0]['rust_results'], rust['results'])
+
 
 class HelpUsageComparisonTests(unittest.TestCase):
     PLAIN = [None] + [False] * 5
