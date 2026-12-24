@@ -1,1 +1,1 @@
-test(net): cover Horizon servers that do not share a matching mod list
+fix(regions): run the missing server tick duties in regions
