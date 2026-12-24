@@ -253,9 +253,10 @@ In a `gui_paint` buffer the same call is `GuiDraw::Triangles(Vec<[GuiVertex; 3]>
 
 `DrawContext::sprite_quad(name, corners, uv, tint)` draws a sprite or a live dynamic texture as one
 textured quad. `corners` are its four corners in GUI pixels in order round it, and `uv` gives each
-corner's texture coordinate in sprite units: `[0.0, 0.0]` is the sprite's top left, `[1.0, 1.0]` its
-bottom right, and values beyond that repeat. A rotated map tile, a tilted inventory preview or a
-skewed panel is one call.
+corner's texture coordinate in sprite units: `[0.0, 0.0]` is the sprite's top left and `[1.0, 1.0]`
+its bottom right. For a GUI sprite every UV must stay in `0.0..=1.0`; a live dynamic texture
+samples UVs with its own sampler (repeat by default). A rotated map tile, a tilted inventory
+preview or a skewed panel is one call.
 
 ```rust,ignore
 fn gui_render_post(&self, _: &dyn ClientHost, event: &mut GuiRenderPostEvent<'_>) {
@@ -279,8 +280,9 @@ fn gui_render_post(&self, _: &dyn ClientHost, event: &mut GuiRenderPostEvent<'_>
   (`push_clip`) as `triangles` does.
 - **Tint.** `tint` is straight-alpha ARGB (`0xAARRGGBB`) that multiplies every texel; `None` leaves
   the colours unchanged.
-- **Refusals.** An unknown or freed sprite, or a corner, UV or translation that is NaN or infinite
-  (before or after translation), returns `false` and draws nothing.
+- **Refusals.** An unknown or freed sprite, a GUI sprite UV outside `0.0..=1.0`, or a corner, UV
+  or translation that is NaN or infinite (before or after translation), returns `false` and
+  draws nothing.
 
 ## Branded loading overlay (native client)
 

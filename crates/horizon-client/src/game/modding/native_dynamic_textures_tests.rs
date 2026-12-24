@@ -398,6 +398,78 @@ fn sprite_quad_maps_uvs_for_atlas_sprites_and_dynamic_textures() {
         assert_eq!(v.color, color);
     }
 
+    // A live dynamic texture accepts UVs beyond one tile and keeps them for its sampler.
+    let tiled = [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]];
+    let mut batch = HudBatch::scratch(SIZE);
+    assert!(draw_sprite_quad(
+        &atlas,
+        &textures,
+        &mut batch,
+        "api-only:canvas",
+        corners,
+        tiled,
+        None,
+        [0.0, 0.0],
+    ));
+    assert_eq!(batch.vertices.len(), 6);
+    assert_eq!(batch.blends.len(), 1);
+    for (i, v) in batch.vertices.iter().enumerate() {
+        assert_eq!(v.uv, tiled[[0, 1, 2, 0, 2, 3][i]]);
+    }
+
+    // Clipping an axis-aligned quad with non-affine UVs keeps the original triangles' UVs.
+    let mut batch = HudBatch::scratch(SIZE);
+    let full = [[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]];
+    let non_affine = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0]];
+    assert!(draw_sprite_quad(
+        &atlas,
+        &textures,
+        &mut batch,
+        "test:panel",
+        full,
+        non_affine,
+        None,
+        [0.0, 0.0],
+    ));
+    batch.clip_since(0, 0.0, 0.0, 50.0, 50.0);
+    assert!(!batch.vertices.is_empty());
+    assert!(
+        batch
+            .vertices
+            .iter()
+            .all(|v| v.pos[0] >= 0.0 && v.pos[0] <= 50.0 && v.pos[1] >= 0.0 && v.pos[1] <= 50.0)
+    );
+    assert!(
+        batch
+            .vertices
+            .iter()
+            .filter(|v| v.pos == [50.0, 50.0])
+            .all(|v| v.uv == [0.5, 0.75]),
+        "a clipped non-affine quad must keep its triangle UVs: {:?}",
+        batch
+            .vertices
+            .iter()
+            .map(|v| (v.pos, v.uv))
+            .collect::<Vec<_>>()
+    );
+
+    // A GUI sprite refuses UVs outside its atlas rect instead of sampling neighboring sprites.
+    let crossing = [[0.0, 0.0], [2.0, 0.0], [2.0, 1.0], [0.0, 1.0]];
+    let mut batch = HudBatch::scratch(SIZE);
+    for span in [crossing, [[-0.1, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]] {
+        assert!(!draw_sprite_quad(
+            &atlas,
+            &textures,
+            &mut batch,
+            "test:panel",
+            corners,
+            span,
+            None,
+            [0.0, 0.0],
+        ));
+    }
+    assert!(batch.vertices.is_empty() && batch.blends.is_empty());
+
     // Unknown or freed sprites and non-finite coordinates draw nothing.
     let mut batch = HudBatch::scratch(SIZE);
     let mut bad_corners = corners;

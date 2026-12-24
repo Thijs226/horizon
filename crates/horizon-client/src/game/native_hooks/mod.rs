@@ -140,8 +140,9 @@ pub(in crate::game) fn draw_gui_sprite(
 
 /// [`DrawContext::sprite_quad`](mod_api::DrawContext::sprite_quad): corners in GUI pixels moved
 /// by `translation`, each with a UV corner in sprite units. A live dynamic texture binds its
-/// standalone texture; a GUI sprite maps the UVs into its atlas rect. False, with nothing drawn,
-/// for an unknown sprite or a non-finite corner, UV or translation.
+/// standalone texture and samples UVs with its own sampler; a GUI sprite maps UVs in its
+/// `0..=1` bounds into its atlas rect. False, with nothing drawn, for an unknown sprite, a UV
+/// outside `0..=1` on a GUI sprite, or a non-finite corner, UV or translation.
 pub(in crate::game) fn draw_sprite_quad(
     atlas: &horizon_client::hud::HudAtlas,
     dynamic_textures: &horizon_client::hud::dynamic_textures::DynamicTextures,
@@ -173,6 +174,12 @@ pub(in crate::game) fn draw_sprite_quad(
     let Some(r) = atlas.gui_lookup(name) else {
         return false;
     };
+    if uv
+        .iter()
+        .any(|&[u, v]| !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v))
+    {
+        return false;
+    }
     let (du, dv) = (r.u1 - r.u0, r.v1 - r.v0);
     batch.quad(
         corners,

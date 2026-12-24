@@ -111,11 +111,12 @@ pub trait DrawContext {
     /// A quad of corners `corners` in order round it in GUI pixels, showing sprite `name`
     /// (same names as [`sprite`](Self::sprite): GUI sprites such as `container/slot` or
     /// `mymod:panel`, dynamic textures and registered atlas sprites), with `uv` the texture
-    /// coordinates of each corner in sprite units (0 to 1 is the sprite once; beyond that it
-    /// repeats), every texel multiplied by `tint` (`0xAARRGGBB`) when there is one.
-    /// Follows the current translation and clip ([`push_clip`](Self::push_clip)) as `triangles`
-    /// does. False, with nothing drawn, when there is no such sprite or a corner, UV or
-    /// translation is not finite.
+    /// coordinates of each corner in sprite units (0 to 1 is the sprite once), every texel
+    /// multiplied by `tint` (`0xAARRGGBB`) when there is one. For an atlas sprite every UV must
+    /// stay in `0..=1`; a live dynamic texture samples UVs with its own sampler (repeat by
+    /// default). Follows the current translation and clip ([`push_clip`](Self::push_clip)) as
+    /// `triangles` does. False, with nothing drawn, when there is no such sprite, a corner, UV or
+    /// translation is not finite, or an atlas sprite's UV is outside `0..=1`.
     fn sprite_quad(
         &mut self,
         name: &str,

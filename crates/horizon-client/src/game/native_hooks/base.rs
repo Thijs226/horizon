@@ -4853,8 +4853,10 @@ impl Game<'_> {
     }
     /// A quad of corners `corners` (in GUI pixels, in order round it) showing sprite `name`, with
     /// `uv` the texture coordinates of each corner in sprite units, every texel multiplied by
-    /// `tint` (`0xAARRGGBB`) when there is one. False, with nothing drawn, when there is no such
-    /// sprite or a corner, UV or `translation` is not finite.
+    /// `tint` (`0xAARRGGBB`) when there is one. Atlas sprite UVs must stay in `0..=1`; dynamic
+    /// textures sample with their own sampler. False, with nothing drawn, when there is no such
+    /// sprite, a corner, UV or `translation` is not finite, or an atlas sprite UV is outside
+    /// `0..=1`.
     pub(in crate::game) fn native_sprite_quad(
         &self,
         batch: &mut HudBatch,
