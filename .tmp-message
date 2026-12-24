@@ -1,1 +1,1 @@
-feature(mod-api): expose client map revision counter
+fix(mod-api): make sampler non-exhaustive and cover nearest filtering
