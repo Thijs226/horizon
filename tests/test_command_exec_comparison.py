@@ -131,7 +131,7 @@ class CommandReportTests(unittest.TestCase):
         if comparison:
             op['comparison'] = comparison
         groups = [('report fixture', [op])]
-        lock = {'minecraft': {'version': '26.4.1', 'java_major': '25'}}
+        lock = json.loads(harness.lab.LOCK.read_text(encoding='utf-8'))
 
         # Substitute just the external compiler/game capture producers. The
         # actual main function reads these files, compares, prints and writes reports.
