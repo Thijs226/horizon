@@ -25,8 +25,8 @@ jobs:
           for i in $(seq 0 11); do
             if git show "refs/remotes/tmp-push:.tmp-cmdp/p$i" > "/tmp/p$i" 2>/dev/null; then :; else rm -f "/tmp/p$i"; break; fi
           done
-          cat /tmp/p* > /tmp/delta.b64
-          base64 -d /tmp/delta.b64 | xz -d > /tmp/change.patch
+          cat /tmp/p* > /tmp/change.xz
+          xz -d -c /tmp/change.xz > /tmp/change.patch
           if git fetch --no-tags --depth=1 "$fork" "$target"; then
             :
           else
