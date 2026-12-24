@@ -1776,10 +1776,7 @@ impl Game<'_> {
     ) -> Option<R> {
         let i = self.boats.iter().position(|b| b.id == id && b.chest)?;
         self.unpack_boat_loot(i, false);
-        let result = self.edit_entity_slots(id, |slots, _| edit(slots));
-        // A save reads the boat, not the menu's copy.
-        self.store_cart_items((i32::MAX - 15, super::minecarts::CART_KEY_Y, id as i32));
-        result
+        self.edit_entity_slots(id, |slots, _| edit(slots))
     }
 
     /// `VehicleEntity.destroy(level, dropItem)`: the boat's item, carrying
