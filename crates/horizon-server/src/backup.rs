@@ -404,19 +404,15 @@ fn create_archive(
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         for name in FILES {
             let path = dir.join(name);
-            let bytes = match std::fs::read(&path) {
-                Ok(bytes) => bytes,
-                // Lists may not have been created yet. A dangling link, however, is an existing
-                // entry whose contents we could not read, not an absent optional file.
-                Err(e)
-                    if e.kind() == io::ErrorKind::NotFound
-                        && std::fs::symlink_metadata(&path)
-                            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
-                {
-                    continue;
-                }
-                Err(e) => return Err(format!("{}: {e}", path.display())),
-            };
+            // Check the entry itself before reading. An absent list is optional, but a
+            // dangling link or a file that disappears after discovery must fail the backup.
+            let failed = |e: io::Error| format!("{}: {e}", path.display());
+            match std::fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(failed(e)),
+                Ok(_) => {}
+            }
+            let bytes = std::fs::read(&path).map_err(failed)?;
             zip.start_file(name, options).map_err(|e| e.to_string())?;
             zip.write_all(&bytes).map_err(|e| e.to_string())?;
         }
