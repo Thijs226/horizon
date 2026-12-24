@@ -1,1 +1,1 @@
-test(maps): keep map revision test daily and cover flag and pixel bumps
+fix(maps): release map lock before map decoration callbacks
