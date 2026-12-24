@@ -238,9 +238,12 @@ fn tokens(expr: &str, macros: &Macros, budget: &Budget) -> Result<Vec<Token>, St
                 });
                 rest = &rest[len..];
             } else {
+                // `1f` is a float literal to GL drivers, even without a point or exponent.
+                let real = !hex && text.ends_with(['f', 'F']);
+                let digits = if real { &text[..text.len() - 1] } else { text };
                 out.push(Token::Num {
-                    value: int_literal(&rest[..len])? as f64,
-                    real: false,
+                    value: int_literal(digits)? as f64,
+                    real,
                 });
                 rest = &rest[len..];
             }
@@ -450,6 +453,8 @@ mod tests {
         assert_eq!(eval("0.7 > 0.5"), Ok(1));
         assert_eq!(eval(".25 * 4.0 == 1"), Ok(1));
         assert_eq!(eval("1.5f"), Ok(1));
+        assert_eq!(eval("1f / 2 == 0.5"), Ok(1));
+        assert_eq!(eval("0x1f == 31"), Ok(1));
         assert_eq!(eval("7 / 2"), Ok(3));
         assert_eq!(eval("SHADOW_RES == 2048.0"), Ok(1));
     }
