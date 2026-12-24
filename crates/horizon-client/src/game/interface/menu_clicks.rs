@@ -604,9 +604,8 @@ impl Game<'_> {
         menu.mod_result_hook = self.remote.is_none()
             && matches!(kind, Kind::Mod(_))
             && self.container.is_some()
-            && menu.registry_id().is_some_and(|id| {
-                mod_api::__private::menu_listens(mod_api::HookId::MenuResultTake, id)
-            });
+            && menu.registry_id().is_some()
+            && mod_api::__private::listened(mod_api::HookId::MenuSlotTake);
         menu.prepare_result_hook = kind == Kind::Smithing
             && self.remote.is_none()
             && mod_api::__private::listened(mod_api::HookId::PrepareSmithingResult);
@@ -797,7 +796,7 @@ impl Game<'_> {
         let crafted = std::mem::take(&mut menu.crafted);
         let brewed = std::mem::take(&mut menu.brewed);
         let brewed_potion_takes = std::mem::take(&mut menu.brewed_potion_takes);
-        let mod_result_takes = std::mem::take(&mut menu.mod_result_takes);
+        let mod_result_takes = menu.take_mod_result_notices();
         let equipped = std::mem::take(&mut menu.equipped);
         let item_crafted = std::mem::take(&mut menu.item_crafted);
         for (_, stack, _) in &item_crafted {
@@ -818,15 +817,15 @@ impl Game<'_> {
             if !mod_result_takes.is_empty()
                 && let (Some(menu_id), Some((x, y, z))) = (menu.registry_id(), self.container)
             {
-                let (player, entity_id) = (self.native_acting_id(), self.own_entity_id());
-                for (slot, stack) in &mod_result_takes {
-                    self.native_menu_result_take(
-                        player,
-                        entity_id,
+                let uuid = self.native_acting_id();
+                for (slot, taken, left) in &mod_result_takes {
+                    self.native_menu_slot_take(
+                        uuid,
                         menu_id,
-                        [x, y, z],
+                        Some([x, y, z]),
                         *slot,
-                        stack,
+                        taken,
+                        left.as_ref(),
                     );
                 }
             }

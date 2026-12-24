@@ -3545,11 +3545,13 @@ pub(crate) mod tests {
                 menu.mod_result_hook = true;
                 menu.set_slot(env, 1, Some(original.clone()));
                 menu.click(env, 1, button, input).unwrap();
+                let left = (moved < 7).then(|| counted(7 - moved));
                 assert_eq!(
-                    menu.mod_result_takes,
-                    [(1, counted(moved))],
+                    menu.take_mod_result_notices(),
+                    [(1, counted(moved), left)],
                     "{input:?} button {button}"
                 );
+                assert!(menu.take_mod_result_notices().is_empty());
                 assert_eq!(
                     menu.slot(1).map(|s| s.count),
                     (moved < 7).then_some(7 - moved)
@@ -3567,10 +3569,49 @@ pub(crate) mod tests {
             menu.set_slot(env, 2, Some(counted(63)));
             menu.click(env, 1, 0, Input::QuickMove).unwrap();
             assert_eq!(menu.slot(1), Some(&counted(6)));
-            assert_eq!(menu.mod_result_takes, [(1, counted(1))]);
-            menu.mod_result_takes.clear();
+            assert_eq!(
+                menu.take_mod_result_notices(),
+                [(1, counted(1), Some(counted(6)))]
+            );
             menu.click(env, 1, 0, Input::QuickMove).unwrap();
-            assert!(menu.mod_result_takes.is_empty());
+            assert!(menu.take_mod_result_notices().is_empty());
+
+            // Multiple real safe takes before a notice drain still describe
+            // one slot and the total removed, with its final remainder.
+            let mut menu = Menu::new(kind);
+            menu.mod_result_hook = true;
+            menu.set_slot(env, 1, Some(original.clone()));
+            assert_eq!(menu.safe_take(env, 1, 2, u32::MAX), Some(counted(2)));
+            assert_eq!(menu.safe_take(env, 1, 1, u32::MAX), Some(counted(1)));
+            assert_eq!(
+                menu.take_mod_result_notices(),
+                [(1, counted(3), Some(counted(4)))]
+            );
+            assert!(menu.take_mod_result_notices().is_empty());
+
+            // PickupAll may actually take from two declared result slots in
+            // one click. Each slot is told once, with its own final remainder.
+            let both_results = Kind::Mod(Box::leak(Box::new(crate::containers::ModMenuType {
+                id: "test:two_results",
+                slots: 2,
+                data_slots: 0,
+                results: vec![0, 1],
+                inputs: vec![],
+                links: None,
+                crafting: None,
+                player_equipment: false,
+            })));
+            let mut menu = Menu::new(both_results);
+            menu.mod_result_hook = true;
+            menu.set_slot(env, 0, Some(counted(2)));
+            menu.set_slot(env, 1, Some(counted(3)));
+            menu.carried = Some(counted(1));
+            menu.click(env, 2, 0, Input::PickupAll).unwrap();
+            assert_eq!(menu.carried, Some(counted(6)));
+            assert_eq!(
+                menu.take_mod_result_notices(),
+                [(0, counted(2), None), (1, counted(3), None)]
+            );
 
             // Ordinary slots, empty results and menus with no listener are silent.
             let mut menu = Menu::new(kind);
@@ -3578,11 +3619,11 @@ pub(crate) mod tests {
             menu.set_slot(env, 0, Some(original.clone()));
             menu.click(env, 0, 0, Input::QuickMove).unwrap();
             menu.click(env, 1, 0, Input::Pickup).unwrap();
-            assert!(menu.mod_result_takes.is_empty());
+            assert!(menu.take_mod_result_notices().is_empty());
             menu.mod_result_hook = false;
             menu.set_slot(env, 1, Some(original.clone()));
             menu.click(env, 1, 0, Input::Pickup).unwrap();
-            assert!(menu.mod_result_takes.is_empty());
+            assert!(menu.take_mod_result_notices().is_empty());
         });
 
         // A predicting client must never record an authoritative notification.
@@ -3592,7 +3633,7 @@ pub(crate) mod tests {
             menu.mod_result_hook = true;
             menu.set_slot(env, 1, Some(original.clone()));
             menu.click(env, 1, 0, Input::Pickup).unwrap();
-            assert!(menu.mod_result_takes.is_empty());
+            assert!(menu.take_mod_result_notices().is_empty());
         });
     }
 
