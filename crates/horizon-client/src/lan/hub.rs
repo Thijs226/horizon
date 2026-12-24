@@ -480,8 +480,12 @@ pub struct Hub {
     failed_logout_saves: crate::fast_hash::FxHashSet<u128>,
     /// A native mod listens to `player_move`: a changed report waits for the game ([`pending_move`]).
     pub moves_listened: bool,
-    /// A native mod listens to `serverbound_packet`: each packet waits for the game ([`heard_packet`]).
+    /// A native mod listens to `serverbound_packet`, or to every packet of
+    /// `serverbound_packet_body`: each packet waits for the game ([`heard_packet`]).
     pub packets_listened: bool,
+    /// Protocol ids of play packets selected by a filtered native `serverbound_packet_body`
+    /// listener: held for the mods when `packets_listened` is false.
+    pub body_packet_ids: Vec<i32>,
     /// The packet the game is ruling on, and the guest whose next packet it passed.
     heard: Option<HeardPacket>,
     heard_pass: Option<u32>,
@@ -1475,6 +1479,7 @@ impl Hub {
             failed_logout_saves: Default::default(),
             moves_listened: false,
             packets_listened: false,
+            body_packet_ids: Vec::new(),
             heard: None,
             heard_pass: None,
             move_packets_listened: false,

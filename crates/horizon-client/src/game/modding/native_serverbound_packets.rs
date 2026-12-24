@@ -10,6 +10,20 @@ fn body_of(packet: &S) -> Vec<u8> {
     reader.rest().to_vec()
 }
 
+/// The protocol id a packet type id in `#[listener(packets = ...)]` names, when it is a
+/// serverbound play packet.
+pub(super) fn play_packet_id(filter: &str) -> Option<i32> {
+    let path = match filter.split_once(':') {
+        Some((namespace, path)) if namespace.is_empty() || namespace == "minecraft" => path,
+        Some(_) => return None,
+        None => filter,
+    };
+    horizon_protocol::ids::play::serverbound::NAMES
+        .iter()
+        .position(|name| *name == path)
+        .and_then(|id| i32::try_from(id).ok())
+}
+
 /// What a mod's edit of `body` makes of `packet`: None when it left the bytes alone, the packet
 /// decoded from the new bytes otherwise, or an error when they are no packet of that type.
 fn rewritten(packet: &S, original: &[u8], body: &[u8]) -> Option<horizon_protocol::Result<S>> {
@@ -25,20 +39,25 @@ impl Game<'_> {
         let heard = self.lan.as_ref().and_then(|host| {
             let (player, packet) = host.hub.heard_packet(conn)?;
             let view = super::native_hooks::serverbound_packet_view(packet);
-            Some((player, view, packet.clone(), body_of(packet)))
+            let body_listened = mod_api::__private::serverbound_packet_body_listened(&view);
+            Some((player, view, packet.clone(), body_listened))
         });
         let mut canceled = false;
         let mut replacement = None;
-        if let Some((player, view, packet, original)) = heard {
-            let mut body = original.clone();
-            let listened = mod_api::__private::listened(mod_api::HookId::ServerboundPacketBody);
+        if let Some((player, view, packet, body_listened)) = heard {
+            let mut original = Vec::new();
+            let mut body = Vec::new();
+            let mut body_ran = false;
             self.as_guest(conn, |game| {
                 game.native_serverbound_packet(player, &view, &mut canceled);
-                if !canceled && listened {
+                if !canceled && body_listened {
+                    original = body_of(&packet);
+                    body = original.clone();
+                    body_ran = true;
                     game.native_serverbound_packet_body(player, &view, &mut body, &mut canceled);
                 }
             });
-            if !canceled && listened {
+            if !canceled && body_ran {
                 match rewritten(&packet, &original, &body) {
                     None => {}
                     Some(Ok(new)) => replacement = Some(new),
@@ -72,6 +91,16 @@ mod tests {
             pitch: 0.0,
             flags: 1,
         })
+    }
+
+    #[test]
+    fn packet_selection_names_resolve_to_serverbound_play_ids() {
+        use horizon_protocol::ids::play::serverbound::SIGN_UPDATE;
+        assert_eq!(play_packet_id("minecraft:sign_update"), Some(SIGN_UPDATE));
+        assert_eq!(play_packet_id("sign_update"), Some(SIGN_UPDATE));
+        assert_eq!(play_packet_id(":sign_update"), Some(SIGN_UPDATE));
+        assert_eq!(play_packet_id("example:sign_update"), None);
+        assert_eq!(play_packet_id("minecraft:not_a_packet"), None);
     }
 
     #[test]

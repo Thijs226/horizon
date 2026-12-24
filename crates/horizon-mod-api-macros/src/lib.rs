@@ -66,11 +66,42 @@ fn cfg_attributes(method: &ImplItemFn) -> Vec<syn::Attribute> {
         .collect()
 }
 
-/// A method's `#[listener(priority = …, receive_cancelled)]`, removed from the method.
+/// Packet type ids a `serverbound_packet_body` listener selects.
+struct PacketSelection {
+    paths: Vec<syn::LitStr>,
+    /// The option's span, for the error when it is put on another hook.
+    span: proc_macro2::Span,
+}
+
+impl syn::parse::Parse for PacketSelection {
+    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+        let paths = if input.peek(syn::LitStr) {
+            vec![input.parse()?]
+        } else if input.peek(syn::token::Bracket) {
+            let content;
+            syn::bracketed!(content in input);
+            syn::punctuated::Punctuated::<syn::LitStr, syn::Token![,]>::parse_terminated(&content)?
+                .into_iter()
+                .collect()
+        } else {
+            return Err(input.error("expected a packet type id or a list of them"));
+        };
+        if !input.is_empty() {
+            return Err(input.error("unexpected tokens after the packet list"));
+        }
+        Ok(Self {
+            paths,
+            span: proc_macro2::Span::call_site(),
+        })
+    }
+}
+
+/// A method's `#[listener(priority = …, receive_cancelled, packets = …)]`, removed from the method.
 struct ListenerOptions {
     priority: syn::Expr,
     /// The attribute's span, for the error when the hook has no cancel to receive.
     receive_cancelled: Option<proc_macro2::Span>,
+    packets: Option<PacketSelection>,
 }
 
 /// Takes `method`'s `#[listener]`, if it has one.
@@ -96,6 +127,7 @@ fn take_listener(method: &mut ImplItemFn) -> syn::Result<Option<ListenerOptions>
     let mut options = ListenerOptions {
         priority: syn::parse_quote!(0),
         receive_cancelled: None,
+        packets: None,
     };
     attr.parse_nested_meta(|meta| {
         if meta.path.is_ident("priority") {
@@ -104,8 +136,18 @@ fn take_listener(method: &mut ImplItemFn) -> syn::Result<Option<ListenerOptions>
         } else if meta.path.is_ident("receive_cancelled") {
             options.receive_cancelled = Some(meta.path.get_ident().unwrap().span());
             Ok(())
+        } else if meta.path.is_ident("packets") {
+            let span = meta
+                .path
+                .get_ident()
+                .map(|ident| ident.span())
+                .unwrap_or_else(proc_macro2::Span::call_site);
+            let mut selection: PacketSelection = meta.value()?.parse()?;
+            selection.span = span;
+            options.packets = Some(selection);
+            Ok(())
         } else {
-            Err(meta.error("expected `priority = <i32>` or `receive_cancelled`"))
+            Err(meta.error("expected `priority = <i32>`, `receive_cancelled` or `packets = [...]`"))
         }
     })?;
     Ok(Some(options))
@@ -172,6 +214,16 @@ fn expand(mut implementation: ItemImpl, export: bool) -> TokenStream {
                     .into();
                 }
                 Ok(Some(options)) => {
+                    if let Some(selection) = &options.packets
+                        && method.sig.ident != "serverbound_packet_body"
+                    {
+                        return syn::Error::new(
+                            selection.span,
+                            "`packets` selects packet types for `serverbound_packet_body` listeners only",
+                        )
+                        .into_compile_error()
+                        .into();
+                    }
                     listeners.push((method.sig.ident.clone(), cfg_attributes(method), options))
                 }
                 Ok(None) => {}
@@ -247,6 +299,29 @@ fn expand(mut implementation: ItemImpl, export: bool) -> TokenStream {
             }
         });
     }
+    let packet_errors: Vec<_> = listeners
+        .iter()
+        .filter_map(|(_, _, options)| {
+            options.packets.as_ref().map(|_| {
+                quote! {
+                    #[cfg(target_arch = "wasm32")]
+                    compile_error!("`#[listener(packets = ...)]` is only available to native `serverbound_packet_body` listeners");
+                }
+            })
+        })
+        .collect();
+    if let Some(selection) = listeners
+        .iter()
+        .find_map(|(_, _, options)| options.packets.as_ref())
+    {
+        let paths = &selection.paths;
+        implementation.items.push(syn::parse_quote! {
+            #[doc(hidden)]
+            fn serverbound_packet_body_packets(&self) -> Option<&'static [&'static str]> {
+                Some(&[#(#paths),*])
+            }
+        });
+    }
     let export = if export && part.is_none() {
         let ty = &implementation.self_ty;
         quote! {
@@ -261,7 +336,7 @@ fn expand(mut implementation: ItemImpl, export: bool) -> TokenStream {
     } else {
         quote!()
     };
-    quote!(#implementation #export).into()
+    quote!(#(#packet_errors)* #implementation #export).into()
 }
 
 /// Generate host area defaults from each method's access declaration.
@@ -357,11 +432,13 @@ pub fn host_area(_attribute: TokenStream, input: TokenStream) -> TokenStream {
 
 /// Mark a trait mod and derive its hook subscriptions.
 ///
-/// A hook method may carry `#[listener(priority = <i32>, receive_cancelled)]`, both optional:
-/// mods run by descending priority (0 when omitted), then in dependency order, and a mod that
-/// receives cancelled events is still called after an earlier mod cancels, with
+/// A hook method may carry `#[listener(priority = <i32>, receive_cancelled, packets = [...])]`,
+/// all optional: mods run by descending priority (0 when omitted), then in dependency order, and
+/// a mod that receives cancelled events is still called after an earlier mod cancels, with
 /// `event.cancelled` to read and clear. `receive_cancelled` compiles only on a hook a mod may
-/// cancel.
+/// cancel. On a native `serverbound_packet_body` listener, `packets` selects the packet type ids
+/// the listener hears (`minecraft:sign_update`, or `sign_update`); omitted means every play
+/// packet. Unknown ids select nothing.
 #[proc_macro_attribute]
 pub fn horizon_mod(_attribute: TokenStream, input: TokenStream) -> TokenStream {
     expand(parse_macro_input!(input as ItemImpl), true)
