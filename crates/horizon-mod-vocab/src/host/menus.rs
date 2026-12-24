@@ -15,8 +15,11 @@ pub trait MenusServerHost {
     /// `MenuReplace::InPlace` changes the title and rows without the client
     /// centring the mouse again. Packets for the old window are ignored. The
     /// items of an open menu change through its slots (`menu`), not by
-    /// opening it again.
+    /// opening it again. These are display-only icons: a stack count up to 9999
+    /// is accepted, while the item, its components and its damage still face the
+    /// ordinary checks; inventory writes keep normal stack limits.
     #[access(WorldOnly)]
+    #[display_counts]
     fn open_menu(
         &mut self,
         uuid: u128,
@@ -31,6 +34,7 @@ pub trait MenusServerHost {
     /// empty ones and cut at five; everything else, the window id, `replace`, the clicks that go
     /// to `menu_clicked` and the writes through `menu`, is as for `open_menu`.
     #[access(WorldOnly)]
+    #[display_counts]
     fn open_hopper_menu(
         &mut self,
         uuid: u128,
@@ -43,6 +47,7 @@ pub trait MenusServerHost {
     /// square), which Paper's `InventoryType.DISPENSER` and `DROPPER` open. `items` are by slot,
     /// padded with empty ones and cut at nine; everything else is as for `open_menu`.
     #[access(WorldOnly)]
+    #[display_counts]
     fn open_dispenser_menu(
         &mut self,
         uuid: u128,
@@ -73,8 +78,10 @@ pub trait MenusServerHost {
     /// list rebuilt. Each refusal sends nothing and changes nothing, and is named by
     /// `MenuItemsRefusal`: `Client`, `NoPlayer` (no placed player of that UUID), `NotOpen`
     /// (`window` is not their open `open_menu` menu) and `Stack` (a stack the game's item
-    /// conversion refuses).
+    /// conversion refuses). A display-only icon may show counts up to 9999, with the same
+    /// item and component validation as `open_menu`.
     #[access(WorldOnly)]
+    #[display_counts]
     fn menu_set_items(
         &mut self,
         uuid: u128,
