@@ -86,9 +86,6 @@ impl syn::parse::Parse for PacketSelection {
         } else {
             return Err(input.error("expected a packet type id or a list of them"));
         };
-        if !input.is_empty() {
-            return Err(input.error("unexpected tokens after the packet list"));
-        }
         Ok(Self {
             paths,
             span: proc_macro2::Span::call_site(),
@@ -157,14 +154,13 @@ fn uninspectable(item: &ImplItem) -> bool {
     matches!(item, ImplItem::Macro(_) | ImplItem::Verbatim(_))
 }
 
-fn expand(mut implementation: ItemImpl, export: bool) -> TokenStream {
+fn expand(mut implementation: ItemImpl, export: bool) -> proc_macro2::TokenStream {
     let Some((_, trait_path, _)) = &implementation.trait_ else {
         return syn::Error::new_spanned(
             &implementation,
             "expected an impl of Hooks or a Part trait",
         )
-        .into_compile_error()
-        .into();
+        .into_compile_error();
     };
     let name = &trait_path.segments.last().unwrap().ident;
     let part = match name.to_string().as_str() {
@@ -177,8 +173,7 @@ fn expand(mut implementation: ItemImpl, export: bool) -> TokenStream {
         "EntityPart" => Some("entity_subscribed"),
         _ => {
             return syn::Error::new_spanned(name, "expected a hook or part trait")
-                .into_compile_error()
-                .into();
+                .into_compile_error();
         }
     };
     if part.is_some()
@@ -189,8 +184,7 @@ fn expand(mut implementation: ItemImpl, export: bool) -> TokenStream {
             item,
             format!("uninspectable items in impl {trait_path} for {ty} are not supported by horizon_part; write hook methods explicitly", trait_path = quote!(#trait_path), ty = quote!(#ty)),
         )
-        .into_compile_error()
-        .into();
+        .into_compile_error();
     }
     let mut methods = Vec::new();
     let mut cfgs = Vec::new();
@@ -210,8 +204,7 @@ fn expand(mut implementation: ItemImpl, export: bool) -> TokenStream {
                         &method.sig.ident,
                         "#[listener] orders a trait mod's hooks; a part's are called for its own thing",
                     )
-                    .into_compile_error()
-                    .into();
+                    .into_compile_error();
                 }
                 Ok(Some(options)) => {
                     if let Some(selection) = &options.packets
@@ -221,13 +214,12 @@ fn expand(mut implementation: ItemImpl, export: bool) -> TokenStream {
                             selection.span,
                             "`packets` selects packet types for `serverbound_packet_body` listeners only",
                         )
-                        .into_compile_error()
-                        .into();
+                        .into_compile_error();
                     }
                     listeners.push((method.sig.ident.clone(), cfg_attributes(method), options))
                 }
                 Ok(None) => {}
-                Err(error) => return error.into_compile_error().into(),
+                Err(error) => return error.into_compile_error(),
             }
             methods.push(method.sig.ident.clone());
             cfgs.push(cfg_attributes(method));
@@ -270,7 +262,7 @@ fn expand(mut implementation: ItemImpl, export: bool) -> TokenStream {
         });
         // A part impl carries no `#[listener]` (refused above) and no guest
         // export (Hooks only), so the shared tail has nothing left to add.
-        return quote!(#implementation).into();
+        return quote!(#implementation);
     }
     let subscribed = {
         syn::parse_quote! {
@@ -301,26 +293,27 @@ fn expand(mut implementation: ItemImpl, export: bool) -> TokenStream {
     }
     let packet_errors: Vec<_> = listeners
         .iter()
-        .filter_map(|(_, _, options)| {
+        .filter_map(|(_, cfgs, options)| {
             options.packets.as_ref().map(|_| {
                 quote! {
+                    #(#cfgs)*
                     #[cfg(target_arch = "wasm32")]
                     compile_error!("`#[listener(packets = ...)]` is only available to native `serverbound_packet_body` listeners");
                 }
             })
         })
         .collect();
-    if let Some(selection) = listeners
-        .iter()
-        .find_map(|(_, _, options)| options.packets.as_ref())
-    {
-        let paths = &selection.paths;
-        implementation.items.push(syn::parse_quote! {
-            #[doc(hidden)]
-            fn serverbound_packet_body_packets(&self) -> Option<&'static [&'static str]> {
-                Some(&[#(#paths),*])
-            }
-        });
+    for (_, cfgs, options) in &listeners {
+        if let Some(selection) = &options.packets {
+            let paths = &selection.paths;
+            implementation.items.push(syn::parse_quote! {
+                #(#cfgs)*
+                #[doc(hidden)]
+                fn serverbound_packet_body_packets(&self) -> Option<&'static [&'static str]> {
+                    Some(&[#(#paths),*])
+                }
+            });
+        }
     }
     let export = if export && part.is_none() {
         let ty = &implementation.self_ty;
@@ -336,7 +329,7 @@ fn expand(mut implementation: ItemImpl, export: bool) -> TokenStream {
     } else {
         quote!()
     };
-    quote!(#(#packet_errors)* #implementation #export).into()
+    quote!(#(#packet_errors)* #implementation #export)
 }
 
 /// Generate host area defaults from each method's access declaration.
@@ -441,7 +434,7 @@ pub fn host_area(_attribute: TokenStream, input: TokenStream) -> TokenStream {
 /// packet. Unknown ids select nothing.
 #[proc_macro_attribute]
 pub fn horizon_mod(_attribute: TokenStream, input: TokenStream) -> TokenStream {
-    expand(parse_macro_input!(input as ItemImpl), true)
+    expand(parse_macro_input!(input as ItemImpl), true).into()
 }
 
 /// Mark a part implementation and derive the scoped hooks it overrides.
@@ -458,7 +451,7 @@ pub fn horizon_mod(_attribute: TokenStream, input: TokenStream) -> TokenStream {
 /// ```
 #[proc_macro_attribute]
 pub fn horizon_part(_attribute: TokenStream, input: TokenStream) -> TokenStream {
-    expand(parse_macro_input!(input as ItemImpl), false)
+    expand(parse_macro_input!(input as ItemImpl), false).into()
 }
 
 /// `#[horizon_loop(name = "…", side = "server" | "client")]` on a published loop's entry function
@@ -497,7 +490,7 @@ pub fn horizon_loop(attribute: TokenStream, input: TokenStream) -> TokenStream {
 #[doc(hidden)]
 #[proc_macro_attribute]
 pub fn __subscriptions(_attribute: TokenStream, input: TokenStream) -> TokenStream {
-    expand(parse_macro_input!(input as ItemImpl), false)
+    expand(parse_macro_input!(input as ItemImpl), false).into()
 }
 
 /// `if_installed!(host, other_mod, { other_mod::call(); })`: runs the block only where the optional
@@ -571,9 +564,121 @@ pub fn replaceable(args: TokenStream, item: TokenStream) -> TokenStream {
 mod tests {
     use super::*;
 
+    fn expanded(source: &str) -> syn::File {
+        let implementation: ItemImpl = syn::parse_str(source).unwrap();
+        syn::parse2(expand(implementation, false)).unwrap()
+    }
+
+    fn packet_methods(file: &syn::File) -> Vec<String> {
+        file.items
+            .iter()
+            .flat_map(|item| match item {
+                syn::Item::Impl(item) => item
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        ImplItem::Fn(method)
+                            if method.sig.ident == "serverbound_packet_body_packets" =>
+                        {
+                            Some(quote!(#method).to_string().replace(' ', ""))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
     #[test]
     fn verbatim_items_are_uninspectable() {
         let item = ImplItem::Verbatim(quote!(future syntax));
         assert!(uninspectable(&item));
+    }
+
+    #[test]
+    fn listener_packets_accepts_other_options_and_a_trailing_comma() {
+        for attribute in [
+            r#"#[listener(packets = ["minecraft:sign_update"], priority = 10)]"#,
+            r#"#[listener(packets = "minecraft:sign_update",)]"#,
+            r#"#[listener(priority = 10, packets = ["minecraft:sign_update"])]"#,
+        ] {
+            let file = expanded(&format!(
+                "impl mod_api::Hooks for M {{ {attribute} fn serverbound_packet_body(&self) {{}} }}"
+            ));
+            let methods = packet_methods(&file);
+            assert_eq!(methods.len(), 1, "{attribute}");
+            assert!(
+                methods[0].contains(r#"Some(&["minecraft:sign_update"])"#),
+                "{attribute}: {}",
+                methods[0]
+            );
+        }
+    }
+
+    #[test]
+    fn packet_selection_accessor_keeps_listener_cfg_guards() {
+        let file = expanded(
+            r#"
+            impl mod_api::Hooks for M {
+                #[cfg(unix)]
+                #[listener(packets = ["a"])]
+                fn serverbound_packet_body(&self) {}
+                #[cfg(windows)]
+                #[listener(packets = ["b"])]
+                fn serverbound_packet_body(&self) {}
+                #[cfg(target_os = "macos")]
+                fn serverbound_packet_body(&self) {}
+            }
+            "#,
+        );
+        let methods = packet_methods(&file);
+        assert_eq!(methods.len(), 2);
+        assert!(methods[0].contains("#[cfg(unix)]"), "{}", methods[0]);
+        assert!(methods[0].contains(r#"Some(&["a"])"#), "{}", methods[0]);
+        assert!(methods[1].contains("#[cfg(windows)]"), "{}", methods[1]);
+        assert!(methods[1].contains(r#"Some(&["b"])"#), "{}", methods[1]);
+    }
+
+    #[test]
+    fn wasm_packet_errors_keep_listener_cfg_guards() {
+        let file = expanded(
+            r#"
+            impl mod_api::Hooks for M {
+                #[cfg(not(target_arch = "wasm32"))]
+                #[listener(packets = ["a"])]
+                fn serverbound_packet_body(&self) {}
+                #[listener(packets = ["b"])]
+                fn serverbound_packet_body(&self) {}
+            }
+            "#,
+        );
+        let errors: Vec<String> = file
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                syn::Item::Macro(item) if item.mac.path.is_ident("compile_error") => {
+                    Some(quote!(#item).to_string().replace(' ', ""))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors.len(), 2);
+        assert!(
+            errors[0].contains(r#"#[cfg(not(target_arch="wasm32"))]"#),
+            "{}",
+            errors[0]
+        );
+        assert!(
+            errors[0].contains(r#"#[cfg(target_arch="wasm32")]"#),
+            "{}",
+            errors[0]
+        );
+        assert!(
+            errors[1].contains(r#"#[cfg(target_arch="wasm32")]"#),
+            "{}",
+            errors[1]
+        );
+        assert!(!errors[1].contains("not("), "{}", errors[1]);
     }
 }

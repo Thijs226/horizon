@@ -1047,7 +1047,7 @@ pub(super) fn emit<'a>(
             None if mod_cancel && name == "serverbound_packet_body" => (
                 String::new(),
                 format!(
-                    "{{ let mut {entered} = super::runtime::ListenerScope::new(); for ({receives}, {mod_entry}) in super::listening(HookId::{hook_id}) {{ if ({event}.cancelled && !{receives}) || !super::packet_filter_matches({mod_entry}, {event}.packet) {{ continue; }} let {mod_item} = {entered}.enter({mod_entry}, \"{name}\"); {cancel_step} }} }} *{o} = {event}.cancelled;",
+                    "{{ let mut {entered} = super::runtime::ListenerScope::new(); for ({receives}, {mod_entry}) in super::listening(HookId::{hook_id}) {{ if ({event}.cancelled && !{receives}) || !super::packet_filter_matches({mod_entry}, packet) {{ continue; }} let {mod_item} = {entered}.enter({mod_entry}, \"{name}\"); {cancel_step} }} }} *{o} = {event}.cancelled;",
                     o = cancel_out.unwrap()
                 ),
             ),

@@ -544,7 +544,7 @@ pub(crate) fn receives_cancelled(hook: generated::HookId) -> bool {
 /// Whether `filter` (a packet type id, with `minecraft:` optional) names `id`.
 fn packet_filter_names(id: &Identifier, filter: &str) -> bool {
     let (namespace, path) = match filter.split_once(':') {
-        Some((namespace, path)) if namespace.is_empty() => ("minecraft", path),
+        Some(("", path)) => ("minecraft", path),
         Some(parts) => parts,
         None => ("minecraft", filter),
     };

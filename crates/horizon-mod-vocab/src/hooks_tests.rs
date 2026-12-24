@@ -1129,6 +1129,11 @@ fn serverbound_packet_body_packet_selection_filters_only_matching_listeners() {
                 .unwrap()
                 .push(("before", event.body.clone(), event.cancelled));
             event.body.push(1);
+            let other = ClientPacket::new(
+                Identifier::parse("minecraft:move_player_rot").unwrap(),
+                None,
+            );
+            event.packet = Box::leak(Box::new(other));
             Flow::Continue
         }
     }
@@ -1207,6 +1212,87 @@ fn serverbound_packet_body_packet_selection_filters_only_matching_listeners() {
             std::mem::take(&mut *heard.lock().unwrap()),
             [("before", vec![0], false), ("after", vec![0, 1], false)]
         );
+    });
+}
+
+#[test]
+fn packet_selection_follows_cfg_gated_listeners() {
+    struct Platform;
+    #[mod_api::__subscriptions]
+    impl Hooks for Platform {
+        #[cfg(windows)]
+        #[listener(packets = ["minecraft:move_player_rot"])]
+        fn serverbound_packet_body(
+            &self,
+            _: &mut dyn ServerHost,
+            _: &mut ServerboundPacketBodyEvent<'_>,
+        ) -> Flow {
+            Flow::Continue
+        }
+
+        #[cfg(not(windows))]
+        #[listener(packets = ["minecraft:sign_update"])]
+        fn serverbound_packet_body(
+            &self,
+            _: &mut dyn ServerHost,
+            _: &mut ServerboundPacketBodyEvent<'_>,
+        ) -> Flow {
+            Flow::Continue
+        }
+    }
+
+    let sign_update = ClientPacket::new(Identifier::parse("minecraft:sign_update").unwrap(), None);
+    let movement =
+        ClientPacket::new(Identifier::parse("minecraft:move_player_rot").unwrap(), None);
+    testing::with_dispatch(vec![ModEntry::new("platform", Box::new(Platform))].into(), || {
+        #[cfg(windows)]
+        assert!(crate::runtime::serverbound_packet_body_listened(&movement));
+        #[cfg(windows)]
+        assert!(!crate::runtime::serverbound_packet_body_listened(&sign_update));
+        #[cfg(not(windows))]
+        assert!(crate::runtime::serverbound_packet_body_listened(&sign_update));
+        #[cfg(not(windows))]
+        assert!(!crate::runtime::serverbound_packet_body_listened(&movement));
+    });
+}
+
+#[test]
+fn an_unfiltered_cfg_gated_listener_on_another_platform_hears_every_packet() {
+    struct Platform;
+    #[mod_api::__subscriptions]
+    impl Hooks for Platform {
+        #[cfg(windows)]
+        #[listener(packets = ["minecraft:move_player_rot"])]
+        fn serverbound_packet_body(
+            &self,
+            _: &mut dyn ServerHost,
+            _: &mut ServerboundPacketBodyEvent<'_>,
+        ) -> Flow {
+            Flow::Continue
+        }
+
+        #[cfg(not(windows))]
+        fn serverbound_packet_body(
+            &self,
+            _: &mut dyn ServerHost,
+            _: &mut ServerboundPacketBodyEvent<'_>,
+        ) -> Flow {
+            Flow::Continue
+        }
+    }
+
+    let sign_update = ClientPacket::new(Identifier::parse("minecraft:sign_update").unwrap(), None);
+    let movement =
+        ClientPacket::new(Identifier::parse("minecraft:move_player_rot").unwrap(), None);
+    testing::with_dispatch(vec![ModEntry::new("platform", Box::new(Platform))].into(), || {
+        #[cfg(windows)]
+        assert!(crate::runtime::serverbound_packet_body_listened(&movement));
+        #[cfg(windows)]
+        assert!(!crate::runtime::serverbound_packet_body_listened(&sign_update));
+        #[cfg(not(windows))]
+        assert!(crate::runtime::serverbound_packet_body_listened(&sign_update));
+        #[cfg(not(windows))]
+        assert!(crate::runtime::serverbound_packet_body_listened(&movement));
     });
 }
 
