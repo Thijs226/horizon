@@ -194,7 +194,15 @@ impl LivingAirWorld for MotionWorld<'_, '_, '_> {
         self.player.was_in_powder_snow
     }
     fn can_walk_powder_snow(&mut self) -> Result<bool> {
-        Ok(self.player.leather_boots)
+        let mut can_walk = self.player.leather_boots;
+        let pos = BlockPos::containing(self.player.position);
+        crate::motion::native_powder_snow_walkable(
+            self.loop_context,
+            u32::try_from(self.player.entity_id).unwrap_or(0),
+            pos,
+            &mut can_walk,
+        );
+        Ok(can_walk)
     }
     fn levitation_amplifier(&mut self) -> Result<Option<i32>> {
         Ok(self.player.status.levitation)

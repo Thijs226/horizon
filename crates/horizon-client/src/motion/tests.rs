@@ -698,6 +698,83 @@ fn a_burning_player_melts_powder_snow() {
     );
 }
 
+/// `powder_snow_walkable` can hold a bare entity on powder snow or let a
+/// booted one sink, and its answer is the collision shape's walkability.
+#[test]
+#[ignore = "daily"]
+fn the_powder_snow_walkable_hook_changes_collision() {
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        return;
+    };
+    crate::native_client_hooks::test_hooks::install();
+    let (assets, render, collision, resources) = (&v.assets, &v.render, &v.collision, &v.motion);
+    let mut world = World::test_scene(assets, render, 1).unwrap();
+    let snow = assets
+        .registry
+        .default_state("minecraft:powder_snow")
+        .unwrap();
+    world.set(20, 4, 20, snow).unwrap();
+    let settings = std::env::temp_dir().join(format!(
+        "horizon-powder-snow-hook-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let file = settings.join("rules_mod/stack");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let inputs = std::sync::Arc::new(horizon_world::native_load_context::LoadInputs::new(
+        Default::default(),
+        settings.clone(),
+    ));
+    let load = horizon_world::native_load_context::LoadContext::new(
+        horizon_world::native_load_context::DataLoadOrigin::ServerDataLoad,
+        inputs,
+        [],
+    );
+    let shape = |context: &LoopContext, boots: bool| {
+        let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 5.0, 20.5)).unwrap();
+        player.leather_boots = boots;
+        let subject = player.powder_snow_subject().with_walkable(
+            context,
+            1,
+            super::native_powder_snow_walkable,
+        );
+        let collision_context = SceneCollisions::subject_context(Some(subject), 5.0);
+        let mut scene = SceneCollisions {
+            world: &world,
+            binding: collision,
+            subject: Some(subject),
+        };
+        collision
+            .collision_shape_with_context(
+                &mut scene,
+                snow,
+                BlockPos::new(20, 4, 20),
+                &collision_context,
+            )
+            .unwrap()
+    };
+    std::fs::write(&file, "walk").unwrap();
+    let walk = load.loop_context(
+        horizon_world::native_load_context::LoopSide::Server,
+        ["rules_mod"],
+    );
+    assert_eq!(
+        shape(&walk, false).boxes(),
+        VoxelShape::block().boxes(),
+        "the hook holds a bare entity on powder snow"
+    );
+    std::fs::write(&file, "sink").unwrap();
+    let sink = load.loop_context(
+        horizon_world::native_load_context::LoopSide::Server,
+        ["rules_mod"],
+    );
+    assert!(
+        shape(&sink, true).is_empty(),
+        "the hook lets a booted entity sink into powder snow"
+    );
+    let _ = std::fs::remove_dir_all(settings);
+}
+
 /// A server's player lands in a cobweb or a sweet berry bush after a long
 /// fall (#12382): `handleMovePlayer` moves it first, and the block's
 /// `makeStuckInBlock` forgets the fall before `doCheckFallDamage`, so it

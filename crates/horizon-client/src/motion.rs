@@ -160,6 +160,20 @@ pub fn native_player_stays_on_ground_surface(
     crate::native_client_hooks::player_stays_on_ground_surface(context, entity, staying);
 }
 
+/// Whether `entity` can walk on the powder snow block at `pos`
+/// (`PowderSnowBlock.canEntityWalkOnPowderSnow`; beyond NeoForge: there is no
+/// counterpart). Mods may change `can_walk`. Fires on replayed ticks too, so a
+/// listener must be a pure function of its inputs.
+#[inline(never)]
+pub fn native_powder_snow_walkable(
+    context: &LoopContext,
+    entity: u32,
+    pos: BlockPos,
+    can_walk: &mut bool,
+) {
+    crate::native_client_hooks::powder_snow_walkable(context, entity, pos, can_walk);
+}
+
 /// The current a fluid block pushes with (`FlowingFluid.getFlow`) is about to push an entity
 /// (beyond NeoForge: there is no counterpart). Mods may change it. Fires on replayed ticks too, so a
 /// listener must be a pure function of its inputs.
@@ -1210,11 +1224,24 @@ impl MotionWorld<'_, '_, '_> {
             false,
         )
     }
+    fn player_powder_snow_subject<'a>(
+        player: &PlayerMotion,
+        loop_context: &'a LoopContext,
+    ) -> crate::collisions::PowderSnowSubject<'a> {
+        player.powder_snow_subject().with_walkable(
+            loop_context,
+            u32::try_from(player.entity_id).unwrap_or(0),
+            native_powder_snow_walkable,
+        )
+    }
     fn collisions(&self) -> SceneCollisions<'_, '_> {
         SceneCollisions {
             world: self.scene,
             binding: self.collision_binding,
-            subject: Some(self.player.powder_snow_subject()),
+            subject: Some(Self::player_powder_snow_subject(
+                self.player,
+                self.loop_context,
+            )),
         }
     }
     fn movement_collisions(
@@ -3437,7 +3464,10 @@ impl EntityMoveWorld for MotionWorld<'_, '_, '_> {
         let mut collisions = SceneCollisions {
             world: self.scene,
             binding: self.collision_binding,
-            subject: Some(self.player.powder_snow_subject()),
+            subject: Some(Self::player_powder_snow_subject(
+                self.player,
+                self.loop_context,
+            )),
         };
         self.player.ground.set_with_movement(
             below,

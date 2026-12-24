@@ -289,7 +289,11 @@ impl PrimedTnt {
         let scene = SceneCollisions {
             world,
             binding: collision,
-            subject: Some(self.powder_snow_subject()),
+            subject: Some(self.powder_snow_subject().with_walkable(
+                context,
+                self.id,
+                horizon_client::motion::native_powder_snow_walkable,
+            )),
         };
         // Entity.collide: the world border's walls and the entities that
         // `canBeCollidedWith` it (a boat, a shulker) stop it too.

@@ -209,6 +209,11 @@ pub(crate) fn install() {
             player_stays_on_ground_surface: |context, _, staying| {
                 *staying |= context.setting("rules_mod", "stack").is_some();
             },
+            powder_snow_walkable: |context, _, _, can_walk| {
+                if let Some(value) = context.setting("rules_mod", "stack") {
+                    *can_walk = value == "walk";
+                }
+            },
             ender_entity_teleport: |context, _, _, _, target, cancel| {
                 if context.setting("rules_mod", "stack").is_some() {
                     target[1] += 1.0;

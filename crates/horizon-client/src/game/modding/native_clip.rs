@@ -358,12 +358,18 @@ impl Game<'_> {
         let Some(target) = self.native_entity_read_target(entity) else {
             return Ok(empty);
         };
+        let loop_context = self.loop_context.as_ref();
+        let hook = crate::motion::native_powder_snow_walkable;
+        let network_id = u32::try_from(entity.id()).unwrap_or(0);
         if let Target::Mob(id) = target {
             let Some(mob) = self.mobs.iter().find(|m| m.id == id && !m.removed) else {
                 return Ok(empty);
             };
             let (context, subject) = mob.clip_context();
-            return Ok((context, Some(subject)));
+            return Ok((
+                context,
+                Some(subject.with_walkable(loop_context, network_id, hook)),
+            ));
         }
         let Some([_, y, _]) = self.entity_position(entity) else {
             return Ok(empty);
@@ -376,7 +382,10 @@ impl Game<'_> {
                     item: &s.item,
                     count: i32::try_from(s.count).unwrap_or(i32::MAX),
                 });
-                let subject = self.player.as_ref().map(|p| p.powder_snow_subject());
+                let subject = self.player.as_ref().map(|p| {
+                    p.powder_snow_subject()
+                        .with_walkable(loop_context, network_id, hook)
+                });
                 (EntityContextKind::Player, Some(main_hand), subject)
             }
             Target::Guest(conn) => {
@@ -387,9 +396,10 @@ impl Game<'_> {
                         item: &s.item,
                         count: i32::try_from(s.count).unwrap_or(i32::MAX),
                     });
-                let subject = guest
-                    .and_then(|g| g.motion.as_deref())
-                    .map(|p| p.powder_snow_subject());
+                let subject = guest.and_then(|g| g.motion.as_deref()).map(|p| {
+                    p.powder_snow_subject()
+                        .with_walkable(loop_context, network_id, hook)
+                });
                 (EntityContextKind::Player, Some(main_hand), subject)
             }
             Target::Stand(id) => {
@@ -408,7 +418,8 @@ impl Game<'_> {
                         leather_boots,
                         position_class: !leather_boots,
                         ..Default::default()
-                    };
+                    }
+                    .with_walkable(loop_context, network_id, hook);
                     (EntityContextKind::Living, Some(main_hand), Some(subject))
                 } else {
                     (EntityContextKind::Living, Some(CollisionItem::EMPTY), None)
@@ -416,23 +427,25 @@ impl Game<'_> {
             }
             Target::Dragon(_) => (EntityContextKind::Living, Some(CollisionItem::EMPTY), None),
             Target::Item(id) => {
-                let subject = self
-                    .dropped
-                    .iter()
-                    .find(|i| i.id == id)
-                    .map(|i| PowderSnowSubject {
+                let subject = self.dropped.iter().find(|i| i.id == id).map(|i| {
+                    PowderSnowSubject {
                         fall_distance: i.fall_distance,
                         ..Default::default()
-                    });
+                    }
+                    .with_walkable(loop_context, network_id, hook)
+                });
                 (EntityContextKind::Item, None, subject)
             }
             Target::Falling(_) => (
                 EntityContextKind::Other,
                 None,
-                Some(PowderSnowSubject {
-                    falling_block: true,
-                    ..Default::default()
-                }),
+                Some(
+                    PowderSnowSubject {
+                        falling_block: true,
+                        ..Default::default()
+                    }
+                    .with_walkable(loop_context, network_id, hook),
+                ),
             ),
             _ => (EntityContextKind::Other, None, None),
         };
