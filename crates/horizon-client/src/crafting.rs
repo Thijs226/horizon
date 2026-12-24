@@ -1182,7 +1182,26 @@ impl Special {
             Self::Imbue { result, .. } => {
                 let source = input.get(1, 1)?;
                 let mut out = result.create();
-                out.data_mut().potion = source.data().and_then(|d| d.potion.clone());
+                // ImbueRecipe copies the source's effective POTION_CONTENTS, including
+                // absence, over the result template. No other source component follows it.
+                let key = JavaString::from("minecraft:potion_contents");
+                let removed = JavaString::from("!minecraft:potion_contents");
+                let contents = crate::item_data::effective_components(
+                    source,
+                    ctx.recipes.prototypes.get(&*source.item),
+                )
+                .remove(&key);
+                let Tag::Compound(mut patch) = assembly_components(&out) else {
+                    unreachable!()
+                };
+                patch.remove(&key);
+                patch.remove(&removed);
+                match contents {
+                    Some(value) => patch.insert(key, value),
+                    None => patch.insert(removed, Tag::Compound(Default::default())),
+                };
+                (out.damage, out.extra) =
+                    crate::item_data::decode_components(Some(&Tag::Compound(patch)));
                 out
             }
             Self::BookCloning {
@@ -3886,6 +3905,107 @@ pub(crate) mod tests {
         // Another colour is not in the recipe's ingredient.
         let other = ItemStack::new("minecraft:red_banner", 1);
         assert!(run(&recipe, &[source, other]).is_none());
+    }
+    #[test]
+    fn imbue_copies_only_the_effective_potion_contents() {
+        let mut recipes = Recipes::empty();
+        let empty = Tag::Compound(Default::default());
+        let key = JavaString::from("minecraft:potion_contents");
+        for item in ["minecraft:lingering_potion", "minecraft:tipped_arrow"] {
+            Arc::make_mut(&mut recipes.prototypes).insert(
+                item.to_owned(),
+                [(key.clone(), empty.clone())].into_iter().collect(),
+            );
+        }
+        recipes.crafting.push((
+            "tipped_arrow".into(),
+            Recipe::Special(Special::Imbue {
+                source: ingredient(&["minecraft:lingering_potion"]),
+                material: ingredient(&["minecraft:arrow"]),
+                result: Template::parse(
+                    &serde_json::json!({"id":"minecraft:tipped_arrow","count":8}),
+                )
+                .unwrap(),
+            }),
+        ));
+        let cases = [
+            (r#"{}"#, r#"{}"#),
+            (
+                r#"{"minecraft:potion_contents":{potion:"minecraft:healing"}}"#,
+                r#"{"minecraft:potion_contents":{potion:"minecraft:healing"}}"#,
+            ),
+            (
+                r#"{"minecraft:potion_contents":{custom_color:1234,custom_effects:[{id:"minecraft:speed",amplifier:1,duration:200}]}}"#,
+                r#"{"minecraft:potion_contents":{custom_color:1234,custom_effects:[{id:"minecraft:speed",amplifier:1b,duration:200,show_icon:1b}]}}"#,
+            ),
+            (
+                r#"{"minecraft:potion_contents":{potion:"minecraft:healing",custom_color:1234,custom_name:"horizon_test",custom_effects:[{id:"minecraft:speed",amplifier:1,duration:200}]},"minecraft:custom_name":"Do not copy"}"#,
+                r#"{"minecraft:potion_contents":{potion:"minecraft:healing",custom_color:1234,custom_name:"horizon_test",custom_effects:[{id:"minecraft:speed",amplifier:1b,duration:200,show_icon:1b}]}}"#,
+            ),
+            (r#"{"minecraft:potion_contents":{}}"#, r#"{}"#),
+            (
+                r#"{"!minecraft:potion_contents":{}}"#,
+                r#"{"!minecraft:potion_contents":{}}"#,
+            ),
+            (r#"{"minecraft:custom_name":"Do not copy"}"#, r#"{}"#),
+        ];
+        let parse = |text: &str| horizon_core::nbt::parse_snbt(text).unwrap().0;
+        let make = |components: &str| {
+            let (damage, extra) = crate::item_data::decode_components(Some(&parse(components)));
+            let mut cells = vec![Some(ItemStack::new("minecraft:arrow", 1)); 9];
+            cells[4] = Some(ItemStack {
+                damage,
+                extra,
+                ..ItemStack::new("minecraft:lingering_potion", 1)
+            });
+            cells
+        };
+        for (source, expected) in cases {
+            let cells = make(source);
+            let (id, made) = recipes.find_outcome(lc(), &cells, 3).unwrap();
+            let made = made.unwrap();
+            assert_eq!(id, "tipped_arrow");
+            assert_eq!((&*made.item, made.count), ("minecraft:tipped_arrow", 8));
+            assert_eq!(
+                crate::item_data::encode_components(&made).unwrap_or_else(|| empty.clone()),
+                parse(expected),
+                "source: {source}"
+            );
+        }
+        // A prototype value is copied even when the source has no patch.
+        let Tag::Compound(mut prototype) =
+            parse(r#"{"minecraft:potion_contents":{potion:"minecraft:healing"}}"#)
+        else {
+            unreachable!()
+        };
+        Arc::make_mut(&mut recipes.prototypes)
+            .insert("minecraft:lingering_potion".into(), prototype.clone());
+        let (_, made) = recipes.find_outcome(lc(), &make("{}"), 3).unwrap();
+        assert_eq!(
+            crate::item_data::encode_components(&made.unwrap()),
+            Some(Tag::Compound(prototype.clone()))
+        );
+        // Explicit empty and removal each override a nonempty source prototype.
+        let (_, made) = recipes
+            .find_outcome(lc(), &make(r#"{"minecraft:potion_contents":{}}"#), 3)
+            .unwrap();
+        assert_eq!(crate::item_data::encode_components(&made.unwrap()), None);
+        let (_, made) = recipes
+            .find_outcome(lc(), &make(r#"{"!minecraft:potion_contents":{}}"#), 3)
+            .unwrap();
+        assert_eq!(
+            crate::item_data::encode_components(&made.unwrap()),
+            Some(parse(r#"{"!minecraft:potion_contents":{}}"#))
+        );
+        // Unlike an effective empty PotionContents, no component at all removes it.
+        prototype.remove(&key);
+        Arc::make_mut(&mut recipes.prototypes)
+            .insert("minecraft:lingering_potion".into(), prototype);
+        let (_, made) = recipes.find_outcome(lc(), &make("{}"), 3).unwrap();
+        assert_eq!(
+            crate::item_data::encode_components(&made.unwrap()),
+            Some(parse(r#"{"!minecraft:potion_contents":{}}"#))
+        );
     }
     #[test]
     fn shield_decoration_replaces_component_removals() {

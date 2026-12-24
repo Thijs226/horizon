@@ -280,6 +280,23 @@ def smithing_transform_cases():
         yield '\t'.join(['smith_transform', json.dumps(recipe, separators=(',', ':')), '-', base, '-'])
 
 
+def imbue_cases():
+    """The imbue recipe copies exactly the source's effective potion contents."""
+    arrow = stack('minecraft:arrow')
+    potion = 'minecraft:lingering_potion'
+    custom = '{custom_color:1234,custom_effects:[{id:"minecraft:speed",amplifier:1,duration:200}]}'
+    mixed = ('{potion:"minecraft:healing",custom_color:1234,custom_name:"horizon_test",'
+             'custom_effects:[{id:"minecraft:speed",amplifier:1,duration:200}]}')
+    for center in [stack(potion),
+                   stack(potion, potion_contents='{potion:"minecraft:healing"}'),
+                   stack(potion, potion_contents=custom),
+                   stack(potion, potion_contents=mixed, custom_name='"Do not copy"'),
+                   stack(potion, potion_contents='{}'),
+                   '{id:"minecraft:lingering_potion",count:1,components:{"!minecraft:potion_contents":{}}}',
+                   stack(potion, custom_name='"Do not copy"')]:
+        yield craft_case([arrow] * 4 + [center] + [arrow] * 4, 3)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--seed', type=int, default=7)
@@ -289,6 +306,7 @@ def main():
     parser.add_argument('--limit', type=int, default=3)
     parser.add_argument('--smithing-transforms-only', action='store_true')
     parser.add_argument('--ingredients-only', action='store_true')
+    parser.add_argument('--imbue-only', action='store_true')
     args = parser.parse_args()
     work = lib.work_dir('recipe-parity')
     vanilla = lib.Vanilla(work)
@@ -296,8 +314,9 @@ def main():
     ingredients = ['ingredient\t' + json.dumps(value) for value in (
         ['minecraft:stone', 42], 'minecraft:air', ['minecraft:stone', 'minecraft:air'],
         ['minecraft:stone', 'minecraft:apple'], '#test:with_air')]
-    if args.smithing_transforms_only or args.ingredients_only:
-        cases = ingredients if args.ingredients_only else list(smithing_transform_cases())
+    if args.smithing_transforms_only or args.ingredients_only or args.imbue_only:
+        cases = (ingredients if args.ingredients_only else list(imbue_cases()) if args.imbue_only
+                 else list(smithing_transform_cases()))
         (work / 'cases.txt').write_text(''.join(c + '\n' for c in cases))
         vanilla.run('VanillaRecipeOracle', work / 'cases.txt', work / 'native.txt')
         lib.cargo_example('horizon-client', 'recipe_fixture', lib.RESOURCES, work / 'cases.txt', work / 'rust.txt')
@@ -319,6 +338,7 @@ def main():
     cases = list(recipe_cases(g, args.variants))
     cases += list(special_cases(g, args.specials))
     cases += list(clone_limit_cases())
+    cases += list(imbue_cases())
     pool = [k for k in items if not k.endswith('_spawn_egg') and k != 'minecraft:air']
     interesting = [f'minecraft:{d}_dye' for d in DYES] + ['minecraft:paper', 'minecraft:gunpowder', 'minecraft:bowl', 'minecraft:stick',
                                                           'minecraft:milk_bucket', 'minecraft:honey_bottle', 'minecraft:water_bucket']
