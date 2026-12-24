@@ -165,6 +165,10 @@ struct Graph {
     tags: BTreeMap<Key, Vec<(String, bool)>>,
     /// The content mods' files among the ones above.
     mods: BTreeMap<Key, ModFile>,
+    /// The pack of each definition above that is not the built-in one's.
+    from: BTreeMap<Key, String>,
+    /// Lines to warn of, once each, when the load is over.
+    warnings: BTreeSet<String>,
 }
 
 struct ModFile {
@@ -291,6 +295,16 @@ fn tag_entries(value: &Value) -> Option<Vec<(String, bool)>> {
         .collect()
 }
 
+/// The lines to log for a load's `warnings`: at most twenty of them, then how many more.
+pub(super) fn warning_lines(warnings: &BTreeSet<String>) -> Vec<String> {
+    const NAMED: usize = 20;
+    let mut lines: Vec<String> = warnings.iter().take(NAMED).cloned().collect();
+    if warnings.len() > NAMED {
+        lines.push(format!("Horizon: and {} more", warnings.len() - NAMED));
+    }
+    lines
+}
+
 /// `RegistryDataLoader.load`: read the selected resources and bind their holders before validation.
 /// Includes the same built-in registries as the candidate function library.
 /// A content mod's invalid file is left out and logged instead of refusing the load, and so are its
@@ -301,6 +315,7 @@ pub(super) fn check(
     conditions: &LoadConditions,
     mod_data: &ModData<'_>,
     refused: &BTreeMap<String, String>,
+    warnings: &mut BTreeSet<String>,
 ) -> Result<(BoundTags, SkippedFiles), Error> {
     let mut graph = Graph {
         fields: fields::Fields::new(registries),
@@ -391,6 +406,10 @@ pub(super) fn check(
             match result {
                 Ok(value) => {
                     graph.errors.remove(&key);
+                    match pack.id.as_str() {
+                        "vanilla" => graph.from.remove(&key),
+                        id => graph.from.insert(key.clone(), id.to_owned()),
+                    };
                     graph.values.insert(key, value);
                 }
                 Err(error) => {
@@ -419,7 +438,9 @@ pub(super) fn check(
     let mut skipped = SkippedFiles::default();
     loop {
         graph.drop_dangling_mod_entries(&mut skipped);
-        let error = match graph.validate() {
+        let validated = graph.validate();
+        warnings.append(&mut graph.warnings);
+        let error = match validated {
             Ok(tags) => {
                 let kept = (graph.mods.into_keys())
                     .filter(|key| key.registry == Registry::Slots && !key.tag);
@@ -615,7 +636,18 @@ impl Graph {
         }
         for (key, value) in &self.values {
             let mut edges = Vec::new();
-            let references = match fields::references(value, key.registry, &mut self.fields) {
+            let mut warnings = Vec::new();
+            let references =
+                fields::references(value, key.registry, &mut self.fields, &mut warnings);
+            for (at, problem) in warnings {
+                let (ns, name) = key.id.split_once(':').expect("canonical resource id");
+                self.warnings.insert(format!(
+                    "Horizon: data pack {}: data/{ns}/{}/{name}.json{at}: {problem}; vanilla refuses to load this",
+                    self.from.get(key).map_or("vanilla", String::as_str),
+                    key.registry.directory(),
+                ));
+            }
+            let references = match references {
                 Ok(references) => references,
                 Err(problems) => {
                     faulty.insert(key.clone(), problems.join("; "));

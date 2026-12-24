@@ -35,6 +35,49 @@ fn shared_targets_and_unknown_fields_are_not_cycles_or_references() {
 }
 
 #[test]
+fn conditions_vanilla_cannot_decode_are_warned_of_and_not_refused() {
+    let mut fields = fields::Fields::default();
+    for (condition, warned) in [
+        (
+            json!({"type":"inverted", "term":{"type":"no_such"}}),
+            Some((".term", "Unknown loot condition type no_such")),
+        ),
+        (
+            json!({"type":"minecraft:environment_attribute_check", "value":1}),
+            Some((
+                "",
+                "No key attribute in loot condition environment_attribute_check",
+            )),
+        ),
+        (
+            json!({"type":"enchantment_active_check"}),
+            Some((
+                "",
+                "No key active in loot condition enchantment_active_check",
+            )),
+        ),
+        (json!({"type":"mymod:anything"}), None),
+        (json!({"type":"random_chance", "chance":1}), None),
+    ] {
+        let mut warnings = Vec::new();
+        let checked =
+            fields::references(&condition, Registry::Predicate, &mut fields, &mut warnings);
+        assert!(checked.is_ok(), "{condition}");
+        let expected = warned.map(|(at, problem)| (at.to_owned(), problem.to_owned()));
+        assert_eq!(warnings, Vec::from_iter(expected), "{condition}");
+    }
+}
+
+#[test]
+fn a_loads_condition_warnings_stop_at_twenty() {
+    let warnings: BTreeSet<String> = (10..35).map(|i| i.to_string()).collect();
+    let lines = warning_lines(&warnings);
+    assert_eq!(lines.len(), 21);
+    assert_eq!(lines[19], "29");
+    assert_eq!(lines[20], "Horizon: and 5 more");
+}
+
+#[test]
 fn binding_errors_precede_cycles_and_include_inline_holders() {
     let mut graph = Graph::default();
     predicate(
@@ -374,7 +417,7 @@ fn only_the_highest_resource_and_replaced_tag_entries_are_admitted() {
     let conditions = LoadConditions::default();
     let check = |packs: &[&DataPack]| {
         let none = BTreeMap::new();
-        check(packs, Registries::default(), &conditions, &mod_data, &none)
+        check(packs, Registries::default(), &conditions, &mod_data, &none, &mut Default::default())
     };
     assert!(check(&[&low, &high]).is_ok());
     assert!(check(&[&high, &low]).is_err());
@@ -433,6 +476,7 @@ fn a_mods_bad_files_are_skipped_and_a_world_packs_refuse_the_load() {
             &LoadConditions::default(),
             &mod_data,
             &BTreeMap::new(),
+            &mut Default::default(),
         )
     };
     let (_, skipped) = check("vanilla").unwrap();
@@ -496,7 +540,7 @@ fn a_mods_tag_entries_that_name_nothing_leave_the_others() {
     let conditions = LoadConditions::default();
     let check = |packs: &[&DataPack]| {
         let none = BTreeMap::new();
-        check(packs, Registries::default(), &conditions, &mod_data, &none)
+        check(packs, Registries::default(), &conditions, &mod_data, &none, &mut Default::default())
     };
     let user = || json!({"type":"minecraft:any_of","terms":"#minecraft:t"});
     let (tags, skipped) = check(&[&content]).unwrap();

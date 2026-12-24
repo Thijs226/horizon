@@ -961,6 +961,7 @@ impl Game<'_> {
                                     }
                                     if let Some(at) = at {
                                         self.previous_position = at;
+                                        self.drop_local_position_base();
                                     }
                                     self.pitch = 0.0;
                                     self.snap_player_model_rotation();
