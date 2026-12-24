@@ -464,6 +464,14 @@ impl Game<'_> {
         }
     }
 
+    /// Completes any deferred routine save before this region lands back into the server game.
+    pub(super) fn flush_pending_save_for_landing(&mut self) {
+        if self.regions.saves.due.is_some() {
+            self.regions.saves.due_at = None;
+            self.save_region_if_due();
+        }
+    }
+
     /// Attempts the region's due save and reports whether it succeeded, was abandoned, or failed.
     pub(super) fn try_save_region_if_due(&mut self) -> RegionSaveStep {
         if !self.region_write_allowed() {
@@ -813,9 +821,7 @@ mod tests {
 
     #[test]
     fn routine_save_stagger_uses_bounded_checkpoint_window() {
-        use crate::game::region_saves::{
-            MAX_ROUTINE_SAVE_WINDOW, routine_save_delay, routine_save_window,
-        };
+        use crate::game::region_saves::{routine_save_delay, routine_save_window};
         use std::time::Duration;
         assert_eq!(routine_save_window(None), Duration::ZERO);
         assert_eq!(routine_save_window(Some(Duration::ZERO)), Duration::ZERO);
@@ -825,7 +831,7 @@ mod tests {
         );
         assert_eq!(
             routine_save_window(Some(Duration::from_secs(30))),
-            MAX_ROUTINE_SAVE_WINDOW
+            Duration::from_secs(2)
         );
 
         let window = Duration::from_millis(200);

@@ -1801,6 +1801,11 @@ impl Game<'_> {
         w: &mut Game<'_>,
         chunks: &[ChunkPos],
     ) -> horizon_client::random_sequences::RandomSequences {
+        // Complete a deferred routine save while the region still owns all of its chunks,
+        // entities, players, and pending portal arrivals (before landing resets its save state).
+        if !self.regions.worker {
+            w.flush_pending_save_for_landing();
+        }
         // What the region remembers of entities that died there dies with them, before it is handed back: a
         // stale record would outlive its id and be inherited by whichever entity reuses it.
         w.prune_entity_memory();
