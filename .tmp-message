@@ -1,1 +1,1 @@
-feature(mod-api): add sampler options for dynamic textures
+feature(mod-api): expose client map revision counter
