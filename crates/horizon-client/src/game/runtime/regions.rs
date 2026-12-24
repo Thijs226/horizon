@@ -2384,7 +2384,11 @@ impl Game<'_> {
             }
             if save.0 > slot.save_sent {
                 slot.save_sent = save.0;
-                slot.post(move |w| w.take_save_ask(save));
+                slot.post(move |w| {
+                    if w.regions.saves.needs_ask(save) {
+                        w.take_save_ask(save);
+                    }
+                });
             }
             let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut away_out)
                 .into_iter()
@@ -2416,8 +2420,10 @@ impl Game<'_> {
             if first || std::mem::take(&mut slot.fresh) {
                 w.copy_tick_settings_from(self);
             }
-            w.take_save_ask(save);
-            slot.save_sent = save.0;
+            if save.0 > slot.save_sent {
+                w.take_save_ask(save);
+                slot.save_sent = save.0;
+            }
             w.refill_entity_ids(&pool);
             // The chunks kept loaded whatever the distance (`/forceload`, a mod's ticket) in the sections this
             // region owns are its streamer's to keep.
@@ -2443,7 +2449,9 @@ impl Game<'_> {
         for slot in set.games.iter_mut().filter(|s| s.fresh && s.game.is_some()) {
             if let Some(w) = slot.game.as_deref_mut() {
                 w.copy_tick_settings_from(self);
-                w.take_save_ask(save);
+                if w.regions.saves.needs_ask(save) {
+                    w.take_save_ask(save);
+                }
                 sync_region_forced(&self.streaming, &set.shared, slot.uid, w);
                 // What split off with it may be ground a join waits on.
                 self.serve_waiting_joins(w, slot.uid, &set.shared, &joins);
