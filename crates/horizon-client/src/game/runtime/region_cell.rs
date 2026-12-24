@@ -31,6 +31,10 @@ use std::time::{Duration, Instant};
 
 #[path = "region_cell/deadline.rs"]
 mod deadline;
+
+/// How far behind its schedule a region may fall before it skips ahead instead of catching up (vanilla's
+/// `MinecraftServer.OVERLOADED_THRESHOLD_NANOS`).
+const OVERLOADED: Duration = Duration::from_secs(2);
 /// How often a region with chunks loading takes in what the workers finished, between its ticks: at most four
 /// more passes a tick, and a chunk's next step starts within this long.
 const PUMP_PERIOD: Duration = Duration::from_millis(10);

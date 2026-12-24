@@ -1,9 +1,6 @@
 //! The next deadline of a resident region, computed from its previous scheduled tick.
+use super::OVERLOADED;
 use std::time::{Duration, Instant};
-
-/// How far behind its schedule a region may fall before it skips ahead instead of catching up (vanilla's
-/// `MinecraftServer.OVERLOADED_THRESHOLD_NANOS`).
-const OVERLOADED: Duration = Duration::from_secs(2);
 
 pub(super) fn next(
     previous: Option<Instant>,
