@@ -337,7 +337,9 @@ pub fn apply_dedicated_worker_limit() {
             Some((cpus, restore)) => match &mut state.previous {
                 None => {
                     #[cfg(all(test, target_os = "linux"))]
-                    if let Some(hook) = *BEFORE_PIN_HOOK.lock().unwrap_or_else(|e| e.into_inner()) {
+                    let hook = *BEFORE_PIN_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+                    #[cfg(all(test, target_os = "linux"))]
+                    if let Some(hook) = hook {
                         hook();
                     }
                     state.previous = os::pin_quota(cpus, restore);
