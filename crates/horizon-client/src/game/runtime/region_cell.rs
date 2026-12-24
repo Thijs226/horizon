@@ -4,7 +4,8 @@
 //! the game out of the cell when its next tick is due, ticks it, and puts it back with what the tick found for the
 //! server's thread (a [`Report`]). The next tick is due one tick length (50 ms at 20 a second) after the start of
 //! the last: a region that takes longer starts its next one at once and falls behind alone, as vanilla's server
-//! does; more than two seconds behind, it skips ahead (vanilla's `Can't keep up!`). Nothing waits for a region: the
+//! does; more than two seconds behind, it skips ahead (vanilla's `Can't keep up!`), spreading recovery across
+//! one tick interval rather than restarting all regions together. Nothing waits for a region: the
 //! server's thread never starts one, and a region never waits for another.
 //!
 //! The server's thread reaches a region in two ways:
@@ -28,9 +29,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// How far behind its schedule a region may fall before it skips ahead instead of catching up (vanilla's
-/// `MinecraftServer.OVERLOADED_THRESHOLD_NANOS`).
-const OVERLOADED: Duration = Duration::from_secs(2);
+#[path = "region_cell/deadline.rs"]
+mod deadline;
 /// How often a region with chunks loading takes in what the workers finished, between its ticks: at most four
 /// more passes a tick, and a chunk's next step starts within this long.
 const PUMP_PERIOD: Duration = Duration::from_millis(10);
@@ -609,13 +609,8 @@ impl RegionCell {
             {
                 st.ends.pop_front();
             }
-            let due = st.next.unwrap_or(now) + interval;
-            // Behind by more than vanilla's threshold: the ticks it missed are skipped, not caught up.
-            st.next = Some(if now.saturating_duration_since(due) > OVERLOADED {
-                now
-            } else {
-                due
-            });
+            let region_id = w.regions.link.as_ref().map_or(0, |link| link.id);
+            st.next = Some(deadline::next(st.next, now, interval, region_id));
             let parks = report.wants.is_some();
             st.report.absorb(report);
             if self.abandoned.load(Ordering::Acquire) {
