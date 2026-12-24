@@ -2143,15 +2143,18 @@ impl Game<'_> {
     /// (`frame`: in an item frame or on a screen, which show only what
     /// `shown_on_frame` allows).
     pub(super) fn mod_map_decorations(&self, id: i32, frame: bool) -> Vec<mod_api::MapDecoration> {
-        let Some(map) = self.maps.data.get(id) else {
-            return Vec::new();
+        let (center, scale, dimension, locked) = {
+            let Some(map) = self.maps.data.get(id) else {
+                return Vec::new();
+            };
+            (map.center, map.scale, map.dimension.clone(), map.locked)
         };
         let info = mod_api::MapInfo {
             id,
-            center: map.center,
-            scale: map.scale,
-            dimension: &map.dimension,
-            locked: map.locked,
+            center,
+            scale,
+            dimension: &dimension,
+            locked,
             in_frame: frame,
         };
         let mut decorations = Vec::new();
@@ -2262,6 +2265,30 @@ mod tests {
     }
 
     #[test]
+    fn map_revision_changes_only_for_pixel_and_flag_changes() {
+        let mut map = MapData::fresh(0.0, 0.0, 0, "minecraft:overworld");
+        assert_eq!(map.revision, 1);
+        map.set_locked(true);
+        let locked = map.revision;
+        assert!(locked > 1, "a locked-flag change bumps the revision");
+        map.set_locked(true);
+        assert_eq!(map.revision, locked, "the same flag keeps the revision");
+        assert!(map.update_color(3, 4, 34));
+        let painted = map.revision;
+        assert!(painted > locked, "a pixel change bumps the revision");
+        assert!(!map.update_color(3, 4, 34));
+        assert_eq!(map.revision, painted, "the same pixel keeps the revision");
+        assert!(map.update_color(3, 4, 52));
+        let repainted = map.revision;
+        assert!(repainted > painted);
+        map.set_locked(false);
+        assert!(map.revision > repainted, "unlocking bumps the revision");
+        let reloaded = MapData::from_nbt(&map.to_nbt()).expect("round-trip nbt");
+        assert_eq!(reloaded.revision, 1, "the revision is runtime only");
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn map_revision_tracks_created_and_patched_client_maps() {
         use crate::game::native_entity_refs::tests::with_client_game;
         use horizon_protocol::packets::play::{MapItemData, MapPatch};
