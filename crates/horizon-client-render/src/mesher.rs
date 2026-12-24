@@ -1475,6 +1475,9 @@ struct Info {
     /// Regular ice, the block the Opaque Ice option draws opaque; frosted ice
     /// keeps its see-through, cracking look.
     opaque_ice: bool,
+    /// `MangroveRootsBlock`: vanilla skips only the up and down faces two of them share; leaf
+    /// culling takes the sides too.
+    roots: bool,
     sturdy: u8,
     /// Occlusion face per direction: 0 empty, 1 the full-block singleton, 2 partial.
     face: [u8; 6],
@@ -1513,6 +1516,7 @@ impl horizon_core::interned_table::Interned for Info {
             ice,
             opaque_ice,
             small_plant,
+            roots,
             sturdy,
             face,
             cover,
@@ -1534,6 +1538,7 @@ impl horizon_core::interned_table::Interned for Info {
                 ice,
                 opaque_ice,
                 small_plant,
+                roots,
             ],
             (shade.to_bits(), emission, tier, tint_count, sturdy),
             fluid,
@@ -1547,7 +1552,7 @@ impl horizon_core::interned_table::Interned for Info {
 }
 #[derive(PartialEq, Eq, Hash)]
 struct InfoKey(
-    [bool; 15],
+    [bool; 16],
     (u32, u8, u8, u8, u8),
     FluidState,
     [Tint; 2],
@@ -1596,6 +1601,7 @@ impl StateFlags {
     const EMITS_LIGHT: u8 = 1 << 3;
     const OPAQUE_ICE: u8 = 1 << 4;
     const SMALL_PLANT: u8 = 1 << 5;
+    const ROOTS: u8 = 1 << 6;
     const SPECIAL: u8 = Self::BLOCK_ENTITY | Self::EMITS_LIGHT;
     const LEAF_OR_OPAQUE: u8 = Self::LEAF | Self::OPAQUE_CUBE;
 
@@ -1619,6 +1625,9 @@ impl StateFlags {
         }
         if info.small_plant {
             bits |= Self::SMALL_PLANT;
+        }
+        if info.roots {
+            bits |= Self::ROOTS;
         }
         Self(bits)
     }
@@ -1650,6 +1659,11 @@ impl StateFlags {
     #[inline]
     const fn is_opaque_ice(self) -> bool {
         self.0 & Self::OPAQUE_ICE != 0
+    }
+
+    #[inline]
+    const fn is_roots(self) -> bool {
+        self.0 & Self::ROOTS != 0
     }
 
     #[inline]
@@ -2007,6 +2021,7 @@ impl MeshTables {
                 ice: s.has_class("IceBlock"),
                 opaque_ice: s.has_class("IceBlock") && !s.has_class("FrostedIceBlock"),
                 small_plant,
+                roots: s.has_class("MangroveRootsBlock"),
                 sturdy: s.sturdy_full,
                 face,
                 cover,
@@ -3739,6 +3754,23 @@ impl Mesher<'_> {
                                         }
                                         _ => false,
                                     };
+                            } else if state.roots
+                                && state_flags[neighbor as usize].is_roots()
+                                && leaf_culling::in_section(x + dx, y + dy, z + dz)
+                            {
+                                // Mangrove roots, cutout cubes like leaves, by the same rules. The
+                                // solid modes leave them alone: their texture is mostly holes.
+                                skip = match self.leaf_culling {
+                                    LeafCullingMode::Hollow => true,
+                                    LeafCullingMode::Hidden => leaf_culling::roots_backed(
+                                        pad,
+                                        state_flags,
+                                        region,
+                                        base_y,
+                                        [x + 2 * dx, y + 2 * dy, z + 2 * dz],
+                                    ),
+                                    _ => false,
+                                };
                             }
                             if !skip
                                 && self.opaque_ice

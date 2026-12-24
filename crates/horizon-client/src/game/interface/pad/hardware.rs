@@ -1052,7 +1052,7 @@ impl PadRouter {
     pub(in crate::game) fn close_output(&mut self) {
         self.xbox.clear();
         self.rumbles.clear();
-        xbox::finish(LAST_STOP);
+        horizon_dualsense::finish(LAST_STOP);
     }
 
     /// Routing ends: P1 gets the reader back, open as it was, and plays on with `owner`.
@@ -1488,7 +1488,7 @@ impl Game<'_> {
         self.pad.devices.rumbles.clear();
         // Splitscreen's router waits once, for all its players.
         if self.pad.feed.is_none() {
-            xbox::finish(LAST_STOP);
+            horizon_dualsense::finish(LAST_STOP);
         }
     }
 

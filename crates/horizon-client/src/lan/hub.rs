@@ -1678,6 +1678,7 @@ impl Hub {
             place: Some(super::RosterPlace {
                 dimension: g.dimension,
                 position: g.position,
+                eye_height: g.eye_height(),
                 rotation: [g.yaw, g.pitch],
                 health: g.health,
                 game_mode: g.game_mode,
@@ -3860,6 +3861,7 @@ impl Hub {
                     super::RosterPlace {
                         dimension: g.dimension,
                         position: g.position,
+                        eye_height: g.eye_height(),
                         rotation: [g.yaw, g.pitch],
                         health: g.health,
                         game_mode: g.game_mode,

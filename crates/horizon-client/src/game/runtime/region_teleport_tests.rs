@@ -2425,6 +2425,31 @@ fn regions_apart<'a>(
     (game, bots, y)
 }
 
+/// The hold `/setblock` puts on the chunk it edits (`TicketType.UNKNOWN`) times out in a region too: kept, the chunk
+/// stayed loaded for as long as the region ran.
+#[test]
+#[ignore = "daily"]
+fn a_chunk_a_command_edits_in_a_region_is_held_for_a_moment_only() {
+    on_server_stack(|| {
+        let mut resources = None;
+        let (mut game, _bots, y) =
+            regions_apart(&mut resources, "region-edit-hold", &["Alpha", "Bravo"]);
+        let chunk = (4803 >> 4, 0);
+        until(&mut game, "the chunk in Bravo's region", 120, |g| {
+            in_region(g, "Bravo", |w| w.world.chunks.contains_key(&chunk)) == Some(true)
+        });
+        let line = format!("setblock 4803 {} 5 minecraft:gold_block", y.floor());
+        let held = in_region(&mut game, "Bravo", |w| {
+            assert!(w.native_run_command(&line));
+            w.streaming.has_unknown_ticket(chunk)
+        });
+        assert_eq!(held, Some(true), "the command holds its chunk");
+        until(&mut game, "the hold's end", 60, |g| {
+            in_region(g, "Bravo", |w| w.streaming.has_unknown_ticket(chunk)) == Some(false)
+        });
+    });
+}
+
 /// A mod's sidebars for a player who goes to another region in the tick they are sent in: their client is never
 /// told of an objective it has (a vanilla one ends its connection at that), and has none once they are taken away.
 #[test]

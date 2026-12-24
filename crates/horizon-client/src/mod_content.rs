@@ -2366,6 +2366,9 @@ impl<'a> Plan<'a> {
                     let id = b.rename.id(default).ok_or("a default outside its block")?;
                     defaults.set(&b.decl.id, J::Num(id.into()));
                 }
+                let template = |b: &NewBlock| (b.decl.id.clone(), J::Str(b.decl.template.clone()));
+                let templates = self.blocks.iter().map(template).collect();
+                doc.set("templates", J::Obj(templates));
             }
             "gameplay-facts.json" => states(doc, "states", false, true)?,
             "creative-inventory.json" => self.creative_tabs(doc)?,

@@ -3338,6 +3338,9 @@ impl Game<'_> {
         // Its own chunks: the ones its players' areas need are loaded, generated, lit and unloaded here, on this
         // thread and the shared workers, as the server's tick does for the chunks no region owns.
         self.update_dedicated_streaming();
+        // The holds on chunks a command or a mod asked for time out here, as in the server's tick: one that stayed
+        // kept its chunk loaded and ticking, and the regions of the players on either side of it one region.
+        self.streaming.purge_unknown_tickets();
         self.update_world();
         steps.lap("region_stream");
         self.update_chunk_tickets();

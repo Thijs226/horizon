@@ -20,6 +20,7 @@ pub mod biome_regions;
 pub mod block_entity_encode;
 mod block_entity_order;
 mod conversion;
+mod damaged_entities;
 pub use conversion::{decode_rest_strict, decode_saved_full_strict};
 pub mod far_changes;
 mod far_lod;
@@ -3819,6 +3820,8 @@ pub struct SaveDir {
     /// a successful read, and whole when the level closes
     /// ([`Self::clear_failed_entity_reads`]).
     failed_entity_reads: Mutex<HashSet<(i32, i32)>>,
+    /// Chunks whose entity record is damaged and not copied yet ([`damaged_entities`]).
+    damaged_entities: Arc<damaged_entities::Marks>,
     /// Chunks whose entity record this folder knows holds entities. An empty
     /// save writes no record, and a delete of a record that was never written
     /// changes nothing, so [`Self::write_entities`] queues a delete only for a
@@ -4078,6 +4081,7 @@ impl SaveDir {
             section_palettes: section_nbt::new_budget(),
             block_entities: Arc::default(),
             failed_entity_reads: Default::default(),
+            damaged_entities: Default::default(),
             entity_records: Default::default(),
             open: Default::default(),
         }
@@ -4917,26 +4921,31 @@ impl SaveDir {
     /// record failed (or a native backend returned an invalid entity list), so callers
     /// performing a limbo-chunk merge can distinguish a read failure from a genuinely
     /// absent or empty record. A failed read is remembered in `failed_entity_reads` to
-    /// protect the stored record; a later successful read clears the mark.
+    /// protect the stored record; a later successful read clears the mark. A record that
+    /// is damaged in itself reads as empty ([`damaged_entities`]).
     pub fn try_load_entities(&self, x: i32, z: i32) -> Result<Vec<Tag>> {
-        let Ok(root) = self.try_read_record("entities", x, z) else {
-            self.note_entity_read_failure(x, z);
-            return Err(format!("failed to read saved entities for chunk ({x}, {z})").into());
-        };
-        let entities = match root.as_ref().and_then(|root| root.tag.get("Entities")) {
-            Some(Tag::List(list)) => {
-                self.note_entity_record(x, z, !list.is_empty());
-                list.clone()
-            }
-            _ if root.is_some() && self.backend.is_some() => {
-                self.report_read_failure("entities", x, z, &"invalid saved entity list");
+        let read = self.try_read_record("entities", x, z);
+        let stored = (read.as_ref().ok()).and_then(|root| root.as_ref()?.tag.get("Entities"));
+        let entities = if let Some(Tag::List(list)) = stored {
+            self.note_entity_record(x, z, !list.is_empty());
+            list.clone()
+        } else {
+            let error = match self.entity_record_is_damaged(x, z) {
+                Ok(true) => None,
+                Ok(false) if matches!(read, Ok(None)) => None,
+                Ok(false) => Some("invalid saved entity list".into()),
+                Err(error) => Some(error),
+            };
+            if let Some(error) = error {
+                // A read that failed is reported already.
+                if read.is_ok() {
+                    self.report_read_failure("entities", x, z, &error);
+                }
                 self.note_entity_read_failure(x, z);
-                return Err(format!("invalid saved entity list for chunk ({x}, {z})").into());
+                return Err(format!("failed to read saved entities for chunk ({x}, {z})").into());
             }
-            _ => {
-                self.note_entity_record(x, z, false);
-                Vec::new()
-            }
+            self.note_entity_record(x, z, false);
+            Vec::new()
         };
         self.forget_entity_read_failure(x, z);
         Ok(entities)
@@ -8357,6 +8366,8 @@ fn decode_lod_surfaces_with(
             spans: crate::lod::Spans::new(),
         }));
     let mut water = [None; 256];
+    // The height of each column's snow layer, if it has one over its top block.
+    let mut snow = [None; 256];
     let light = lod_light_layers(&sections, layout, sky_light);
     let mut states = BTreeMap::new();
     let mut indices = [0u16; 4096];
@@ -8365,11 +8376,13 @@ fn decode_lod_surfaces_with(
             let Tag::List(palette) = blocks.get("palette")? else {
                 return None;
             };
+            let mut layers = Vec::with_capacity(palette.len());
             // Resolve each state once per palette, rather than parsing NBT for every block.
             let palette: Vec<_> = palette
                 .iter()
                 .map(|entry| {
                     let descriptor = BlockState::from_nbt(entry).ok()?;
+                    layers.push(descriptor.name == "minecraft:snow");
                     let state = *states.entry(descriptor.clone()).or_insert_with(|| {
                         registry
                             .id(&descriptor)
@@ -8383,6 +8396,13 @@ fn decode_lod_surfaces_with(
             let length = lod_palette_indices(blocks, &mut indices, 4)?;
             if indices.iter().any(|&index| usize::from(index) >= length) {
                 return None;
+            }
+            if layers.contains(&true) {
+                for (index, &block) in indices.iter().enumerate().rev() {
+                    if layers[usize::from(block)] {
+                        snow[index % 256].get_or_insert(section_y * 16 + (index / 256) as i32);
+                    }
+                }
             }
             // The air above the ground, mostly: nothing here is far terrain.
             if !palette.iter().flatten().any(|&(_, _, kept)| kept) {
@@ -8468,8 +8488,9 @@ fn decode_lod_surfaces_with(
     // Spans are pushed top down, so the reverse puts the topmost last, as
     // `Column::from_chunk` leaves them. Water keeps the chunk's own light,
     // a level less per block, as the generator's far columns shade it.
-    for column in &mut *columns {
+    for (column, snow) in columns.iter_mut().zip(snow) {
         column.spans.reverse();
+        column.mark_snow(|y| snow == Some(y));
     }
     Some(Arc::from(columns))
 }

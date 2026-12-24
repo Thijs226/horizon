@@ -4,6 +4,8 @@
 use crate::dualshock;
 #[cfg(not(target_os = "ios"))]
 use crate::retry::{RETRY_INTERVAL, RetryBudget};
+#[cfg(not(target_os = "ios"))]
+use crate::workers::{RUMBLE_WAIT, Workers};
 #[cfg(windows)]
 use crate::xbox::wgi;
 use crate::xbox::{Motors, Target};
@@ -20,8 +22,6 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
 #[cfg(not(target_os = "ios"))]
 use std::sync::mpsc::{self, RecvTimeoutError};
-#[cfg(not(target_os = "ios"))]
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use std::time::Instant;
 
@@ -570,73 +570,10 @@ enum Message {
     Scan,
 }
 
-/// A running output thread. Dropping its [`Link`] sets `stop` and leaves it to end by itself: a
-/// write the system holds up must not hold up the game.
+/// Identical pads count as one, as their order can change.
 #[cfg(not(target_os = "ios"))]
-struct Worker {
-    target: Target,
-    stop: Arc<AtomicBool>,
-}
-
-#[cfg(not(target_os = "ios"))]
-static WORKERS: Mutex<Vec<Worker>> = Mutex::new(Vec::new());
-/// A worker ended, or was told to.
-#[cfg(not(target_os = "ios"))]
-static WORKERS_CHANGED: Condvar = Condvar::new();
-
-#[cfg(not(target_os = "ios"))]
-fn workers() -> MutexGuard<'static, Vec<Worker>> {
-    WORKERS.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Takes its worker off the list once the thread is done with the pad.
-#[cfg(not(target_os = "ios"))]
-struct Ended(Arc<AtomicBool>);
-
-#[cfg(not(target_os = "ios"))]
-impl Drop for Ended {
-    fn drop(&mut self) {
-        workers().retain(|worker| !Arc::ptr_eq(&worker.stop, &self.0));
-        WORKERS_CHANGED.notify_all();
-    }
-}
-
-/// Whether the worker of `stop` has to wait before it writes to `target`: another one was told to
-/// stop and still has the pad. What that one's stuck write sends would land on top of the new
-/// one's. Identical pads count as one, as their order can change; a worker told to stop waits for
-/// nobody.
-#[cfg(not(target_os = "ios"))]
-fn must_wait(workers: &[Worker], target: Target, stop: &Arc<AtomicBool>) -> bool {
-    !stop.load(Ordering::Relaxed)
-        && workers.iter().any(|other| {
-            other.stop.load(Ordering::Relaxed)
-                && !Arc::ptr_eq(&other.stop, stop)
-                && (other.target.matches(target.vendor, target.product)
-                    || target.matches(other.target.vendor, other.target.product))
-        })
-}
-
-#[cfg(not(target_os = "ios"))]
-fn wait_turn(target: Target, stop: &Arc<AtomicBool>) {
-    drop(
-        WORKERS_CHANGED
-            .wait_while(workers(), |workers| must_wait(workers, target, stop))
-            .unwrap_or_else(PoisonError::into_inner),
-    );
-}
-
-/// The game is quitting and has dropped its links: give their threads up to `limit` to stop the
-/// motors, which the process's end would leave running.
-pub fn finish(limit: Duration) {
-    #[cfg(not(target_os = "ios"))]
-    let _ = WORKERS_CHANGED.wait_timeout_while(workers(), limit, |workers| {
-        workers
-            .iter()
-            .any(|worker| worker.stop.load(Ordering::Relaxed))
-    });
-    #[cfg(target_os = "ios")]
-    let _ = limit;
-}
+pub(crate) static WORKERS: Workers<Target> =
+    Workers::new(|a, b| a.matches(b.vendor, b.product) || b.matches(a.vendor, a.product));
 
 /// The output thread. Dropping it doesn't wait: the thread stops the motors and ends by itself,
 /// and the next one for that pad starts after it. On iOS there is none (no hidapi backend) and the
@@ -699,19 +636,14 @@ impl Link {
     ) -> Link {
         let (tx, rx) = mpsc::channel();
         let open = Arc::new(AtomicU8::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        workers().push(Worker {
-            target,
-            stop: stop.clone(),
-        });
         let shown = open.clone();
-        let ended = Ended(stop.clone());
+        let worker = WORKERS.add(target);
+        let stop = worker.stop.clone();
         let started = std::thread::Builder::new()
             .name("xbox".into())
             .spawn(move || {
-                let ended = ended;
-                wait_turn(target, &ended.0);
-                writer(shown, ended.0.clone(), rx);
+                worker.wait_turn();
+                writer(shown, worker.stop.clone(), rx);
             });
         if let Err(e) = started {
             log::warn!("Horizon: Xbox output: {e}");
@@ -775,12 +707,8 @@ impl Link {
 #[cfg(not(target_os = "ios"))]
 impl Drop for Link {
     fn drop(&mut self) {
-        // Under the lock, so a worker about to wait can't miss it. The channel closes after this,
-        // which wakes the thread.
-        let workers = workers();
-        self.stop.store(true, Ordering::Relaxed);
-        drop(workers);
-        WORKERS_CHANGED.notify_all();
+        // The channel closes after this, which wakes the thread.
+        WORKERS.stop(&self.stop);
     }
 }
 
@@ -788,11 +716,6 @@ impl Drop for Link {
 /// node may appear after the controller does).
 #[cfg(not(target_os = "ios"))]
 const SCAN_TRIES: u32 = 5;
-
-/// How long a vibration waits for the pad to open: past the next scan, not until a pad comes back
-/// minutes later.
-#[cfg(not(target_os = "ios"))]
-const RUMBLE_WAIT: Duration = Duration::from_secs(2);
 
 #[cfg(not(target_os = "ios"))]
 struct Writer {
@@ -872,16 +795,20 @@ impl Writer {
                 Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
                 None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
+            // Not what was queued before the Link went.
+            if self.stop.load(Ordering::Relaxed) {
+                break;
+            }
             match message {
                 Ok(Message::Rumble(rumble, sent)) => {
-                    if must_wait(&workers(), self.target, &self.stop) {
+                    if WORKERS.must_wait(self.target, &self.stop) {
                         // Not with the last vibration running on meanwhile.
                         self.rumble.clear();
                         self.step_end = None;
                         if self.sent.is_some_and(|motors| motors != Motors::STOP) {
                             self.flush();
                         }
-                        wait_turn(self.target, &self.stop);
+                        WORKERS.wait_turn(self.target, &self.stop);
                     }
                     self.queue(rumble, sent);
                 }
@@ -1151,7 +1078,7 @@ mod tests {
             entries.recv_timeout(soon).unwrap();
             let dropped = Instant::now();
             drop(stuck);
-            finish(Duration::from_millis(20));
+            crate::finish(Duration::from_millis(20));
             assert!(dropped.elapsed() < soon, "the game waited for the pad");
 
             let (next, go) = open.unwrap_or_else(|| link("next", target));

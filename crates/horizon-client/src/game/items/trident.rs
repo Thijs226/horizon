@@ -797,7 +797,7 @@ impl Game<'_> {
             far.conn,
             far.entity_id as i32,
             place.position,
-            f64::from(1.62f32),
+            place.eye_height,
             place.health > 0.0 && place.game_mode != horizon_client::lan::guest::SPECTATOR,
             place.game_mode == 1,
         ))
@@ -841,7 +841,7 @@ impl Game<'_> {
         if let Some(arrow) = &mut hit.arrow {
             arrow.hit_speed = t.velocity.length();
         }
-        let id = t.id;
+        let (id, burning) = (t.id, t.fire_ticks > 0);
         self.tridents.insert(index.min(self.tridents.len()), t);
         let pos = [block.x, block.y, block.z];
         let react = |g: &mut Self, hit: &Projectile| {
@@ -850,6 +850,9 @@ impl Game<'_> {
                 log::error!("trident block impact: {error}");
             }
             g.projectile_breaks_block(hit, pos);
+            if burning {
+                g.burning_projectile_hit(hit, pos);
+            }
             let nbt = |g: &mut Self| g.command_target_nbt(Target::Trident(id));
             g.target_block_hit(&hitter, nbt, pos, at, face);
         };

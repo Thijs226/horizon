@@ -935,7 +935,10 @@ shared, so gilrs keeps reading the same pad), the HID API on Windows.
   until gilrs sees a controller come or go; one that worked longer is looked
   for at once (`retry.rs`, #21990). The Xbox writer follows the same rule.
 - **Off-safe.** Quitting (and the thread ending any other way) frees the
-  triggers and stops the motors before the pad is closed. Another game on the
+  triggers and stops the motors before the pad is closed. The game doesn't
+  wait for that, as a write to the pad can hang: the thread releases the pad
+  and ends by itself, and the next one writes nothing before then. Only
+  quitting waits, 200 ms at most. Another game on the
   same pad is left alone: nothing is written while this window is unfocused.
 - **Fallback.** If the pad can't be opened (Linux without access to its
   hidraw node), vibration silently stays with gilrs, as before.

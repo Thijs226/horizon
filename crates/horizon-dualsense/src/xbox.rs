@@ -14,7 +14,7 @@ mod wgi;
 
 #[cfg(not(target_os = "ios"))]
 pub use device::{Error, Xbox};
-pub use device::{Link, Transport, finish};
+pub use device::{Link, Transport};
 
 /// Microsoft's vendor ID.
 pub const MICROSOFT: u16 = 0x045e;
