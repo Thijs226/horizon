@@ -493,17 +493,28 @@ impl PerlinNoise {
         }
         let [size_x, size_y, size_z] = volume.sizes();
         let columns = size_x * size_z;
-        let needed = needed.filter(|needed| size_y <= 64 && needed.len() >= columns);
-        if needed.is_some_and(|mask| {
+        let needed = if let Some(mask) = needed.filter(|m| size_y <= 64 && m.len() >= columns) {
             let valid_mask = if size_y == 64 {
                 u64::MAX
             } else {
                 (1_u64 << size_y) - 1
             };
-            mask[..columns].iter().all(|&m| m & valid_mask == 0)
-        }) {
-            return Ok(());
-        }
+            // Valid volumes have at least one column. Only homogeneous, empty or full masks
+            // need a scan: mixed masks keep the masked path without a second pass.
+            let rest = &mask[1..columns];
+            match mask[0] & valid_mask {
+                0 if rest.iter().all(|&m| m & valid_mask == 0) => return Ok(()),
+                first
+                    if first == valid_mask
+                        && rest.iter().all(|&m| m & valid_mask == valid_mask) =>
+                {
+                    None
+                }
+                _ => Some(mask),
+            }
+        } else {
+            None
+        };
         // Every X/Z column walks the same Y coordinates, so their cells, offsets
         // and fades are computed once per volume instead of once per column.
         let mut stack = ([0_i32; STACK_Y], [0.0_f32; STACK_Y], [0.0_f32; STACK_Y]);
