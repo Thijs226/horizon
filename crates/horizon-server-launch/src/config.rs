@@ -1729,13 +1729,15 @@ fn set(doc: &mut toml_edit::DocumentMut, section: &str, key: &str, value: &toml:
     else {
         return;
     };
-    let (table, leaf_key) = if section != "properties"
+    let (table, leaf_key): (&mut dyn toml_edit::TableLike, _) = if section != "properties"
         && let Some((sub, leaf)) = key.split_once('.')
     {
+        // Both normal and inline nested tables hold these settings. Editing the inline table
+        // in place keeps its other keys and surrounding comment.
         let Some(subtable) = section_table
             .entry(sub)
             .or_insert_with(toml_edit::table)
-            .as_table_mut()
+            .as_table_like_mut()
         else {
             return;
         };

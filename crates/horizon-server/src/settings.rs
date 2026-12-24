@@ -140,6 +140,11 @@ pub fn parse_change(
                 text.parse()
                     .map_err(|_| format!("{key} is a number, not {text:?}"))?,
             ),
+            toml::Value::Array(_) => toml::Value::Array(
+                toml::de::ValueDeserializer::parse(text)
+                    .and_then(serde::Deserialize::deserialize)
+                    .map_err(|_| format!("{key} is a list: use a TOML array literal"))?,
+            ),
             _ => toml::Value::String(text.to_owned()),
         }
     };
@@ -892,6 +897,80 @@ mod tests {
         assert!(apply(&dir, &["entities.spawn_limits.monsters=35"], None).is_err());
         assert_eq!(config::Config::load(&dir).unwrap(), cfg);
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn config_set_updates_a_nested_inline_spawn_limit_without_losing_its_sibling() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-inline-spawn-settings-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(config::FILE);
+        std::fs::write(
+            &file,
+            "[entities]\nspawn_limits = { monster = 70, ambient = 2 } # my spawn caps\n",
+        )
+        .unwrap();
+
+        let outcome = apply(&dir, &["entities.spawn_limits.monster=35"], None).unwrap();
+        assert_eq!(outcome.saved, ["entities.spawn_limits.monster"]);
+        let saved = config::Config::load(&dir).unwrap();
+        assert_eq!(saved.entities.spawn_limits.monster, Some(35));
+        assert_eq!(saved.entities.spawn_limits.ambient, Some(2));
+        assert!(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .contains("# my spawn caps")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn config_set_accepts_typed_discord_event_arrays_and_rejects_bad_lists() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-event-list-settings-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(config::FILE);
+        std::fs::write(&file, config::TEMPLATE).unwrap();
+
+        let outcome = apply(&dir, &[r#"discord.events=["chat", "kick"]"#], None).unwrap();
+        assert_eq!(outcome.saved, ["discord.events"]);
+        assert_eq!(
+            config::Config::load(&dir).unwrap().discord.events,
+            ["chat", "kick"]
+        );
+        let before = std::fs::read_to_string(&file).unwrap();
+        for bad in [
+            "discord.events=chat",
+            "discord.events=1",
+            r#"discord.events=["chat", "unknown-event"]"#,
+            r#"discord.events=[1]"#,
+            r#"discord.events=["chat""#,
+            "discord.events=[\"chat\"]\nenabled = false",
+        ] {
+            assert!(apply(&dir, &[bad], None).is_err(), "{bad}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), before, "{bad}");
+        }
+        // An empty event list is valid too. A vanilla property remains a scalar string,
+        // even when the value happens to look like a list.
+        apply(
+            &dir,
+            &["discord.events=[]", r#"properties.horizon-test=["chat"]"#],
+            None,
+        )
+        .unwrap();
+        let saved = config::Config::load(&dir).unwrap();
+        assert!(saved.discord.events.is_empty());
+        assert_eq!(
+            saved.properties.get("horizon-test"),
+            Some(&toml::Value::String(r#"["chat"]"#.into()))
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
