@@ -2,7 +2,7 @@
 import copy
 import unittest
 
-from tools.test_command_exec_parity import compare, unordered_attributes
+from tools.test_command_exec_parity import compare, compare_strict, unordered_attributes
 
 
 class CommandComparisonTests(unittest.TestCase):
@@ -33,6 +33,61 @@ class CommandComparisonTests(unittest.TestCase):
     def test_unknown_comparison_fails_loudly(self):
         with self.assertRaises(ValueError):
             compare(self.record(1), self.record(1), 'typo')
+
+    def test_exact_callbacks_require_boolean_success_and_integer_value(self):
+        expected = self.record(1)
+        self.assertIsNone(compare(expected, copy.deepcopy(expected)))
+        self.assertEqual(compare(expected, self.record(2)), 'messages')
+        self.assertEqual(compare(expected, {**expected, 'results': [[True, 2]]}), 'results')
+        for malformed in ([[True, True]], [[1, 1]], [[1, True]], [[True, 1.0]],
+                          [[True]], [[True, 1, 2]], None):
+            with self.subTest(malformed=malformed):
+                bad = {**expected, 'results': malformed}
+                self.assertEqual(compare(expected, bad), 'results')
+                self.assertEqual(compare(bad, expected), 'results')
+                self.assertEqual(compare(bad, bad), 'results')
+        # State probes can have no callbacks; commands can return negative values or several callbacks.
+        for valid in ([], [[True, -7]], [[False, 0], [True, 3]]):
+            record = {**expected, 'results': valid}
+            self.assertIsNone(compare(record, copy.deepcopy(record)))
+
+    def test_exact_state_distinguishes_nested_booleans_from_numbers(self):
+        expected = {'cmd': '#mob_repellent actor', 'messages': [], 'results': [],
+                    'state': {'repellent': True, 'samples': [False, {'height': 1}]}}
+        self.assertIsNone(compare(expected, copy.deepcopy(expected)))
+        for wrong in ({'repellent': 1, 'samples': [False, {'height': 1}]},
+                      {'repellent': False, 'samples': [False, {'height': 1}]},
+                      {'repellent': True, 'samples': [0, {'height': 1}]},
+                      {'repellent': True, 'samples': [False, {'height': True}]}):
+            with self.subTest(wrong=wrong):
+                self.assertEqual(compare(expected, {**expected, 'state': wrong}), 'state')
+                self.assertEqual(compare({**expected, 'state': wrong}, expected), 'state')
+        equivalent = copy.deepcopy(expected)
+        equivalent['state']['samples'][1]['height'] = 1.0
+        self.assertIsNone(compare(expected, equivalent))
+
+    def test_debug_stop_ignores_only_valid_successful_timing_values(self):
+        expected = {'cmd': '/debug stop', 'messages': [], 'results': [[True, 20]]}
+        self.assertIsNone(compare(expected, {**expected, 'results': [[True, 25]]}))
+        for wrong in ([[True, 20.0]], [[True, True]], [[1, 20]], [[False, 0]], [],
+                      [[True, 20], [True, 25]]):
+            with self.subTest(wrong=wrong):
+                self.assertEqual(compare(expected, {**expected, 'results': wrong}), 'results')
+        failed = {**expected, 'results': [[False, 0]]}
+        self.assertIsNone(compare(failed, copy.deepcopy(failed)))
+
+    def test_strict_merchant_records_keep_raw_feedback_and_distinguish_types(self):
+        expected = {'cmd': '#merchant actor', 'messages': [], 'results': [[True, 1]],
+                    'state': {'restocked': True, 'price': 1}}
+        self.assertIsNone(compare_strict(expected, copy.deepcopy(expected)))
+        for wrong in ({**expected, 'results': [[True, True]]},
+                      {**expected, 'results': [[True, 1.0]]},
+                      {**expected, 'state': {'restocked': 1, 'price': 1}},
+                      {**expected, 'messages': [[['different', [None, False, False, False, False, False]]]]}):
+            with self.subTest(wrong=wrong):
+                self.assertEqual(compare_strict(expected, wrong), 'strict_record')
+        equivalent = {**expected, 'state': {'restocked': True, 'price': 1.0}}
+        self.assertIsNone(compare_strict(expected, equivalent))
 
     def test_domain_probe_keeps_failure_feedback_and_callbacks_exact(self):
         valid = {'cmd': '/execute unless data entity UUID VillagerData run data get entity UUID VillagerData.profession',
