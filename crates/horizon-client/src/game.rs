@@ -5543,6 +5543,10 @@ impl Game<'_> {
             // placed boat) joins before the entities tick.
             span("mods_joins_flush", || self.native_joins_flush(false, 0));
             span("lan_mark_synced", || self.lan_mark_synced());
+            // `ServerLevel.addDuringTeleport`: arrivals from an earlier-ticked
+            // level must join before both entity-pass cutoffs, so they tick
+            // here in the same server tick.
+            span("portal_arrivals", || self.tick_portal_arrivals());
             // `EntityTickList.forEach`: what joined before the entity pass
             // (function summons, dropped or dispensed items) ticks in it;
             // what joins during it waits for the next tick
@@ -5574,10 +5578,7 @@ impl Game<'_> {
                 self.tick_armor_stands_if(|a| !late_stands.contains(&a.join))
             })?;
             horizon_client::spans::time("tick_cushions", || self.tick_cushions());
-            // ServerLevel.tick: the arrivals of this server tick are in the level
-            // (`addDuringTeleport`), and each vehicle handles its portal as its
-            // own tick opens.
-            span("portal_arrivals", || self.tick_portal_arrivals());
+            // Each vehicle handles its portal as its own tick opens.
             span("vehicle_portals", || self.handle_vehicle_portals());
             self.ordered_before(ordered_tick::Batch::Boats)?;
             horizon_client::spans::time("tick_boats", || self.tick_boats());
