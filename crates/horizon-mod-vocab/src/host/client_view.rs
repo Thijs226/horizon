@@ -145,7 +145,8 @@ pub trait ClientViewClientHost {
     /// Side: client.
     /// A counter for filled map `id` as this client holds it that changes whenever
     /// the data [`Self::map_data`] returns changes: when the map is created or received,
-    /// when its pixels change, and when its flags change. None in the same cases as
+    /// when its pixels change, and when its flags change. A value is never used again for
+    /// other data while the game runs, also not after joining another world or server. None in the same cases as
     /// [`Self::map_data`]. Compare it with the last value you saw and call [`Self::map_data`]
     /// only when it differs, so a mod caching map pixels does not clone them every tick.
     #[access(ClientSetup)]

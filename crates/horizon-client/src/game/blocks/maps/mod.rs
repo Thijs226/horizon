@@ -16,6 +16,7 @@ use horizon_core::{
     position::BlockPos,
 };
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 mod part_color;
@@ -47,6 +48,13 @@ pub(super) struct Decoration {
     pub rot: u8,
     pub name: Option<Tag>,
     pub key: Key,
+}
+
+/// A revision no map has had in this run of the game, so one that a mod saw before a map
+/// was remade (another world or server, the same id) never comes back for other pixels.
+fn next_revision() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 /// `MapBanner`: a banner a map marks, as `banners` saves it.
@@ -224,7 +232,7 @@ pub(super) struct MapData {
     pub tracking: bool,
     pub unlimited: bool,
     pub colors: Vec<u8>,
-    /// A counter that changes whenever the map's client data is created or changes.
+    /// `next_revision` of when `colors` or `locked` last changed, or the map was made.
     pub revision: u64,
     pub decorations: Vec<Decoration>,
     /// `bannerMarkers` and `frameMarkers` (`banners`, `frames` when saved).
@@ -254,7 +262,7 @@ impl MapData {
             tracking: true,
             unlimited: false,
             colors: vec![0; 128 * 128],
-            revision: 1,
+            revision: next_revision(),
             decorations: Vec::new(),
             banners: Vec::new(),
             frames: Vec::new(),
@@ -269,7 +277,7 @@ impl MapData {
     pub(super) fn set_locked(&mut self, locked: bool) {
         if self.locked != locked {
             self.locked = locked;
-            self.revision = self.revision.wrapping_add(1);
+            self.revision = next_revision();
             self.dirty = true;
         }
     }
@@ -364,7 +372,7 @@ impl MapData {
             return false;
         }
         self.colors[i] = color;
-        self.revision = self.revision.wrapping_add(1);
+        self.revision = next_revision();
         self.dirty = true;
         self.texture_dirty = true;
         // setColorsDirty: every holder's next packet carries it.
@@ -748,7 +756,7 @@ impl MapData {
             tracking: int("trackingPosition").unwrap_or(1) != 0,
             unlimited: int("unlimitedTracking").unwrap_or(0) != 0,
             colors,
-            revision: 1,
+            revision: next_revision(),
             decorations: Vec::new(),
             banners: list("banners")
                 .iter()
@@ -2267,10 +2275,10 @@ mod tests {
     #[test]
     fn map_revision_changes_only_for_pixel_and_flag_changes() {
         let mut map = MapData::fresh(0.0, 0.0, 0, "minecraft:overworld");
-        assert_eq!(map.revision, 1);
+        let made = map.revision;
         map.set_locked(true);
         let locked = map.revision;
-        assert!(locked > 1, "a locked-flag change bumps the revision");
+        assert!(locked > made, "a locked-flag change bumps the revision");
         map.set_locked(true);
         assert_eq!(map.revision, locked, "the same flag keeps the revision");
         assert!(map.update_color(3, 4, 34));
@@ -2284,7 +2292,10 @@ mod tests {
         map.set_locked(false);
         assert!(map.revision > repainted, "unlocking bumps the revision");
         let reloaded = MapData::from_nbt(&map.to_nbt()).expect("round-trip nbt");
-        assert_eq!(reloaded.revision, 1, "the revision is runtime only");
+        assert!(
+            reloaded.revision > map.revision,
+            "a map made again never repeats a revision"
+        );
     }
 
     #[test]
