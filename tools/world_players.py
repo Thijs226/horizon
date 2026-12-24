@@ -159,8 +159,12 @@ def clone(world, source, name):
     (data / f'{new}.dat').write_bytes(write_nbt(root_name, with_uuid(root, new)))
     for sub in ('advancements', 'stats'):
         saved = world / 'players' / sub / f'{source}.json'
+        destination = world / 'players' / sub / f'{new}.json'
         if saved.exists():
-            shutil.copyfile(saved, world / 'players' / sub / f'{new}.json')
+            shutil.copyfile(saved, destination)
+        else:
+            # A reassigned bot must not retain the previous player's records.
+            destination.unlink(missing_ok=True)
     return new, described
 
 

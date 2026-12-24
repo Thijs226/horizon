@@ -92,6 +92,66 @@ class WorldPlayersTests(unittest.TestCase):
         again = wp.assign(self.world, 2)
         self.assertEqual({e['source'] for e in again.values()}, {self.players[4], self.players[3]})
 
+    def test_reassigning_a_bot_synchronizes_each_optional_sidecar(self):
+        old, new = self.players[4], self.players[3]
+        bot = str(wp.offline_uuid('Bot0'))
+        unrelated = str(wp.offline_uuid('Bot99'))
+        folders = {sub: self.world / 'players' / sub for sub in ('stats', 'advancements')}
+        old_records = {
+            'stats': {'stats': {'minecraft:custom': {'minecraft:jump': 41}}, 'DataVersion': 5141},
+            'advancements': {'minecraft:story/mine_stone': {'criteria': {'get_stone': '2026-01-01 00:00:00 +0000'},
+                                                          'done': True}, 'DataVersion': 5141},
+        }
+        new_records = {
+            'stats': {'stats': {'minecraft:custom': {'minecraft:jump': 7}}, 'DataVersion': 5141},
+            'advancements': {'minecraft:story/mine_stone': {'criteria': {}, 'done': False}, 'DataVersion': 5141},
+        }
+        for sub, folder in folders.items():
+            (folder / f'{old}.json').write_text(json.dumps(old_records[sub]))
+            (folder / f'{unrelated}.json').write_text(json.dumps(old_records[sub]))
+
+        def run_cli(expected_source):
+            result = subprocess.run(
+                [sys.executable, str(wp.ROOT / 'tools' / 'world_players.py'), str(self.world), '1'],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            mapping = json.loads((self.world.parent / 'bot-sources.json').read_text())
+            self.assertEqual(mapping['Bot0']['source'], expected_source)
+            self.assertEqual(mapping['Bot0']['uuid'], bot)
+            self.assertEqual(wp.field(self.saved('Bot0'), 'Marker')[1][2:],
+                             b'marker4' if expected_source == old else b'marker3')
+
+        for present in ((), ('stats',), ('advancements',), ('stats', 'advancements')):
+            with self.subTest(present=present):
+                for sub, folder in folders.items():
+                    source = folder / f'{new}.json'
+                    if sub in present:
+                        source.write_text(json.dumps(new_records[sub]))
+                    else:
+                        source.unlink(missing_ok=True)
+                protected = {p: p.read_bytes() for p in (self.world / 'players').rglob('*')
+                             if p.is_file() and p.stem != bot}
+                os.utime(self.world / 'players' / 'data' / f'{old}.dat', (3000, 3000))
+                os.utime(self.world / 'players' / 'data' / f'{new}.dat', (2000, 2000))
+                run_cli(old)
+                for sub, folder in folders.items():
+                    self.assertEqual((folder / f'{bot}.json').read_bytes(),
+                                     (folder / f'{old}.json').read_bytes())
+
+                os.utime(self.world / 'players' / 'data' / f'{new}.dat', (4000, 4000))
+                for _ in range(2):  # Reassign and then repeat with the same source.
+                    run_cli(new)
+                    for sub, folder in folders.items():
+                        destination = folder / f'{bot}.json'
+                        source = folder / f'{new}.json'
+                        if sub in present:
+                            self.assertEqual(destination.read_bytes(), source.read_bytes())
+                        else:
+                            self.assertFalse(destination.exists(), sub)
+                    self.assertEqual({p: p.read_bytes() for p in (self.world / 'players').rglob('*')
+                                      if p.is_file() and p.stem != bot}, protected)
+
     def test_a_profile_without_a_saved_position_is_not_used_as_a_spawn(self):
         newest = self.world / 'players' / 'data' / f'{self.players[4]}.dat'
         name, root = wp.read_nbt(newest.read_bytes())
