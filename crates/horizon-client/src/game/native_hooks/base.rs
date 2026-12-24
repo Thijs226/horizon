@@ -4851,6 +4851,30 @@ impl Game<'_> {
         }
         draw_gui_sprite(&self.gui.atlas, batch, name, src, dst, tint)
     }
+    /// A quad of corners `corners` (in GUI pixels, in order round it) showing sprite `name`, with
+    /// `uv` the texture coordinates of each corner in sprite units, every texel multiplied by
+    /// `tint` (`0xAARRGGBB`) when there is one. False, with nothing drawn, when there is no such
+    /// sprite or a corner, UV or `translation` is not finite.
+    pub(in crate::game) fn native_sprite_quad(
+        &self,
+        batch: &mut HudBatch,
+        name: &str,
+        corners: [[f32; 2]; 4],
+        uv: [[f32; 2]; 4],
+        tint: Option<u32>,
+        translation: [f32; 2],
+    ) -> bool {
+        draw_sprite_quad(
+            &self.gui.atlas,
+            &self.dynamic_textures,
+            batch,
+            name,
+            corners,
+            uv,
+            tint,
+            translation,
+        )
+    }
     /// Item `item`'s icon (`mymod:machine`) with its top left at `at`,
     /// `size` GUI pixels square (16 in a slot); false for an unknown item.
     pub(in crate::game) fn native_item(
