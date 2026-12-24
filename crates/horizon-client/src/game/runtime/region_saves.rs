@@ -472,6 +472,16 @@ impl Game<'_> {
         }
     }
 
+    /// Retries any unfinished landed region save (`due`) or crossed-entity resave (`resave`) on the
+    /// server game, including during frozen ticks when `tick_world_regions` is skipped.
+    pub(super) fn retry_pending_landed_saves(&mut self) {
+        if self.regions.worker {
+            return;
+        }
+        self.save_region_if_due();
+        self.write_crossed_entities();
+    }
+
     /// Completes any deferred routine save before this region lands back into the server game.
     pub(super) fn flush_pending_save_for_landing(&mut self) {
         if self.regions.saves.due.is_some() {
@@ -1010,6 +1020,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn landed_pending_save_and_server_resave_survive_retry_failure() {
         use horizon_client::join_seq::visibility::PassLease;
         let root = tempfile::tempdir().unwrap();

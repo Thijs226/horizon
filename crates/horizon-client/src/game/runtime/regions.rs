@@ -2022,8 +2022,7 @@ impl Game<'_> {
         // Entities regions handed to this level while another was in place, and its mobs' far references.
         self.adopt_waiting_parcels();
         // Retry any landed region save obligation or crossed-entity resave that failed earlier.
-        self.save_region_if_due();
-        self.write_crossed_entities();
+        self.retry_pending_landed_saves();
         self.resolve_far_refs();
         // The global tick: what the regions sent since, applied to the level before it ticks.
         if region_threads_on() {
