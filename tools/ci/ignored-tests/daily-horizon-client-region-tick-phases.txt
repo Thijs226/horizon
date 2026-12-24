@@ -4,6 +4,7 @@ horizon-client game::regions::tests::worker_region_does_not_emit_dedicated_tick_
 horizon-client game::regions::tests::worker_region_publishes_server_debug_values lib daily resources
 horizon-client game::regions::tests::worker_region_invalidates_and_clears_unloaded_server_debug_values lib daily resources
 horizon-client game::regions::tests::worker_region_ticks_game_tests lib daily resources
+horizon-client game::regions::tests::guest_started_game_test_defers_region_split_until_it_finishes lib daily resources
 horizon-client game::regions::tests::guest_started_game_test_survives_region_merge_and_reports_once lib daily resources
 horizon-client game::regions::tests::worker_region_postprocesses_newly_lit_chunk_marks lib daily resources
 horizon-client game::regions::tests::worker_region_resolves_end_gateway_travel_and_arrivals lib daily resources

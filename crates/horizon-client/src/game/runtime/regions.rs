@@ -3722,6 +3722,10 @@ impl Game<'_> {
             return report;
         };
         self.release_left_sections(&link);
+        // A running game test stays on one game: do not split its region until it ends.
+        if self.has_active_game_tests() {
+            return report;
+        }
         let Some(host) = self.lan.as_ref() else {
             return report;
         };
@@ -7233,6 +7237,83 @@ pub(super) mod tests {
                 game.region_game_test_passed(),
                 "a worker region tick must progress its game tests"
             );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn guest_started_game_test_defers_region_split_until_it_finishes() {
+        crate::game::region_teleport_tests::on_server_stack(|| {
+            region_of_two_far_players(|a, spare, shared, spares| {
+                let world = tempfile::tempdir().unwrap();
+                a.world_root = world.path().to_path_buf();
+                spares.give(spare);
+                a.streaming.paused = true;
+                a.ensure_datapacks();
+                a.snapshot_test_defs().unwrap();
+                let hub = &mut a.lan.as_mut().unwrap().hub;
+                hub.config.guest_commands = true;
+                hub.update_guest(12, |g| {
+                    g.permission = 2;
+                    g.placed = true;
+                    g.loaded = true;
+                })
+                .unwrap();
+                assert!(
+                    a.run_guest_command(crate::game::lan_actions::GuestCommand {
+                        conn: 12,
+                        command: "test run minecraft:always_pass".into(),
+                        permission: 2,
+                        integrated: false,
+                        quiet: false,
+                    }),
+                    "the guest starts a game test in its region"
+                );
+                assert!(a.region_has_active_game_tests_for_test());
+
+                let id = a.regions.link.as_ref().unwrap().id;
+                let report = a.region_topology();
+                assert!(
+                    report.born.is_empty(),
+                    "an active game test must keep its region whole"
+                );
+                assert_eq!(
+                    shared.map.owner_of_chunk((300, 0)).unwrap().id,
+                    id,
+                    "the far chunks stay in the test's region"
+                );
+
+                let mut result_lines = Vec::new();
+                let mut passed = false;
+                for _ in 0..20 {
+                    a.tick_region_phases().unwrap();
+                    result_lines.extend(a.region_game_test_result_lines_for_test());
+                    if a.region_game_test_passed() {
+                        passed = true;
+                        break;
+                    }
+                }
+                assert!(passed, "the test finishes in its region");
+                for _ in 0..3 {
+                    a.tick_region_phases().unwrap();
+                    result_lines.extend(a.region_game_test_result_lines_for_test());
+                }
+                assert_eq!(
+                    result_lines
+                        .iter()
+                        .filter(|line| line.contains("passed!"))
+                        .count(),
+                    1,
+                    "the test result is reported exactly once: {result_lines:?}"
+                );
+
+                let report = a.region_topology();
+                assert_eq!(
+                    report.born.len(),
+                    1,
+                    "the region splits normally after the test finishes"
+                );
+            });
         });
     }
 
