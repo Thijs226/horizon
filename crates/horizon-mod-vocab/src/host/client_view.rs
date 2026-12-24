@@ -143,6 +143,14 @@ pub trait ClientViewClientHost {
     #[access(ClientSetup)]
     fn map_data(&self, id: i32) -> Option<MapState>;
     /// Side: client.
+    /// A counter for filled map `id` as this client holds it that changes whenever
+    /// the data [`Self::map_data`] returns changes: when the map is created or received,
+    /// when its pixels change, and when its flags change. None in the same cases as
+    /// [`Self::map_data`]. Compare it with the last value you saw and call [`Self::map_data`]
+    /// only when it differs, so a mod caching map pixels does not clone them every tick.
+    #[access(ClientSetup)]
+    fn map_revision(&self, id: i32) -> Option<u64>;
+    /// Side: client.
     /// The 62 vanilla map base colours as ARGB integers, indexed by the upper six bits
     /// of each packed pixel in [`MapState::colors`]. Entry 0 is transparent and entries
     /// 1 to 61 are opaque. The lower two bits of a pixel are its shade (0 to 3);
