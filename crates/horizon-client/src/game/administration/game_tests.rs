@@ -1766,6 +1766,62 @@ impl Game<'_> {
     }
 }
 
+#[cfg(test)]
+impl Game<'_> {
+    /// Installs one in-place `minecraft:always_pass` game test for a worker-region tick test.
+    pub(in crate::game) fn install_region_game_test(&mut self) {
+        let pos = (0, 64, 0);
+        self.world.block_entities.insert(
+            pos,
+            BlockEntity::TestInstanceBlock(Box::<TestInstanceBlock>::default()),
+        );
+        let mut def = TestDef::sample(false, 10, 0);
+        def.function = Some("minecraft:always_pass".into());
+        let mut info = Info::new(
+            self.game_tests.next_id(),
+            "test:always_pass".into(),
+            def,
+            Some(pos),
+            self.dim,
+            Rotation::None,
+        );
+        info.placed = true;
+        let id = info.id;
+        self.game_tests.runner = Some(Runner {
+            batches: Vec::new(),
+            current: 0,
+            batch_pending: 1,
+            tracked: vec![Tracked {
+                id,
+                required: true,
+                done: false,
+                failed: false,
+            }],
+            halt_on_error: false,
+            batch_size: 50,
+            clear_between_batches: false,
+            grid_for_existing: false,
+            last_batch: Vec::new(),
+            grid: None,
+            reports: Vec::new(),
+            scheduled: Vec::new(),
+            stopped: false,
+            summary_source: None,
+            summary_dimensions: Vec::new(),
+        });
+        self.game_tests.ticker.push(info);
+    }
+
+    /// Whether the installed region game test ran to a pass and left the ticker.
+    pub(in crate::game) fn region_game_test_passed(&self) -> bool {
+        self.game_tests.ticker.is_empty()
+            && self.game_tests.failed.is_empty()
+            && self.game_tests.runner.as_ref().is_some_and(|r| {
+                r.tracked.len() == 1 && r.tracked[0].done && !r.tracked[0].failed
+            })
+    }
+}
+
 /// `ReportGameListener.handleRetry`'s line: the counters, then the test's
 /// result.
 fn retry_line(info: &Info, retry: Retry, attempts: i32, successes: i32, passed: bool) -> String {

@@ -762,6 +762,22 @@ impl PlayerSender {
         };
         (sender, move || inspect.queued_contents())
     }
+    /// A sender whose keep-alive clock has run out, for hub timeout tests.
+    #[cfg(test)]
+    pub(crate) fn timed_out_for_test() -> Self {
+        let (mut sender, _inspect) = Self::payload_executor_test_sender(Transport::empty());
+        let To::Pool(outbox, _) = &sender.to else {
+            unreachable!("payload_executor_test_sender uses the pool");
+        };
+        sender.to = To::Pool(
+            outbox.clone(),
+            Arc::new(KeepAliveWatch {
+                start: Instant::now() - Duration::from_secs(31),
+                alive: Arc::new(AtomicI64::new(-1)),
+            }),
+        );
+        sender
+    }
     /// A connectionless actor has no writer, queue or packet delivery.
     pub fn disabled() -> Self {
         Self::with_to(To::Disabled)

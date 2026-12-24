@@ -90,7 +90,7 @@ const PLAYER_CHUNKS: usize = 49;
 
 /// What the window tells its server thread.
 #[derive(Default)]
-struct Flags {
+pub(in crate::game) struct Flags {
     #[cfg(test)]
     fail_tick: AtomicBool,
     /// `Minecraft.pause`: a single-player pause screen is open.
@@ -593,6 +593,11 @@ struct LoadPhase {
     done: bool,
 }
 impl Serving {
+    /// The window's shared flags, for a region game to publish the F3 server values it holds.
+    pub(in crate::game) fn debug_flags(&self) -> Arc<Flags> {
+        Arc::clone(&self.flags)
+    }
+
     /// The window reads this as `MinecraftServer.isCurrentlySaving`.
     pub(super) fn set_saving(&self, saving: bool) {
         self.flags.saving.store(saving, Ordering::Relaxed);
@@ -1275,15 +1280,29 @@ impl Game<'_> {
     /// After the level of `dim` ticked: the window's debug entries' server
     /// lines, when they want them from this level.
     pub(super) fn publish_server_debug(&self, dim: Dim) {
-        let Some(serving) = &self.serving else {
+        let flags = self
+            .serving
+            .as_ref()
+            .map(Serving::debug_flags)
+            .or_else(|| self.serving_flags.clone());
+        let Some(flags) = flags else {
             return;
         };
-        let want = serving.flags.debug_at.lock().ok().and_then(|w| *w);
+        let want = flags.debug_at.lock().ok().and_then(|w| *w);
         if let Some((at, feet, load_map)) = want
             && at == dim
         {
+            // Only the game that holds the requested chunk publishes its values: the server's
+            // game no longer holds a region's chunks, and another region must not overwrite them.
+            if !self
+                .world
+                .chunks
+                .contains_key(&(feet[0] >> 4, feet[2] >> 4))
+            {
+                return;
+            }
             let lines = self.server_debug_lines(feet, load_map);
-            if let Ok(mut debug) = serving.flags.debug.lock() {
+            if let Ok(mut debug) = flags.debug.lock() {
                 *debug = lines;
             }
         }
@@ -2024,6 +2043,25 @@ impl Game<'_> {
             }
         }
         std::process::exit(101);
+    }
+}
+
+#[cfg(test)]
+impl Game<'_> {
+    /// Shares a debug request's flags with a region game for a tick test, without the window handle.
+    pub(in crate::game) fn share_debug_request_for_test(&mut self, feet: [i32; 3], load_map: bool) {
+        let flags = Arc::new(Flags::default());
+        if let Ok(mut want) = flags.debug_at.lock() {
+            *want = Some((self.dim, feet, load_map));
+        }
+        self.serving_flags = Some(flags);
+    }
+
+    /// Whether the shared flags received server heightmaps from a tick.
+    pub(in crate::game) fn shared_debug_has_heights_for_test(&self) -> bool {
+        self.serving_flags
+            .as_ref()
+            .is_some_and(|flags| flags.debug.lock().is_ok_and(|d| d.heights.is_some()))
     }
 }
 

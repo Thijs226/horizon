@@ -83,6 +83,51 @@ fn leaving_physical_guest_keeps_then_discards_its_queued_input_credit() {
     });
 }
 
+/// A region hub keeps a silent connection alive no longer than the server hub does: at each
+/// keep-alive period it kicks a timed-out guest, but never the singleplayer owner.
+#[test]
+fn region_hub_kicks_timed_out_guests_but_not_the_singleplayer_owner() {
+    let region_with = |ticks: u64, owner: Option<u128>| {
+        let (mut hub, _out) = hub_with_a_guest();
+        hub.guests.update(0, |g| {
+            g.sender = crate::lan::PlayerSender::timed_out_for_test()
+        });
+        hub.singleplayer_owner = owner;
+        hub.ticks = ticks;
+        let mut region = hub.region_shell();
+        region.guests.push(hub.guests.remove(0));
+        region
+    };
+
+    let mut silent = region_with(20, None);
+    with_input_context(|ctx| drop(silent.poll_region(ctx)));
+    assert!(
+        !silent.guests[0].left_reason.is_empty(),
+        "a silent connection is kicked on the keep-alive period"
+    );
+    let events = with_input_context(|ctx| silent.poll_region(ctx));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, HostEvent::Kicked { conn: 1, .. })),
+        "the kick is reported to the region game"
+    );
+
+    let mut early = region_with(19, None);
+    with_input_context(|ctx| drop(early.poll_region(ctx)));
+    assert!(
+        early.guests[0].left_reason.is_empty(),
+        "nothing is kicked between keep-alive periods"
+    );
+
+    let mut owner = region_with(20, Some(1));
+    with_input_context(|ctx| drop(owner.poll_region(ctx)));
+    assert!(
+        owner.guests[0].left_reason.is_empty(),
+        "the singleplayer owner is never timed out"
+    );
+}
+
 /// Packets held for a player away in a resident region reach its hub in order and none is dropped, a command
 /// among them while a native mod is loaded: the mod's hooks run in the region (`AwayInbox`), and nothing waits for
 /// the server's thread.

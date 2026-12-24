@@ -1389,6 +1389,10 @@ impl Game<'_> {
         // The task queues are the server's, one set for all its games, and so is the global tick.
         self.regions.tasks = Arc::clone(&from.regions.tasks);
         self.regions.global = Arc::clone(&from.regions.global);
+        self.serving_flags = from
+            .serving_flags
+            .clone()
+            .or_else(|| from.serving.as_ref().map(|s| s.debug_flags()));
         // The native mods' open world: the same handles, delayed tasks, HTTP queue and detached command replies on every thread.
         self.native_lifecycle
             .share_world_from(&from.native_lifecycle);
@@ -3289,6 +3293,7 @@ impl Game<'_> {
         use super::region_profile::{Phase, lap};
         self.update_chunk_tickets();
         steps.lap("region_tickets");
+        self.tier_terrain();
         self.score_destroyed_entities();
         // Prime sculk trackers before any entity moves this tick, so a listener that arrived between ticks
         // baselines start-of-tick state rather than folding this tick's movement into the baseline.
@@ -3458,6 +3463,7 @@ impl Game<'_> {
         // (`tick_world`): the chunks its own streamer loaded before this pass have their entities loaded from the
         // next, and block-tick from then on. Without it they stayed pending: no furnace or hopper there ever ticked.
         self.world.entities_pending.clear();
+        self.tick_game_tests();
         // Sleep: the night is skipped by the server, which sums what the regions report; a skipped night wakes
         // this region's players too.
         let dim_id = self.dim.id();
@@ -3544,6 +3550,7 @@ impl Game<'_> {
     /// What still gets through is refused where it would reach another game or the disk.
     pub(super) fn tick_region_phases(&mut self) -> Result<()> {
         use super::region_profile::{Phase, detail_lap, lap};
+        let began = std::time::Instant::now();
         let mut steps = horizon_client::spans::laps();
         // Keep `change_cause::active()` synced on the worker thread before any tasks, hooks,
         // player packets, or block ticks run (including tick 1).
@@ -3646,6 +3653,9 @@ impl Game<'_> {
         self.save_region_if_due();
         detail_lap(Phase::Save);
         steps.lap("region_save");
+        self.publish_server_debug(self.dim);
+        let tick_method = began.elapsed();
+        self.emit_dedicated_tick_sample(began, tick_method);
         Ok(())
     }
 }
@@ -6857,11 +6867,28 @@ pub(super) mod tests {
         dim: Dim,
         test: impl FnOnce(&mut Game<'_>, Arc<Spares>) + Send + 'static,
     ) {
-        crate::game::region_teleport_tests::on_server_stack(move || on_worker_region(dim, test));
+        with_worker_region_view(dim, 2, test);
+    }
+
+    /// [`with_worker_region`] with a view distance in chunks around the player's chunk.
+    pub(super) fn with_worker_region_view(
+        dim: Dim,
+        view: i32,
+        test: impl FnOnce(&mut Game<'_>, Arc<Spares>) + Send + 'static,
+    ) {
+        crate::game::region_teleport_tests::on_server_stack(move || on_worker_region_view(dim, view, test));
     }
 
     /// [`with_worker_region`] on the thread it is called on, for a test that installs mods there first.
     pub(super) fn on_worker_region(dim: Dim, test: impl FnOnce(&mut Game<'_>, Arc<Spares>)) {
+        on_worker_region_view(dim, 2, test);
+    }
+
+    pub(super) fn on_worker_region_view(
+        dim: Dim,
+        view: i32,
+        test: impl FnOnce(&mut Game<'_>, Arc<Spares>),
+    ) {
         crate::game::native_guest_turn_tests::with_guests(|game| {
             if game.dim != dim {
                 game.dim = dim;
@@ -6891,7 +6918,7 @@ pub(super) mod tests {
                 }
             }
             game.streaming.paused = true;
-            let cut = Regions::new([(0, 0)], &[(0, 0)], 2);
+            let cut = Regions::new([(0, 0)], &[(0, 0)], view);
             let shared = Arc::new(SetShared::default());
             let spares = Arc::<Spares>::default();
             let area = cut.area_of(0);
@@ -7066,6 +7093,84 @@ pub(super) mod tests {
                     "region is spent once all families are empty"
                 );
             });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn worker_region_packs_out_of_simulation_range_terrain() {
+        with_worker_region_view(Dim::Overworld, 4, |game, _| {
+            game.settings.simulation_distance = 2;
+            let stone = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:stone")
+                .unwrap();
+            let mut far = horizon_client::chunk::Chunk::empty(8, 0);
+            far.lit = true;
+            game.world.chunks.insert((8, 0), Arc::new(far));
+            game.world.set(128, 64, 0, stone).unwrap();
+            let packed = |game: &Game<'_>| {
+                game.world.chunks.get(&(8, 0)).is_some_and(|chunk| {
+                    chunk.sections.iter().any(|s| s.blocks.is_compressed())
+                })
+            };
+            assert!(!packed(game), "precondition: the far chunk starts unpacked");
+            game.ticks = 0;
+            game.tick_region_phases().unwrap();
+            game.ticks = 250;
+            game.tick_region_phases().unwrap();
+            assert!(
+                packed(game),
+                "a worker region tick must pack terrain out of simulation range"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn worker_region_emits_dedicated_tick_sample() {
+        use horizon_protocol::packets::play::debug_subscription::DEDICATED_SERVER_TICK_TIME;
+        with_worker_region(Dim::Overworld, |game, _| {
+            game.options.execution_role = crate::game::execution_role::ExecutionRole::DedicatedServer;
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.update_guest(12, |g| g.permission = 4).unwrap();
+            hub.request_debug_subscriptions(12, &[DEDICATED_SERVER_TICK_TIME]);
+            game.tick_region_phases().unwrap();
+            assert_eq!(
+                game.debug_charts.tick_times.len(),
+                1,
+                "a worker region tick logged its dedicated tick-time sample"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn worker_region_publishes_server_debug_values() {
+        with_worker_region(Dim::Overworld, |game, _| {
+            game.share_debug_request_for_test([8, 64, 8], false);
+            assert!(!game.shared_debug_has_heights_for_test());
+            game.tick_region_phases().unwrap();
+            assert!(
+                game.shared_debug_has_heights_for_test(),
+                "a worker region must publish its F3 server values to the shared flags"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn worker_region_ticks_game_tests() {
+        with_worker_region(Dim::Overworld, |game, _| {
+            game.install_region_game_test();
+            assert!(!game.region_game_test_passed());
+            game.tick_region_phases().unwrap();
+            assert!(
+                game.region_game_test_passed(),
+                "a worker region tick must progress its game tests"
+            );
         });
     }
 
