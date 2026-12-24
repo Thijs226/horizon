@@ -1191,17 +1191,31 @@ impl Special {
                     ctx.recipes.prototypes.get(&*source.item),
                 )
                 .remove(&key);
-                let Tag::Compound(mut patch) = assembly_components(&out) else {
-                    unreachable!()
-                };
-                patch.remove(&key);
-                patch.remove(&removed);
-                match contents {
-                    Some(value) => patch.insert(key, value),
-                    None => patch.insert(removed, Tag::Compound(Default::default())),
-                };
-                (out.damage, out.extra) =
-                    crate::item_data::decode_components(Some(&Tag::Compound(patch)));
+                let mut patch = [match contents {
+                    Some(value) => (key, value),
+                    None => (removed, Tag::Compound(Default::default())),
+                }]
+                .into_iter()
+                .collect();
+                // Normalize only the replacement against the result's prototype.
+                // Re-encoding the whole template would elide unrelated explicit
+                // empty values using vanilla defaults, rather than loaded ones.
+                if let Some(prototype) = ctx.recipes.prototypes.get(&*out.item) {
+                    crate::item_data::prototype_patch(&mut patch, prototype);
+                }
+                let (_, extra) = crate::item_data::decode_components(Some(&Tag::Compound(patch)));
+                let potion = extra.map_or_else(StackData::default, Arc::unwrap_or_clone);
+                let data = out.data_mut();
+                data.set_other(
+                    "minecraft:potion_contents",
+                    potion.other("minecraft:potion_contents").cloned(),
+                );
+                data.set_other(
+                    "!minecraft:potion_contents",
+                    potion.other("!minecraft:potion_contents").cloned(),
+                );
+                data.potion = potion.potion;
+                data.potion_extra = potion.potion_extra;
                 out
             }
             Self::BookCloning {
@@ -4006,6 +4020,101 @@ pub(crate) mod tests {
             crate::item_data::encode_components(&made.unwrap()),
             Some(parse(r#"{"!minecraft:potion_contents":{}}"#))
         );
+    }
+    #[test]
+    fn imbue_preserves_unrelated_result_component_overrides() {
+        let parse = |text: &str| horizon_core::nbt::parse_snbt(text).unwrap().0;
+        let key = JavaString::from("minecraft:potion_contents");
+        let water = parse(r#"{potion:"minecraft:water"}"#);
+        let cases = [
+            (
+                serde_json::json!({"id":"minecraft:shield","components":{
+                    "minecraft:banner_patterns":[],
+                    "minecraft:potion_contents":{"potion":"minecraft:poison"},
+                    "minecraft:damage":3,
+                }}),
+                r#"{"minecraft:banner_patterns":[{pattern:"minecraft:cross",color:"red"}]}"#,
+                "minecraft:banner_patterns",
+                Tag::List(Vec::new()),
+                3,
+                None,
+            ),
+            (
+                serde_json::json!({"id":"minecraft:filled_map","components":{
+                    "minecraft:map_decorations":{},
+                    "minecraft:potion_contents":{"potion":"minecraft:poison"},
+                    "minecraft:map_post_processing":"scale",
+                }}),
+                r#"{"minecraft:map_decorations":{a:{type:"minecraft:mansion",x:10.5d,z:-20.0d,rotation:90.0f}}}"#,
+                "minecraft:map_decorations",
+                Tag::Compound(Default::default()),
+                0,
+                Some(1),
+            ),
+        ];
+        for (result, defaults, marker, empty, damage, post_processing) in cases {
+            let result = Template::parse(&result).unwrap();
+            let item = result.item.as_deref().unwrap().to_owned();
+            let mut recipes = Recipes::empty();
+            let Tag::Compound(mut prototype) = parse(defaults) else {
+                unreachable!()
+            };
+            prototype.insert(key.clone(), water.clone());
+            Arc::make_mut(&mut recipes.prototypes).insert(item.clone(), prototype);
+            Arc::make_mut(&mut recipes.prototypes).insert(
+                "minecraft:lingering_potion".into(),
+                [(key.clone(), water.clone())].into_iter().collect(),
+            );
+            // The context-free result template keeps an explicit empty patch
+            // against a custom, nonempty prototype.
+            assert_eq!(result.create().data().unwrap().other(marker), Some(&empty));
+            recipes.crafting.push((
+                "imbue".into(),
+                Recipe::Special(Special::Imbue {
+                    source: ingredient(&["minecraft:lingering_potion"]),
+                    material: ingredient(&["minecraft:arrow"]),
+                    result,
+                }),
+            ));
+            for source_patch in [
+                r#"{"minecraft:potion_contents":{potion:"minecraft:healing"}}"#,
+                r#"{"minecraft:potion_contents":{}}"#,
+                r#"{"!minecraft:potion_contents":{}}"#,
+                r#"{}"#,
+            ] {
+                let (source_damage, extra) =
+                    crate::item_data::decode_components(Some(&parse(source_patch)));
+                let source = ItemStack {
+                    damage: source_damage,
+                    extra,
+                    ..ItemStack::new("minecraft:lingering_potion", 1)
+                };
+                let expected = crate::item_data::effective_components(
+                    &source,
+                    recipes.prototypes.get("minecraft:lingering_potion"),
+                );
+                let mut cells = vec![Some(ItemStack::new("minecraft:arrow", 1)); 9];
+                cells[4] = Some(source);
+                let (_, made) = recipes.find_outcome(lc(), &cells, 3).unwrap();
+                let made = made.unwrap();
+                assert_eq!(
+                    (&*made.item, made.count, made.damage),
+                    (item.as_str(), 1, damage)
+                );
+                let data = made.data().unwrap();
+                // Inspect the lossless live patch: encode_components would
+                // itself elide the explicit empty vanilla prototype marker.
+                assert_eq!(data.other(marker), Some(&empty), "{item}, {source_patch}");
+                assert_eq!(data.map_post_processing, post_processing);
+                let effective =
+                    crate::item_data::effective_components(&made, recipes.prototypes.get(&item));
+                assert_eq!(
+                    effective.get(&key),
+                    expected.get(&key),
+                    "{item}, {source_patch}"
+                );
+            }
+        }
     }
     #[test]
     fn shield_decoration_replaces_component_removals() {
