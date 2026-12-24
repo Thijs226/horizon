@@ -390,10 +390,25 @@ pub struct Shared {
     pub token: String,
 }
 
+/// The agent for mclo.gs: the launcher's user agent, the player's proxy, and timeouts, so a host
+/// that stops answering cannot leave the window on "Sharing…".
+fn agent(url: &str) -> ureq::Agent {
+    crate::proxy::agent(
+        ureq::AgentBuilder::new()
+            .user_agent(&format!("horizon-launcher/{}", crate::backend::VERSION))
+            .timeout_connect(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(60)),
+        url,
+    )
+    .build()
+}
+
 /// Uploads `text` (already [`private`]) and returns its link.
 pub fn share(text: &str) -> Result<Shared, String> {
     let body = serde_json::json!({ "content": fit(text), "source": "Horizon launcher" });
-    let answer: serde_json::Value = ureq::post(&format!("{}/log", api()))
+    let url = format!("{}/log", api());
+    let answer: serde_json::Value = agent(&url)
+        .post(&url)
         .send_json(body)
         .map_err(|e| format!("mclo.gs didn't take the log: {e}"))?
         .into_json()
@@ -415,7 +430,9 @@ pub fn share(text: &str) -> Result<Shared, String> {
 
 /// Deletes a log shared from here.
 pub fn unshare(shared: &Shared) -> Result<(), String> {
-    ureq::delete(&format!("{}/log/{}", api(), shared.id))
+    let url = format!("{}/log/{}", api(), shared.id);
+    agent(&url)
+        .delete(&url)
         .set("Authorization", &format!("Bearer {}", shared.token))
         .call()
         .map_err(|e| format!("mclo.gs didn't delete it: {e}"))?;

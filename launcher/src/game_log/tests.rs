@@ -295,8 +295,12 @@ fn stub(body: &'static str) -> (String, std::thread::JoinHandle<String>) {
     (url, served)
 }
 
+/// Serialises the tests that set the paste URL or the launcher's proxy.
+static SHARE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn shares_and_deletes_through_the_paste_api() {
+    let _env = SHARE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (url, served) =
         stub(r#"{"success":true,"id":"Ab12","url":"https://mclo.gs/Ab12","token":"t0k"}"#);
     std::env::set_var(PASTE_ENV, &url);
@@ -335,4 +339,36 @@ fn shares_and_deletes_through_the_paste_api() {
         "mclo.gs didn't take the log: Required field 'content' not found."
     );
     std::env::remove_var(PASTE_ENV);
+}
+
+#[test]
+fn shares_and_deletes_through_the_players_proxy() {
+    let _env = SHARE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _tls = crate::proxy::TLS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (proxy, served) =
+        stub(r#"{"success":true,"id":"Ab12","url":"https://mclo.gs/Ab12","token":"t0k"}"#);
+    crate::proxy::announce(Some(proxy), None);
+    std::env::set_var(PASTE_ENV, "http://mclo.gs/1");
+
+    let shared = share("[main/INFO]: hello\n").unwrap();
+    let request = served.join().unwrap();
+    let (delete_proxy, delete_served) = stub(r#"{"success":true}"#);
+    crate::proxy::announce(Some(delete_proxy), None);
+    let deleted = unshare(&shared);
+    crate::proxy::announce(None, None);
+    std::env::remove_var(PASTE_ENV);
+    let delete_request = delete_served.join().unwrap();
+
+    assert_eq!(shared.id, "Ab12");
+    assert!(
+        request.starts_with("POST http://mclo.gs/1/log "),
+        "sharing does not use the proxy: {request}"
+    );
+    assert_eq!(deleted, Ok(()));
+    assert!(
+        delete_request.starts_with("DELETE http://mclo.gs/1/log/Ab12 "),
+        "deleting does not use the proxy: {delete_request}"
+    );
 }
