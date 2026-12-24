@@ -601,6 +601,12 @@ impl Game<'_> {
             None => game_of.iter().position(|x| *x == Some(g)),
         };
         menu.brewed_potion_hook = !mod_api::__private::mods().is_empty();
+        menu.mod_result_hook = self.remote.is_none()
+            && matches!(kind, Kind::Mod(_))
+            && self.container.is_some()
+            && menu.registry_id().is_some_and(|id| {
+                mod_api::__private::menu_listens(mod_api::HookId::MenuResultTake, id)
+            });
         menu.prepare_result_hook = kind == Kind::Smithing
             && self.remote.is_none()
             && mod_api::__private::listened(mod_api::HookId::PrepareSmithingResult);
@@ -791,6 +797,7 @@ impl Game<'_> {
         let crafted = std::mem::take(&mut menu.crafted);
         let brewed = std::mem::take(&mut menu.brewed);
         let brewed_potion_takes = std::mem::take(&mut menu.brewed_potion_takes);
+        let mod_result_takes = std::mem::take(&mut menu.mod_result_takes);
         let equipped = std::mem::take(&mut menu.equipped);
         let item_crafted = std::mem::take(&mut menu.item_crafted);
         for (_, stack, _) in &item_crafted {
@@ -806,6 +813,23 @@ impl Game<'_> {
             self.offhand = menu.player_item(40).cloned();
         }
         if !predicting {
+            // The result slot and the player's inventory are already written.
+            // A listener can now refill the machine without being overwritten.
+            if !mod_result_takes.is_empty()
+                && let (Some(menu_id), Some((x, y, z))) = (menu.registry_id(), self.container)
+            {
+                let (player, entity_id) = (self.native_acting_id(), self.own_entity_id());
+                for (slot, stack) in &mod_result_takes {
+                    self.native_menu_result_take(
+                        player,
+                        entity_id,
+                        menu_id,
+                        [x, y, z],
+                        *slot,
+                        stack,
+                    );
+                }
+            }
             if !brewed_potion_takes.is_empty() {
                 let (player, entity_id) = (self.native_acting_id(), self.own_entity_id());
                 for stack in &brewed_potion_takes {

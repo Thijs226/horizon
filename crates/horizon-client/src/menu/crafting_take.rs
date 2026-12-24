@@ -78,6 +78,15 @@ impl Menu {
     /// `ResultSlot.onTake` and the other `Slot.onTake` overrides.
     pub(super) fn on_take(&mut self, env: &Env, s: usize, taken: &mut ItemStack) {
         self.touch();
+        if self.state.slots[s].role == Role::ModResult {
+            if self.state.mod_result_hook
+                && env.loop_context.side() == LoopSide::Server
+                && taken.count > 0
+            {
+                self.state.mod_result_takes.push((s, taken.clone()));
+            }
+            return;
+        }
         if self.state.slots[s].role == Role::Output {
             self.furnace_take(env, taken);
             return;

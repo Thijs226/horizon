@@ -647,6 +647,8 @@ impl Game<'_> {
             .filter(|(window, m)| *window == p.container && m.kind() == kind)
             .map_or_else(|| Box::new(Menu::new(kind)), |(_, m)| m);
         menu.set_registry_id(Some(&menu_id));
+        menu.mod_result_hook = matches!(kind, Kind::Mod(_))
+            && mod_api::__private::menu_listens(mod_api::HookId::MenuResultTake, &menu_id);
         for &slot in &hidden {
             menu.hide_slot(slot);
         }
@@ -789,6 +791,7 @@ impl Game<'_> {
         {
             changed.push(slot);
         }
+        let mod_result_takes = std::mem::take(&mut menu.mod_result_takes);
         if let Some(host) = self.lan.as_mut() {
             *host.menus.entry(conn).or_default().crafting.machine = Some((p.container, menu));
             host.hub.inventory_clicked(conn, p, &self.world, &changed);
@@ -804,6 +807,19 @@ impl Game<'_> {
             }
         }
         self.provenance_click_after(observation, p);
+        // The inventory, block and linked slots are committed, and the click's
+        // provenance has been observed. A listener's own writes are not part
+        // of the click and no snapshot copy-back can overwrite them.
+        for (slot, stack) in &mod_result_takes {
+            self.native_menu_result_take(
+                uuid,
+                entity_id,
+                &menu_id,
+                [pos.0, pos.1, pos.2],
+                *slot,
+                stack,
+            );
+        }
         true
     }
 

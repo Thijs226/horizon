@@ -1004,6 +1004,8 @@ impl Menu {
                 brewed: Vec::new(),
                 brewed_potion_hook: false,
                 brewed_potion_takes: Vec::new(),
+                mod_result_hook: false,
+                mod_result_takes: Vec::new(),
                 item_smelted_hook: false,
                 item_smelted: Vec::new(),
                 item_smithed_hook: false,
@@ -2605,6 +2607,7 @@ impl Menu {
                 check_count = false;
                 let n = t.slots;
                 let inv_end = n + 36;
+                after_take = self.state.slots[index].role == Role::ModResult;
                 if index < n {
                     if !self.move_to(env, &mut stack, n, inv_end, true) {
                         return None;
@@ -3508,6 +3511,88 @@ pub(crate) mod tests {
                     );
                 }
             }
+        });
+    }
+
+    #[test]
+    fn mod_result_take_records_the_stack_that_actually_moved() {
+        let kind = Kind::Mod(Box::leak(Box::new(crate::containers::ModMenuType {
+            id: "test:result_take",
+            slots: 2,
+            data_slots: 0,
+            results: vec![1],
+            inputs: vec![],
+            links: None,
+            crafting: None,
+            player_equipment: false,
+        })));
+        let mut original = ItemStack::new("minecraft:iron_ingot", 7);
+        original.data_mut().custom_name =
+            Some(horizon_core::nbt::Tag::String("press output".into()));
+        let counted = |count| ItemStack {
+            count,
+            ..original.clone()
+        };
+
+        bare_env(|env| {
+            for (input, button, moved) in [
+                (Input::Pickup, 0, 7),
+                (Input::Pickup, 1, 4),
+                (Input::QuickMove, 0, 7),
+                (Input::Swap, 0, 7),
+            ] {
+                let mut menu = Menu::new(kind);
+                menu.mod_result_hook = true;
+                menu.set_slot(env, 1, Some(original.clone()));
+                menu.click(env, 1, button, input).unwrap();
+                assert_eq!(
+                    menu.mod_result_takes,
+                    [(1, counted(moved))],
+                    "{input:?} button {button}"
+                );
+                assert_eq!(
+                    menu.slot(1).map(|s| s.count),
+                    (moved < 7).then_some(7 - moved)
+                );
+            }
+
+            // Only one item fits, even though the result contains seven. A
+            // second quick-move attempt (inventory now full) is not a take.
+            let mut menu = Menu::new(kind);
+            menu.mod_result_hook = true;
+            menu.set_slot(env, 1, Some(original.clone()));
+            for i in 2..38 {
+                menu.set_slot(env, i, stack("stone", 64));
+            }
+            menu.set_slot(env, 2, Some(counted(63)));
+            menu.click(env, 1, 0, Input::QuickMove).unwrap();
+            assert_eq!(menu.slot(1), Some(&counted(6)));
+            assert_eq!(menu.mod_result_takes, [(1, counted(1))]);
+            menu.mod_result_takes.clear();
+            menu.click(env, 1, 0, Input::QuickMove).unwrap();
+            assert!(menu.mod_result_takes.is_empty());
+
+            // Ordinary slots, empty results and menus with no listener are silent.
+            let mut menu = Menu::new(kind);
+            menu.mod_result_hook = true;
+            menu.set_slot(env, 0, Some(original.clone()));
+            menu.click(env, 0, 0, Input::QuickMove).unwrap();
+            menu.click(env, 1, 0, Input::Pickup).unwrap();
+            assert!(menu.mod_result_takes.is_empty());
+            menu.mod_result_hook = false;
+            menu.set_slot(env, 1, Some(original.clone()));
+            menu.click(env, 1, 0, Input::Pickup).unwrap();
+            assert!(menu.mod_result_takes.is_empty());
+        });
+
+        // A predicting client must never record an authoritative notification.
+        let context = crate::test_resources::loop_context(LoopSide::Client);
+        bare_env_in(&context, |env| {
+            let mut menu = Menu::new(kind);
+            menu.mod_result_hook = true;
+            menu.set_slot(env, 1, Some(original.clone()));
+            menu.click(env, 1, 0, Input::Pickup).unwrap();
+            assert!(menu.mod_result_takes.is_empty());
         });
     }
 
