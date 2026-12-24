@@ -1,1 +1,1 @@
-feature(mod-api): allow display counts through 9999 on native chest menu icons
+docs(mod-api): document live display-count stacks and safe slot replacement
