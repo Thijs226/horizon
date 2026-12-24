@@ -176,6 +176,42 @@ class PlayerDigestCompareCliTests(unittest.TestCase):
                 cwd=root, capture_output=True, encoding="utf-8", timeout=15,
             )
 
+    def test_compares_nested_dimension_ids_without_using_them_as_paths(self):
+        overworld = _digest_line(30)
+        nested = _digest_line(30, dim='pack:nested/level')
+        different = _digest_line(30, dim='pack:nested/level', entities='2:000000000000beef')
+        # Both dimensions have evidence, and a difference in the second must
+        # not be hidden by the first's identical verdict or a filename error.
+        for right, status, verdict in ((nested, 0, 'IDENTICAL'), (different, 1, 'DIFFERENT'),
+                                       (nested, 0, 'IDENTICAL')):
+            with self.subTest(status=status):
+                result = self.compare_runs(overworld + nested, overworld + right)
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                self.assertEqual(result.stderr, '')
+                self.assertIn('== minecraft:overworld', result.stdout)
+                self.assertIn('== pack:nested/level', result.stdout)
+                nested_result = result.stdout.split('== pack:nested/level\n', 1)[1]
+                self.assertIn(verdict, nested_result.splitlines())
+                if status:
+                    self.assertIn('earliest differing group: entities', nested_result)
+
+    def test_nested_dimension_one_sided_and_frozen_controls(self):
+        overworld = _digest_line(30)
+        frozen = _digest_line(30, dim='pack:nested/frozen', run='0')
+        stepped = _digest_line(30, dim='pack:nested/level')
+        for left, right, status, message in (
+            (overworld + frozen, overworld + frozen, 0, 'no stepped tick digested in this level'),
+            (overworld + stepped, overworld, 1, 'only in one run'),
+            (overworld, overworld + stepped, 1, 'only in one run'),
+        ):
+            with self.subTest(status=status, message=message):
+                result = self.compare_runs(left, right)
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                self.assertEqual(result.stderr, '')
+                self.assertIn(message, result.stdout)
+                self.assertIn('IDENTICAL', result.stdout.splitlines())  # overworld evidence survives
+                self.assertIn('== pack:nested/', result.stdout)
+
     def test_requires_at_least_one_stepped_level_comparison(self):
         for digest in ("", _digest_line(30, run="0")):
             with self.subTest(digest=digest):
