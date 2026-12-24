@@ -1,1 +1,1 @@
-feature(mod-api): let serverbound_packet_body listeners select packet types
+bug(mod-api): keep packet selections cfg-aware and fix lint
