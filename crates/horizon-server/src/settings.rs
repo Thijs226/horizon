@@ -169,23 +169,24 @@ fn lookup_field<'a>(section_val: &'a toml::Value, field: &str) -> Option<&'a tom
     section_val.get(sub)?.get(leaf)
 }
 
+/// An empty local_hosts is omitted from serialization. Only a mod that already has a rule
+/// may acquire this optional grant through config set.
+fn existing_local_hosts(current: &toml::Table, section: &str, field: &str) -> bool {
+    section == "mod_http"
+        && field.split_once('.').is_some_and(|(id, leaf)| {
+            leaf == "local_hosts"
+                && current
+                    .get(section)
+                    .and_then(|rules| rules.get(id))
+                    .is_some_and(toml::Value::is_table)
+        })
+}
+
 /// Type prototypes for optional settings omitted from the serialized default table
 /// (`skip_serializing_if`), so `config set` accepts them on a default `server.toml`.
 fn optional_setting_type(current: &toml::Table, section: &str, field: &str) -> Option<toml::Value> {
     match (section, field) {
-        // An empty local_hosts is omitted from serialization. Only a mod that
-        // already has a rule may acquire this optional grant through config set.
-        ("mod_http", field)
-            if field.split_once('.').is_some_and(|(id, leaf)| {
-                leaf == "local_hosts"
-                    && current
-                        .get(section)
-                        .and_then(|rules| rules.get(id))
-                        .is_some_and(toml::Value::is_table)
-            }) =>
-        {
-            Some(toml::Value::Array(Vec::new()))
-        }
+        _ if existing_local_hosts(current, section, field) => Some(toml::Value::Array(Vec::new())),
         ("entities", "despawn_range_hard" | "despawn_range_soft") => Some(toml::Value::Integer(0)),
         (
             "entities",
@@ -341,7 +342,13 @@ pub fn apply(
     outcome.running = true;
     for (section, field, value) in &parsed {
         let key = format!("{section}.{field}");
-        let unchanged = current.get(section).and_then(|s| lookup_field(s, field)) == Some(value);
+        let old = current.get(section).and_then(|s| lookup_field(s, field));
+        // A missing canonical local_hosts is an empty grant, not a setting change.
+        // Other optional type prototypes do not necessarily describe their actual defaults.
+        let unchanged = old == Some(value)
+            || (old.is_none()
+                && existing_local_hosts(&current, section, field)
+                && value.as_array().is_some_and(Vec::is_empty));
         match live_line(section, field, value) {
             _ if unchanged => {}
             Some(line) if line.is_empty() => outcome.applied.push(key),
@@ -1026,6 +1033,59 @@ mod tests {
                 config::Config::load(&dir).unwrap().mod_http.0["audit"].local_hosts,
                 ["nas.lan:8080"]
             );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn config_set_reports_only_effective_local_hosts_changes_for_a_running_server() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-running-local-host-settings-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(config::FILE);
+        let live = |line: &str| panic!("local host grants are not live commands: {line}");
+        let clear = "mod_http.audit.local_hosts=[]";
+        let set = r#"mod_http.audit.local_hosts=["nas.lan:8080"]"#;
+        let key = "mod_http.audit.local_hosts";
+        for optional in ["", "local_hosts=[]\n"] {
+            std::fs::write(
+                &file,
+                format!("[mod_http.audit]\nhosts = [\"api.example.com\"]\n{optional}"),
+            )
+            .unwrap();
+            for (change, restart, hosts) in [
+                (clear, false, &[][..]),
+                (set, true, &["nas.lan:8080"][..]),
+                (set, false, &["nas.lan:8080"][..]),
+                (clear, true, &[][..]),
+                (clear, false, &[][..]),
+            ] {
+                let outcome = apply(&dir, &[change], Some(&live)).unwrap();
+                assert!(outcome.running);
+                assert_eq!(outcome.saved, [key]);
+                assert!(outcome.applied.is_empty());
+                assert_eq!(outcome.restart, if restart { vec![key] } else { vec![] });
+                let saved = config::Config::load(&dir).unwrap();
+                assert_eq!(saved.mod_http.0["audit"].local_hosts, hosts);
+                assert_eq!(saved.mod_http.0["audit"].hosts, ["api.example.com"]);
+            }
+            let before = std::fs::read(&file).unwrap();
+            for bad in [
+                "mod_http.unknown.local_hosts=[]",
+                "mod_http.audit.local_hosts=[1]",
+            ] {
+                assert!(
+                    apply(
+                        &dir,
+                        &[r#"mod_http.audit.hosts=["api.example.org"]"#, bad],
+                        Some(&live),
+                    )
+                    .is_err()
+                );
+                assert_eq!(std::fs::read(&file).unwrap(), before);
+            }
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
