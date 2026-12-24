@@ -975,6 +975,34 @@ mod tests {
     }
 
     #[test]
+    fn config_set_preserves_inline_rules_and_rejects_bad_updates_atomically() {
+        let dir =
+            std::env::temp_dir().join(format!("horizon-velocity-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(config::FILE);
+        let original =
+            "[antidupe]\nenabled = true # keep enabled\n[antidupe.velocity]\nrule = [] # limits\n";
+        std::fs::write(&file, original).unwrap();
+        let rule = r#"antidupe.velocity.rule=[{items=["minecraft:diamond"],per="player",max=1}]"#;
+        apply(&dir, &[rule], None).unwrap();
+        let saved = config::Config::load(&dir).unwrap();
+        assert_eq!(saved.antidupe.velocity.rule[0].items, ["minecraft:diamond"]);
+        let before = std::fs::read_to_string(&file).unwrap();
+        assert!(before.contains("enabled = true # keep enabled"));
+        assert!(before.contains(" # limits"));
+        assert!(
+            apply(
+                &dir,
+                &["antidupe.enabled=false", "antidupe.velocity.rule=[1]"],
+                None
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn config_set_toggles_exploits_from_default_server_toml() {
         let dir = std::env::temp_dir().join(format!(
             "horizon-server-exploit-settings-{}",
