@@ -797,6 +797,41 @@ fn the_powder_snow_walkable_hook_changes_collision() {
         shape(&sink, true).is_empty(),
         "the hook lets a booted entity sink into powder snow"
     );
+    // A booted stand has the same answer when it moves as when a mod clips against it.
+    let mut stand = crate::entities::ArmorStand::new(2, Vec3::new(20.5, 5.0, 20.5), 0.0);
+    stand.equipment[horizon_items::equipment::FEET] =
+        Some(crate::items::ItemStack::new("minecraft:leather_boots", 1));
+    stand.velocity.y = -0.25;
+    let subject = stand.powder_snow_subject(&sink);
+    let mut scene = SceneCollisions {
+        world: &world,
+        binding: collision,
+        subject: Some(subject),
+    };
+    let clip = SceneCollisions::subject_context(Some(subject), 5.0);
+    assert!(
+        collision
+            .collision_shape_with_context(&mut scene, snow, BlockPos::new(20, 4, 20), &clip)
+            .unwrap()
+            .is_empty()
+    );
+    scene.subject = None;
+    stand
+        .tick_move(
+            &mut scene,
+            &v.facts,
+            &resources.climbing,
+            crate::entities::StandMedium::Air,
+            None,
+            &[],
+            &sink,
+        )
+        .unwrap();
+    assert!(
+        stand.position.y < 5.0,
+        "a booted stand denied walkability sinks"
+    );
+
     let edge = snow_context("edge", horizon_world::native_load_context::LoopSide::Client);
     let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.0, 20.5)).unwrap();
     player.entity_id = -1;

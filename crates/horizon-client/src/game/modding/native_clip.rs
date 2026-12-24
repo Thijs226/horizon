@@ -410,16 +410,7 @@ impl Game<'_> {
                             item: &s.item,
                             count: i32::try_from(s.count).unwrap_or(i32::MAX),
                         });
-                    let leather_boots = stand.equipment[horizon_items::equipment::FEET]
-                        .as_ref()
-                        .is_some_and(|s| s.count > 0 && &*s.item == "minecraft:leather_boots");
-                    let subject = PowderSnowSubject {
-                        fall_distance: stand.enchantment_fall_distance,
-                        leather_boots,
-                        position_class: !leather_boots,
-                        ..Default::default()
-                    }
-                    .with_walkable(loop_context, network_id, hook);
+                    let subject = stand.powder_snow_subject(loop_context);
                     (EntityContextKind::Living, Some(main_hand), Some(subject))
                 } else {
                     (EntityContextKind::Living, Some(CollisionItem::EMPTY), None)
