@@ -7212,8 +7212,8 @@ fn failed_entity_erase_stays_eligible_for_retry_until_persisted() {
     assert_eq!(backend.delete_attempts.load(Ordering::SeqCst), 2);
 }
 
-/// `try_load_entities` distinguishes a genuinely absent record (`Ok(vec![])`) from a corrupt or
-/// unreadable stored record (`Err`), keeps the corrupt record protected in `failed_entity_reads`,
+/// `try_load_entities` distinguishes a genuinely absent record (`Ok(vec![])`) from one that this
+/// version cannot read (`Err`), keeps that record protected in `failed_entity_reads`,
 /// and clears the failure mark once a subsequent read succeeds.
 #[test]
 fn try_load_entities_distinguishes_missing_from_read_failure() {
@@ -7223,30 +7223,30 @@ fn try_load_entities_distinguishes_missing_from_read_failure() {
     // Absent chunk in a separate region file returns Ok(empty).
     assert!(save.try_load_entities(32, 0).unwrap().is_empty());
 
-    // Write a corrupt entity region file for chunk (0, 0) before reading r.0.0.mca: valid
-    // location header pointing to sector 2 with invalid zlib payload.
+    // Write an entity region file for chunk (0, 0) before reading r.0.0.mca: valid
+    // location header pointing to sector 2 with a compression type this version does not know.
     let entities_dir = tmp.path().join("entities");
     std::fs::create_dir_all(&entities_dir).unwrap();
     let region_path = entities_dir.join("r.0.0.mca");
-    let mut corrupt = vec![0u8; 3 * 4096];
+    let mut unknown = vec![0u8; 3 * 4096];
     // Chunk (0, 0) at offset 2 sectors, length 1 sector.
-    corrupt[0..4].copy_from_slice(&((2u32 << 8) | 1u32).to_be_bytes());
-    // Sector 2: length 16 bytes, compression type 2 (zlib), invalid zlib payload.
+    unknown[0..4].copy_from_slice(&((2u32 << 8) | 1u32).to_be_bytes());
+    // Sector 2: length 16 bytes, compression type 127.
     let s2 = 2 * 4096;
-    corrupt[s2..s2 + 4].copy_from_slice(&16u32.to_be_bytes());
-    corrupt[s2 + 4] = 2;
-    corrupt[s2 + 5..s2 + 20].fill(0xFF);
-    std::fs::write(&region_path, &corrupt).unwrap();
+    unknown[s2..s2 + 4].copy_from_slice(&16u32.to_be_bytes());
+    unknown[s2 + 4] = 127;
+    unknown[s2 + 5..s2 + 20].fill(0xFF);
+    std::fs::write(&region_path, &unknown).unwrap();
 
     assert!(
         save.try_load_entities(0, 0).is_err(),
-        "corrupt entity record must return Err, not Ok(empty)"
+        "an entity record of unknown compression must return Err, not Ok(empty)"
     );
-    // Writing an empty list must not clobber the protected corrupt file.
+    // Writing an empty list must not clobber the protected record.
     save.save_entities(vec![((0, 0), Vec::new())]).unwrap();
-    assert_eq!(std::fs::read(&region_path).unwrap(), corrupt);
+    assert_eq!(std::fs::read(&region_path).unwrap(), unknown);
 
-    // Once the corrupt file is removed and its cached handle evicted, a fresh read succeeds
+    // Once the file is removed and its cached handle evicted, a fresh read succeeds
     // and clears `failed_entity_reads`, allowing subsequent writes to persist.
     std::fs::remove_file(&region_path).unwrap();
     save.entity_regions.lock().unwrap().regions.clear();

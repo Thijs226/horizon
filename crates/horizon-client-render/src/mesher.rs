@@ -630,6 +630,8 @@ pub struct SectionMesh {
     pub packed: Vec<[u32; 6]>,
     /// `packed` is in the narrow form (`narrow`).
     pub narrow: bool,
+    /// The narrow records carry each quad's source (`narrow::source_quads`).
+    pub narrow_sourced: bool,
     /// The translucent quads as records (`fluid_records`), where they are smaller.
     pub translucent_packed: Vec<[u32; 6]>,
     /// Pre-built sub-section meshlets (`meshlet`) when hardware mesh shaders are enabled
@@ -677,6 +679,7 @@ impl Default for SectionMesh {
             meshlets: Vec::new(),
             packed_far: false,
             narrow: false,
+            narrow_sourced: false,
             translucent_packed: Vec::new(),
             solid_tints: Vec::new(),
             solid_greedy: Vec::new(),
@@ -724,6 +727,7 @@ impl SectionMesh {
         self.meshlets.clear();
         self.packed_far = false;
         self.narrow = false;
+        self.narrow_sourced = false;
         self.translucent_packed.clear();
         self.solid_tints.clear();
         self.solid_greedy.clear();
@@ -761,6 +765,10 @@ impl SectionMesh {
             self.greedy_merge_solid();
         }
         let quads = self.solid.len() / 4;
+        // Quads past the last block's have none; the sort needs one a quad.
+        if !self.solid_sources.is_empty() {
+            self.solid_sources.resize(quads, TerrainSource::default());
+        }
         if !self.solid_tints.is_empty() {
             self.solid_tints.resize(quads, packed::UNKNOWN_TINT);
         }
@@ -774,6 +782,7 @@ impl SectionMesh {
         self.packed.clear();
         self.packed_far = false;
         self.narrow = false;
+        self.narrow_sourced = false;
         if packed::packing() && quads > 0 && self.solid_tints.len() == quads {
             packed::layout_into_with_greedy(
                 &self.solid,
@@ -801,10 +810,17 @@ impl SectionMesh {
         };
         // After the meshlets, which read the 24-byte records.
         if narrow::narrowing() && !self.packed.is_empty() {
-            self.narrow = narrow::narrow(&mut self.packed, quads);
+            let sources = if narrow::sourcing() {
+                &self.solid_sources[..]
+            } else {
+                &[]
+            };
+            self.narrow = narrow::narrow(&mut self.packed, quads, sources);
+            self.narrow_sourced = self.narrow && !sources.is_empty();
         }
         self.translucent_packed.clear();
-        if narrow::narrowing() {
+        // A shader pack draws translucent vertices.
+        if narrow::narrowing() && !narrow::sourcing() {
             fluid_records::pack(&self.translucent, &mut self.translucent_packed);
         }
     }
@@ -843,6 +859,7 @@ impl SectionMesh {
         self.meshlets.clear();
         self.packed_far = false;
         self.narrow = false;
+        self.narrow_sourced = false;
         self.translucent_packed.clear();
     }
 

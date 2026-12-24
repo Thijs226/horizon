@@ -1763,6 +1763,9 @@ pub fn native_loot_table_load(context: &LoadContext, id: &str, table: &mut Value
 mod enchantment_answers;
 #[path = "loot/load_resources.rs"]
 mod load_resources;
+pub mod nesting;
+#[cfg(test)]
+mod roll_depth_tests;
 use load_resources::{hash_files, load_kind};
 
 fn cost(v: &Value) -> (i32, i32) {
@@ -2778,6 +2781,9 @@ impl<R: RandomSource> Context<'_, R> {
         }
     }
     fn condition(&mut self, c: &Value) -> bool {
+        let Some(_level) = nesting::enter() else {
+            return false;
+        };
         if let Some(holds) =
             query::condition(c, &self.query, self.query.tool.as_ref(), |item, ability| {
                 crate::native_load_hooks::item_ability_default(item, ability, self.data)
@@ -2790,7 +2796,9 @@ impl<R: RandomSource> Context<'_, R> {
             Value::Null => true,
             Value::Array(list) => list.iter().all(|c| self.condition(c)),
             Value::String(id) => match data.predicates.get(id) {
-                Some(p) => self.condition(p),
+                Some(p) => {
+                    nesting::follow("predicate", id).is_some_and(|_active| self.condition(p))
+                }
                 None => false,
             },
             Value::Object(_) => match c["type"].as_str().unwrap_or("") {
@@ -2890,6 +2898,10 @@ impl<R: RandomSource> Context<'_, R> {
     /// in the chain draws: vanilla's exception unwinds straight out, so
     /// the random stays exactly where the throw left it.
     fn modify(&mut self, m: &Value, stack: LootStack) -> LootStack {
+        // A skipped modifier leaves the stack as it came.
+        let Some(_level) = nesting::enter() else {
+            return stack;
+        };
         if self.thrown {
             return stack;
         }
@@ -2897,10 +2909,15 @@ impl<R: RandomSource> Context<'_, R> {
         match m {
             Value::Null => stack,
             Value::Array(list) => list.iter().fold(stack, |s, f| self.modify(f, s)),
-            Value::String(id) => match data.modifiers.get(id) {
-                Some(f) => self.modify(f, stack),
-                None => stack,
-            },
+            Value::String(id) => {
+                let Some(f) = data.modifiers.get(id) else {
+                    return stack;
+                };
+                let Some(_active) = nesting::follow("modifier", id) else {
+                    return stack;
+                };
+                self.modify(f, stack)
+            }
             Value::Object(_) => {
                 if !m["condition"].is_null() && !self.condition(&m["condition"]) {
                     return stack;
@@ -3988,6 +4005,9 @@ impl<R: RandomSource> Context<'_, R> {
     }
     /// LootTable.getRandomItemsRaw.
     fn table_raw(&mut self, name: &str, table: &Value, sink: &mut Sink<'_, R>) {
+        let Some(_level) = nesting::enter() else {
+            return;
+        };
         if self.thrown || self.visited.iter().any(|v| v == name) {
             return;
         }
@@ -4079,6 +4099,9 @@ impl<R: RandomSource> Context<'_, R> {
     /// produces nothing. Returns whether the entry produced, for
     /// `alternatives`. `dynamic` and `slots` entries are not expanded.
     fn contents_entry(&mut self, entry: &Value, out: &mut Vec<LootStack>) -> bool {
+        let Some(_level) = nesting::enter() else {
+            return false;
+        };
         if self.thrown {
             return false;
         }
@@ -4159,6 +4182,9 @@ impl<R: RandomSource> Context<'_, R> {
         }
     }
     fn expand<'v>(&mut self, entry: &'v Value, out: &mut Vec<Choice<'v>>) -> bool {
+        let Some(_level) = nesting::enter() else {
+            return false;
+        };
         if !entry["condition"].is_null() && !self.condition(&entry["condition"]) {
             return false;
         }

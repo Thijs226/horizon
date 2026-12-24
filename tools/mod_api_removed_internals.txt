@@ -912,3 +912,5 @@ horizon_client::game::dragon::DragonHitOrigin<'_>::invulnerability_checked  #276
 # The host starts the wasm mods itself, before registration, so that one that fails takes its dependents out.
 horizon_client::entry::CodeRuntime::initialize  #27537
 horizon_client::entry::initialize_code  #27537
+# The DualSense's audio thread ends by itself; what joined it on drop is gone.
+horizon_dualsense::haptics::Stream  #27792

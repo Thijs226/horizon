@@ -2137,6 +2137,8 @@ pub struct Renderer {
     /// Their records are the 12-byte ones (`mesher::narrow`): nothing reads per-slot side
     /// data of them.
     narrow_quads: bool,
+    /// Whether the last world frame had a pack to lay sections out for.
+    pack_laid_out: bool,
     /// Translucent quads upload as records (`mesher::fluid_records`).
     water_records: bool,
     /// Far tiles' records are the 12-byte ones (`lod::packed::narrow`): no looks and no
@@ -5853,6 +5855,7 @@ impl Renderer {
             flat_on: flat.is_some(),
             packed_quads,
             narrow_quads,
+            pack_laid_out: false,
             water_records: false,
             far_narrow_quads,
             terrain_looks: false,
