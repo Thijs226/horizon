@@ -179,11 +179,17 @@ impl SaveRounds {
             self.resave |= other.resave;
             self.last_save_error = None;
         } else {
-            // Landing back into the server game: keep any pending resave (or a deferred/failed
-            // region save obligation) without clobbering the server's `asked`/`completed` counters.
-            // Dirty chunks remain dirty in the merged world, and `arrivals_region_home` retains
-            // unfinished arrival saves.
-            self.resave |= other.resave || other.due.is_some();
+            // Landing back into the server game: keep any pending resave and preserve any
+            // unfinished/failed region save obligation (chunks, entities, players, flush) in
+            // `self.due` without clobbering the server's `asked`/`completed` counters.
+            self.resave |= other.resave;
+            if let Some((round, flush)) = other.due {
+                self.due = Some(match self.due {
+                    Some((r, f)) => (r.max(round), f || flush),
+                    None => (round, flush),
+                });
+                self.due_at = None;
+            }
         }
         *other = SaveRounds::default();
     }
@@ -474,7 +480,8 @@ impl Game<'_> {
         }
     }
 
-    /// Attempts the region's due save and reports whether it succeeded, was abandoned, or failed.
+    /// Attempts the region's due save (or a failed landed region save on the server game) and
+    /// reports whether it succeeded, was abandoned, or failed.
     pub(super) fn try_save_region_if_due(&mut self) -> RegionSaveStep {
         if !self.region_write_allowed() {
             return RegionSaveStep::Abandoned;
@@ -485,18 +492,38 @@ impl Game<'_> {
         if self.regions.saves.is_deferred(std::time::Instant::now()) {
             return RegionSaveStep::Ok;
         }
-        match self.save_region(flush) {
+        let saved = if self.regions.worker {
+            self.save_region(flush)
+        } else {
+            // Retry a landed region's unfinished save without advancing `asked` or re-notifying
+            // other resident regions.
+            self.save_level_pass_inner(false, flush, true, false, false)
+                .and_then(|()| {
+                    if !self.region_write_allowed() {
+                        return Err(RegionAbandoned.into());
+                    }
+                    self.save_region_level_data();
+                    if !self.region_write_allowed() {
+                        return Err(RegionAbandoned.into());
+                    }
+                    self.save_region_players()
+                })
+        };
+        match saved {
             Ok(()) => {
                 if !self.region_write_allowed() {
                     return RegionSaveStep::Abandoned;
                 }
-                if round > self.regions.saves.saved {
-                    self.regions.tasks.arrivals.written(self.queue_id());
+                if self.regions.worker {
+                    if round > self.regions.saves.saved {
+                        self.regions.tasks.arrivals.written(self.queue_id());
+                    }
+                    self.regions.saves.saved = round;
+                    self.regions.saves.saved_flush = flush;
                 }
-                self.regions.saves.saved = round;
-                self.regions.saves.saved_flush = flush;
                 self.regions.saves.due = None;
                 self.regions.saves.due_at = None;
+                self.regions.saves.resave = false;
                 self.regions.saves.last_save_error = None;
                 // The parcels held for this round are taken in now that it is written without them.
                 self.release_held_parcels();
@@ -530,14 +557,22 @@ impl Game<'_> {
         if !std::mem::take(&mut self.regions.saves.resave) || !self.region_write_allowed() {
             return;
         }
-        let saves = &self.regions.saves;
         let flush = if self.regions.worker {
+            let saves = &self.regions.saves;
             if saves.due.is_some() {
                 return;
             }
             saves.saved_flush
         } else {
-            saves.completed > 0 && saves.flush == saves.completed
+            let flush = {
+                let saves = &self.regions.saves;
+                saves.completed > 0 && saves.flush == saves.completed
+            };
+            if let Some((round, due_flush)) = self.regions.saves.due {
+                self.regions.saves.due = Some((round, due_flush || flush));
+                return;
+            }
+            flush
         };
         let written = self.save_entities(false).and_then(|()| {
             if !self.region_write_allowed() {
@@ -557,9 +592,11 @@ impl Game<'_> {
                 "regions: the entities {} took in during a save were not written: {e}",
                 self.dim.id()
             );
+            let saves = &mut self.regions.saves;
             if self.regions.worker {
-                let saves = &mut self.regions.saves;
                 saves.due = Some((saves.saved, flush));
+            } else {
+                saves.resave = true;
             }
         }
     }
@@ -950,15 +987,117 @@ mod tests {
         assert_eq!(deferred.due_at, None);
         assert!(!deferred.is_deferred(now));
 
-        // Landing a region with a still-pending save (e.g. after a failed flush) keeps `resave`.
-        let mut server = SaveRounds::default();
+        // Landing a region with a still-pending save (e.g. after a failed flush) preserves the full
+        // `due` obligation (round + flush, immediate) without touching server `asked`/`completed`.
+        let mut server = SaveRounds {
+            asked: 5,
+            completed: 5,
+            ..SaveRounds::default()
+        };
         let mut failed_worker = SaveRounds {
             saved: 1,
-            due: Some((2, false)),
-            due_at: None,
+            due: Some((2, true)),
+            due_at: Some(late),
+            resave: true,
             ..SaveRounds::default()
         };
         server.absorb(&mut failed_worker, false);
+        assert_eq!(server.due, Some((2, true)));
+        assert_eq!(server.due_at, None);
         assert!(server.resave);
+        assert_eq!((server.asked, server.completed), (5, 5));
+        assert_eq!(failed_worker.due, None);
+    }
+
+    #[test]
+    fn landed_pending_save_and_server_resave_survive_retry_failure() {
+        use horizon_client::join_seq::visibility::PassLease;
+        let root = tempfile::tempdir().unwrap();
+        crate::game::visibility_unwind_tests::with_save_game(root.path(), |game| {
+            // Simulate a failed landed region save (`due` carried from `absorb(..., false)`).
+            let mut failed_worker = SaveRounds {
+                saved: 1,
+                due: Some((2, true)),
+                due_at: Some(std::time::Instant::now() + std::time::Duration::from_secs(5)),
+                ..SaveRounds::default()
+            };
+            game.regions.saves.asked = 2;
+            game.regions.saves.completed = 2;
+            game.regions.saves.flush = 2;
+            game.regions.saves.absorb(&mut failed_worker, false);
+            assert_eq!(game.regions.saves.due, Some((2, true)));
+            assert_eq!(game.regions.saves.due_at, None);
+
+            // While an entity pass is lifted, `try_save_region_if_due` fails and must keep `due`
+            // until a later retry succeeds.
+            {
+                let _pass = PassLease::enter();
+                assert!(matches!(
+                    game.try_save_region_if_due(),
+                    super::RegionSaveStep::Failed(_)
+                ));
+                assert_eq!(game.regions.saves.due, Some((2, true)));
+                // Standalone `write_crossed_entities` also defers into the pending `due` save.
+                game.regions.saves.resave = true;
+                game.write_crossed_entities();
+                assert_eq!(game.regions.saves.due, Some((2, true)));
+            }
+            assert!(matches!(
+                game.try_save_region_if_due(),
+                super::RegionSaveStep::Ok
+            ));
+            assert_eq!(game.regions.saves.due, None);
+            assert!(!game.regions.saves.resave);
+
+            // A standalone server-game `write_crossed_entities` failure keeps `resave = true`
+            // and succeeds once the write obstruction is removed.
+            let entities_path = root.path().join("entities");
+            std::fs::write(&entities_path, b"not-a-directory").unwrap();
+            let item = horizon_client::entities::ItemEntity {
+                attachment_lifetime: Default::default(),
+                fall_distance: 0.0,
+                random: horizon_core::random::EntityRandom::own(
+                    horizon_core::random::LegacyRandom::new(0),
+                ),
+                rotation: [0.0, 0.0],
+                join: Default::default(),
+                section_order: 0,
+                no_gravity: true,
+                id: 12345,
+                thrower: None,
+                target: None,
+                stack: horizon_client::items::ItemStack::new("minecraft:diamond", 1),
+                health: 5,
+                fire_ticks: 0,
+                position: crate::game::Vec3::new(2.0, 64.0, 2.0),
+                previous: crate::game::Vec3::new(2.0, 64.0, 2.0),
+                velocity: crate::game::Vec3::ZERO,
+                on_ground: false,
+                vertical_collision: false,
+                horizontal_collision: false,
+                age: 0,
+                pickup_delay: 40,
+                bob_offset: 0.0,
+                ticks: 0,
+                needs_sync: false,
+                stuck: crate::game::Vec3::ZERO,
+                was_touching_water: false,
+                support: Default::default(),
+                size_answer: None,
+            };
+            game.dropped.push(item);
+            game.regions.saves.resave = true;
+            game.write_crossed_entities();
+            assert!(game.regions.saves.resave);
+
+            std::fs::remove_file(&entities_path).unwrap();
+            game.write_crossed_entities();
+            assert!(!game.regions.saves.resave);
+            game.save.flush_durable().unwrap();
+            assert!(
+                !game.save.load_entities(0, 0).is_empty(),
+                "retried crossed-entity save must persist entity to disk"
+            );
+        });
     }
 }
