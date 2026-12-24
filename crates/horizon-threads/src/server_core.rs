@@ -163,8 +163,12 @@ fn dedicated_enabled_value(value: Option<&str>) -> bool {
 
 #[derive(Clone)]
 struct ActiveQuota {
-    cpus: Vec<usize>,
+    id: u64,
+    /// `None` while an active `ServerCore` narrows `others` enough that no cap is needed.
+    cpus: Option<Vec<usize>>,
     restore: Vec<usize>,
+    /// Original mask/cores saved when `ServerCore::take()` adjusts a quota-first guard.
+    saved_before_core: Option<(Option<Vec<usize>>, Vec<usize>)>,
     limit: usize,
 }
 
@@ -175,6 +179,7 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 // Optional dedicated worker CPU mask under a Linux CPU quota (0: never configured).
 static WORKER_LIMIT: Mutex<Option<ActiveQuota>> = Mutex::new(None);
 static WORKER_LIMIT_GEN: AtomicU64 = AtomicU64::new(0);
+static NEXT_QUOTA_ID: AtomicU64 = AtomicU64::new(1);
 // How many CPUs the active plan was taken from (0: none).
 static WHOLE: AtomicUsize = AtomicUsize::new(0);
 
@@ -232,22 +237,32 @@ thread_local! {
 
 /// A dedicated worker CPU-set constraint, released when dropped.
 pub struct WorkerQuota {
-    cpus: Vec<usize>,
+    id: u64,
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl WorkerQuota {
-    /// The CPUs dedicated region workers are constrained to run on.
-    pub fn cpus(&self) -> &[usize] {
-        &self.cpus
+    /// The CPUs dedicated region workers are currently constrained to run on (empty while
+    /// suspended by a `ServerCore` reservation that already fits within the quota limit).
+    pub fn cpus(&self) -> Vec<usize> {
+        WORKER_LIMIT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|quota| quota.id == self.id)
+            .and_then(|quota| quota.cpus.clone())
+            .unwrap_or_default()
     }
 }
 
 impl Drop for WorkerQuota {
     fn drop(&mut self) {
         let mut limit = WORKER_LIMIT.lock().unwrap_or_else(|e| e.into_inner());
-        *limit = None;
-        WORKER_LIMIT_GEN.fetch_add(1, Ordering::Relaxed);
+        if limit.as_ref().is_some_and(|quota| quota.id == self.id) {
+            *limit = None;
+            WORKER_LIMIT_GEN.fetch_add(1, Ordering::Relaxed);
+            os::restore_all_quota_pinned();
+        }
     }
 }
 
@@ -281,14 +296,17 @@ fn take_worker_quota_for(limit: usize) -> Option<WorkerQuota> {
         }
     };
     let cpus = quota_worker_set(&cores, &allowed, limit)?;
+    let id = NEXT_QUOTA_ID.fetch_add(1, Ordering::Relaxed);
     *active_limit = Some(ActiveQuota {
-        cpus: cpus.clone(),
+        id,
+        cpus: Some(cpus),
         restore: allowed,
+        saved_before_core: None,
         limit,
     });
     WORKER_LIMIT_GEN.fetch_add(1, Ordering::Relaxed);
     Some(WorkerQuota {
-        cpus,
+        id,
         _thread: std::marker::PhantomData,
     })
 }
@@ -309,18 +327,21 @@ pub fn apply_dedicated_worker_limit() {
             let limit = WORKER_LIMIT.lock().unwrap_or_else(|e| e.into_inner());
             (limit.clone(), WORKER_LIMIT_GEN.load(Ordering::Relaxed))
         };
-        match target {
-            Some(quota) => match &mut state.previous {
+        match target.and_then(|quota| Some((quota.cpus?, quota.restore))) {
+            Some((cpus, restore)) => match &mut state.previous {
                 None => {
-                    state.previous = os::pin_quota(&quota.cpus, &quota.restore);
+                    state.previous = os::pin_quota(&cpus, &restore);
                 }
                 Some(prev) => {
-                    os::repin_quota(prev, &quota.cpus);
+                    os::repin_quota(prev, &cpus);
                 }
             },
             None => {
-                if let Some(previous) = state.previous.take() {
-                    os::unpin_quota(&previous);
+                if let Some(previous) = state.previous.as_ref() {
+                    if !os::unpin_quota(previous) {
+                        return;
+                    }
+                    state.previous = None;
                 }
             }
         }
@@ -345,6 +366,7 @@ impl ServerCore {
 
 impl Drop for ServerCore {
     fn drop(&mut self) {
+        let mut active_limit = WORKER_LIMIT.lock().unwrap_or_else(|e| e.into_inner());
         let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
         self.keeper.stop();
         os::restore(&self.state);
@@ -352,6 +374,13 @@ impl Drop for ServerCore {
         WHOLE.store(0, Ordering::Relaxed);
         *active = None;
         GENERATION.fetch_add(1, Ordering::Relaxed);
+        if let Some(quota) = active_limit.as_mut()
+            && let Some((cpus, restore)) = quota.saved_before_core.take()
+        {
+            quota.cpus = cpus;
+            quota.restore = restore;
+            WORKER_LIMIT_GEN.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -371,15 +400,13 @@ pub fn take() -> Option<ServerCore> {
     let _ = crate::worker_count();
     let core = begin(plan)?;
     if let Some(quota) = active_limit.as_mut() {
+        if quota.saved_before_core.is_none() {
+            quota.saved_before_core = Some((quota.cpus.clone(), quota.restore.clone()));
+        }
         let updated = os::cores_for(&core.plan.others)
             .and_then(|c| quota_worker_set(&c, &core.plan.others, quota.limit));
-        match updated {
-            Some(cpus) => {
-                quota.cpus = cpus;
-                quota.restore = core.plan.others.clone();
-            }
-            None => *active_limit = None,
-        }
+        quota.cpus = updated;
+        quota.restore = core.plan.others.clone();
         WORKER_LIMIT_GEN.fetch_add(1, Ordering::Relaxed);
     }
     *active = Some(core.plan.clone());
@@ -630,12 +657,19 @@ mod os {
         }
     }
 
+    struct QuotaMoved {
+        id: Id,
+        original: Vec<usize>,
+        given: Vec<usize>,
+    }
+
     struct Book {
         /// Threads pinned through `pin` or `pin_quota`: no reservation moves them or gives them anything.
         pinned: BTreeSet<Id>,
         /// Subset of `pinned` owned by `WorkerQuota`; explicit `pin` removes an entry so
-        /// `repin_quota` and `unpin_quota` leave it alone even if its affinity bits match.
-        quota_pinned: BTreeSet<Id>,
+        /// `repin_quota`, `unpin_quota`, and `restore_all_quota_pinned` leave it alone even if
+        /// its affinity bits match.
+        quota_pinned: BTreeMap<i32, QuotaMoved>,
         /// The reservation held, if any.
         ledger: Option<Ledger>,
     }
@@ -644,7 +678,7 @@ mod os {
     /// land between the keeper reading a thread's mask and setting it.
     static BOOK: Mutex<Book> = Mutex::new(Book {
         pinned: BTreeSet::new(),
-        quota_pinned: BTreeSet::new(),
+        quota_pinned: BTreeMap::new(),
         ledger: None,
     });
 
@@ -666,7 +700,8 @@ mod os {
     pub fn pin_quota(cpus: &[usize], restore: &[usize]) -> Option<QuotaState> {
         let id = id(tid())?;
         let mut book = book();
-        if book.pinned.contains(&id) && !book.quota_pinned.contains(&id) {
+        let owned_by_quota = book.quota_pinned.get(&id.0).is_some_and(|m| m.id == id);
+        if book.pinned.contains(&id) && !owned_by_quota {
             return None;
         }
         let mask = affinity(0)?;
@@ -691,7 +726,14 @@ mod os {
             return None;
         }
         book.pinned.insert(id);
-        book.quota_pinned.insert(id);
+        book.quota_pinned.insert(
+            id.0,
+            QuotaMoved {
+                id,
+                original: original.clone(),
+                given: cpus.to_vec(),
+            },
+        );
         if let Some(ledger) = &mut book.ledger {
             ledger.moved.remove(&id.0);
         }
@@ -705,18 +747,76 @@ mod os {
         let Some(id) = id(tid()) else {
             return;
         };
-        let book = book();
-        if !book.quota_pinned.contains(&id) || affinity(0).as_ref() != Some(&state.given) {
+        let mut book = book();
+        if !book.quota_pinned.get(&id.0).is_some_and(|m| m.id == id)
+            || affinity(0).as_ref() != Some(&state.given)
+        {
             return;
         }
         if set_affinity(0, cpus) {
             state.given = cpus.to_vec();
+            if let Some(moved) = book.quota_pinned.get_mut(&id.0) {
+                moved.given = cpus.to_vec();
+            }
         }
     }
 
-    pub fn unpin_quota(state: &QuotaState) {
+    fn restore_quota_entry(
+        entry: &QuotaMoved,
+        pinned: &mut BTreeSet<Id>,
+        ledger: &mut Option<Ledger>,
+    ) -> bool {
+        let tid = entry.id.0;
+        if id(tid) != Some(entry.id) {
+            pinned.remove(&entry.id);
+            return true;
+        }
+        if affinity(tid).as_ref() != Some(&entry.given) {
+            return true;
+        }
+        match ledger {
+            Some(ledger) => {
+                let target = super::narrowed(&entry.original, &ledger.reserved)
+                    .unwrap_or_else(|| entry.original.clone());
+                if set_affinity(tid, &target) {
+                    pinned.remove(&entry.id);
+                    if target != entry.original {
+                        ledger.record(entry.id, entry.original.clone(), target);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            None => {
+                if set_affinity(tid, &entry.original) {
+                    pinned.remove(&entry.id);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    pub fn restore_all_quota_pinned() {
+        let mut book = book();
+        let Book {
+            pinned,
+            quota_pinned,
+            ledger,
+        } = &mut *book;
+        let entries: Vec<QuotaMoved> = std::mem::take(quota_pinned).into_values().collect();
+        for entry in entries {
+            if !restore_quota_entry(&entry, pinned, ledger) {
+                quota_pinned.insert(entry.id.0, entry);
+            }
+        }
+    }
+
+    pub fn unpin_quota(state: &QuotaState) -> bool {
         let Some(id) = id(tid()) else {
-            return;
+            return true;
         };
         let mut book = book();
         let Book {
@@ -724,27 +824,22 @@ mod os {
             quota_pinned,
             ledger,
         } = &mut *book;
-        if !quota_pinned.contains(&id) || affinity(0).as_ref() != Some(&state.given) {
-            return;
+        if !quota_pinned.get(&id.0).is_some_and(|m| m.id == id) {
+            return true;
         }
-        match ledger {
-            Some(ledger) => {
-                let target = super::narrowed(&state.original, &ledger.reserved)
-                    .unwrap_or_else(|| state.original.clone());
-                if set_affinity(0, &target) {
-                    quota_pinned.remove(&id);
-                    pinned.remove(&id);
-                    if target != state.original {
-                        ledger.record(id, state.original.clone(), target);
-                    }
-                }
-            }
-            None => {
-                if set_affinity(0, &state.original) {
-                    quota_pinned.remove(&id);
-                    pinned.remove(&id);
-                }
-            }
+        if affinity(0).as_ref() != Some(&state.given) {
+            return true;
+        }
+        let entry = QuotaMoved {
+            id,
+            original: state.original.clone(),
+            given: state.given.clone(),
+        };
+        if restore_quota_entry(&entry, pinned, ledger) {
+            quota_pinned.remove(&id.0);
+            true
+        } else {
+            false
         }
     }
 
@@ -757,7 +852,7 @@ mod os {
             return false;
         }
         book.pinned.insert(id);
-        book.quota_pinned.remove(&id);
+        book.quota_pinned.remove(&id.0);
         if let Some(ledger) = &mut book.ledger {
             ledger.moved.remove(&id.0);
         }
@@ -815,7 +910,7 @@ mod os {
         let alive: BTreeSet<i32> = threads().into_iter().collect();
         ledger.moved.retain(|tid, _| alive.contains(tid));
         pinned.retain(|(tid, _)| alive.contains(tid));
-        quota_pinned.retain(|(tid, _)| alive.contains(tid));
+        quota_pinned.retain(|tid, _| alive.contains(tid));
         for &tid in &alive {
             if tid == ledger.server || Some(tid) == ledger.keeper {
                 continue;
@@ -1151,7 +1246,10 @@ mod os {
         None
     }
     pub fn repin_quota(_state: &mut QuotaState, _cpus: &[usize]) {}
-    pub fn unpin_quota(_state: &QuotaState) {}
+    pub fn unpin_quota(_state: &QuotaState) -> bool {
+        true
+    }
+    pub fn restore_all_quota_pinned() {}
     /// Not on Windows yet.
     pub fn pin(_cpus: &[usize]) -> bool {
         false
@@ -1200,7 +1298,10 @@ mod os {
         None
     }
     pub fn repin_quota(_state: &mut QuotaState, _cpus: &[usize]) {}
-    pub fn unpin_quota(_state: &QuotaState) {}
+    pub fn unpin_quota(_state: &QuotaState) -> bool {
+        true
+    }
+    pub fn restore_all_quota_pinned() {}
     pub fn reserve(_plan: &Plan) -> Option<State> {
         None
     }
