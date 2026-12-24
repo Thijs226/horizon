@@ -1,1 +1,1 @@
-fix(mod-api): bound atlas UVs and keep clipped quad triangles
+feat(mod-api): add powder snow walkability hook
