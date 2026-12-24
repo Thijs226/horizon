@@ -1,1 +1,1 @@
-feature(mod-api): add DrawContext::sprite_quad
+fix(mod-api): bound atlas UVs and keep clipped quad triangles
