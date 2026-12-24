@@ -809,10 +809,10 @@ mod tests {
     fn create_with_sampler_queues_selected_filter_and_address() {
         let atlas = HudAtlas::boot();
         let mut textures = DynamicTextures::default();
-        let sampler = DynamicTextureSampler {
-            filter: DynamicTextureFilter::Linear,
-            address: DynamicTextureAddress::ClampToEdge,
-        };
+        let sampler = DynamicTextureSampler::new(
+            DynamicTextureFilter::Linear,
+            DynamicTextureAddress::ClampToEdge,
+        );
         let tex = id("a:smooth");
         let rgba = pixels([4, 4], [1, 2, 3, 255]);
         textures

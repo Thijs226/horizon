@@ -58,26 +58,26 @@ fn dynamic_texture_sampler_options_filter_and_clamp() {
         eprintln!("no HUD adapter: skipped");
         return;
     };
-    let mut batch = HudBatch::scratch([4, 2]);
+    let mut batch = HudBatch::scratch([6, 2]);
     batch.dynamic_store = Some(Default::default());
     let commands = [
         DynamicTextureCommand::Create {
             handle: 1,
             size: [2, 1],
             pixels: vec![255, 0, 0, 255, 0, 255, 0, 255],
-            sampler: DynamicTextureSampler {
-                filter: DynamicTextureFilter::Nearest,
-                address: DynamicTextureAddress::ClampToEdge,
-            },
+            sampler: DynamicTextureSampler::new(
+                DynamicTextureFilter::Nearest,
+                DynamicTextureAddress::ClampToEdge,
+            ),
         },
         DynamicTextureCommand::Create {
             handle: 2,
             size: [2, 1],
             pixels: vec![255, 0, 0, 255, 0, 255, 0, 255],
-            sampler: DynamicTextureSampler {
-                filter: DynamicTextureFilter::Linear,
-                address: DynamicTextureAddress::Repeat,
-            },
+            sampler: DynamicTextureSampler::new(
+                DynamicTextureFilter::Linear,
+                DynamicTextureAddress::Repeat,
+            ),
         },
     ];
     let mut uploads = crate::gfx::upload::Uploads::new(&gpu.device);
@@ -94,6 +94,8 @@ fn dynamic_texture_sampler_options_filter_and_clamp() {
     quad(&mut batch, Blend::DynamicTexture(1), u32::MAX, 0.0, 2.25);
     // u = 0.5 is halfway between the two texels, so linear filtering blends red and green.
     quad(&mut batch, Blend::DynamicTexture(2), u32::MAX, 2.0, 0.5);
+    // u = 0.4 with nearest filtering picks the red texel instead of blending with green.
+    quad(&mut batch, Blend::DynamicTexture(1), u32::MAX, 4.0, 0.4);
     gpu.prepare(&batch);
     let (pixels, _) = gpu.draw(&batch, 0.0, 0.0, false);
     assert_eq!(&pixels[..4], &[0, 255, 0, 255], "clamp-to-edge");
@@ -101,6 +103,11 @@ fn dynamic_texture_sampler_options_filter_and_clamp() {
     assert!(
         (100..=155).contains(&filtered[0]) && (100..=155).contains(&filtered[1]),
         "linear filtering blended {filtered:?}"
+    );
+    assert_eq!(
+        &pixels[16..20],
+        &[255, 0, 0, 255],
+        "nearest filtering keeps the red texel"
     );
 }
 

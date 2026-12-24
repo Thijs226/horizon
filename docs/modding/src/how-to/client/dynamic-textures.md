@@ -45,10 +45,11 @@ The calls are on the client host. Create, update and free mutate the dynamic-tex
 - **`create_dynamic_texture(id, width, height, rgba)`** allocates a standalone GPU texture of `width` x `height`
   pixels and uploads its initial pixels on the next frame, sampling nearest with repeat addressing.
 - **`create_dynamic_texture_with(id, width, height, rgba, sampler)`** does the same with explicit filtering and
-  addressing from a `DynamicTextureSampler`. Leave `filter` at `DynamicTextureFilter::Nearest` or set `Linear` for
-  smooth scaling; leave `address` at `DynamicTextureAddress::Repeat` or set `ClampToEdge` to stop opposite-edge
-  texels bleeding near UV `0.0` / `1.0`. `DynamicTextureSampler::default()` is nearest + repeat, matching
-  `create_dynamic_texture`. The sampler stays with the texture when `update_dynamic_texture` changes its size.
+  addressing from a `DynamicTextureSampler`. Build one with `DynamicTextureSampler::new(filter, address)` or start
+  from `DynamicTextureSampler::default()` (nearest + repeat, matching `create_dynamic_texture`) and assign its
+  fields. Set `filter` to `DynamicTextureFilter::Linear` for smooth scaling, and `address` to
+  `DynamicTextureAddress::ClampToEdge` to stop opposite-edge texels bleeding near UV `0.0` / `1.0`. The sampler
+  stays with the texture when `update_dynamic_texture` changes its size.
 - **`update_dynamic_texture(id, width, height, rgba)`** replaces its pixels and may change its size. Update when the
   image changed, not every frame: each full update stages and uploads the whole image.
 - **`update_dynamic_texture_region(id, origin, size, rgba)`** uploads a sub-rectangle `[origin, origin + size)` into

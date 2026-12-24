@@ -52,12 +52,19 @@ pub enum DynamicTextureAddress {
 /// Defaults to nearest filtering with repeat addressing, matching
 /// [`create_dynamic_texture`](crate::prelude::ClientRenderClientHost::create_dynamic_texture).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, horizon_mod_api_macros::Wire)]
-// exhaustive: mods construct every sampler they pass
+#[non_exhaustive]
 pub struct DynamicTextureSampler {
     /// Filtering between texels.
     pub filter: DynamicTextureFilter,
     /// Addressing outside the texture's `0.0..=1.0` coordinates.
     pub address: DynamicTextureAddress,
+}
+
+impl DynamicTextureSampler {
+    /// Sampler settings with `filter` and `address`.
+    pub fn new(filter: DynamicTextureFilter, address: DynamicTextureAddress) -> Self {
+        Self { filter, address }
+    }
 }
 
 /// Why a dynamic texture call changed nothing. The mod's images, every other mod's and the
