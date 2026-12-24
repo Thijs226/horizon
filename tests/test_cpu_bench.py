@@ -131,6 +131,46 @@ class CompareAnalyzeTests(unittest.TestCase):
                 write_compare_results(Path(tmp), branch_by_pair={4: 110}), compare_cfg())
         self.assertEqual(summary["verdict"], "NO WIN")
 
+    def test_analyze_cli_requires_four_contiguous_pairs_for_win(self):
+        cases = (
+            ('one-pair smoke', (1,), 1, 'INCONCLUSIVE (incomplete evidence)'),
+            ('two-pair smoke', (1, 2), 2, 'INCONCLUSIVE (incomplete evidence)'),
+            ('three-pair smoke', (1, 2, 3), 3, 'INCONCLUSIVE (incomplete evidence)'),
+            ('incomplete download', (1, 2, 3), 4, 'INCONCLUSIVE (incomplete evidence)'),
+            ('only ABBA', (1, 3, 5, 7), 4, 'INCONCLUSIVE (incomplete evidence)'),
+            ('shifted window', (2, 3, 4, 5), 4, 'INCONCLUSIVE (incomplete evidence)'),
+            ('complete four', (1, 2, 3, 4), 4, 'WIN'),
+            ('inferred small count', (1, 2, 3), None, 'INCONCLUSIVE (incomplete evidence)'),
+            ('inferred complete count', (1, 2, 3, 4), None, 'WIN'),
+        )
+        for name, pair_ids, expected_pairs, verdict in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cfg = compare_cfg(pairs=expected_pairs)
+                if expected_pairs is None:
+                    del cfg['pairs']
+                (root / 'config.json').write_text(json.dumps(cfg), encoding='utf-8')
+                (root / 'sha256.txt').write_text('a' * 64 + ' base\n' + 'b' * 64 + ' branch\n',
+                                                encoding='utf-8')
+                for pair in pair_ids:
+                    for n in (1, 2):
+                        write_compare_run(root / 'runs', pair, 'base', n, 100)
+                        write_compare_run(root / 'runs', pair, 'branch', n, 90)
+                result = subprocess.run([sys.executable, compare.__file__, '--analyze-only', root],
+                                        cwd=root, capture_output=True, encoding='utf-8', timeout=20)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                summary = json.loads((root / 'summary.json').read_text(encoding='utf-8'))
+                self.assertEqual(summary['verdict'], verdict, result.stdout)
+                self.assertEqual(summary['complete_evidence'], verdict == 'WIN')
+                self.assertEqual(summary['n_pairs'], len(pair_ids))
+                self.assertEqual(summary['expected_pairs'], expected_pairs or len(pair_ids))
+                self.assertEqual([row['pair'] for row in summary['pairs']], list(pair_ids))
+                self.assertEqual(summary['valid_runs'], 4 * len(pair_ids))
+                self.assertEqual(summary['base_median'], 100)
+                self.assertEqual(summary['branch_median'], 90)
+                self.assertTrue(summary['oracle_checksum_identical'])
+                self.assertTrue(summary['binaries_differ'])
+
     def test_analyze_cli_reports_a_zero_baseline_without_a_percent_delta(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = write_compare_results(Path(tmp), base_by_pair={1: 0})

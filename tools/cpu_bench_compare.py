@@ -577,11 +577,12 @@ def analyze(results_dir: Path, cfg: dict) -> dict:
 
     spread = max(spread_pct(base_vals), spread_pct(branch_vals))
     expected_pairs = int(cfg.get("pairs") or len(pairs_out))
-    # Complete evidence: every requested pair, both repetitions per side valid.
-    complete = len(pairs_out) == expected_pairs and all(
-        r.get("base_valid") == 2 and r.get("branch_valid") == 2
+    # Offline analysis accepts smoke runs, but a win needs at least four pairs
+    # and every requested pair number (1..n), covering both ABBA and BAAB orders.
+    complete = expected_pairs >= 4 and len(pairs_out) == expected_pairs and all(
+        r["pair"] == number and r.get("base_valid") == 2 and r.get("branch_valid") == 2
         and r.get("delta_pct") is not None
-        for r in pairs_out
+        for number, r in enumerate(pairs_out, 1)
     )
     pair_deltas = [r["delta_pct"] for r in pairs_out if r.get("delta_pct") is not None]
     every_better = bool(pair_deltas) and len(pair_deltas) == len(pairs_out) and all(d < 0 for d in pair_deltas)
@@ -613,7 +614,8 @@ def analyze(results_dir: Path, cfg: dict) -> dict:
     elif verdict.startswith("INCONCLUSIVE (incomplete"):
         evidence = (
             "incomplete evidence: failed/missing runs excluded, WIN requires "
-            "every requested pair with both repetitions per side"
+            "at least four pairs, every requested pair number (1..n) "
+            "with both repetitions per side"
         )
     elif verdict == "INCONCLUSIVE (checksum oracle mismatch)":
         evidence = "checksum oracle readings differ across valid runs; a faster run that changes output is not a win"
