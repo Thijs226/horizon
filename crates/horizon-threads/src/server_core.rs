@@ -631,8 +631,11 @@ mod os {
     }
 
     struct Book {
-        /// Threads pinned through `pin`: no reservation moves them or gives them anything.
+        /// Threads pinned through `pin` or `pin_quota`: no reservation moves them or gives them anything.
         pinned: BTreeSet<Id>,
+        /// Subset of `pinned` owned by `WorkerQuota`; explicit `pin` removes an entry so
+        /// `repin_quota` and `unpin_quota` leave it alone even if its affinity bits match.
+        quota_pinned: BTreeSet<Id>,
         /// The reservation held, if any.
         ledger: Option<Ledger>,
     }
@@ -641,6 +644,7 @@ mod os {
     /// land between the keeper reading a thread's mask and setting it.
     static BOOK: Mutex<Book> = Mutex::new(Book {
         pinned: BTreeSet::new(),
+        quota_pinned: BTreeSet::new(),
         ledger: None,
     });
 
@@ -662,18 +666,24 @@ mod os {
     pub fn pin_quota(cpus: &[usize], restore: &[usize]) -> Option<QuotaState> {
         let id = id(tid())?;
         let mut book = book();
-        if book.pinned.contains(&id) {
+        if book.pinned.contains(&id) && !book.quota_pinned.contains(&id) {
             return None;
         }
         let mask = affinity(0)?;
         let original = match &book.ledger {
-            Some(ledger) => ledger.before(id, &mask).unwrap_or_else(|| {
-                if mask == cpus {
-                    ledger.whole.clone()
-                } else {
-                    mask.clone()
-                }
-            }),
+            Some(ledger) => ledger
+                .moved
+                .get(&id.0)
+                .filter(|moved| moved.id == id && moved.given == mask)
+                .map(|moved| moved.before.clone())
+                .or_else(|| ledger.before(id, &mask))
+                .unwrap_or_else(|| {
+                    if mask == cpus {
+                        ledger.whole.clone()
+                    } else {
+                        mask.clone()
+                    }
+                }),
             None if mask == cpus => restore.to_vec(),
             None => mask,
         };
@@ -681,6 +691,7 @@ mod os {
             return None;
         }
         book.pinned.insert(id);
+        book.quota_pinned.insert(id);
         if let Some(ledger) = &mut book.ledger {
             ledger.moved.remove(&id.0);
         }
@@ -695,7 +706,7 @@ mod os {
             return;
         };
         let book = book();
-        if !book.pinned.contains(&id) || affinity(0).as_ref() != Some(&state.given) {
+        if !book.quota_pinned.contains(&id) || affinity(0).as_ref() != Some(&state.given) {
             return;
         }
         if set_affinity(0, cpus) {
@@ -708,8 +719,12 @@ mod os {
             return;
         };
         let mut book = book();
-        let Book { pinned, ledger } = &mut *book;
-        if affinity(0).as_ref() != Some(&state.given) {
+        let Book {
+            pinned,
+            quota_pinned,
+            ledger,
+        } = &mut *book;
+        if !quota_pinned.contains(&id) || affinity(0).as_ref() != Some(&state.given) {
             return;
         }
         match ledger {
@@ -717,6 +732,7 @@ mod os {
                 let target = super::narrowed(&state.original, &ledger.reserved)
                     .unwrap_or_else(|| state.original.clone());
                 if set_affinity(0, &target) {
+                    quota_pinned.remove(&id);
                     pinned.remove(&id);
                     if target != state.original {
                         ledger.record(id, state.original.clone(), target);
@@ -725,6 +741,7 @@ mod os {
             }
             None => {
                 if set_affinity(0, &state.original) {
+                    quota_pinned.remove(&id);
                     pinned.remove(&id);
                 }
             }
@@ -740,6 +757,7 @@ mod os {
             return false;
         }
         book.pinned.insert(id);
+        book.quota_pinned.remove(&id);
         if let Some(ledger) = &mut book.ledger {
             ledger.moved.remove(&id.0);
         }
@@ -763,7 +781,7 @@ mod os {
     pub fn leave(_plan: &Plan) -> Option<State> {
         let id = id(tid())?;
         let mut book = book();
-        let Book { pinned, ledger } = &mut *book;
+        let Book { pinned, ledger, .. } = &mut *book;
         let ledger = ledger.as_mut()?;
         if pinned.contains(&id) || ledger.moved.get(&id.0).is_some_and(|m| m.id == id) {
             return None;
@@ -786,13 +804,18 @@ mod os {
     /// that chose since they were moved.
     pub(super) fn scan() {
         let mut book = book();
-        let Book { pinned, ledger } = &mut *book;
+        let Book {
+            pinned,
+            quota_pinned,
+            ledger,
+        } = &mut *book;
         let Some(ledger) = ledger else {
             return;
         };
         let alive: BTreeSet<i32> = threads().into_iter().collect();
         ledger.moved.retain(|tid, _| alive.contains(tid));
         pinned.retain(|(tid, _)| alive.contains(tid));
+        quota_pinned.retain(|(tid, _)| alive.contains(tid));
         for &tid in &alive {
             if tid == ledger.server || Some(tid) == ledger.keeper {
                 continue;
@@ -1343,6 +1366,19 @@ mod tests {
             apply_dedicated_worker_limit();
             csend.send(os::affinity(0).unwrap()).unwrap();
         });
+        let (same_go, same_recv) = channel::<()>();
+        let (same_send, same_res) = channel();
+        let same_pin_worker = std::thread::spawn(move || {
+            same_recv.recv().unwrap();
+            apply_dedicated_worker_limit();
+            let active = os::affinity(0).unwrap();
+            // Explicitly pinning to the exact same mask takes ownership from the quota.
+            assert!(pin_current(&active));
+            same_send.send(active).unwrap();
+            same_recv.recv().unwrap();
+            apply_dedicated_worker_limit();
+            same_send.send(os::affinity(0).unwrap()).unwrap();
+        });
         let quota = take_worker_quota_for(2).unwrap();
         let expected = quota.cpus().to_vec();
         assert_eq!(expected.len(), 2);
@@ -1354,6 +1390,8 @@ mod tests {
         assert!(take_worker_quota_for(2).is_none());
         go.send(None).unwrap();
         assert_eq!(result.recv().unwrap(), expected);
+        same_go.send(()).unwrap();
+        assert_eq!(same_res.recv().unwrap(), expected);
         // Custom pin applied while quota is active survives quota drop.
         cgo.send(()).unwrap();
         assert_eq!(cresult.recv().unwrap(), expected);
@@ -1365,9 +1403,12 @@ mod tests {
         drop(quota);
         go.send(None).unwrap();
         assert_eq!(result.recv().unwrap(), original);
+        same_go.send(()).unwrap();
+        assert_eq!(same_res.recv().unwrap(), expected);
         cgo.send(()).unwrap();
         assert_eq!(cresult.recv().unwrap(), custom_mask);
         worker.join().unwrap();
+        same_pin_worker.join().unwrap();
         custom_worker.join().unwrap();
     }
 
@@ -1386,9 +1427,23 @@ mod tests {
                 reserved: original[..1].to_vec(),
                 others: original[1..].to_vec(),
             };
+            // Pre-existing worker born before ServerCore begins (moved by keeper to `plan.others`).
+            let (pre_go, pre_recv) = channel::<()>();
+            let (pre_send, pre_res) = channel();
+            let pre_worker = std::thread::spawn(move || {
+                pre_recv.recv().unwrap();
+                apply_dedicated_worker_limit();
+                pre_send.send(os::affinity(0).unwrap()).unwrap();
+                pre_recv.recv().unwrap();
+                apply_dedicated_worker_limit();
+                pre_send.send(os::affinity(0).unwrap()).unwrap();
+                pre_recv.recv().unwrap();
+                pre_send.send(os::affinity(0).unwrap()).unwrap();
+            });
             let core = begin(plan.clone()).unwrap();
             *ACTIVE.lock().unwrap() = Some(plan.clone());
             GENERATION.fetch_add(1, Ordering::Relaxed);
+            os::scan();
             let quota = take_worker_quota_for(2).unwrap();
             let expected = quota.cpus().to_vec();
             assert_eq!(expected.len(), 2);
@@ -1423,6 +1478,8 @@ mod tests {
 
             go.send(()).unwrap();
             assert_eq!(result.recv().unwrap(), expected);
+            pre_go.send(()).unwrap();
+            assert_eq!(pre_res.recv().unwrap(), expected);
             child_go.send(()).unwrap();
             assert_eq!(child_res.recv().unwrap(), expected);
 
@@ -1431,6 +1488,8 @@ mod tests {
             drop(quota);
             go.send(()).unwrap();
             assert_eq!(result.recv().unwrap(), plan.others);
+            pre_go.send(()).unwrap();
+            assert_eq!(pre_res.recv().unwrap(), plan.others);
             child_go.send(()).unwrap();
             assert_eq!(child_res.recv().unwrap(), plan.others);
 
@@ -1438,7 +1497,10 @@ mod tests {
             drop(core);
             go.send(()).unwrap();
             assert_eq!(result.recv().unwrap(), original);
+            pre_go.send(()).unwrap();
+            assert_eq!(pre_res.recv().unwrap(), original);
             worker.join().unwrap();
+            pre_worker.join().unwrap();
         })
         .join()
         .unwrap();
