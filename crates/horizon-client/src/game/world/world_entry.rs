@@ -1365,6 +1365,7 @@ impl Game<'_> {
             }
         };
         if let Some(loot) = &loot {
+            loot.warn_faulty_tables();
             self.sync_loot_enchantment_answers(loot);
         }
         // The items roll block drops with their own copy of the modifiers, so they need the

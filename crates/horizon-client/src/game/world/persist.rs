@@ -1544,6 +1544,10 @@ impl Game<'_> {
         strip_finalize(&mut tag);
         let id = self.next_entity + 1;
         let other = Self::other_from_nbt(&mut tag, id, kind)?;
+        if other.eye.is_some() {
+            // `EyeOfEnder.readAdditionalSaveData` reads `Item` through `ItemStack.CODEC`.
+            self.clean_saved_stack(&mut tag, "Item");
+        }
         self.next_entity = id;
         let uuid = with_constructor_uuid(entity_nbt::uuid(&tag));
         if let Some(state) = transferred {

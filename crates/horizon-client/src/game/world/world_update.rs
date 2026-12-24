@@ -78,6 +78,23 @@ impl Game<'_> {
     pub(in crate::game) fn clean_stack(&self, stack: &mut horizon_client::items::ItemStack) {
         horizon_client::item_data::clean_stack(stack, &self.items().component_defaults);
     }
+    /// `ItemStack.CODEC` ([`Self::clean_stack`]) on the stack a saved compound keeps under `key`, for the
+    /// holders whose compound stays the source of their next save.
+    pub(in crate::game) fn clean_saved_stack(&self, tag: &mut horizon_core::nbt::Tag, key: &str) {
+        use horizon_core::nbt::Tag;
+        let Some(mut stack) = tag.get(key).and_then(horizon_client::save::item_from_nbt) else {
+            return;
+        };
+        if horizon_client::item_data::clean_stack(&mut stack, &self.items().component_defaults)
+            && let Tag::Compound(map) = tag
+            && let Some(Tag::Compound(saved)) = map.get_mut(&key.into())
+        {
+            match horizon_client::save::item_to_nbt(&stack).get("components") {
+                Some(components) => saved.insert("components".into(), components.clone()),
+                None => saved.remove(&"components".into()),
+            };
+        }
+    }
     /// `ItemStack.CODEC` (`applyPatch`) on the stacks of the block entities in the
     /// chunks loaded this frame: a value equal to its item's prototype in this
     /// world's item table leaves the patch (`BlockEntity::clean_stacks`).
