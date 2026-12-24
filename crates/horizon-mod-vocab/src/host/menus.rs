@@ -15,9 +15,12 @@ pub trait MenusServerHost {
     /// `MenuReplace::InPlace` changes the title and rows without the client
     /// centring the mouse again. Packets for the old window are ignored. The
     /// items of an open menu change through its slots (`menu`), not by
-    /// opening it again. These are display-only icons: a stack count up to 9999
-    /// is accepted, while the item, its components and its damage still face the
-    /// ordinary checks; inventory writes keep normal stack limits.
+    /// opening it again. A menu icon may show a display count up to 9999, while
+    /// the item, its components and its damage still face the ordinary checks;
+    /// inventory writes keep normal stack limits. The icon stays a live stack
+    /// for `menu` reads and writes: its full count can be read or extracted, so
+    /// replacing a different item in one slot takes the whole count first or
+    /// uses `menu_set_items`.
     #[access(WorldOnly)]
     #[display_counts]
     fn open_menu(
@@ -78,7 +81,7 @@ pub trait MenusServerHost {
     /// list rebuilt. Each refusal sends nothing and changes nothing, and is named by
     /// `MenuItemsRefusal`: `Client`, `NoPlayer` (no placed player of that UUID), `NotOpen`
     /// (`window` is not their open `open_menu` menu) and `Stack` (a stack the game's item
-    /// conversion refuses). A display-only icon may show counts up to 9999, with the same
+    /// conversion refuses). A menu icon may show a display count up to 9999, with the same
     /// item and component validation as `open_menu`.
     #[access(WorldOnly)]
     #[display_counts]

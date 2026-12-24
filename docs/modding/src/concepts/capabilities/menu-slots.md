@@ -264,7 +264,10 @@ menu. A block's own menu is opened with `player.open_menu(host, block_entity)`.
 if let Some(menu) = host.menu(uuid, window) {
     let slot = ItemPlace::MenuSlot { menu, slot: 4 };
     let _ = host.transaction(|host, tx| {
-        slot.extract(host, tx, &shown, 64);
+        // Take the whole icon, so a display count above the stack limit
+        // (up to 9999) leaves the slot empty for a different item.
+        let count = shown.count();
+        slot.extract(host, tx, &shown, count);
         if slot.insert(host, tx, &next, 1) == 1 { Ok(()) } else { Err(()) }
     });
 }
@@ -277,10 +280,12 @@ tick's sync, as vanilla's `sendAllDataToRemote` does: the screen, the title and 
 refusal sends and changes nothing: `Client`, `NoPlayer` (no placed player has that UUID), `NotOpen` (`window` is not
 the player's open `open_menu` menu: another window, a closed menu, or a menu the game opened) and
 `Stack(StackWriteError)` (an item the world lacks, a stack count above 9999, or damage the item does not allow).
-Display-only menu icons opened or refreshed by these calls may show counts up to 9999, even above the item's normal
+Menu icons opened or refreshed by these calls may show display counts up to 9999, even above the item's normal
 stack maximum (100 blocks in a chest button, for example); item identity, components and damage still face the same
-checks, and inventory writes keep normal stack limits. For one slot or a few, write them through `host.menu` as above:
-they cost one packet each and no replacement of the others.
+checks, and inventory writes keep normal stack limits. The icon stays a live stack for `host.menu` reads and writes:
+its full count can be read or extracted, so replacing a different item in one slot takes the whole displayed count
+first (as the example above does) or uses `menu_set_items`. For one slot or a few, write them through `host.menu` as
+above: they cost one packet each and no replacement of the others.
 
 A title or a row count changes only with a new menu, as in vanilla: `open_menu` again, with a new window id, the
 title and all the items. The old menu closes on the server as a close does, its cursor stack going back to the
