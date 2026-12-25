@@ -340,9 +340,26 @@ printf 'ok a::slow <7.500s>\\nok a::fast <0.001s>\\n' > "$log"
 
     @unittest.skipUnless(sys.platform == "linux", "Linux cgroup limits")
     def test_runner_limits_uses_shared_default_discovery(self):
-        with unittest.mock.patch.object(runner.cargo_jobs, "limits", return_value=(1, 256 << 20)) as limits:
-            self.assertEqual(runner.runner_limits(), (1, 256 << 20))
-        limits.assert_called_once_with()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            mount = root / "cgroup"
+            leaf = mount / "slice/job"
+            leaf.mkdir(parents=True)
+            (mount / "cpu.max").write_text("800000 100000")
+            (mount / "memory.max").write_text(str(8 << 30))
+            (leaf.parent / "cpu.max").write_text("200000 100000")
+            (leaf / "memory.max").write_text(str(1 << 30))
+            proc = root / "cgroup-membership"
+            proc.write_text("0::/slice/job\n")
+            info = root / "mountinfo"
+            info.write_text(f"11 1 0:42 / {mount} rw - cgroup2 cgroup rw\n")
+            with unittest.mock.patch.object(runner.cargo_jobs, "CGROUP_ROOT", mount), \
+                    unittest.mock.patch.object(runner.cargo_jobs, "PROC_CGROUP", proc), \
+                    unittest.mock.patch.object(runner.cargo_jobs, "PROC_MOUNTINFO", info), \
+                    unittest.mock.patch.object(runner.cargo_jobs, "machine_cpus", return_value=12), \
+                    unittest.mock.patch.object(runner.cargo_jobs, "machine_memory", return_value=32 << 30):
+                self.assertEqual(runner.runner_limits(), (2, 1 << 30))
+                self.assertEqual(runner.auto_jobs(*runner.runner_limits()), 1)
 
     def test_runner_limits_are_positive_on_any_host(self):
         cpus, memory = runner.runner_limits()

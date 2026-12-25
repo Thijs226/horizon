@@ -70,6 +70,14 @@ def mount_path(value: str) -> PurePosixPath | None:
     return absolute_path(value)
 
 
+def accessible_directory(path: Path) -> bool:
+    """An inaccessible cgroup mapping is not a usable directory."""
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
 def cgroup_v2_dirs() -> list[Path]:
     """The process's own cgroup and all visible ancestors, on its cgroup2 mount(s)."""
     try:
@@ -93,13 +101,13 @@ def cgroup_v2_dirs() -> list[Path]:
         mount = Path(mount)
         if member.is_relative_to(root):
             leaf = mount / member.relative_to(root)
-            if leaf.is_dir():
+            if accessible_directory(leaf):
                 exact.append((leaf, mount))
         elif mount == CGROUP_ROOT:
             # A cgroup namespace can report membership relative to its main mount root.
             # Don't guess that a bind mount of an unrelated subtree is our cgroup.
             leaf = mount / member.relative_to("/")
-            if leaf.is_dir():
+            if accessible_directory(leaf):
                 relative.append((leaf, mount))
     relative = list(dict.fromkeys(relative))
     matches = exact or (relative if len(relative) == 1 else [])
@@ -123,23 +131,34 @@ def limits(cgroup: Path | None = None) -> tuple[int, int]:
     directories = ([cgroup] if cgroup is not None else
                    (cgroup_v2_dirs() if sys.platform == "linux" else []) or [CGROUP_ROOT])
     cpus = machine_cpus()
-    total = machine_memory()
+    total = machine_memory() or None
+    v1 = cgroup if cgroup is not None else CGROUP_ROOT
+    cpu_v2 = memory_v2 = False
     for directory in directories:
         v2 = read(directory / "cpu.max")
         if v2 is not None:
+            cpu_v2 = True
             quota, period = v2.split()
             if quota != "max":
                 cpus = min(cpus, max(1, int(quota) // int(period)))
-        else:
-            quota, period = read(directory / "cpu/cpu.cfs_quota_us"), read(directory / "cpu/cpu.cfs_period_us")
-            if quota is not None and period is not None and int(quota) > 0:
-                cpus = min(cpus, max(1, int(quota) // int(period)))
-        memory = read(directory / "memory.max") or read(directory / "memory/memory.limit_in_bytes")
-        # cgroup v1 writes "no limit" as a huge number; neither layout can grant more than the machine has.
-        # A total of 0 means the host could not say (machine_memory), so the cgroup limit stands alone.
+        memory = read(directory / "memory.max")
+        if memory:
+            memory_v2 = True
+            if memory != "max":
+                total = int(memory) if total is None else min(total, int(memory))
+    # Hybrid layouts may mount a v2 hierarchy without one or both controllers.
+    # Fall back to the original v1 controller paths only when the v2 controller was absent.
+    if not cpu_v2:
+        quota, period = read(v1 / "cpu/cpu.cfs_quota_us"), read(v1 / "cpu/cpu.cfs_period_us")
+        if quota is not None and period is not None and int(quota) > 0:
+            cpus = min(cpus, max(1, int(quota) // int(period)))
+    if not memory_v2:
+        memory = read(v1 / "memory/memory.limit_in_bytes")
+        # cgroup v1 writes "no limit" as a huge number; it cannot grant more than the machine has.
+        # An unknown host memory (None) lets the first numeric cgroup limit stand alone.
         if memory is not None and memory != "max":
-            total = int(memory) if total == 0 else min(total, int(memory))
-    return cpus, total
+            total = int(memory) if total is None else min(total, int(memory))
+    return cpus, 0 if total is None else total
 
 
 def jobs(cpus: int, memory: int, job_mib: int) -> int:
