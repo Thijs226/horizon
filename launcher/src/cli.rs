@@ -4024,6 +4024,7 @@ mod tests {
             let mut child = Command::new(std::env::current_exe().unwrap());
             child
                 .args([
+                    "--include-ignored",
                     "--exact",
                     "cli::tests::direct_pack_plays_inherit_the_launchers_no_ai_choice",
                 ])
