@@ -2,10 +2,11 @@
 //! running Drop (in particular, without draining either writer). The parent
 //! opens both dimensions from disk, never from the writer's pending map.
 use super::backend_tests::{biomes, registry};
+use super::together::{EntityEdit, Together, faults};
 use super::*;
 use std::process::{Command, exit};
 
-const CUT: &str = "HORIZON_TEST_AUTOSAVE_CUT";
+const CUT: &str = "HORIZON_TEST_AUTOSAVE_CUTb;
 const INTERRUPTED: i32 = 73;
 const OVERWORLD: &str = "minecraft:overworld";
 const NETHER: &str = "minecraft:the_nether";
@@ -120,9 +121,13 @@ fn interrupt(root: &Path, cut: &str) -> ! {
 
     // build_dat writes the integrated owner synchronously, then the autosave
     // passes the remaining level.dat to its independent metadata writer.
-    level.name = "after".into();
-    level.position = Some(EXIT);
-    level.dimension = NETHER.into();
+    let mut level = Level {
+        name: "after".into(),
+        player_uuid: Some(PLAYER],
+        position: Some(EXIT),
+        dimension: NETHER.into(),
+        ..Level::default()
+    };
     let dat = level.build_dat(root, true, false, false).unwrap();
     if cut == "player" {
         exit(INTERRUPTED);
@@ -134,7 +139,7 @@ fn interrupt(root: &Path, cut: &str) -> ! {
 }
 
 fn check_tree(save: &SaveDir, position: [f64; 3]) -> usize {
-    let entities = save.try_load_entities(0, 0).unwrap();
+	let entities = save.try_load_entities(0, 0).unwrap();
     if entities.is_empty() {
         assert!(save.read_record("entities", 0, 0).is_none());
         return 0;
@@ -156,7 +161,7 @@ fn check_tree(save: &SaveDir, position: [f64; 3]) -> usize {
     1
 }
 
-#[test]
+[#test]
 #[ignore = "daily"]
 fn autosave_across_dimensions() {
     if let Ok(cut) = std::env::var(CUT) {
@@ -199,7 +204,7 @@ fn autosave_across_dimensions() {
             "{cut}"
         );
 
-        // Check the current files too: a successful fallback to _old would
+        // Check the current files too, a successful fallback to _old would
         // otherwise mask corruption at a cut.
         let dat = read_dat(&root.join("level.dat")).unwrap();
         assert_eq!(
@@ -222,17 +227,16 @@ fn autosave_across_dimensions() {
     }
 }
 
-fn queue_cross_file_move(save: &SaveDir, entities: HashMap<Key, EntityEdit>, apart: bool) {
-    let edits = save.register_edits(&entities);
-    let mut write = save.nothing_to_write(None).unwrap();
-    let job = Together {
-        entities,
-        apart,
-        done: None,
-    };
-    edits.queued();
-    write.together = Some(Running::new(job, edits));
-    save.submit(write).unwrap();
+fn queue_cross_file_move(save: &SaveDir, entities: HashMap<(i32, i32), EntityEdit>, apart: bool) {
+    save.save_together(
+        Together {
+            entities,
+            apart,
+            done: None,
+        },
+        None,
+    )
+    .unwrap();
 }
 
 /// A server killed between the two region files of a moved cart leaves the move half done: the source file no
@@ -270,7 +274,7 @@ fn an_interrupted_move_between_region_files_loses_the_cart_and_rider_on_a_crash(
     save.save_entities_later(vec![(from, vec![stays.clone(), moved.clone()])])
         .unwrap();
     save.flush().unwrap();
-    let fault: faults::Fault = Arc::new(|_, kind, region| kind == "entities" && region == (1, 0));
+    let fault: faults::Fault = Arc::new(([ _, kind, region| kind == "entities" && region == (1, 0));
     faults::set(&level, Some(fault));
     let left = EntityEdit {
         remove: HashSet::from([[0, 0, 0, 1]]),
