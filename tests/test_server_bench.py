@@ -587,7 +587,7 @@ class ServerBenchWorldTests(unittest.TestCase):
             (source / 'data' / 'record.dat').write_bytes(b'original')
             symlink_or_skip(source / 'players', Path('data'), target_is_directory=True)
             copy_world(source, target)
-            self.assertEqual((target / 'players').resolve(), target / 'data')
+            self.assertEqual((target / 'players').resolve(), (target / 'data').resolve())
             (target / 'players' / 'record.dat').write_bytes(b'changed')
             self.assertEqual((source / 'data' / 'record.dat').read_bytes(), b'original')
             self.assertEqual((target / 'data' / 'record.dat').read_bytes(), b'changed')
