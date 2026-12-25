@@ -140,6 +140,21 @@ class PlanTests(unittest.TestCase):
         self.assertIn(first, later)
         self.assertIn(f"on `{'b' * 9}`", later)
 
+    def test_issue_history_is_independent_of_physical_line_endings(self):
+        both = result(leg(1, failed=[failure("a::b")]), leg(2, failed=[failure("b::a")]))
+        partial = result(leg(1, failed=[failure("a::b")]))
+        changed = result(leg(1, failed=[failure("a::b"), failure("a::c")]), leg(2, failed=[failure("b::a")]))
+        original = summary.body(both, COMMIT, RUN, DAY)
+        incomplete = self.plan(partial, issue(original))[0][1]
+        overflow = self.failures([f"test::{i:04d}::" + "x" * 120 for i in range(500)])
+        overflow_text = summary.body(overflow, COMMIT, RUN, DAY)
+        for text, found in ((original, both), (incomplete, both), (incomplete, changed),
+                            (overflow_text, overflow)):
+            with self.subTest(partial="**Results incomplete:**" in text, failures=len(found["failed"])):
+                converted = text.replace("\n", "\r\n")
+                self.assertEqual(summary.history(converted), summary.history(text))
+                self.assertEqual(self.plan(found, issue(converted)), self.plan(found, issue(text)))
+
     def test_a_new_failure_is_a_comment_naming_only_it(self):
         text = summary.body(result(leg(1, failed=[failure("a::b")]), leg(2)), COMMIT, RUN, DAY)
         found = result(leg(1, failed=[failure("a::b"), failure("a::c", None, "timed out")]), leg(2))
@@ -468,6 +483,43 @@ class DeliveryTests(unittest.TestCase):
                 self.run_result(github, self.failures(self.first))
                 self.assertEqual(len(github.bot_comments()), 1)
                 self.assertNotIn("daily-pending-notification", github.issue["body"])
+
+    def test_crlf_pending_notification_retries_and_acknowledges_exactly_once(self):
+        for failure in (("before", "comment"), ("after", "comment"), ("before", "clear")):
+            with self.subTest(failure=failure):
+                github = self.Github(self.names, fail=failure)
+                with self.assertRaises(SystemExit):
+                    self.run_result(github, self.failures(self.first))
+                github.issue["body"] = github.issue["body"].replace("\n", "\r\n")
+                for comment in github.comments:
+                    comment["body"] = comment["body"].replace("\n", "\r\n")
+                self.run_result(github, self.failures(self.first))
+                self.assertEqual(len(github.bot_comments()), 1)
+                self.assertIn("- `zz::hidden_new`", github.bot_comments()[0])
+                self.assertNotIn("daily-pending-notification", github.issue["body"])
+                github.issue["body"] = github.issue["body"].replace("\n", "\r\n")
+                self.run_result(github, self.failures(self.first))
+                self.assertEqual(len(github.bot_comments()), 1)
+
+    def test_crlf_pending_corruption_and_incomplete_lookup_still_fail_closed(self):
+        for damage in ("invalid", "not-last", "lookup"):
+            with self.subTest(damage=damage):
+                github = self.Github(self.names, fail=("before", "comment"))
+                with self.assertRaises(SystemExit):
+                    self.run_result(github, self.failures(self.first))
+                if damage == "invalid":
+                    prefix, _, _ = github.issue["body"].rpartition("<!-- daily-pending-notification ")
+                    github.issue["body"] = prefix + '<!-- daily-pending-notification ' + "0" * 32 + ' "@someone" -->\n'
+                elif damage == "not-last":
+                    github.issue["body"] += "unexpected text\n"
+                else:
+                    github.bad_read = True
+                github.issue["body"] = github.issue["body"].replace("\n", "\r\n")
+                pending = github.issue["body"]
+                with self.assertRaisesRegex(SystemExit, "Invalid pending" if damage != "lookup" else "Cannot confirm"):
+                    self.run_result(github, self.failures(self.first))
+                self.assertEqual(github.issue["body"], pending)
+                self.assertEqual(github.bot_comments(), [])
 
     def test_reopen_and_new_incident_body_are_one_write(self):
         for failure in (("before", "edit"), ("after", "edit")):

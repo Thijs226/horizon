@@ -175,6 +175,8 @@ def failure_state(names, digest, visible, dates):
 
 def history(old):
     """Last complete names (or None), their fingerprint (or None), retained first-seen dates, and partial flag."""
+    # An issue edited through GitHub may use CRLF physical lines. The state is otherwise unchanged.
+    old = old.replace("\r\n", "\n")
     visible = dict(SEEN.findall(old))
     first = {name: date for name, date in visible.items() if date != UNKNOWN_DATE}
     partial = "\n**Results incomplete:**\n" in old
@@ -381,6 +383,8 @@ def valid_notification(comment, repo):
 
 def pending_notification(text, repo):
     """Read our bounded, validated outbox record, or stop if it was damaged."""
+    # Normalize physical line endings only; the JSON-encoded comment is still validated verbatim.
+    text = text.replace("\r\n", "\n")
     lines = text.splitlines(keepends=True)
     records = [line for line in lines if line.startswith(PENDING_PREFIX.rstrip())]
     if not records:
