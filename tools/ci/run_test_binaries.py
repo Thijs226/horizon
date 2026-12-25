@@ -126,7 +126,9 @@ def package_identity(package_id: str) -> tuple[str, str]:
 def test_binaries(messages: str) -> list[dict]:
     """The test executables Cargo reported, each once, with what running it needs."""
     binaries, seen = [], set()
-    for line in messages.splitlines():
+    # Cargo emits physical LF-delimited JSON (CRLF is also JSON whitespace).
+    # splitlines() additionally splits legal literal Unicode inside a JSON string.
+    for line in messages.split("\n"):
         if not line.startswith("{"):
             continue
         message = json.loads(line)
@@ -346,7 +348,8 @@ def listing_messages(args, command) -> tuple[int, str]:
             return 1, ""
         try:
             finished = False
-            for line in messages.splitlines():
+            # Use the same physical JSONL boundaries as test_binaries.
+            for line in messages.split("\n"):
                 if not line.startswith("{"):
                     continue  # As in test_binaries: incidental non-JSON output is not a Cargo record.
                 message = json.loads(line)

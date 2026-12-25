@@ -49,6 +49,24 @@ class RunTestBinariesTests(unittest.TestCase):
         self.assertEqual(binaries[0]["env"]["CARGO_PKG_NAME"], "horizon-world")
         self.assertEqual(binaries[0]["env"]["CARGO_CRATE_NAME"], "horizon_world")
 
+    def test_cargo_records_keep_literal_unicode_line_separators(self):
+        for separator in ("\u2028", "\u2029", "\x85"):
+            for newline in ("\n", "\r\n"):
+                for escaped in (False, True):
+                    with self.subTest(separator=repr(separator), newline=repr(newline), escaped=escaped):
+                        executable = f"/t/before{separator}after"
+                        diagnostic = {"reason": "compiler-message",
+                                      "message": {"rendered": f"before{separator}after"}}
+                        records = [diagnostic, json.loads(artifact(executable)),
+                                   {"reason": "build-finished", "success": True}]
+                        messages = newline.join(json.dumps(row, ensure_ascii=escaped) for row in records)
+                        binaries = runner.test_binaries(messages)
+                        self.assertEqual([binary["executable"] for binary in binaries], [executable])
+
+    def test_a_malformed_artifact_remains_an_error(self):
+        with self.assertRaises(json.JSONDecodeError):
+            runner.test_binaries(artifact("/t/a")[:-1])
+
     def fake_toolchain(self, root: Path, binaries: list[Path]) -> Path:
         """A cargo that lists `binaries` (and records its arguments) and a rustc beside it."""
         listing = [artifact(str(binary)).replace("/repo", str(root)) for binary in binaries]
@@ -385,6 +403,36 @@ printf 'ok a::slow <7.500s>\\nok a::fast <0.001s>\\n' > "$log"
             self.assertFalse((root / "cargo-args").exists(), "the listing pass must not run")
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("sh"), "requires a POSIX shell")
+    def test_prebuilt_messages_with_literal_unicode_diagnostics_run_the_binary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "crates/horizon-world").mkdir(parents=True)
+            passing = root / "passing"
+            passing.write_text('#!/bin/sh\necho "TEST EXECUTED"\n')
+            passing.chmod(0o755)
+            cargo = self.fake_toolchain(root, [passing])
+            messages = root / "messages.json"
+            record = json.loads(artifact(str(passing)).replace("/repo", str(root)))
+            succeeded = {"reason": "build-finished", "success": True}
+            for separator in ("\u2028", "\u2029", "\x85"):
+                for newline in ("\n", "\r\n"):
+                    for escaped in (False, True):
+                        with self.subTest(separator=repr(separator), newline=repr(newline), escaped=escaped):
+                            diagnostic = {"reason": "compiler-message",
+                                          "message": {"rendered": f"before{separator}after"}}
+                            lines = [json.dumps(row, ensure_ascii=escaped)
+                                     for row in (diagnostic, record, succeeded)]
+                            messages.write_bytes((newline.join(lines) + newline).encode("utf-8"))
+                            result = subprocess.run(
+                                [sys.executable, runner.__file__, "--jobs", "1", "--from-messages",
+                                 str(messages), "--", str(cargo), "test", "--workspace"],
+                                capture_output=True, text=True,
+                            )
+                            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                            self.assertIn("TEST EXECUTED", result.stdout)
+                            self.assertFalse((root / "cargo-args").exists(), "the listing pass must not run")
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("sh"), "requires a POSIX shell")
     def test_incomplete_or_failed_prebuilt_builds_do_not_run_any_test_binaries(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -406,6 +454,7 @@ printf 'ok a::slow <7.500s>\\nok a::fast <0.001s>\\n' > "$log"
                 "failed then succeeded": [record, failed, succeeded],
                 "record after footer": [record, succeeded, record],
                 "malformed JSON": [record, '{"reason":"build-finished","success":'],
+                "malformed artifact before success": [record[:-1], succeeded],
                 "malformed JSON after footer": [record, succeeded, '{"reason":'],
             }
             for case, lines in cases.items():
