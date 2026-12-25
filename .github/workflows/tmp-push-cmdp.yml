@@ -2,6 +2,7 @@ name: tmp-push-cmdp
 on:
   push:
     paths: [.tmp-push-ready]
+  workflow_dispatch:
 permissions:
   contents: write
 jobs:
