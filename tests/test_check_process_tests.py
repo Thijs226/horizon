@@ -33,6 +33,40 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(names(source), [("direct", "runs a Command"), ("helper", "run -> runs a Command"),
                                          ("through_a_type", "start -> runs a Command")])
 
+    def test_command_parameter_and_bare_builder_call_launch(self):
+        source = """\
+            use std::process::Command;
+            fn succeeds(command: &mut Command) { command.output().unwrap(); }
+            fn finish(mut check: std::process::Command) { check.status().unwrap(); }
+            fn stage(root: &Path) -> Command { Command::new(root) }
+            #[test] fn from_parameter() { succeeds(&mut stage(root())); }
+            #[test] fn by_value() { finish(stage(root())); }
+            #[test] fn direct_builder() { stage(root()).output().unwrap(); }
+            #[test] fn ignored_builder() { stage(root()); }
+            #[test] #[ignore = "daily"] fn moved_builder() { stage(root()).status().unwrap(); }
+            """
+        self.assertEqual(names(source), [
+            ("from_parameter", "succeeds -> runs a Command"),
+            ("by_value", "finish -> runs a Command"),
+            ("direct_builder", "runs a Command"),
+        ])
+
+    def test_command_type_without_direct_launch_is_not_a_process(self):
+        source = """\
+            use std::process::Command;
+            fn not_a_launch(command: &Command, effect: Effect) { effect.status(); }
+            fn stage(root: &Path) -> Command { Command::new(root) }
+            fn answer() -> Effect { Effect::default() }
+            #[test] fn unrelated_receiver() { not_a_launch(&stage(root()), effect()); }
+            #[test] fn unrelated_status() { answer().status(); }
+            #[test] fn other_module() { other::stage(root()).output(); }
+            #[test] fn other_method() { other.stage(root()).output(); }
+            #[test] fn other_module_spaced() { other :: stage(root()).output(); }
+            #[test] fn other_method_spaced() { other . stage(root()).output(); }
+            #[test] fn builds_only() { stage(root()); }
+            """
+        self.assertEqual(names(source), [])
+
     def test_threads_and_other_status_methods_are_not_processes(self):
         source = """\
             fn spawn() -> u8 { let _ = std::process::Command::new("x").spawn(); 1 }
