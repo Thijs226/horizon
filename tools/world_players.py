@@ -21,6 +21,10 @@ offline UUIDs, in a COPY of the world:
 - Which real player went to which bot is written to `bot-sources.json` next to the world copy, not printed: it
   names real players. Only counts per dimension are printed.
 - A player's saved data with a damaged file is skipped; the next one takes the place.
+- Generated destination UUIDs are remembered privately in .horizon-bot-uuids.json inside the world copy,
+  so later runs with different counts, prefixes or extras never select previous clones as source players.
+  Older copies prepared before this history existed should be recreated from a fresh original if their old
+  clone destinations are unknown. The history contains only destination UUIDs, not source mappings.
 """
 
 import argparse
@@ -33,10 +37,12 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+BOT_UUID_HISTORY = '.horizon-bot-uuids.json'
 
 
 def offline_uuid(name):
@@ -208,6 +214,52 @@ def in_repository(path):
     return not ignored
 
 
+def read_bot_uuids(world):
+    """The generated destination UUIDs recorded for this world copy (never source UUIDs)."""
+    path = world / BOT_UUID_HISTORY
+    try:
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError('not a regular history file')
+        if not path.exists():
+            return set()
+        saved = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(saved, list):
+            raise ValueError('invalid bot UUID history')
+        for u in saved:
+            if not isinstance(u, str):
+                raise ValueError('invalid bot UUID history')
+            parsed = uuid.UUID(u)
+            if str(parsed) != u or parsed.version != 3:
+                raise ValueError('invalid offline bot UUID')
+        return set(saved)
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f'could not read bot UUID history: {type(e).__name__}') from None
+
+
+def write_bot_uuids(world, uuids):
+    """Replace the private history in one write; the old file survives a failed replace."""
+    path = world / BOT_UUID_HISTORY
+    temporary = None
+    try:
+        try:
+            if path.is_symlink() or (path.exists() and not path.is_file()):
+                raise ValueError('not a regular history file')
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=world,
+                                             prefix=BOT_UUID_HISTORY + '.', delete=False) as f:
+                temporary = Path(f.name)
+                json.dump(sorted(uuids), f)
+                f.write('\n')
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, path)
+            temporary = None
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f'could not write bot UUID history: {type(e).__name__}; '
+                           'some clones may already have been written, recreate a fresh world copy before retrying') from None
+
+
 def assign(world, count, prefix='Bot', extras=()):
     """Gives each (NAME, DIMENSION) of `extras` the most recent player in that dimension, then Bot0..Bot{count-1}
     the `count` most recent players left. Returns {name: {source, uuid, dim, pos}}."""
@@ -219,8 +271,10 @@ def assign(world, count, prefix='Bot', extras=()):
         destinations.add(name)
     out = {}
     used = set()
-    # A bot's own file from an earlier run is no player to copy.
-    mine = {str(offline_uuid(name)) for name in destinations}
+    # A bot's own file from an earlier run is no player to copy, including
+    # destinations no longer requested by this run.
+    history = read_bot_uuids(world)
+    mine = history | {str(offline_uuid(name)) for name in destinations}
     pending = [p for p in recent_players(world) if p not in mine]
 
     def take(name, wanted=None):
@@ -247,13 +301,19 @@ def assign(world, count, prefix='Bot', extras=()):
             return True
         return False
 
-    # The extras choose first, so a tester can always start in a dimension few players are in.
-    for name, wanted in extras:
-        if not take(name, wanted):
-            raise SystemExit(f'no player left who was in {wanted} for {name}')
-    for i in range(count):
-        if not take(f'{prefix}{i}'):
-            break
+    try:
+        # The extras choose first, so a tester can always start in a dimension few players are in.
+        for name, wanted in extras:
+            if not take(name, wanted):
+                raise SystemExit(f'no player left who was in {wanted} for {name}')
+        for i in range(count):
+            if not take(f'{prefix}{i}'):
+                break
+    finally:
+        # Record all completed clones even when later preparation fails. This
+        # only tracks successful copies, not a crash-safe transaction.
+        if out:
+            write_bot_uuids(world, history | {entry['uuid'] for entry in out.values()})
     return out
 
 

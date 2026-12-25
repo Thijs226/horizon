@@ -93,6 +93,151 @@ class WorldPlayersTests(unittest.TestCase):
         again = wp.assign(self.world, 2)
         self.assertEqual({e['source'] for e in again.values()}, {self.players[4], self.players[3]})
 
+    def test_reruns_with_fewer_bots_and_new_prefix_exclude_all_prior_clones(self):
+        originals = {p: p.read_bytes() for p in (self.world / 'players').rglob('*') if p.is_file()}
+        first = wp.assign(self.world, 3)
+        self.assertEqual([first[f'Bot{i}']['source'] for i in range(3)],
+                         [self.players[4], self.players[3], self.players[2]])
+        smaller = wp.assign(self.world, 1)
+        self.assertEqual(smaller['Bot0']['source'], self.players[4])
+        renamed = wp.assign(self.world, 3, prefix='Clone')
+        self.assertEqual([renamed[f'Clone{i}']['source'] for i in range(3)],
+                         [self.players[4], self.players[3], self.players[2]])
+        # Shrinking did not discard old destinations from provenance or from disk.
+        history = self.world / '.horizon-bot-uuids.json'
+        self.assertTrue(history.is_file())
+        expected = {entry['uuid'] for entry in first.values()} | {entry['uuid'] for entry in renamed.values()}
+        self.assertEqual(set(json.loads(history.read_text())), expected)
+        if os.name == 'posix':
+            self.assertEqual(history.stat().st_mode & 0o777, 0o600)
+        self.assertTrue((self.world / 'players' / 'data' / f"{first['Bot2']['uuid']}.dat").is_file())
+        self.assertEqual({p: p.read_bytes() for p in originals}, originals)
+        self.assertEqual(wp.field(self.saved('Clone0'), 'Marker')[1][2:], b'marker4')
+
+    def test_cli_removed_extra_and_different_map_keep_original_players(self):
+        first_map = self.world.parent / 'first-map.json'
+        second_map = self.world.parent / 'second-map.json'
+        for target, opts in (
+            (first_map, ['--extra', 'Tester=minecraft:the_end']),
+            (second_map, []),
+        ):
+            result = subprocess.run(
+                [sys.executable, str(wp.ROOT / 'tools' / 'world_players.py'), str(self.world),
+                 '1', '--map', str(target), *opts],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            mapping = json.loads(target.read_text())
+            self.assertEqual(mapping['Bot0']['source'], self.players[4])
+            self.assertEqual(set(mapping), {'Tester', 'Bot0'} if opts else {'Bot0'})
+        history = self.world / '.horizon-bot-uuids.json'
+        self.assertEqual(set(json.loads(history.read_text())),
+                         {str(wp.offline_uuid('Tester')), str(wp.offline_uuid('Bot0'))})
+        self.assertEqual(wp.field(self.saved('Bot0'), 'Marker')[1][2:], b'marker4')
+
+    def test_world_local_history_does_not_exclude_a_sibling_offline_player(self):
+        script = str(wp.ROOT / 'tools' / 'world_players.py')
+        first = subprocess.run([sys.executable, script, str(self.world), '2'],
+                               capture_output=True, text=True, timeout=15)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        first_map = json.loads((self.world.parent / 'bot-sources.json').read_text())
+        previous_bot = first_map['Bot1']['uuid']
+        # A distinct world copy may legitimately have a player using the same offline UUID.
+        # Neither the shared default-map filename nor a guessed Bot prefix identifies it as a clone.
+        other = self.world.parent / 'sibling'
+        (other / 'players' / 'data').mkdir(parents=True)
+        (other / 'players' / 'data' / f'{previous_bot}.dat').write_bytes(
+            player_file((3, 64, 4), 'minecraft:overworld', 'real offline profile'))
+        second = subprocess.run([sys.executable, script, str(other), '1', '--prefix', 'Clone'],
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        candidate = json.loads((self.world.parent / 'bot-sources.json').read_text())['Clone0']
+        self.assertEqual(candidate['source'], previous_bot)
+        self.assertEqual(candidate['pos'], [3, 64, 4])
+        history = other / '.horizon-bot-uuids.json'
+        self.assertTrue(history.is_file())
+        self.assertEqual(json.loads(history.read_text()), [candidate['uuid']])
+
+    def test_offline_profile_with_matching_prefix_is_not_guessed_to_be_a_clone(self):
+        u = str(wp.offline_uuid('Bot99'))
+        path = self.world / 'players' / 'data' / f'{u}.dat'
+        path.write_bytes(player_file((11, 64, 12), 'minecraft:overworld', 'offline player'))
+        os.utime(path, (5000, 5000))
+        result = wp.assign(self.world, 1)
+        self.assertEqual(result['Bot0']['source'], u)
+
+    def test_partial_preparation_failure_records_successful_clones_only(self):
+        history = self.world / '.horizon-bot-uuids.json'
+        # The second clone cannot be prepared because its stats destination is not a file.
+        failed_uuid = str(wp.offline_uuid('Bot1'))
+        failed_path = self.world / 'players' / 'stats' / f'{failed_uuid}.json'
+        failed_path.mkdir()
+        with self.assertRaises(RuntimeError):
+            wp.assign(self.world, 2)
+        self.assertTrue(history.is_file())
+        self.assertEqual(json.loads(history.read_text()), [str(wp.offline_uuid('Bot0'))])
+        self.assertFalse((self.world / 'players' / 'data' / f'{failed_uuid}.dat').exists())
+        # The successful earlier clone is not a player source on retry under a new name.
+        again = wp.assign(self.world, 1, prefix='Clone')
+        self.assertEqual(again['Clone0']['source'], self.players[4])
+        self.assertEqual(set(json.loads(history.read_text())),
+                         {str(wp.offline_uuid('Bot0')), str(wp.offline_uuid('Clone0'))})
+
+    def test_invalid_prior_bot_history_fails_before_preparing_players(self):
+        history = self.world / '.horizon-bot-uuids.json'
+        originals = {p: p.read_bytes() for p in (self.world / 'players').rglob('*') if p.is_file()}
+        for invalid in ('not JSON', '{}', '[1]', '["not-a-uuid"]',
+                        '["EE2337BD-EF1B-3585-94AD-53FCD1977DD2"]',
+                        '["00000000-0000-4000-8000-000000000001"]'):
+            with self.subTest(invalid=invalid):
+                history.write_text(invalid)
+                result = subprocess.run(
+                    [sys.executable, str(wp.ROOT / 'tools' / 'world_players.py'), str(self.world), '1'],
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('bot UUID history', result.stderr)
+                self.assertEqual(history.read_text(), invalid)
+                self.assertEqual({p: p.read_bytes() for p in (self.world / 'players').rglob('*')
+                                  if p.is_file()}, originals)
+                self.assertFalse((self.world.parent / 'bot-sources.json').exists())
+
+    def test_nonfile_and_linked_prior_bot_history_are_refused(self):
+        history = self.world / '.horizon-bot-uuids.json'
+        history.mkdir()
+        with self.assertRaisesRegex(RuntimeError, 'bot UUID history'):
+            wp.assign(self.world, 1)
+        history.rmdir()
+        external = self.world.parent / 'synthetic-history.json'
+        external.write_text('[]')
+        try:
+            history.symlink_to(external)
+        except (OSError, NotImplementedError):
+            self.skipTest('file symlinks unavailable')
+        with self.assertRaisesRegex(RuntimeError, 'bot UUID history'):
+            wp.assign(self.world, 1)
+        self.assertTrue(history.is_symlink())
+        self.assertEqual(external.read_text(), '[]')
+        self.assertFalse((self.world / 'players' / 'data' / f"{wp.offline_uuid('Bot0')}.dat").exists())
+
+    def test_history_replace_failure_leaves_previous_history_intact(self):
+        wp.assign(self.world, 1)
+        history = self.world / '.horizon-bot-uuids.json'
+        self.assertTrue(history.is_file())
+        previous = history.read_bytes()
+        replace = os.replace
+
+        def denied(src, dest):
+            if Path(dest) == history:
+                raise PermissionError('synthetic history write failure')
+            return replace(src, dest)
+
+        with patch.object(os, 'replace', denied):
+            with self.assertRaisesRegex(RuntimeError, 'bot UUID history.*fresh world copy'):
+                wp.assign(self.world, 1, prefix='Clone')
+        self.assertEqual(history.read_bytes(), previous)
+        self.assertEqual({p.name for p in self.world.iterdir()}, {'players', history.name})
+
     def test_reassigning_a_bot_synchronizes_each_optional_sidecar(self):
         old, new = self.players[4], self.players[3]
         bot = 'ee2337bd-ef1b-3585-94ad-53fcd1977dd2'  # Java OfflinePlayer:Bot0
