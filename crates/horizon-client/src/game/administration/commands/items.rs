@@ -1501,28 +1501,48 @@ impl Game<'_> {
                         }
                     }
                     "minecraft:set_enchantments" => {
-                        let add = m["add"].as_bool() == Some(true);
-                        let d = std::sync::Arc::make_mut(
-                            stack.extra.get_or_insert_with(Default::default),
-                        );
-                        let target = if &*stack.item == "minecraft:enchanted_book" {
-                            &mut d.stored_enchantments
+                        // SetEnchantmentsFunction transmutes a book with its
+                        // component patch and count, before the command limits
+                        // the result to the new stack's maximum size.
+                        if &*stack.item == "minecraft:book" {
+                            stack = stack.transmute("minecraft:enchanted_book", stack.count);
+                        }
+                        let removal = if &*stack.item == "minecraft:enchanted_book" {
+                            "!minecraft:stored_enchantments"
                         } else {
-                            &mut d.enchantments
+                            "!minecraft:enchantments"
                         };
-                        for (id, level) in m["enchantments"].as_object().into_iter().flatten() {
-                            let n = int(level, rng).clamp(0, 255) as u32;
+                        // EnchantmentHelper.updateEnchantments does not ask
+                        // the providers when the component has been removed.
+                        if stack.data().is_some_and(|d| d.other(removal).is_some()) {
+                            return (stack.count > 0).then_some(stack);
+                        }
+                        let add = m["add"].as_bool() == Some(true);
+                        let mut levels = stack.crafting_enchantments().to_vec();
+                        for (id, provider) in m["enchantments"].as_object().into_iter().flatten() {
                             let id: std::sync::Arc<str> = if id.contains(':') {
                                 id.as_str().into()
                             } else {
                                 format!("minecraft:{id}").into()
                             };
-                            match target.iter_mut().find(|(e, _)| *e == id) {
-                                Some(e) => e.1 = if add { e.1 + n } else { n },
-                                None => target.push((id, n)),
-                            }
-                            target.retain(|(_, l)| *l > 0);
+                            let provided = int(provider, rng);
+                            let previous = if add {
+                                levels
+                                    .iter()
+                                    .find(|(e, _)| *e == id)
+                                    .map_or(0, |(_, l)| *l as i32)
+                            } else {
+                                0
+                            };
+                            // Vanilla adds Java ints before clamping. In
+                            // particular a negative provider reduces a level.
+                            horizon_client::item_data::set_level(
+                                &mut levels,
+                                &id,
+                                previous.wrapping_add(provided).clamp(0, 255) as u32,
+                            );
                         }
+                        stack.set_crafting_enchantments(levels);
                     }
                     "minecraft:set_potion" => {
                         if let Some(p) = m["id"].as_str() {
@@ -3961,3 +3981,6 @@ mod container_slots_tests {
 
 #[cfg(test)]
 mod mount_chest_tests;
+
+#[cfg(test)]
+mod set_enchantments_tests;
