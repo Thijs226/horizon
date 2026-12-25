@@ -88,24 +88,44 @@ pub fn export(
 ) -> Result<Exported, String> {
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     for f in FILES {
-        if home.join(f).is_file() {
-            files.push((f.to_string(), home.join(f)));
+        let path = home.join(f);
+        if let Some(kind) = optional_kind(&path)? {
+            if !kind.is_file() {
+                return Err(path_error(&path, crate::i18n::tr("Expected a file.")));
+            }
+            files.push((f.to_string(), path));
         }
     }
     for folder in FOLDERS {
-        walk(home, &home.join(folder), &[], &mut files);
+        let path = home.join(folder);
+        if let Some(kind) = optional_kind(&path)? {
+            if !kind.is_dir() {
+                return Err(path_error(&path, crate::i18n::tr("Expected a folder.")));
+            }
+            walk(home, &path, &[], &mut files)?;
+        }
     }
     // Each picked world's lock, held until the zip is in place: the game writes
     // an open world in place, and reading it file by file without the lock
     // would export a half-old/half-new copy that only fails when opened.
     let mut locks = Vec::new();
     for world in worlds {
-        let dir = home.join("saves").join(world);
-        if world.contains(['/', '\\']) || !dir.join("level.dat").is_file() {
+        let saves = home.join("saves");
+        let dir = saves.join(world);
+        let mut parts = Path::new(world).components();
+        if world.contains(['/', '\\'])
+            || !matches!(parts.next(), Some(std::path::Component::Normal(_)))
+            || parts.next().is_some()
+            || !optional_kind(&saves)?.is_some_and(|kind| kind.is_dir())
+            || !optional_kind(&dir)?.is_some_and(|kind| kind.is_dir())
+            || !optional_kind(&dir.join("level.dat"))?.is_some_and(|kind| kind.is_file())
+        {
             return Err(format!("{name} has no world {world}."));
         }
-        locks.push(crate::worlds::lock_world(&dir).map_err(|e| format!("{}: {e}", dir.display()))?);
-        walk(home, &dir, &PER_PLAYER, &mut files);
+        // The lock itself is not exported, but opening it must not follow a link either.
+        optional_kind(&dir.join("session.lock"))?;
+        locks.push(crate::worlds::lock_world(&dir).map_err(|e| path_error(&dir, e))?);
+        walk(home, &dir, &PER_PLAYER, &mut files)?;
     }
     let linked: Vec<&Linked> = match format {
         Format::Mrpack => linked.iter().collect(),
@@ -208,13 +228,56 @@ fn index(name: &str, linked: &[&Linked]) -> serde_json::Value {
     })
 }
 
-/// Every file under `dir`, relative to `home` with `/`, leaving out the names in `skip` at
-/// `dir`'s top and dot files.
-fn walk(home: &Path, dir: &Path, skip: &[&str], out: &mut Vec<(String, PathBuf)>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+fn path_error(path: &Path, error: impl std::fmt::Display) -> String {
+    format!("{}: {error}", path.display())
+}
+
+/// Do not follow links: an exported folder can otherwise include files from elsewhere on the
+/// player's computer. A linked folder may be intentional, so fail rather than omit it.
+fn checked_kind(path: &Path) -> std::io::Result<fs::FileType> {
+    let meta = fs::symlink_metadata(path)?;
+    #[cfg(windows)]
+    let reparse = {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
     };
-    let mut entries: Vec<_> = entries.flatten().collect();
+    #[cfg(not(windows))]
+    let reparse = false;
+    let kind = meta.file_type();
+    if kind.is_symlink() || reparse {
+        return Err(std::io::Error::other(crate::i18n::tr(
+            "Symbolic links and reparse points cannot be exported.",
+        )));
+    }
+    if !kind.is_file() && !kind.is_dir() {
+        return Err(std::io::Error::other(crate::i18n::tr(
+            "Only regular files and folders can be exported.",
+        )));
+    }
+    Ok(kind)
+}
+
+/// Settings and pack folders need not exist yet; other inspection errors must reach the player.
+fn optional_kind(path: &Path) -> Result<Option<fs::FileType>, String> {
+    match checked_kind(path) {
+        Ok(kind) => Ok(Some(kind)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(path_error(path, e)),
+    }
+}
+
+/// Every file under `dir`, relative to `home` with `/`, leaving out the names in `skip` at
+/// `dir`'s top and dot files. An unreadable entry or folder cannot silently disappear from
+/// the archive.
+fn walk(
+    home: &Path,
+    dir: &Path,
+    skip: &[&str],
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), String> {
+    let mut entries = fs::read_dir(dir)
+        .and_then(|entries| entries.collect::<std::io::Result<Vec<_>>>())
+        .map_err(|e| path_error(dir, e))?;
     entries.sort_by_key(|e| e.file_name());
     for e in entries {
         let name = e.file_name().to_string_lossy().into_owned();
@@ -222,12 +285,17 @@ fn walk(home: &Path, dir: &Path, skip: &[&str], out: &mut Vec<(String, PathBuf)>
             continue;
         }
         let path = e.path();
-        if path.is_dir() {
-            walk(home, &path, &[], out);
-        } else if let Ok(rel) = path.strip_prefix(home) {
+        if checked_kind(&path)
+            .map_err(|e| path_error(&path, e))?
+            .is_dir()
+        {
+            walk(home, &path, &[], out)?;
+        } else {
+            let rel = path.strip_prefix(home).map_err(|e| path_error(&path, e))?;
             out.push((rel.to_string_lossy().replace('\\', "/"), path));
         }
     }
+    Ok(())
 }
 
 /// options.txt without `lastServer`, the address the player last typed in Direct Connection: the
@@ -303,6 +371,36 @@ fn shareable_level(file: &Path) -> Result<Vec<u8>, String> {
     gz.finish().map_err(|e| e.to_string())
 }
 
+/// Check every component of an installed pack's relative path before reading it to prepare
+/// the download list. That happens before the export walks the instance to report a bad link.
+fn pack_file(home: &Path, file: &str) -> Option<PathBuf> {
+    let mut relative = std::ffi::OsString::new();
+    let mut parts = Path::new(file).components().peekable();
+    while let Some(std::path::Component::Normal(part)) = parts.next() {
+        // A normal component within the path could be a drive prefix on its own on Windows.
+        if !matches!(
+            Path::new(part).components().next(),
+            Some(std::path::Component::Normal(_))
+        ) {
+            return None;
+        }
+        // Join the whole relative prefix, not each component as a path of its own.
+        if !relative.is_empty() {
+            relative.push(std::path::MAIN_SEPARATOR_STR);
+        }
+        relative.push(part);
+        let path = home.join(&relative);
+        let kind = checked_kind(&path).ok()?;
+        if parts.peek().is_none() {
+            return kind.is_file().then_some(path);
+        }
+        if !kind.is_dir() {
+            return None;
+        }
+    }
+    None
+}
+
 /// The resource packs the browser installed from Modrinth that are still the file it checked:
 /// with `lookup` (the source's file for an entry), what a `.mrpack` can list by download.
 pub fn linkable(home: &Path, lookup: &dyn Fn(&Entry) -> Option<FileRef>) -> Vec<Linked> {
@@ -311,7 +409,10 @@ pub fn linkable(home: &Path, lookup: &dyn Fn(&Entry) -> Option<FileRef>) -> Vec<
         .iter()
         .filter(|e| e.source == SourceId::Modrinth && e.kind == Kind::ResourcePack)
         .filter(|e| {
-            let Ok(bytes) = fs::read(home.join(&e.file)) else {
+            let Some(path) = pack_file(home, &e.file) else {
+                return false;
+            };
+            let Ok(bytes) = fs::read(path) else {
                 return false;
             };
             let sum: String = sha2::Sha512::digest(&bytes)

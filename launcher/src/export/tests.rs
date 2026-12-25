@@ -370,3 +370,143 @@ fn an_mrpack_lists_what_modrinth_serves_and_carries_the_rest() {
     assert!(linkable(&home, &served).is_empty());
     fs::remove_dir_all(&home).unwrap();
 }
+
+/// A backup must fail rather than report success without a world's chunks.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_world_folder_keeps_the_previous_export() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("instance");
+    put(&home.join("saves/Base/level.dat"), &level_dat());
+    let region = home.join("saves/Base/region");
+    put(&region.join("r.0.0.mca"), b"region");
+    let out = root.path().join("Previous.zip");
+    let old = b"previous export";
+    fs::write(&out, old).unwrap();
+    fs::set_permissions(&region, fs::Permissions::from_mode(0o000)).unwrap();
+    // Privileged processes may ignore these mode bits.
+    let result = if fs::read_dir(&region).is_err() {
+        Some(export(
+            &home,
+            "Base",
+            Format::Zip,
+            &["Base".into()],
+            &[],
+            &out,
+        ))
+    } else {
+        None
+    };
+    fs::set_permissions(&region, fs::Permissions::from_mode(0o700)).unwrap();
+    if let Some(result) = result {
+        let error = result.unwrap_err();
+        assert!(error.contains(&*region.to_string_lossy()), "{error}");
+        assert_eq!(fs::read(&out).unwrap(), old);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+    }
+}
+
+/// A link is not copied or silently omitted, even when it is a deliberately shared folder.
+#[cfg(unix)]
+#[test]
+fn export_refuses_links_in_selected_files_and_folders() {
+    use std::os::unix::fs::symlink;
+    for (name, dir, internal, world) in [
+        ("config/link", true, false, false),
+        ("config/link", false, false, false),
+        ("resourcepacks", true, false, false),
+        ("horizon-extras.txt", false, false, false),
+        ("config/link", false, true, false),
+        ("config/missing", false, false, false),
+        ("saves", true, false, true),
+        ("saves/Base", true, false, true),
+        ("saves/Base/level.dat", false, false, true),
+        ("saves/Base/session.lock", false, false, true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("instance");
+        let link = home.join(name);
+        let target = if internal {
+            home.join("shared")
+        } else {
+            root.path().join("outside")
+        };
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        put(&home.join("horizon-graphics.txt"), b"sky:false\n");
+        if dir {
+            if name == "saves" {
+                put(&target.join("Base/level.dat"), &level_dat());
+            } else if name == "saves/Base" {
+                put(&target.join("level.dat"), &level_dat());
+            } else {
+                put(&target.join("private.txt"), b"outside");
+            }
+        } else if name != "config/missing" {
+            if name == "saves/Base/level.dat" {
+                put(&target, &level_dat());
+            } else {
+                put(&target, b"private");
+            }
+        }
+        if name == "saves/Base/session.lock" {
+            put(&home.join("saves/Base/level.dat"), &level_dat());
+        }
+        symlink(&target, &link).unwrap();
+        let out = root.path().join("Previous.zip");
+        let old = b"previous export";
+        fs::write(&out, old).unwrap();
+        let worlds = if world { vec!["Base".into()] } else { vec![] };
+        for format in [Format::Zip, Format::Mrpack] {
+            let error = export(&home, "Linked", format, &worlds, &[], &out).unwrap_err();
+            assert!(error.contains(&*link.to_string_lossy()), "{error}");
+            assert_eq!(fs::read(&out).unwrap(), old);
+            assert!(link.is_symlink());
+            assert!(!fs::read_dir(root.path()).unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".horizon-export-")));
+        }
+    }
+}
+
+/// A Modrinth pack with the expected checksum still must not be read through a link while
+/// preparing the download list, before the export has had a chance to refuse it.
+#[cfg(unix)]
+#[test]
+fn preparing_the_download_list_does_not_follow_links() {
+    use std::os::unix::fs::symlink;
+    for linked_folder in [false, true] {
+        let home = home(if linked_folder {
+            "linked-packs"
+        } else {
+            "linked-pack"
+        });
+        let outside = tempfile::tempdir().unwrap();
+        let packs = home.join("resourcepacks");
+        let target = outside.path().join("Glass.zip");
+        put(&target, b"glass pack");
+        let link = if linked_folder {
+            fs::remove_dir_all(&packs).unwrap();
+            symlink(outside.path(), &packs).unwrap();
+            packs
+        } else {
+            let link = packs.join("Glass.zip");
+            fs::remove_file(&link).unwrap();
+            symlink(&target, &link).unwrap();
+            link
+        };
+        let linked = linkable(&home, &|e| {
+            assert_ne!(
+                e.file, "resourcepacks/Glass.zip",
+                "a linked file must not be looked up"
+            );
+            served(e)
+        });
+        // The manifest has only this one Modrinth entry.
+        assert!(linked.is_empty());
+        assert!(link.is_symlink());
+        fs::remove_dir_all(&home).unwrap();
+    }
+}
