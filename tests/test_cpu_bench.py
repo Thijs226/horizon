@@ -87,7 +87,7 @@ class CompareAnalyzeTests(unittest.TestCase):
         cfg = compare_cfg(metric_json_key="phases.total.median_ns_per_tick",
                           checksum_json_key="repeat_hash", metric_regex=None, checksum_regex=None)
         cases = ("pretty", "whole document", "compact", "trailing log", "last report",
-                 "last compact", "brace diagnostic", "sidecar")
+                 "last compact", "brace diagnostic", "prior before mismatched report", "sidecar")
         for case in cases:
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 root = write_compare_results(Path(tmp))
@@ -116,6 +116,8 @@ class CompareAnalyzeTests(unittest.TestCase):
                         text = table + json.dumps(stale, indent=2) + "\n" + json.dumps(report) + "\n"
                     elif case == "brace diagnostic":
                         text = "{not JSON, this is a log line\n[unclosed diagnostic\n" + table + pretty
+                    elif case == "prior before mismatched report":
+                        text = table + pretty + '{\n "broken": ],\n "nested": [\n' + json.dumps(stale) + '\n ]\n}\n'
                     elif case == "sidecar":
                         text = table + json.dumps(stale) + "\n"
                         output.with_suffix(".json").write_text(pretty, encoding="utf-8")
@@ -138,7 +140,7 @@ class CompareAnalyzeTests(unittest.TestCase):
         cfg = compare_cfg(metric_json_key="median", checksum_json_key="checksum",
                           metric_regex=None, checksum_regex=None)
         cases = ("nested object", "nested array", "truncated object", "truncated array", "malformed object",
-                 "suffix on closing line")
+                 "mismatched object", "mismatched array", "mismatched nested container", "suffix on closing line")
         for case in cases:
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 root = write_compare_results(Path(tmp))
@@ -153,6 +155,9 @@ class CompareAnalyzeTests(unittest.TestCase):
                         "truncated object": '{\n  "nested": [\n' + nested + '\n',
                         "truncated array": '[\n' + nested + '\n',
                         "malformed object": '{\n  not-json\n' + nested + '\n}\n',
+                        "mismatched object": '{\n "broken": ],\n "nested": [\n' + nested + '\n ]\n}\n',
+                        "mismatched array": '[\n },\n [\n' + nested + '\n ]\n]\n',
+                        "mismatched nested container": '{\n "nest": [\n }\n ],\n "other": [\n' + nested + '\n ]\n}\n',
                         "suffix on closing line": nested + ' extra text\n',
                     }
                     output.write_text("diagnostic\n" + objects[case], encoding="utf-8")

@@ -429,7 +429,7 @@ def _walk(data, key: str):
 
 def _json_container_end(text: str, start: int):
     """Scan one candidate container, including malformed/nested values, once."""
-    depth = 0
+    closers = []
     in_string = escaped = False
     for i in range(start, len(text)):
         char = text[i]
@@ -442,11 +442,14 @@ def _json_container_end(text: str, start: int):
                 in_string = False
         elif char == '"':
             in_string = True
-        elif char in "{[":
-            depth += 1
+        elif char == "{":
+            closers.append("}")
+        elif char == "[":
+            closers.append("]")
         elif char in "}]":
-            depth -= 1
-            if depth == 0:
+            if not closers or closers.pop() != char:
+                return None  # a mismatched closer does not end the candidate
+            if not closers:
                 return i + 1
     return None
 
@@ -478,7 +481,7 @@ def _find_json(text: str):
             continue
         end = _json_container_end(text, start)
         if end is None:
-            break  # a truncated outer container cannot supply a nested report
+            break  # a truncated or mismatched outer container cannot supply a nested report
         line_end = text.find("\n", end)
         if opening != "{" or text[end:len(text) if line_end < 0 else line_end].strip():
             continue
