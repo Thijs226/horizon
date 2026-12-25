@@ -220,6 +220,114 @@ class PlanTests(unittest.TestCase):
             self.assertIn(heading, text)
         self.assertEqual([a[0] for a in self.plan(found, issue(text))], ["edit"])
 
+    def test_incomplete_run_keeps_last_complete_set_and_dates(self):
+        both = result(leg(1, failed=[failure("a::b")]), leg(2, failed=[failure("b::a")]))
+        text = summary.body(both, COMMIT, RUN, DAY)
+        partial = result(leg(1, failed=[failure("a::b")]))
+        actions = self.plan(partial, issue(text))
+        self.assertEqual([a[0] for a in actions], ["edit"])
+        partial_text = actions[0][1]
+        self.assertIn("**Results incomplete:**", partial_text)
+        self.assertNotIn("| `b::a` |", partial_text)
+        actions = self.plan(both, issue(partial_text))
+        self.assertEqual([a[0] for a in actions], ["edit"])
+        self.assertIn(f"| `b::a` | `{PANIC}` | 2026-12-24 `{'a' * 9}` |", actions[0][1])
+        changed = result(leg(1, failed=[failure("a::b"), failure("a::c")]), leg(2, failed=[failure("b::a")]))
+        edit, comment = self.plan(changed, issue(partial_text))
+        self.assertIn("`a::c`", comment[1])
+        self.assertNotIn("`b::a`", comment[1])
+
+    def test_incomplete_overflow_does_not_replace_complete_fingerprint(self):
+        names = [f"test::{i:04d}::" + "x" * 120 for i in range(500)]
+        found = self.failures(names)
+        [(action, text)] = self.plan(found, None)
+        partial = self.failures(names[:2])
+        partial["missing"] = ["a shard left no report"]
+        actions = self.plan(partial, issue(text))
+        self.assertEqual([a[0] for a in actions], ["edit"])
+        partial_text = actions[0][1]
+        actions = self.plan(found, issue(partial_text))
+        self.assertEqual([a[0] for a in actions], ["edit"])
+        changed = self.failures(names[:-1] + ["test::replacement"])
+        edit, comment = self.plan(changed, issue(partial_text))
+        self.assertIn("Failing test set changed", comment[1])
+        self.assertNotIn("New since the last run:", comment[1])
+
+    def test_first_seen_survives_a_row_hidden_by_the_body_budget(self):
+        target = "zz::target"
+        text = summary.body(self.failures([target]), COMMIT, RUN, DAY)
+        names = [f"test::{i:03d}::" + "x" * 210 for i in range(120)]
+        crowded = self.failures(names + [target])
+        crowded["stale"] = {name: ("no longer exists", "tools/ci/ignored-tests/" + "p" * 100 + ".txt")
+                            for name in names}
+        hidden = self.plan(crowded, issue(text))[0][1]
+        self.assertNotIn(f"| `{target}` |", hidden)
+        shown = self.plan(self.failures([target]), issue(hidden))[0][1]
+        self.assertIn(f"| `{target}` | `{PANIC}` | 2026-12-24 `{'a' * 9}` |", shown)
+        self.assertLessEqual(len(hidden.encode("utf-8")), 65536)
+
+    def test_missing_first_seen_date_is_not_rewritten_as_today(self):
+        names = [f"test::{i:03d}" for i in range(205)]
+        old = summary.body(self.failures(names[:200]), COMMIT, RUN, DAY)
+        # Legacy body stored neither the five omitted identities nor their dates.
+        old = "\n".join(line for line in old.splitlines() if not line.startswith("<!--")) + "\n"
+        old = old.replace("200 failed", "205 failed")
+        old += "\nand 5 more: see the run.\n"
+        shown = self.plan(self.failures([names[-1]]), issue(old))[0][1]
+        self.assertIn(f"| `{names[-1]}` | `{PANIC}` | not retained |", shown)
+        actions = self.plan(self.failures([names[-1]]), issue(shown))
+        self.assertEqual([a[0] for a in actions], ["edit"])
+        self.assertIn(f"| `{names[-1]}` | `{PANIC}` | not retained |", actions[0][1])
+
+    def test_first_complete_run_after_partial_creation_is_conservative(self):
+        partial = result(leg(1, failed=[failure("a::b")]))
+        text = summary.body(partial, COMMIT, RUN, DAY)
+        both = result(leg(1, failed=[failure("a::b")]), leg(2, failed=[failure("b::a")]))
+        actions = self.plan(both, issue(text))
+        self.assertEqual([a[0] for a in actions], ["edit"])
+        changed = result(leg(1, failed=[failure("a::b"), failure("a::c")]), leg(2, failed=[failure("b::a")]))
+        edit, comment = self.plan(changed, issue(actions[0][1]))
+        self.assertIn("`a::c`", comment[1])
+        self.assertNotIn("`b::a`", comment[1])
+
+    def test_partial_new_name_is_not_part_of_the_last_complete_set(self):
+        before = result(leg(1, failed=[failure("a::b")]), leg(2, failed=[failure("b::a")]))
+        text = summary.body(before, COMMIT, RUN, DAY)
+        partial = result(leg(1, failed=[failure("a::b"), failure("a::c")]))
+        actions = self.plan(partial, issue(text))
+        self.assertEqual([a[0] for a in actions], ["edit"])
+        self.assertIn("| `a::c` |", actions[0][1])
+        changed = result(leg(1, failed=[failure("a::b"), failure("a::c")]), leg(2, failed=[failure("b::a")]))
+        edit, comment = self.plan(changed, issue(actions[0][1]))
+        self.assertIn("New since the last complete run:", comment[1])
+        self.assertIn("- `a::c`", comment[1])
+        self.assertNotIn("- `b::a`", comment[1])
+        self.assertEqual([a[0] for a in self.plan(changed, issue(edit[1]))], ["edit"])
+
+    def test_date_history_that_exceeds_budget_is_explicitly_unknown(self):
+        target = "zz::target"
+        text = summary.body(self.failures([target]), COMMIT, RUN, DAY)
+        crowded = self.failures([f"test::{i:04d}::" + "x" * 250 for i in range(500)] + [target])
+        hidden = self.plan(crowded, issue(text))[0][1]
+        self.assertLessEqual(len(hidden.encode("utf-8")), 65536)
+        self.assertNotIn(f"| `{target}` |", hidden)
+        shown = self.plan(self.failures([target]), issue(hidden))[0][1]
+        self.assertIn(f"| `{target}` | `{PANIC}` | not retained |", shown)
+        self.assertEqual([a[0] for a in self.plan(self.failures([target]), issue(shown))], ["edit"])
+
+    def test_v1_omitted_identity_without_a_date_is_still_known(self):
+        names = [f"test::{i:03d}" for i in range(205)]
+        old = summary.body(self.failures(names[:200]), COMMIT, RUN, DAY)
+        old = "\n".join(line for line in old.splitlines() if not line.startswith("<!--")) + "\n"
+        old = old.replace("200 failed", "205 failed")
+        old += "\nand 5 more: see the run.\n"
+        old += f"<!-- daily-failures {summary.names_digest(names)} {json.dumps(names[200:])} -->\n"
+        migrated = self.plan(self.failures(names), issue(old))
+        self.assertEqual([a[0] for a in migrated], ["edit"])
+        actions = self.plan(self.failures([names[-1]]), issue(migrated[0][1]))
+        self.assertEqual([a[0] for a in actions], ["edit"])
+        self.assertIn(f"| `{names[-1]}` | `{PANIC}` | not retained |", actions[0][1])
+
 
 class MainTests(unittest.TestCase):
     def run_main(self, issues, reports, *options, expected=EXPECTED):

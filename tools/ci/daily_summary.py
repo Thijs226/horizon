@@ -8,7 +8,8 @@ one issue in step with them: opened, or opened again, when something is red; its
 closed when every test has a result and nothing is red. Which tests those are comes from the rows of
 tools/ci/ignored-tests/ in this checkout, leg by leg, not from what the legs say about themselves. A comment only
 when a test newly fails, or when the failing set changes and its previous identities could not all be retained, so its
-followers hear of news, not of every night.
+followers hear of news, not of every night. Incomplete runs show their own results but do not replace the last complete
+failure set or announce its changes.
 
 What it writes is test names, panic locations (`path:line:column`), policy files and numbers. A report that names a
 test its leg has no row for is not used at all; any other value that hasn't its shape is left out. The issue is found by its title and its
@@ -36,11 +37,14 @@ POLICY = re.compile(r"tools/ci/ignored-tests/[A-Za-z0-9_.-]{1,120}\.txt")
 SHARD = re.compile(r"[a-z0-9-]{1,60}#\d{1,3}of\d{1,3}")
 ENDED = re.compile(r"timed out|signal \d{1,3}")
 # A row of the issue's own table, to carry over when a test was first seen failing.
-SEEN = re.compile(r"^\| `([\w:]+)` \| .* \| (\d{4}-\d\d-\d\d `[0-9a-f]{9}`) \|$", re.M | re.ASCII)
+FIRST_SEEN = re.compile(r"\d{4}-\d\d-\d\d `[0-9a-f]{9}`")
+UNKNOWN_DATE = "not retained"
+SEEN = re.compile(r"^\| `([\w:]+)` \| .* \| (" + FIRST_SEEN.pattern + "|" + UNKNOWN_DATE + r") \|$", re.M | re.ASCII)
 ROWS = 200
 BODY_BYTES = 65536  # an issue holds 65,536 characters; bytes are a conservative bound
 STATE_BYTES = 16 * 1024
 FAILURE_STATE = re.compile(r"^<!-- daily-failures ([0-9a-f]{64}) (.*) -->$", re.M)
+HISTORY_STATE = re.compile(r"^<!-- daily-history ([0-9a-f]{64}|none) (.*) -->$", re.M)
 FAILURE_COUNT = re.compile(r"^\d+ tests passed, (\d+) failed, \d+ known failures\.$", re.M)
 
 
@@ -140,17 +144,59 @@ def names_digest(names):
     return hashlib.sha256(json.dumps(sorted(names), separators=(",", ":")).encode("ascii")).hexdigest()
 
 
-def failure_state(names, visible):
-    """Keep the omitted names when they fit; otherwise keep only the fingerprint of the whole failing set."""
-    omitted = json.dumps(sorted(set(names) - visible), separators=(",", ":"))
-    prefix = f"<!-- daily-failures {names_digest(names)} "
-    state = prefix + omitted + " -->"
-    return state if len(state.encode("utf-8")) + 1 <= STATE_BYTES else prefix + "null -->"
+def failure_state(names, digest, visible, dates):
+    """Bounded last-complete identities and dates that are not in the current table."""
+    state = {"hidden": None, "outside": [], "dates": {}}
+    if names is not None:
+        state["hidden"] = sorted(set(names) - visible)
+        state["outside"] = sorted(visible - set(names))
+
+    def render():
+        return f"<!-- daily-history {digest or 'none'} " + json.dumps(state, separators=(",", ":")) + " -->"
+
+    # In a partial run, current rows can include names outside the last complete set. Store both
+    # differences; if exact identities cannot fit, keep the full-set fingerprint instead.
+    if line_bytes([render()]) > STATE_BYTES:
+        state["hidden"], state["outside"] = None, []
+    room = STATE_BYTES - line_bytes([render()])
+    for name in sorted(dates.keys() - visible):
+        # The empty JSON object already has its braces; each added key needs its entry and a comma.
+        size = len(json.dumps({name: dates[name]}, separators=(",", ":")).encode("utf-8")) - 2
+        size += bool(state["dates"])
+        if size <= room:
+            state["dates"][name] = dates[name]
+            room -= size
+    return render()
 
 
-def previous_failures(old):
-    """(All previous names, or None if unknown; fingerprint, or None for a legacy body)."""
-    visible = set(dict(SEEN.findall(old)))
+def history(old):
+    """Last complete names (or None), their fingerprint (or None), retained first-seen dates, and partial flag."""
+    visible = dict(SEEN.findall(old))
+    first = {name: date for name, date in visible.items() if date != UNKNOWN_DATE}
+    partial = "\n**Results incomplete:**\n" in old
+    if match := HISTORY_STATE.search(old):
+        digest, raw = match.groups()
+        digest = None if digest == "none" else digest
+        try:
+            state = json.loads(raw)
+        except ValueError:
+            state = None
+        names = None
+        if isinstance(state, dict):
+            hidden, outside = state.get("hidden"), state.get("outside")
+            if (isinstance(hidden, list) and isinstance(outside, list)
+                    and all(isinstance(name, str) for name in hidden + outside)):
+                known = (set(visible) - set(outside)) | set(hidden)
+                if names_digest(known) == digest:
+                    names = known
+            dates = state.get("dates")
+            if isinstance(dates, dict):
+                first = {**{name: date for name, date in dates.items()
+                            if shaped(FIRST_SEEN, date)}, **first}
+        return names, digest, first, partial
+    # A legacy partial body described that incomplete run, not the last complete set.
+    if partial:
+        return None, None, first, partial
     if match := FAILURE_STATE.search(old):
         digest, raw = match.groups()
         try:
@@ -158,15 +204,21 @@ def previous_failures(old):
         except ValueError:
             omitted = None
         if isinstance(omitted, list) and all(isinstance(name, str) for name in omitted):
-            names = visible | set(omitted)
+            names = set(visible) | set(omitted)
             if names_digest(names) == digest:
-                return names, digest
-        return None, digest
+                return names, digest, first, partial
+        return None, digest, first, partial
     # In a pre-state body the count tells us whether the table contained every name.
     if match := FAILURE_COUNT.search(old):
         if int(match[1]) != len(visible):
-            return None, None
-    return visible, None
+            return None, None, first, partial
+    return set(visible), None, first, partial
+
+
+def previous_failures(old):
+    """The last complete failure names and fingerprint, if retained."""
+    names, digest, _, _ = history(old)
+    return names, digest
 
 
 def line_bytes(lines):
@@ -201,9 +253,12 @@ def append_sections(lines, sections):
 
 
 def body(result, commit, run_url, now, old=""):
-    """The issue's text. `old` is its text so far: a visible test keeps the day and commit it was first seen failing."""
-    first = dict(SEEN.findall(old))
+    """The issue's text, preserving retained first-seen dates and the last complete failure history."""
+    previous, digest, first, was_partial = history(old)
     today = f"{now:%Y-%m-%d} `{commit[:9]}`"
+    dates = {test: first[test] for test in result["failed"] if test in first}
+    if previous is not None and not was_partial:
+        dates |= {test: today for test in result["failed"].keys() - previous if test not in dates}
     lines = ["🤖 Agent: written by `tools/ci/daily_summary.py` (daily-tests workflow) after every red run; it closes "
              "itself when all is green.", "",
              f"Last run: {now:%Y-%m-%d %H:%M} UTC on `{commit[:9]}`, {run_url}", "",
@@ -216,7 +271,7 @@ def body(result, commit, run_url, now, old=""):
         rows = []
         for test, (panic, ended) in sorted(result["failed"].items())[:ROWS]:
             where = ", ".join([*([f"`{panic}`"] if panic else []), *([ended] if ended else [])]) or "not reported"
-            rows.append(f"| `{test}` | {where} | {first.get(test, today)} |")
+            rows.append(f"| `{test}` | {where} | {dates.get(test, UNKNOWN_DATE)} |")
         sections.append((["", "**Failing:**", "", "| Test | Where | First seen |", "| --- | --- | --- |"], rows,
                          len(result["failed"])))
     if result["stale"]:
@@ -231,7 +286,16 @@ def body(result, commit, run_url, now, old=""):
             sections.append((["", f"{len(tests)} skipped: {why}"], [f"- `{test}`" for test in tests], len(tests)))
     append_sections(lines, sections)
     visible = set(dict(SEEN.findall("\n".join(lines))))
-    lines.append(failure_state(result["failed"], visible))
+    if result["missing"]:
+        # An incomplete first run has no complete baseline. A legacy complete table can supply one.
+        if not old:
+            previous = None
+        if previous is not None and digest is None:
+            digest = names_digest(previous)
+        lines.append(failure_state(previous, digest, visible, first | dates))
+    else:
+        names = set(result["failed"])
+        lines.append(failure_state(names, names_digest(names), visible, dates))
     return "\n".join(lines) + "\n"
 
 
@@ -246,13 +310,14 @@ def plan(result, issue, commit, run_url, now):
     old = old if state == "open" else ""
     actions = [("reopen",)] if state == "closed" else []
     actions.append(("edit", body(result, commit, run_url, now, old)))
-    previous, digest = previous_failures(old)
-    new = sorted(result["failed"].keys() - previous) if previous is not None else []
-    changed = previous is None and digest is not None and names_digest(result["failed"]) != digest
+    previous, digest, _, was_partial = history(old)
+    complete = not result["missing"]
+    new = sorted(result["failed"].keys() - previous) if complete and previous is not None else []
+    changed = complete and previous is None and digest is not None and names_digest(result["failed"]) != digest
     if new or changed or state == "closed":
         named = "\n".join(f"- `{test}`" for test in new[:20]) + (f"\n- and {len(new) - 20} more" if len(new) > 20 else "")
         actions.append(("comment", f"🤖 Agent: red on `{commit[:9]}`, {run_url}\n\n"
-                        + (f"New since the last run:\n\n{named}\n" if new else
+                        + (f"New since the last {'complete ' if was_partial else ''}run:\n\n{named}\n" if new else
                            "Failing test set changed; the previous list was incomplete. See the text above.\n"
                            if changed else "See the text above.\n")))
     return actions
