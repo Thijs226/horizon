@@ -25,6 +25,7 @@ import json
 import re
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -43,6 +44,9 @@ SEEN = re.compile(r"^\| `([\w:]+)` \| .* \| (" + FIRST_SEEN.pattern + "|" + UNKN
 ROWS = 200
 BODY_BYTES = 65536  # an issue holds 65,536 characters; bytes are a conservative bound
 STATE_BYTES = 16 * 1024
+PENDING_BYTES = 8 * 1024
+PENDING_PREFIX = "<!-- daily-pending-notification "
+PENDING_STATE = re.compile(r"<!-- daily-pending-notification ([0-9a-f]{32}) (.*) -->")
 FAILURE_STATE = re.compile(r"^<!-- daily-failures ([0-9a-f]{64}) (.*) -->$", re.M)
 HISTORY_STATE = re.compile(r"^<!-- daily-history ([0-9a-f]{64}|none) (.*) -->$", re.M)
 FAILURE_COUNT = re.compile(r"^\d+ tests passed, (\d+) failed, \d+ known failures\.$", re.M)
@@ -225,12 +229,12 @@ def line_bytes(lines):
     return sum(len(line.encode("utf-8")) + 1 for line in lines)
 
 
-def append_sections(lines, sections):
+def append_sections(lines, sections, reserve=0):
     """Keep each section heading and the omitted count, sharing the remaining byte budget among the rows."""
     def omitted_count(n):
         return f"\nand {n} more: see the run."
 
-    remaining = BODY_BYTES - STATE_BYTES - line_bytes(lines) - sum(
+    remaining = BODY_BYTES - STATE_BYTES - reserve - line_bytes(lines) - sum(
         line_bytes(heading) + line_bytes([omitted_count(total)]) for heading, rows, total in sections)
     sizes = [line_bytes(rows) for _, rows, _ in sections]
     limits = {}
@@ -252,7 +256,7 @@ def append_sections(lines, sections):
             lines.append(omitted_count(total - shown))
 
 
-def body(result, commit, run_url, now, old=""):
+def body(result, commit, run_url, now, old="", reserve=0):
     """The issue's text, preserving retained first-seen dates and the last complete failure history."""
     previous, digest, first, was_partial = history(old)
     today = f"{now:%Y-%m-%d} `{commit[:9]}`"
@@ -284,7 +288,7 @@ def body(result, commit, run_url, now, old=""):
     for reason, why in daily_each.SKIPPED.items():
         if tests := sorted(test for test, row in result["skipped"].items() if row.reason == reason):
             sections.append((["", f"{len(tests)} skipped: {why}"], [f"- `{test}`" for test in tests], len(tests)))
-    append_sections(lines, sections)
+    append_sections(lines, sections, reserve)
     visible = set(dict(SEEN.findall("\n".join(lines))))
     if result["missing"]:
         # An incomplete first run has no complete baseline. A legacy complete table can supply one.
@@ -299,8 +303,28 @@ def body(result, commit, run_url, now, old=""):
     return "\n".join(lines) + "\n"
 
 
+def pending_line(event, comment):
+    return f"{PENDING_PREFIX}{event} " + json.dumps(comment, separators=(",", ":")) + " -->\n"
+
+
+def red_comment(commit, run_url, new, changed, was_partial):
+    first = f"🤖 Agent: red on `{commit[:9]}`, {run_url}\n\n"
+    if new:
+        for shown in range(min(len(new), 20), 0, -1):
+            named = "\n".join(f"- `{test}`" for test in new[:shown])
+            if shown < len(new):
+                named += f"\n- and {len(new) - shown} more"
+            comment = first + f"New since the last {'complete ' if was_partial else ''}run:\n\n{named}\n"
+            if len(pending_line("0" * 32, comment).encode("utf-8")) <= PENDING_BYTES:
+                return comment
+        return first + f"{len(new)} newly failing tests; see the text above.\n"
+    if changed:
+        return first + "Failing test set changed; the previous list was incomplete. See the text above.\n"
+    return first + "See the text above.\n"
+
+
 def plan(result, issue, commit, run_url, now):
-    """The writes, in order: ("create", text), ("reopen",), ("edit", text), ("comment", text), ("close", text)."""
+    """The planned transitions: reopen and edit commit together; a following comment uses the outbox."""
     state, old = (issue["state"], issue["body"] or "") if issue else (None, "")
     if not is_red(result):
         return [("close", f"🤖 Agent: all green on `{commit[:9]}`, {run_url}")] if state == "open" else []
@@ -309,17 +333,15 @@ def plan(result, issue, commit, run_url, now):
     # A closed issue's failures were all green since: its dates and names are history.
     old = old if state == "open" else ""
     actions = [("reopen",)] if state == "closed" else []
-    actions.append(("edit", body(result, commit, run_url, now, old)))
     previous, digest, _, was_partial = history(old)
     complete = not result["missing"]
     new = sorted(result["failed"].keys() - previous) if complete and previous is not None else []
     changed = complete and previous is None and digest is not None and names_digest(result["failed"]) != digest
-    if new or changed or state == "closed":
-        named = "\n".join(f"- `{test}`" for test in new[:20]) + (f"\n- and {len(new) - 20} more" if len(new) > 20 else "")
-        actions.append(("comment", f"🤖 Agent: red on `{commit[:9]}`, {run_url}\n\n"
-                        + (f"New since the last {'complete ' if was_partial else ''}run:\n\n{named}\n" if new else
-                           "Failing test set changed; the previous list was incomplete. See the text above.\n"
-                           if changed else "See the text above.\n")))
+    comment = red_comment(commit, run_url, new, changed, was_partial) if new or changed or state == "closed" else None
+    reserve = len(pending_line("0" * 32, comment).encode("utf-8")) if comment else 0
+    actions.append(("edit", body(result, commit, run_url, now, old, reserve=reserve)))
+    if comment:
+        actions.append(("comment", comment))
     return actions
 
 
@@ -343,19 +365,121 @@ def find_issue(call, repo):
     return max(found, key=lambda issue: (issue["state"] == "open", issue["number"]), default=None)
 
 
+def valid_notification(comment, repo):
+    """Do not repost arbitrary text edited into the issue's hidden state."""
+    header, separator, detail = comment.partition("\n\n")
+    if not separator or not re.fullmatch(
+            r"🤖 Agent: red on `[0-9a-f]{9}`, https://github\.com/" + re.escape(repo) + r"/actions/runs/[0-9]+",
+            header, re.ASCII | re.I):
+        return False
+    return (detail in ("See the text above.\n",
+                       "Failing test set changed; the previous list was incomplete. See the text above.\n")
+            or re.fullmatch(r"New since the last (?:complete )?run:\n\n(?:- `[\w:]+`\n){1,20}"
+                            r"(?:- and [1-9][0-9]* more\n)?", detail) is not None
+            or re.fullmatch(r"[1-9][0-9]* newly failing tests; see the text above.\n", detail) is not None)
+
+
+def pending_notification(text, repo):
+    """Read our bounded, validated outbox record, or stop if it was damaged."""
+    lines = text.splitlines(keepends=True)
+    records = [line for line in lines if line.startswith(PENDING_PREFIX.rstrip())]
+    if not records:
+        return None
+    if len(records) != 1 or records[0] != lines[-1] or len(records[0].encode("utf-8")) > PENDING_BYTES:
+        sys.exit("::error::Invalid pending daily-test notification; nothing more is written")
+    match = PENDING_STATE.fullmatch(records[0].rstrip("\n"))
+    try:
+        comment = json.loads(match[2]) if match else None
+    except ValueError:
+        comment = None
+    if not isinstance(comment, str) or not valid_notification(comment, repo):
+        sys.exit("::error::Invalid pending daily-test notification; nothing more is written")
+    return match[1], comment, "".join(lines[:-1])
+
+
+def notification_marker(event):
+    return f"<!-- daily-notification {event} -->"
+
+
+def post_notification(where, event, comment, call):
+    call("POST", f"{where}/comments", {"body": comment + "\n" + notification_marker(event) + "\n"})
+
+
+def notification_delivered(where, event, call):
+    # A POST may have landed despite a lost response. Check the bot's exact marker
+    # before trying again. An incomplete/failed read is not evidence of absence.
+    # The daily workflow is serialized; this still depends on GitHub returning
+    # already accepted comments in its read response (POST has no idempotency key).
+    marker = notification_marker(event)
+    for page in range(1, 101):
+        batch = call("GET", f"{where}/comments?per_page=100&page={page}")
+        if not isinstance(batch, list) or len(batch) > 100:
+            break
+        for comment in batch:
+            if (not isinstance(comment, dict) or not isinstance(comment.get("body"), str)
+                    or "user" not in comment):
+                sys.exit("::error::Cannot confirm daily-test comment delivery; nothing more is written")
+            user = comment.get("user")
+            if user is None:
+                continue  # a deleted account, not the workflow bot
+            if not isinstance(user, dict) or not isinstance(user.get("login"), str):
+                sys.exit("::error::Cannot confirm daily-test comment delivery; nothing more is written")
+            if user["login"] == AUTHOR and marker in comment["body"].splitlines():
+                return True
+        if len(batch) < 100:
+            return False
+    sys.exit("::error::Cannot confirm daily-test comment delivery; nothing more is written")
+
+
+def finish_pending(issue, repo, call, dry_run=False):
+    if issue is None:
+        return None
+    pending = pending_notification(issue["body"] or "", repo)
+    if pending is None:
+        return issue
+    event, comment, clean = pending
+    where = f"repos/{repo}/issues/{issue['number']}"
+    if dry_run:
+        print("== pending notification (would check comments before retry)")
+    else:
+        if not notification_delivered(where, event, call):
+            post_notification(where, event, comment, call)
+        call("PATCH", where, {"body": clean})
+    return {**issue, "body": clean}
+
+
 def apply(actions, issue, repo, call):
     where = f"repos/{repo}/issues" + (f"/{issue['number']}" if issue else "")
-    for action, *text in actions:
+    reopen = False
+    for index, (action, *text) in enumerate(actions):
         if action == "create":
             call("POST", where, {"title": TITLE, "body": text[0], "labels": ["bug"]})
         elif action == "reopen":
-            call("PATCH", where, {"state": "open"})
+            # The next body starts a new incident. Commit it with the reopen, not after.
+            reopen = True
         elif action == "edit":
-            call("PATCH", where, {"body": text[0]})
-        else:
+            clean = text[0]
+            payload = {"body": clean, **({"state": "open"} if reopen else {})}
+            # A change notification always follows its edit in the plan.
+            if index + 1 < len(actions) and actions[index + 1][0] == "comment":
+                _, comment = actions[index + 1]
+                event = uuid.uuid4().hex
+                record = pending_line(event, comment)
+                if (not valid_notification(comment, repo)
+                        or len(record.encode("utf-8")) > PENDING_BYTES
+                        or len((clean + record).encode("utf-8")) > BODY_BYTES):
+                    sys.exit("::error::Invalid pending daily-test notification; nothing more is written")
+                # Persist the outbox and the new baseline together, before the POST.
+                call("PATCH", where, {**payload, "body": clean + record})
+                post_notification(where, event, comment, call)
+                call("PATCH", where, {"body": clean})
+            else:
+                call("PATCH", where, payload)
+        elif action == "comment":
+            continue  # the preceding edit has sent and acknowledged it
+        elif action == "close":
             call("POST", f"{where}/comments", {"body": text[0]})
-            if action == "close":
-                call("PATCH", where, {"state": "closed", "state_reason": "completed"})
+            call("PATCH", where, {"state": "closed", "state_reason": "completed"})
 
 
 def read(folder):
@@ -383,7 +507,7 @@ def main(arguments=None, call=gh):
     if any(not tests and not skips[shard] for shard, tests in expected.items()):
         sys.exit(f"::error::{args.package} has no daily tests for some of {args.legs} jobs")
     result = collect(read(args.reports), expected, skips)
-    issue = find_issue(call, args.repo)
+    issue = finish_pending(find_issue(call, args.repo), args.repo, call, args.dry_run)
     actions = plan(result, issue, args.commit, args.run_url, dt.datetime.now(dt.timezone.utc))
     for action, *text in actions:
         print(f"== {action}", *text, sep="\n")

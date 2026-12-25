@@ -380,5 +380,194 @@ class MainTests(unittest.TestCase):
         self.assertEqual(writes[-1][2]["state"], "closed")
 
 
+
+class DeliveryTests(unittest.TestCase):
+    class Github:
+        """Only issue and comment writes, with a failure before or after a stored write."""
+        def __init__(self, names, state="open", fail=None):
+            self.issue = {**issue(summary.body(DeliveryTests.failures(names), COMMIT, RUN, DAY), state),
+                          "title": summary.TITLE}
+            self.comments = []
+            self.fail = fail
+            self.bad_read = False
+
+        def call(self, method, path, body=None):
+            if method == "GET":
+                if "/comments?" in path:
+                    if self.bad_read:
+                        return None
+                    page = int(path.rsplit("page=", 1)[1])
+                    return [dict(comment) for comment in self.comments[(page - 1) * 100:page * 100]]
+                return [dict(self.issue)]
+            if method == "POST":
+                kind = "comment"
+            elif "body" in body:
+                kind = "edit" if "daily-pending-notification" in body["body"] else "clear"
+                # A non-pending edit in the old implementation still updates the baseline.
+                if "daily-pending-notification" not in self.issue["body"]:
+                    kind = "edit"
+            else:
+                kind = "state"
+            if self.fail == ("before", kind):
+                self.fail = None
+                raise SystemExit("synthetic refused write")
+            if method == "POST":
+                self.comments.append({"body": body["body"], "user": {"login": summary.AUTHOR}})
+            else:
+                self.issue.update(body)
+            if self.fail == ("after", kind):
+                self.fail = None
+                raise SystemExit("synthetic lost write response")
+            return None
+
+        def bot_comments(self):
+            return [c["body"] for c in self.comments if c["user"]["login"] == summary.AUTHOR]
+
+    @staticmethod
+    def failures(names, *, missing=False):
+        found = result(leg(1), leg(2))
+        found["failed"] = {name: (PANIC, None) for name in names}
+        if missing:
+            found["missing"] = ["a shard left no report"]
+        return found
+
+    def setUp(self):
+        self.folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.names = [f"test::{i:03d}" for i in range(200)]
+        self.first = self.names + ["zz::hidden_new"]
+        self.second = self.first + ["zz::other_new"]
+
+    def run_result(self, github, found):
+        with mock.patch.object(summary, "expected_legs", return_value=EXPECTED), \
+                mock.patch.object(summary, "expected_skips", return_value=SKIPS), \
+                mock.patch.object(summary, "collect", return_value=found), \
+                contextlib.redirect_stdout(io.StringIO()):
+            return summary.main([self.folder, "--commit", NEXT, "--run-url", RUN,
+                                 "--package", "horizon-client", "--legs", "2"], github.call)
+
+    def test_refused_comment_is_delivered_before_a_changed_later_run(self):
+        github = self.Github(self.names, fail=("before", "comment"))
+        with self.assertRaises(SystemExit):
+            self.run_result(github, self.failures(self.first))
+        self.assertEqual(github.bot_comments(), [])
+        self.assertNotIn("| `zz::hidden_new` |", github.issue["body"])
+        self.assertEqual(self.run_result(github, self.failures(self.second)), 1)
+        self.assertEqual(len(github.bot_comments()), 2)
+        self.assertIn("- `zz::hidden_new`", github.bot_comments()[0])
+        self.assertIn("- `zz::other_new`", github.bot_comments()[1])
+        self.run_result(github, self.failures(self.second))
+        self.assertEqual(len(github.bot_comments()), 2)
+
+    def test_lost_comment_reply_or_final_edit_does_not_duplicate_the_comment(self):
+        for failure in (("after", "comment"), ("before", "clear")):
+            with self.subTest(failure=failure):
+                github = self.Github(self.names, fail=failure)
+                with self.assertRaises(SystemExit):
+                    self.run_result(github, self.failures(self.first))
+                self.assertEqual(len(github.bot_comments()), 1)
+                self.run_result(github, self.failures(self.first))
+                self.assertEqual(len(github.bot_comments()), 1)
+                self.assertNotIn("daily-pending-notification", github.issue["body"])
+
+    def test_reopen_and_new_incident_body_are_one_write(self):
+        for failure in (("before", "edit"), ("after", "edit")):
+            with self.subTest(failure=failure):
+                github = self.Github(self.first, state="closed", fail=failure)
+                with self.assertRaises(SystemExit):
+                    self.run_result(github, self.failures(self.first))
+                self.assertEqual(github.issue["state"], "closed" if failure[0] == "before" else "open")
+                self.assertEqual(github.bot_comments(), [])
+                self.run_result(github, self.failures(self.first))
+                self.assertEqual(github.issue["state"], "open")
+                self.assertEqual(len(github.bot_comments()), 1)
+                self.assertIn("red on", github.bot_comments()[0])
+                self.run_result(github, self.failures(self.first))
+                self.assertEqual(len(github.bot_comments()), 1)
+
+    def test_unconfirmed_lookup_does_not_lose_or_duplicate_pending_notification(self):
+        github = self.Github(self.names, fail=("after", "comment"))
+        with self.assertRaises(SystemExit):
+            self.run_result(github, self.failures(self.first))
+        pending = github.issue["body"]
+        github.bad_read = True
+        with self.assertRaises(SystemExit):
+            self.run_result(github, self.failures(self.second))
+        self.assertEqual(github.issue["body"], pending)
+        self.assertEqual(len(github.bot_comments()), 1)
+        github.bad_read = False
+        self.run_result(github, self.failures(self.second))
+        self.assertEqual(len(github.bot_comments()), 2)
+
+    def test_nonbot_comment_cannot_acknowledge_pending_notification(self):
+        github = self.Github(self.names, fail=("after", "comment"))
+        with self.assertRaises(SystemExit):
+            self.run_result(github, self.failures(self.first))
+        github.comments[0]["user"] = {"login": "someone"}
+        self.run_result(github, self.failures(self.first))
+        self.assertEqual(len(github.bot_comments()), 1)
+
+    def test_retry_finds_its_bot_marker_beyond_the_first_comment_page(self):
+        github = self.Github(self.names, fail=("after", "comment"))
+        github.comments = [{"body": "older comment", "user": {"login": summary.AUTHOR}} for _ in range(100)]
+        with self.assertRaises(SystemExit):
+            self.run_result(github, self.failures(self.first))
+        self.assertEqual(len(github.bot_comments()), 101)
+        self.run_result(github, self.failures(self.first))
+        self.assertEqual(len(github.bot_comments()), 101)
+
+    def test_normal_notification_does_not_read_comment_history(self):
+        github = self.Github(self.names)
+        github.bad_read = True  # only comment lists are unavailable, not issue reads
+        self.run_result(github, self.failures(self.first))
+        self.assertEqual(len(github.bot_comments()), 1)
+        self.run_result(github, self.failures(self.first))
+        self.assertEqual(len(github.bot_comments()), 1)
+
+    def test_invalid_pending_text_is_not_replayed_as_a_bot_comment(self):
+        github = self.Github(self.names, fail=("before", "comment"))
+        with self.assertRaises(SystemExit):
+            self.run_result(github, self.failures(self.first))
+        text = github.issue["body"]
+        prefix, _, _ = text.rpartition("<!-- daily-pending-notification ")
+        github.issue["body"] = prefix + '<!-- daily-pending-notification ' + "0" * 32 + ' "@someone" -->\n'
+        broken = github.issue["body"]
+        with self.assertRaises(SystemExit):
+            self.run_result(github, self.failures(self.first))
+        self.assertEqual(github.issue["body"], broken)
+        self.assertEqual(github.bot_comments(), [])
+
+    def test_pending_delivery_survives_partial_or_green_results(self):
+        for later in (self.failures(self.names, missing=True), self.failures([])):
+            with self.subTest(missing=later["missing"]):
+                github = self.Github(self.names, fail=("before", "comment"))
+                with self.assertRaises(SystemExit):
+                    self.run_result(github, self.failures(self.first))
+                self.run_result(github, later)
+                self.assertIn("- `zz::hidden_new`", github.bot_comments()[0])
+                if later["missing"]:
+                    self.assertEqual(len(github.bot_comments()), 1)
+                    self.assertIn("**Results incomplete:**", github.issue["body"])
+                    self.run_result(github, self.failures(self.first))
+                    self.assertEqual(len(github.bot_comments()), 1)
+                else:
+                    self.assertEqual(github.issue["state"], "closed")
+                    self.assertIn("all green", github.bot_comments()[-1])
+
+    def test_pending_body_is_bounded_even_with_long_new_names(self):
+        github = self.Github(self.names, fail=("before", "comment"))
+        names = self.names + [f"zz::{i:04d}::" + "x" * 1000 for i in range(500)]
+        found = self.failures(names)
+        found["stale"] = {name: ("no longer exists", "tools/ci/ignored-tests/" + "p" * 100 + ".txt")
+                          for name in names[200:]}
+        with self.assertRaises(SystemExit):
+            self.run_result(github, found)
+        self.assertLessEqual(len(github.issue["body"].encode("utf-8")), 65536)
+        self.assertIn("daily-pending-notification", github.issue["body"])
+        for heading in ("**Failing:**", "**Rows to take off:**", "see the run"):
+            self.assertIn(heading, github.issue["body"])
+        self.run_result(github, found)
+        self.assertEqual(len(github.bot_comments()), 1)
+        self.assertNotIn("daily-pending-notification", github.issue["body"])
+
 if __name__ == "__main__":
     unittest.main()
