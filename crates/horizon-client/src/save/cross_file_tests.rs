@@ -273,7 +273,7 @@ fn an_interrupted_move_between_region_files_loses_the_cart_and_rider_on_a_crash(
     let fault: faults::Fault = Arc::new(|_, kind, region| kind == "entities" && region == (1, 0));
     faults::set(&level, Some(fault));
     let left = EntityEdit {
-        remove: HashSet::from([[0, 0, 0, 1]]),
+        remove: HashSet::from([[0, 0, 0, 1], [0, 0, 0, 2]]),
         add: Vec::new(),
     };
     let came = EntityEdit {
