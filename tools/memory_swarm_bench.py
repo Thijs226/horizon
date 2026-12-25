@@ -101,11 +101,12 @@ def parse_stdout(text):
 
 
 # Scalar fields that identify which workload a JSON-line row belongs to
-# (chunk_encoding_bench prints many `columns` rows differing only in these).
+# (chunk_encoding_bench prints many `columns` rows, and chunk_load_bench
+# prints `decode` rows distinguished by their wire shape).
 # `sample` is deliberately absent: repeated rows for one workload are
 # aggregated (median) instead of distinguished.
 IDENTITY_FIELDS = ("players", "side", "filled", "cold", "threads", "level",
-                   "seed", "size", "radius", "chunks", "entities", "mode",
+                   "seed", "size", "shape", "radius", "chunks", "entities", "mode",
                    "dimension", "bots", "view_distance")
 SKIP_FIELDS = ("phase", "name", "step", "sample")
 
