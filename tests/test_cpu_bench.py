@@ -82,6 +82,87 @@ class CompareAnalyzeTests(unittest.TestCase):
         self.assertEqual(summary["pairs"][0]["base"], [105, 100])
         self.assertEqual(summary["pairs"][0]["branch"], [90, 90])
 
+    def test_analyze_cli_reads_pretty_json_after_a_mob_tick_table(self):
+        # mob_tick_bench --json prints its normal text table before a pretty report.
+        cfg = compare_cfg(metric_json_key="phases.total.median_ns_per_tick",
+                          checksum_json_key="repeat_hash", metric_regex=None, checksum_regex=None)
+        cases = ("pretty", "whole document", "compact", "trailing log", "last report",
+                 "last compact", "brace diagnostic", "sidecar")
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = write_compare_results(Path(tmp))
+                (root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+                for output in (root / "runs").glob("*.out"):
+                    ns = 100000 if "-base-" in output.stem else 90000
+                    report = {"benchmark": "mob_tick_bench", "seed": 1234, "repeat_hash": "same",
+                              "repeats_detail": [{"repeat": 0, "hash": "same", "total_ns_per_tick": ns}],
+                              "phases": {"total": {"median_ns_per_tick": ns}},
+                              "note": 'braces in a string: } [ " \\'}
+                    table = ("mob_tick_bench seed=1234 mobs=1500 ticks/repeat=80 repeats=1 spawning=true idle=0%\n"
+                             f'repeat 0: entities=1500 hash="same" total={ns} ns/tick\n'
+                             "phase median_ns/tick min_ns/tick p90_ns/tick\n"
+                             f"total {ns} {ns} {ns}\ndeterministic: yes\n")
+                    pretty = json.dumps(report, indent=2) + "\n"
+                    stale = {**report, "phases": {"total": {"median_ns_per_tick": 500000}}}
+                    if case == "whole document":
+                        text = pretty
+                    elif case == "compact":
+                        text = table + "  " + json.dumps(report) + "\n"
+                    elif case == "trailing log":
+                        text = table + pretty + "finished normally\n"
+                    elif case == "last report":
+                        text = json.dumps(stale) + "\n" + table + pretty + "finished normally\n"
+                    elif case == "last compact":
+                        text = table + json.dumps(stale, indent=2) + "\n" + json.dumps(report) + "\n"
+                    elif case == "brace diagnostic":
+                        text = "{not JSON, this is a log line\n[unclosed diagnostic\n" + table + pretty
+                    elif case == "sidecar":
+                        text = table + json.dumps(stale) + "\n"
+                        output.with_suffix(".json").write_text(pretty, encoding="utf-8")
+                    else:
+                        text = table + pretty
+                    output.write_text(text, encoding="utf-8")
+                result = subprocess.run([sys.executable, compare.__file__, "--analyze-only", root],
+                                        cwd=root, capture_output=True, encoding="utf-8", timeout=20)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                summary = json.loads((root / "summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(summary["verdict"], "WIN", result.stdout)
+                self.assertEqual(summary["valid_runs"], 16)
+                self.assertTrue(summary["oracle_checksum_identical"])
+                self.assertEqual(summary["checksum_present"], 16)
+                self.assertEqual(summary["base_median"], 100000)
+                self.assertEqual(summary["branch_median"], 90000)
+                self.assertEqual([row["delta_pct"] for row in summary["pairs"]], [-10] * 4)
+
+    def test_analyze_cli_does_not_promote_nested_or_partial_reports(self):
+        cfg = compare_cfg(metric_json_key="median", checksum_json_key="checksum",
+                          metric_regex=None, checksum_regex=None)
+        cases = ("nested object", "nested array", "truncated object", "truncated array", "malformed object",
+                 "suffix on closing line")
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = write_compare_results(Path(tmp))
+                (root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+                for output in (root / "runs").glob("*.out"):
+                    ns = 100 if "-base-" in output.stem else 90
+                    nested = json.dumps({"median": ns, "checksum": "same"})
+                    # A compact inner record on its own line is not a top-level report.
+                    objects = {
+                        "nested object": '{\n  "nested": [\n' + nested + '\n  ]\n}\n',
+                        "nested array": '[\n' + nested + '\n]\n',
+                        "truncated object": '{\n  "nested": [\n' + nested + '\n',
+                        "truncated array": '[\n' + nested + '\n',
+                        "malformed object": '{\n  not-json\n' + nested + '\n}\n',
+                        "suffix on closing line": nested + ' extra text\n',
+                    }
+                    output.write_text("diagnostic\n" + objects[case], encoding="utf-8")
+                result = subprocess.run([sys.executable, compare.__file__, "--analyze-only", root],
+                                        cwd=root, capture_output=True, encoding="utf-8", timeout=20)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                summary = json.loads((root / "summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(summary["verdict"], "INCONCLUSIVE (incomplete evidence)", result.stdout)
+                self.assertEqual(summary["valid_runs"], 0)
+
     def test_a_null_checksum_is_missing_not_the_text_none(self):
         cfg = compare_cfg(metric_json_key="median", checksum_json_key="checksum")
         with tempfile.TemporaryDirectory() as tmp:

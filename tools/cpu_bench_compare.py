@@ -427,19 +427,66 @@ def _walk(data, key: str):
     return cur
 
 
+def _json_container_end(text: str, start: int):
+    """Scan one candidate container, including malformed/nested values, once."""
+    depth = 0
+    in_string = escaped = False
+    for i in range(start, len(text)):
+        char = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "{[":
+            depth += 1
+        elif char in "}]":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return None
+
+
 def _find_json(text: str):
     text = text.strip()
     try:
         return json.loads(text)
     except json.JSONDecodeError:
-        for line in reversed(text.splitlines()):
-            line = line.strip()
-            if line.startswith("{"):
-                try:
-                    return json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-    return None
+        pass
+
+    # Logs can surround a pretty-printed JSON report as well as a compact one.
+    # Scan complete line-bounded containers in order, never their inner objects.
+    result = None
+    end = 0
+    for match in re.finditer(r"(?m)^[ \t]*([\{\[])", text):
+        start = match.start(1)
+        if start < end:
+            continue
+        opening = match.group(1)
+        # A plain log line such as "{debug ..." or "[INFO ..." isn't a report.
+        line_end = text.find("\n", start + 1)
+        first_line = text[start + 1:len(text) if line_end < 0 else line_end].lstrip()
+        if first_line and opening == "{" and first_line[0] not in '"}':
+            continue
+        if first_line and opening == "[" and not (
+            first_line[0] in '{["]-0123456789' or first_line.startswith(("true", "false", "null"))
+        ):
+            continue
+        end = _json_container_end(text, start)
+        if end is None:
+            break  # a truncated outer container cannot supply a nested report
+        line_end = text.find("\n", end)
+        if opening != "{" or text[end:len(text) if line_end < 0 else line_end].strip():
+            continue
+        try:
+            result = json.loads(text[start:end])
+        except json.JSONDecodeError:
+            continue
+    return result
 
 
 def _json_value(candidates, key):
