@@ -243,6 +243,57 @@ class ArtifactFileTests(unittest.TestCase):
                     self.assertFalse(identical)
                     self.assertEqual(found[:2], (where, "v"))
 
+    def test_unsupported_decimal_exponents_are_not_compared_as_text(self):
+        too_large = "1e1000000000000000000"
+        equivalent = "10e999999999999999999"
+        a = '{"tick":1,"value":' + too_large + '}\n'
+        b = '{"tick":2,"value":2}\n'
+        cases = [
+            (too_large, too_large),
+            ('[' + too_large + ']', '[' + equivalent + ']'),
+            ('{"nested":[' + too_large + ']}', '{"nested":[1]}'),
+            ('[' + too_large + ']', '[' + too_large + ']'),
+            (a + b, b + a),
+            (b + a, a + b),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            left, right = Path(tmp) / "run1", Path(tmp) / "run2"
+            for a, b in cases:
+                with self.subTest(a=a, b=b):
+                    left.write_text(a + "\n", encoding="utf-8")
+                    right.write_text(b + "\n", encoding="utf-8")
+                    result = subprocess.run(
+                        [sys.executable, repeatability.__file__, "check", str(left), str(right), "--json"],
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 2, result.stdout)
+                    self.assertIn("JSON number outside supported decimal range", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertEqual(result.stdout, "")
+
+    def test_unsupported_decimal_tokens_in_malformed_logs_remain_text(self):
+        too_large = "1e1000000000000000000"
+        cases = [
+            ('[' + too_large + '] ordinary log', '[' + too_large + '] ordinary log', True),
+            ('[' + too_large + '] ordinary log', '[' + too_large + '] different log', False),
+            ('{"tick":1,"value":' + too_large + '}\nnot json\n',
+             '{"tick":1,"value":' + too_large + '}\nchanged log\n', False),
+            ('{"value":' + too_large + '}\n{"value":1}\n',
+             '{"value":' + too_large + '}\n{"value":2}\n', False),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            left, right = Path(tmp) / "run1", Path(tmp) / "run2"
+            for a, b, expected in cases:
+                with self.subTest(a=a, b=b):
+                    left.write_text(a, encoding="utf-8")
+                    right.write_text(b, encoding="utf-8")
+                    identical, found = repeatability.compare_artifacts(left, right)
+                    self.assertEqual(identical, expected)
+                    if expected:
+                        self.assertIsNone(found)
+                    else:
+                        self.assertEqual(found[1], "<line>")
+
     def test_plain_text_starting_with_a_bracket_compares_as_text(self):
         with tempfile.TemporaryDirectory() as tmp:
             left = Path(tmp) / "a.log"
