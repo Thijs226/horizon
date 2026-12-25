@@ -15,8 +15,10 @@ def window(run, section, key):
     now, before = run.get('chunk_cache'), run.get('chunk_cache_before')
     if not now:
         return None
-    value = now[section][key]
-    return value - (before[section][key] if before else 0)
+    if section is not None:
+        now = now[section]
+        before = before[section] if before else None
+    return now[key] - (before[key] if before else 0)
 
 
 def mean(values):
@@ -49,9 +51,9 @@ def main():
         wasted = mean([100 * sum(r['chunk_cache'][s]['wasted'] for s in ('sections', 'heights', 'frames'))
                        / max(sum(r['chunk_cache'][s]['inserts'] for s in ('sections', 'heights', 'frames')), 1)
                        for r in runs if r.get('chunk_cache')])
-        saved = mean([sum(r['chunk_cache'][s]['saved_ms'] for s in ('sections', 'heights', 'frames')) / 1000
+        saved = mean([sum(window(r, s, 'saved_ms') for s in ('sections', 'heights', 'frames')) / 1000
                       for r in runs if r.get('chunk_cache')])
-        compress = mean([r['chunk_cache']['compress_ms'] / 1000 for r in runs if r.get('chunk_cache')])
+        compress = mean([window(r, None, 'compress_ms') / 1000 for r in runs if r.get('chunk_cache')])
         queued = mean([r['chunk_cache']['peak_queued_bytes'] / 2**20 for r in runs if r.get('chunk_cache')])
         kb = mean([r['bots_bytes_in'] / max(r['chunks_total'] or 1, 1) / 1024 for r in runs if r.get('bots_bytes_in')])
         print(f'{scenario:10} {side:9} {len(runs):>2} {mean([r["mspt"]["average"] for r in runs])!s:>6} '
