@@ -6,7 +6,7 @@ use super::together::{EntityEdit, Together, faults};
 use super::*;
 use std::process::{Command, exit};
 
-const CUT: &str = "HORIZON_TEST_AUTOSAVE_CUTb;
+const CUT: &str = "HORIZON_TEST_AUTOSAVE_CUT";
 const INTERRUPTED: i32 = 73;
 const OVERWORLD: &str = "minecraft:overworld";
 const NETHER: &str = "minecraft:the_nether";
@@ -114,7 +114,6 @@ fn interrupt(root: &Path, cut: &str) -> ! {
     if cut != "metadata-first" {
         drop(release_destination);
         destination.flush_durable().unwrap();
-       exit(INTERRUPTED);
     }
     if cut == "regions" {
         exit(INTERRUPTED);
@@ -161,7 +160,7 @@ fn check_tree(save: &SaveDir, position: [f64; 3]) -> usize {
 #[test]
 #[ignore = "daily"]
 fn autosave_across_dimensions() {
-    if let Ok(cut) = std::env::var(CUTA) {
+    if let Ok(cut) = std::env::var(CUT) {
         interrupt(Path::new("world"), &cut);
     }
     // The two mixed entity generations below are reproducers, not a recovery
