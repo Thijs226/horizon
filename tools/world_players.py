@@ -154,6 +154,22 @@ def with_uuid(root, new):
     return ('compound', items)
 
 
+def write_player_data(path, encoded):
+    """Publish the new NBT only after its complete write and close succeed."""
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='wb', dir=path.parent, prefix='.' + path.name + '.',
+                                         delete=False) as f:
+            temporary = Path(f.name)
+            if f.write(encoded) != len(encoded):
+                raise OSError('incomplete player data write')
+        os.replace(temporary, path)
+        temporary = None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def clone(world, source, name):
     """The saved data of the player `source` (a UUID string), given to the offline player `name`. Returns the
     new UUID and (position, dimension). Advancements and statistics are copied as they are."""
@@ -188,7 +204,7 @@ def clone(world, source, name):
         for saved, destination, present in sidecars:
             if present:
                 shutil.copyfile(saved, destination)
-        (data / f'{new}.dat').write_bytes(encoded)
+        write_player_data(data / f'{new}.dat', encoded)
     except OSError as e:
         raise RuntimeError(f'could not prepare {name}: {type(e).__name__}') from None
     return new, described
@@ -301,6 +317,7 @@ def assign(world, count, prefix='Bot', extras=()):
             return True
         return False
 
+    failure = None
     try:
         # The extras choose first, so a tester can always start in a dimension few players are in.
         for name, wanted in extras:
@@ -309,11 +326,21 @@ def assign(world, count, prefix='Bot', extras=()):
         for i in range(count):
             if not take(f'{prefix}{i}'):
                 break
+    except (Exception, SystemExit) as error:
+        failure = error
+        raise
     finally:
         # Record all completed clones even when later preparation fails. This
         # only tracks successful copies, not a crash-safe transaction.
         if out:
-            write_bot_uuids(world, history | {entry['uuid'] for entry in out.values()})
+            try:
+                write_bot_uuids(world, history | {entry['uuid'] for entry in out.values()})
+            except RuntimeError as history_error:
+                if failure is None:
+                    raise
+                # Both causes must survive in str(error), including the history
+                # recovery advice used by command-line and benchmark callers.
+                raise RuntimeError(f'{failure}; {history_error}') from None
     return out
 
 

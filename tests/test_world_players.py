@@ -106,11 +106,21 @@ class WorldPlayersTests(unittest.TestCase):
         # Shrinking did not discard old destinations from provenance or from disk.
         history = self.world / '.horizon-bot-uuids.json'
         self.assertTrue(history.is_file())
-        expected = {entry['uuid'] for entry in first.values()} | {entry['uuid'] for entry in renamed.values()}
-        self.assertEqual(set(json.loads(history.read_text())), expected)
+        # Java UUID.nameUUIDFromBytes("OfflinePlayer:" + name), independent of assign/offline_uuid.
+        bots = ['ee2337bd-ef1b-3585-94ad-53fcd1977dd2', '51a4b33d-8b80-3bde-806f-de4086b03058',
+                '16beaa94-ff1b-37a7-8afb-c22dcb8c16d1']
+        clones = ['e6341510-546c-3cfb-a804-c8234805e68d', 'a4a07625-39e5-3763-8a1d-001b5bf5755d',
+                  '52d5bdf5-ed1a-35f5-b335-e188249be0a9']
+        self.assertEqual([first[f'Bot{i}']['uuid'] for i in range(3)], bots)
+        self.assertEqual([renamed[f'Clone{i}']['uuid'] for i in range(3)], clones)
+        self.assertEqual(set(json.loads(history.read_text())), set(bots + clones))
+        # A third new prefix must still pick an original rather than any old clone.
+        again = wp.assign(self.world, 1, prefix='Next')
+        self.assertEqual(again['Next0']['source'], self.players[4])
+        self.assertEqual(again['Next0']['uuid'], 'dc5621d2-867a-3ca9-a6ba-50f4b678b491')
         if os.name == 'posix':
             self.assertEqual(history.stat().st_mode & 0o777, 0o600)
-        self.assertTrue((self.world / 'players' / 'data' / f"{first['Bot2']['uuid']}.dat").is_file())
+        self.assertTrue((self.world / 'players' / 'data' / f"{bots[2]}.dat").is_file())
         self.assertEqual({p: p.read_bytes() for p in originals}, originals)
         self.assertEqual(wp.field(self.saved('Clone0'), 'Marker')[1][2:], b'marker4')
 
@@ -224,7 +234,7 @@ class WorldPlayersTests(unittest.TestCase):
         failed_uuid = str(wp.offline_uuid('Bot1'))
         failed_path = self.world / 'players' / 'stats' / f'{failed_uuid}.json'
         failed_path.mkdir()
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, 'could not prepare Bot1: stats sidecar is not a file'):
             wp.assign(self.world, 2)
         self.assertTrue(history.is_file())
         self.assertEqual(json.loads(history.read_text()), [str(wp.offline_uuid('Bot0'))])
@@ -289,6 +299,112 @@ class WorldPlayersTests(unittest.TestCase):
                 wp.assign(self.world, 1, prefix='Clone')
         self.assertEqual(history.read_bytes(), previous)
         self.assertEqual({p.name for p in self.world.iterdir()}, {'players', history.name})
+
+    def test_preparation_and_history_failures_keep_both_reasons_for_callers(self):
+        history = self.world / '.horizon-bot-uuids.json'
+        failed_uuid = '51a4b33d-8b80-3bde-806f-de4086b03058'  # Java OfflinePlayer:Bot1
+        (self.world / 'players' / 'stats' / f'{failed_uuid}.json').mkdir()
+        replace = os.replace
+
+        def denied(src, dest):
+            if Path(dest) == history:
+                raise PermissionError('synthetic history write failure')
+            return replace(src, dest)
+
+        with patch.object(os, 'replace', denied):
+            with self.assertRaises(RuntimeError) as failure:
+                wp.assign(self.world, 2)
+        message = str(failure.exception)
+        # server_bench records str(e), so both causes and the recovery advice must be in it.
+        self.assertIn('could not prepare Bot1: stats sidecar is not a file', message)
+        self.assertIn('could not write bot UUID history', message)
+        self.assertIn('recreate a fresh world copy', message)
+
+    def test_cli_missing_extra_and_history_failure_keep_both_reasons(self):
+        history = self.world / '.horizon-bot-uuids.json'
+        replace = os.replace
+
+        def denied(src, dest):
+            if Path(dest) == history:
+                raise PermissionError('synthetic history write failure')
+            return replace(src, dest)
+
+        argv = ['world_players.py', str(self.world), '0', '--extra', 'Tester=minecraft:the_end',
+                '--extra', 'Missing=minecraft:the_end']
+        with patch.object(os, 'replace', denied), patch.object(sys, 'argv', argv):
+            with self.assertRaises(SystemExit) as failure:
+                wp.main()
+        message = str(failure.exception)
+        self.assertIn('no player left who was in minecraft:the_end for Missing', message)
+        self.assertIn('could not write bot UUID history', message)
+        self.assertIn('recreate a fresh world copy', message)
+        self.assertFalse((self.world.parent / 'bot-sources.json').exists())
+
+    def assert_failed_clone_close_preserves_destination(self, existing):
+        data = self.world / 'players' / 'data'
+        bot = 'ee2337bd-ef1b-3585-94ad-53fcd1977dd2'  # Java OfflinePlayer:Bot0
+        destination = data / f'{bot}.dat'
+        history = self.world / '.horizon-bot-uuids.json'
+        if existing:
+            wp.assign(self.world, 1)
+            previous = destination.read_bytes()
+            previous_history = history.read_bytes()
+            # This clone would otherwise replace the old NBT with a different player's data.
+            newest = data / f'{self.players[3]}.dat'
+            os.utime(newest, (5000, 5000))
+        originals = {p: p.read_bytes() for p in data.glob('*.dat') if p != destination}
+        old_open, old_temp = Path.open, tempfile.NamedTemporaryFile
+        failure_paths = []
+
+        class CloseError:
+            def __init__(self, file):
+                self.file = file
+
+            def __enter__(self):
+                return self.file.__enter__()
+
+            def __exit__(self, *exc):
+                result = self.file.__exit__(*exc)
+                if exc[0] is None:
+                    # The bytes have been written and the underlying close completed;
+                    # model an ordinary I/O close error reported to the caller.
+                    failure_paths.append(Path(self.file.name))
+                    raise OSError('synthetic close error')
+                return result
+
+        def fail_destination(path, *args, **kwargs):
+            opened = old_open(path, *args, **kwargs)
+            mode = kwargs.get('mode', args[0] if args else 'r')
+            return CloseError(opened) if path == destination and mode == 'wb' else opened
+
+        def fail_temp(*args, **kwargs):
+            opened = old_temp(*args, **kwargs)
+            if kwargs.get('mode') == 'wb' and kwargs.get('dir') == data:
+                return CloseError(opened)
+            return opened
+
+        with patch.object(Path, 'open', fail_destination), patch.object(tempfile, 'NamedTemporaryFile', fail_temp):
+            with self.assertRaisesRegex(RuntimeError, 'could not prepare Bot0: OSError'):
+                wp.assign(self.world, 1)
+        self.assertEqual(len(failure_paths), 1)
+        self.assertEqual({p: p.read_bytes() for p in originals}, originals)
+        if existing:
+            self.assertEqual(destination.read_bytes(), previous)
+            self.assertEqual(history.read_bytes(), previous_history)
+        else:
+            self.assertFalse(destination.exists())
+            self.assertFalse(history.exists())
+        # No temporary player data remains to be considered by a later rerun.
+        self.assertEqual({p.name for p in data.iterdir()},
+                         {p.name for p in originals} | ({destination.name} if existing else set()))
+        again = wp.assign(self.world, 1, prefix='Clone')
+        self.assertEqual(again['Clone0']['source'], self.players[3] if existing else self.players[4])
+
+    def test_failed_close_does_not_leave_a_new_clone_as_source(self):
+        self.assert_failed_clone_close_preserves_destination(existing=False)
+
+    def test_failed_close_does_not_replace_previous_clone_data(self):
+        self.assert_failed_clone_close_preserves_destination(existing=True)
 
     def test_reassigning_a_bot_synchronizes_each_optional_sidecar(self):
         old, new = self.players[4], self.players[3]
