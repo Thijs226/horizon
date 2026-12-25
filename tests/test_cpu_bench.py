@@ -136,11 +136,41 @@ class CompareAnalyzeTests(unittest.TestCase):
                 self.assertEqual(summary["branch_median"], 90000)
                 self.assertEqual([row["delta_pct"] for row in summary["pairs"]], [-10] * 4)
 
+    def test_analyze_cli_ignores_non_json_scalar_diagnostics_between_reports(self):
+        cfg = compare_cfg(metric_json_key="median", checksum_json_key="checksum",
+                          metric_regex=None, checksum_regex=None)
+        diagnostics = ("[false alarm", "[true story", "[null warning", "[falsealarm",
+                       "[2026-12-25 unclosed timestamp", "[12:34:56 unclosed timestamp",
+                       '["warn" unfinished diagnostic', '{"warning" unclosed diagnostic')
+        for diagnostic in diagnostics:
+            with self.subTest(diagnostic=diagnostic), tempfile.TemporaryDirectory() as tmp:
+                root = write_compare_results(Path(tmp))
+                (root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+                for output in (root / "runs").glob("*.out"):
+                    base = "-base-" in output.stem
+                    prior = json.dumps({"median": 100 if base else 90, "checksum": "same"})
+                    final = json.dumps({"median": 100 if base else 110, "checksum": "same"})
+                    output.write_text(prior + "\n" + diagnostic + "\n" + final + "\n", encoding="utf-8")
+                result = subprocess.run([sys.executable, compare.__file__, "--analyze-only", root],
+                                        cwd=root, capture_output=True, encoding="utf-8", timeout=20)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                summary = json.loads((root / "summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(summary["verdict"], "NO WIN", result.stdout)
+                self.assertEqual(summary["valid_runs"], 16)
+                self.assertEqual(summary["base_median"], 100)
+                self.assertEqual(summary["branch_median"], 110)
+                self.assertTrue(summary["oracle_checksum_identical"])
+
     def test_analyze_cli_does_not_promote_nested_or_partial_reports(self):
         cfg = compare_cfg(metric_json_key="median", checksum_json_key="checksum",
                           metric_regex=None, checksum_regex=None)
         cases = ("nested object", "nested array", "truncated object", "truncated array", "malformed object",
-                 "mismatched object", "mismatched array", "mismatched nested container", "suffix on closing line")
+                 "mismatched object", "mismatched array", "mismatched nested container", "suffix on closing line",
+                 "truncated false", "truncated false comma", "truncated true", "truncated null comma",
+                 "truncated number", "truncated exponent", "truncated minus", "truncated decimal",
+                 "truncated literal prefix", "truncated quoted array value", "truncated quoted array end",
+                 "truncated quoted array comma", "truncated quoted object key", "truncated quoted object end",
+                 "truncated quoted object colon")
         for case in cases:
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 root = write_compare_results(Path(tmp))
@@ -159,6 +189,21 @@ class CompareAnalyzeTests(unittest.TestCase):
                         "mismatched array": '[\n },\n [\n' + nested + '\n ]\n]\n',
                         "mismatched nested container": '{\n "nest": [\n }\n ],\n "other": [\n' + nested + '\n ]\n}\n',
                         "suffix on closing line": nested + ' extra text\n',
+                        "truncated false": '[false\n' + nested + '\n',
+                        "truncated false comma": '[false,\n' + nested + '\n',
+                        "truncated true": '[true\n' + nested + '\n',
+                        "truncated null comma": '[null,\n' + nested + '\n',
+                        "truncated number": '[123\n' + nested + '\n',
+                        "truncated exponent": '[1e\n' + nested + '\n',
+                        "truncated minus": '[-\n' + nested + '\n',
+                        "truncated decimal": '[1.\n' + nested + '\n',
+                        "truncated literal prefix": '[fals\n' + nested + '\n',
+                        "truncated quoted array value": '["unterminated\n' + nested + '\n',
+                        "truncated quoted array end": '["value"\n' + nested + '\n',
+                        "truncated quoted array comma": '["value",\n' + nested + '\n',
+                        "truncated quoted object key": '{"unterminated\n' + nested + '\n',
+                        "truncated quoted object end": '{"key"\n' + nested + '\n',
+                        "truncated quoted object colon": '{"key":\n' + nested + '\n',
                     }
                     output.write_text("diagnostic\n" + objects[case], encoding="utf-8")
                 result = subprocess.run([sys.executable, compare.__file__, "--analyze-only", root],

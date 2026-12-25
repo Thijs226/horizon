@@ -454,6 +454,35 @@ def _json_container_end(text: str, start: int):
     return None
 
 
+def _json_quoted_first_token(line: str, separators: str) -> bool:
+    """An incomplete quoted token could be truncated JSON; a complete one needs a separator."""
+    try:
+        _, end = json.JSONDecoder().raw_decode(line)
+    except json.JSONDecodeError:
+        return True
+    suffix = line[end:].lstrip()
+    return not suffix or suffix[0] in separators
+
+
+def _json_array_first_line(line: str) -> bool:
+    """Distinguish a possible JSON array from bracket-prefixed diagnostic text."""
+    if not line or line[0] in "{[]":
+        return True
+    if line[0] == '"':
+        return _json_quoted_first_token(line, ",]")
+    # A complete primitive must end at a separator or the end of the line.
+    # Otherwise "[false alarm" or an unclosed timestamp is just a log line.
+    number = r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"
+    if re.match(rf"(?:true|false|null|{number})[ \t]*(?:[,\]]|$)", line):
+        return True
+    # Still treat an unfinished primitive at end of line as a truncated
+    # candidate; its nested fragments must not become top-level reports.
+    token = line.rstrip()
+    return (any(word.startswith(token) for word in ("true", "false", "null"))
+            or token == "-"
+            or bool(re.fullmatch(r"-?(?:0|[1-9][0-9]*)(?:\.|(?:\.[0-9]+)?[eE][+-]?)", token)))
+
+
 def _find_json(text: str):
     text = text.strip()
     try:
@@ -473,11 +502,12 @@ def _find_json(text: str):
         # A plain log line such as "{debug ..." or "[INFO ..." isn't a report.
         line_end = text.find("\n", start + 1)
         first_line = text[start + 1:len(text) if line_end < 0 else line_end].lstrip()
-        if first_line and opening == "{" and first_line[0] not in '"}':
-            continue
-        if first_line and opening == "[" and not (
-            first_line[0] in '{["]-0123456789' or first_line.startswith(("true", "false", "null"))
-        ):
+        if first_line and opening == "{":
+            if first_line[0] not in '"}' or (
+                first_line[0] == '"' and not _json_quoted_first_token(first_line, ":")
+            ):
+                continue
+        if opening == "[" and not _json_array_first_line(first_line):
             continue
         end = _json_container_end(text, start)
         if end is None:
