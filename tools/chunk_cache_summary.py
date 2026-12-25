@@ -1,6 +1,13 @@
 #!/usr/bin/env python3
 """Summarises the reports `tools/chunk_cache_matrix.sh` wrote: one row per scenario and side, the mean of its
-rounds, with the chunk caches' counters over the measured window where the server logged them.
+rounds, with the chunk caches' observed counter deltas where the server logged them.
+
+Hit rates, saved time and compression time use the last periodic log snapshot before measurement
+and the last snapshot at report time (after disconnects and any linger). The logged interval is
+only an approximation of the measured window: it may include extra work or omit work since the
+last sample. If both snapshots select the same sample, zero logged time delta does not prove zero
+work occurred. Without a before snapshot, these counters fall back to process-lifetime totals.
+Bytes, peaks and the waste ratio describe the final snapshot, not window deltas.
 
     python3 tools/chunk_cache_summary.py DIR [DIR...]
 """
@@ -11,7 +18,7 @@ from pathlib import Path
 
 
 def window(run, section, key):
-    """A counter of one cache over the measured window: the last snapshot less the one before it."""
+    """Counter delta between available log snapshots (or the lifetime counter without a baseline)."""
     now, before = run.get('chunk_cache'), run.get('chunk_cache_before')
     if not now:
         return None

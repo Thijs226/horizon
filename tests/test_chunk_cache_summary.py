@@ -47,7 +47,7 @@ class ChunkCacheSummaryTests(unittest.TestCase):
                     cache_columns = result.stdout.splitlines()[1].split('|', 1)[1].split()
                     self.assertEqual(cache_columns[:3], expected)
 
-    def test_cpu_times_exclude_warmup_and_keep_legacy_reports(self):
+    def test_cpu_times_use_snapshot_deltas_and_keep_legacy_reports(self):
         missing = {
             'mspt': {'average': 1, 'p95': 2, 'p99': 3},
             'rss_mb': {'mean': 10, 'max': 20},
@@ -57,7 +57,7 @@ class ChunkCacheSummaryTests(unittest.TestCase):
 
         def snapshot(warmup, after=False):
             # All work counters are cumulative; bytes are gauges and peaks.
-            # The measured deltas are 100, 200 and 300 ms saved, 400 ms
+            # The logged deltas are 100, 200 and 300 ms saved, 400 ms
             # compressed, and 3 of 4 hits, regardless of earlier work.
             caches = {}
             for section, saved in (('sections', 100), ('frames', 200), ('heights', 300)):
@@ -86,6 +86,14 @@ class ChunkCacheSummaryTests(unittest.TestCase):
             'chunk_cache_before': snapshot(5),
             'chunk_cache': snapshot(5, after=True),
         }
+        # A run shorter than the logging interval may select the same last
+        # sample at both boundaries. Nonzero lifetime counters then give no
+        # observed hit rate and zero logged time delta, not lifetime totals.
+        stale = {
+            **missing,
+            'chunk_cache_before': snapshot(1),
+            'chunk_cache': snapshot(1),
+        }
         legacy = {**missing, 'chunk_cache': snapshot(0, after=True)}
         # A legacy round contributes double the work, so the mixed result
         # must average all measured rounds, not just keep the first one.
@@ -101,6 +109,8 @@ class ChunkCacheSummaryTests(unittest.TestCase):
             for label, runs, columns in (
                 ('short warm-up', [short], expected),
                 ('long warm-up', [long], expected),
+                ('same logged sample', [stale],
+                 ['None'] * 3 + ['6.0', '9.0', '20.0', '0.0', '0.0', '4.0']),
                 ('legacy', [legacy], legacy_expected),
                 ('null before', [{**legacy, 'chunk_cache_before': None}], legacy_expected),
                 ('mixed', [missing, long, legacy, short], mixed_expected),
