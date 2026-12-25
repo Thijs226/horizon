@@ -157,6 +157,69 @@ class PlanTests(unittest.TestCase):
         self.assertEqual([action[0] for action in actions], ["reopen", "edit", "comment"])
         self.assertIn(f"2026-12-25 `{'b' * 9}`", actions[1][1])
 
+    def failures(self, names):
+        found = result(leg(1), leg(2))
+        found["failed"] = {name: (PANIC, None) for name in names}
+        return found
+
+    def test_hidden_failures_are_not_new_on_each_run(self):
+        names = [f"test::{i:03d}" for i in range(205)]
+        found = self.failures(names)
+        [(action, text)] = self.plan(found, None)
+        self.assertIn("and 5 more: see the run.", text)
+        for _ in range(3):
+            actions = self.plan(found, issue(text))
+            self.assertEqual([a[0] for a in actions], ["edit"])
+            text = actions[0][1]
+        edit, comment = self.plan(self.failures(names + ["test::new"]), issue(text))
+        self.assertIn("New since the last run:", comment[1])
+        self.assertIn("- `test::new`", comment[1])
+        self.assertNotIn("- `test::204`", comment[1])
+        self.assertEqual([a[0] for a in self.plan(self.failures(names[:2]), issue(edit[1]))], ["edit"])
+
+    def test_large_inexact_set_changes_are_not_named_as_new(self):
+        names = [f"test::{i:04d}::" + "x" * 120 for i in range(500)]
+        found = self.failures(names)
+        [(action, text)] = self.plan(found, None)
+        actions = self.plan(found, issue(text))
+        self.assertEqual([a[0] for a in actions], ["edit"])
+        text = actions[0][1]
+        changed = self.failures(names[:-1] + ["test::replacement"])
+        edit, comment = self.plan(changed, issue(text))
+        self.assertIn("Failing test set changed", comment[1])
+        self.assertNotIn("New since the last run:", comment[1])
+        self.assertNotIn("test::replacement", comment[1])
+        self.assertEqual([a[0] for a in self.plan(changed, issue(edit[1]))], ["edit"])
+        small = self.failures([names[-2]])
+        edit, comment = self.plan(small, issue(edit[1]))
+        self.assertNotIn("New since the last run:", comment[1])
+        self.assertEqual([a[0] for a in self.plan(small, issue(edit[1]))], ["edit"])
+        edit, comment = self.plan(found, issue(edit[1]))
+        self.assertIn("New since the last run:", comment[1])
+        self.assertNotIn(f"- `{names[-2]}`", comment[1])
+
+    def test_legacy_truncated_body_migrates_without_false_news(self):
+        names = [f"test::{i:03d}" for i in range(205)]
+        visible = summary.body(self.failures(names[:200]), COMMIT, RUN, DAY)
+        legacy = "\n".join(line for line in visible.splitlines() if not line.startswith("<!--")) + "\n"
+        legacy = legacy.replace("200 failed", "205 failed")
+        legacy += "\nand 5 more: see the run.\n"
+        actions = self.plan(self.failures(names), issue(legacy))
+        self.assertEqual([a[0] for a in actions], ["edit"])
+        self.assertEqual([a[0] for a in self.plan(self.failures(names), issue(actions[0][1]))], ["edit"])
+
+    def test_issue_body_stays_within_budget_with_long_rows(self):
+        names = [f"test::{i:03d}::" + "x" * 210 for i in range(400)]
+        found = self.failures(names[:200])
+        found["stale"] = {name: ("no longer exists", "tools/ci/ignored-tests/" + "p" * 100 + ".txt")
+                          for name in names[200:]}
+        found["missing"] = ["a report that is not one of this run's jobs"] * 1000
+        text = self.plan(found, None)[0][1]
+        self.assertLessEqual(len(text.encode("utf-8")), 65536)
+        for heading in ("**Failing:**", "**Rows to take off:**", "**Results incomplete:**", "see the run"):
+            self.assertIn(heading, text)
+        self.assertEqual([a[0] for a in self.plan(found, issue(text))], ["edit"])
+
 
 class MainTests(unittest.TestCase):
     def run_main(self, issues, reports, *options, expected=EXPECTED):

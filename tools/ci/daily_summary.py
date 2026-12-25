@@ -7,7 +7,8 @@ Reads the reports the legs wrote (tools/ci/daily_each.py), one JSON file per leg
 one issue in step with them: opened, or opened again, when something is red; its text rewritten by every red run;
 closed when every test has a result and nothing is red. Which tests those are comes from the rows of
 tools/ci/ignored-tests/ in this checkout, leg by leg, not from what the legs say about themselves. A comment only
-when a test fails that the issue did not name yet, so its followers hear of news, not of every night.
+when a test newly fails, or when the failing set changes and its previous identities could not all be retained, so its
+followers hear of news, not of every night.
 
 What it writes is test names, panic locations (`path:line:column`), policy files and numbers. A report that names a
 test its leg has no row for is not used at all; any other value that hasn't its shape is left out. The issue is found by its title and its
@@ -18,6 +19,7 @@ is written: a run without all its results is never a green one.
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import re
 import subprocess
@@ -35,7 +37,11 @@ SHARD = re.compile(r"[a-z0-9-]{1,60}#\d{1,3}of\d{1,3}")
 ENDED = re.compile(r"timed out|signal \d{1,3}")
 # A row of the issue's own table, to carry over when a test was first seen failing.
 SEEN = re.compile(r"^\| `([\w:]+)` \| .* \| (\d{4}-\d\d-\d\d `[0-9a-f]{9}`) \|$", re.M | re.ASCII)
-ROWS = 200  # an issue holds 65,536 characters
+ROWS = 200
+BODY_BYTES = 65536  # an issue holds 65,536 characters; bytes are a conservative bound
+STATE_BYTES = 16 * 1024
+FAILURE_STATE = re.compile(r"^<!-- daily-failures ([0-9a-f]{64}) (.*) -->$", re.M)
+FAILURE_COUNT = re.compile(r"^\d+ tests passed, (\d+) failed, \d+ known failures\.$", re.M)
 
 
 def shaped(shape, value):
@@ -130,32 +136,102 @@ def is_red(result):
     return bool(result["failed"] or result["stale"] or result["missing"])
 
 
+def names_digest(names):
+    return hashlib.sha256(json.dumps(sorted(names), separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def failure_state(names, visible):
+    """Keep the omitted names when they fit; otherwise keep only the fingerprint of the whole failing set."""
+    omitted = json.dumps(sorted(set(names) - visible), separators=(",", ":"))
+    prefix = f"<!-- daily-failures {names_digest(names)} "
+    state = prefix + omitted + " -->"
+    return state if len(state.encode("utf-8")) + 1 <= STATE_BYTES else prefix + "null -->"
+
+
+def previous_failures(old):
+    """(All previous names, or None if unknown; fingerprint, or None for a legacy body)."""
+    visible = set(dict(SEEN.findall(old)))
+    if match := FAILURE_STATE.search(old):
+        digest, raw = match.groups()
+        try:
+            omitted = json.loads(raw)
+        except ValueError:
+            omitted = None
+        if isinstance(omitted, list) and all(isinstance(name, str) for name in omitted):
+            names = visible | set(omitted)
+            if names_digest(names) == digest:
+                return names, digest
+        return None, digest
+    # In a pre-state body the count tells us whether the table contained every name.
+    if match := FAILURE_COUNT.search(old):
+        if int(match[1]) != len(visible):
+            return None, None
+    return visible, None
+
+
+def line_bytes(lines):
+    return sum(len(line.encode("utf-8")) + 1 for line in lines)
+
+
+def append_sections(lines, sections):
+    """Keep each section heading and the omitted count, sharing the remaining byte budget among the rows."""
+    def omitted_count(n):
+        return f"\nand {n} more: see the run."
+
+    remaining = BODY_BYTES - STATE_BYTES - line_bytes(lines) - sum(
+        line_bytes(heading) + line_bytes([omitted_count(total)]) for heading, rows, total in sections)
+    sizes = [line_bytes(rows) for _, rows, _ in sections]
+    limits = {}
+    # Small sections keep all their rows; large ones share the remaining space.
+    for left, index in enumerate(sorted(range(len(sections)), key=sizes.__getitem__), 1):
+        limits[index] = min(sizes[index], max(0, remaining) // (len(sections) - left + 1))
+        remaining -= limits[index]
+    for index, (heading, rows, total) in enumerate(sections):
+        lines.extend(heading)
+        used = shown = 0
+        for row in rows:
+            size = line_bytes([row])
+            if used + size > limits[index]:
+                break
+            lines.append(row)
+            used += size
+            shown += 1
+        if shown < total:
+            lines.append(omitted_count(total - shown))
+
+
 def body(result, commit, run_url, now, old=""):
-    """The issue's text. `old` is its text so far: a test keeps the day and commit it was first seen failing."""
+    """The issue's text. `old` is its text so far: a visible test keeps the day and commit it was first seen failing."""
     first = dict(SEEN.findall(old))
     today = f"{now:%Y-%m-%d} `{commit[:9]}`"
     lines = ["🤖 Agent: written by `tools/ci/daily_summary.py` (daily-tests workflow) after every red run; it closes "
              "itself when all is green.", "",
              f"Last run: {now:%Y-%m-%d %H:%M} UTC on `{commit[:9]}`, {run_url}", "",
              f"{result['passed']} tests passed, {len(result['failed'])} failed, {result['known']} known failures."]
+    sections = []
     if result["missing"]:
-        lines += ["", "**Results incomplete:**", ""] + [f"- {text}" for text in result["missing"]]
+        sections.append((["", "**Results incomplete:**", ""], [f"- {text}" for text in result["missing"]],
+                         len(result["missing"])))
     if result["failed"]:
-        lines += ["", "**Failing:**", "", "| Test | Where | First seen |", "| --- | --- | --- |"]
+        rows = []
         for test, (panic, ended) in sorted(result["failed"].items())[:ROWS]:
             where = ", ".join([*([f"`{panic}`"] if panic else []), *([ended] if ended else [])]) or "not reported"
-            lines.append(f"| `{test}` | {where} | {first.get(test, today)} |")
-        if len(result["failed"]) > ROWS:
-            lines.append(f"\nand {len(result['failed']) - ROWS} more: see the run.")
+            rows.append(f"| `{test}` | {where} | {first.get(test, today)} |")
+        sections.append((["", "**Failing:**", "", "| Test | Where | First seen |", "| --- | --- | --- |"], rows,
+                         len(result["failed"])))
     if result["stale"]:
-        lines += ["", "**Rows to take off:**", ""]
-        lines += [f"- `{test}` {what}" + (f": `{policy}`" if policy else "")
-                  for test, (what, policy) in sorted(result["stale"].items())[:ROWS]]
+        rows = [f"- `{test}` {what}" + (f": `{policy}`" if policy else "")
+                for test, (what, policy) in sorted(result["stale"].items())[:ROWS]]
+        sections.append((["", "**Rows to take off:**", ""], rows, len(result["stale"])))
     if result["unsteady"]:
-        lines += ["", "**Failed once, passed on the second try** (not counted as failing):", ""]
-        lines += [f"- `{test}`" for test in sorted(result["unsteady"])[:20]]
-    if skipped := daily_each.skip_lines(result["skipped"]):
-        lines += ["", *skipped]
+        sections.append((["", "**Failed once, passed on the second try** (not counted as failing):", ""],
+                         [f"- `{test}`" for test in sorted(result["unsteady"])[:20]], len(result["unsteady"])))
+    for reason, why in daily_each.SKIPPED.items():
+        if tests := sorted(test for test, row in result["skipped"].items() if row.reason == reason):
+            sections.append((["", f"{len(tests)} skipped: {why}"], [f"- `{test}`" for test in tests], len(tests)))
+    append_sections(lines, sections)
+    visible = set(dict(SEEN.findall("\n".join(lines))))
+    lines.append(failure_state(result["failed"], visible))
     return "\n".join(lines) + "\n"
 
 
@@ -170,11 +246,15 @@ def plan(result, issue, commit, run_url, now):
     old = old if state == "open" else ""
     actions = [("reopen",)] if state == "closed" else []
     actions.append(("edit", body(result, commit, run_url, now, old)))
-    new = sorted(result["failed"].keys() - dict(SEEN.findall(old)).keys())
-    if new or state == "closed":
+    previous, digest = previous_failures(old)
+    new = sorted(result["failed"].keys() - previous) if previous is not None else []
+    changed = previous is None and digest is not None and names_digest(result["failed"]) != digest
+    if new or changed or state == "closed":
         named = "\n".join(f"- `{test}`" for test in new[:20]) + (f"\n- and {len(new) - 20} more" if len(new) > 20 else "")
         actions.append(("comment", f"🤖 Agent: red on `{commit[:9]}`, {run_url}\n\n"
-                        + (f"New since the last run:\n\n{named}\n" if new else "See the text above.\n")))
+                        + (f"New since the last run:\n\n{named}\n" if new else
+                           "Failing test set changed; the previous list was incomplete. See the text above.\n"
+                           if changed else "See the text above.\n")))
     return actions
 
 
