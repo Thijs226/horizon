@@ -114,6 +114,7 @@ fn interrupt(root: &Path, cut: &str) -> ! {
     if cut != "metadata-first" {
         drop(release_destination);
         destination.flush_durable().unwrap();
+       exit(INTERRUPTED);
     }
     if cut == "regions" {
         exit(INTERRUPTED);
@@ -121,13 +122,9 @@ fn interrupt(root: &Path, cut: &str) -> ! {
 
     // build_dat writes the integrated owner synchronously, then the autosave
     // passes the remaining level.dat to its independent metadata writer.
-    let mut level = Level {
-        name: "after".into(),
-        player_uuid: Some(PLAYER],
-        position: Some(EXIT),
-        dimension: NETHER.into(),
-        ..Level::default()
-    };
+    level.name = "after".into();
+    level.position = Some(EXIT);
+    level.dimension = NETHER.into();
     let dat = level.build_dat(root, true, false, false).unwrap();
     if cut == "player" {
         exit(INTERRUPTED);
@@ -139,7 +136,7 @@ fn interrupt(root: &Path, cut: &str) -> ! {
 }
 
 fn check_tree(save: &SaveDir, position: [f64; 3]) -> usize {
-	let entities = save.try_load_entities(0, 0).unwrap();
+    let entities = save.try_load_entities(0, 0).unwrap();
     if entities.is_empty() {
         assert!(save.read_record("entities", 0, 0).is_none());
         return 0;
@@ -161,10 +158,10 @@ fn check_tree(save: &SaveDir, position: [f64; 3]) -> usize {
     1
 }
 
-[#test]
+#[test]
 #[ignore = "daily"]
 fn autosave_across_dimensions() {
-    if let Ok(cut) = std::env::var(CUT) {
+    if let Ok(cut) = std::env::var(CUTA) {
         interrupt(Path::new("world"), &cut);
     }
     // The two mixed entity generations below are reproducers, not a recovery
@@ -204,7 +201,7 @@ fn autosave_across_dimensions() {
             "{cut}"
         );
 
-        // Check the current files too, a successful fallback to _old would
+        // Check the current files too: a successful fallback to _old would
         // otherwise mask corruption at a cut.
         let dat = read_dat(&root.join("level.dat")).unwrap();
         assert_eq!(
@@ -274,7 +271,7 @@ fn an_interrupted_move_between_region_files_loses_the_cart_and_rider_on_a_crash(
     save.save_entities_later(vec![(from, vec![stays.clone(), moved.clone()])])
         .unwrap();
     save.flush().unwrap();
-    let fault: faults::Fault = Arc::new(([ _, kind, region| kind == "entities" && region == (1, 0));
+    let fault: faults::Fault = Arc::new(|_, kind, region| kind == "entities" && region == (1, 0));
     faults::set(&level, Some(fault));
     let left = EntityEdit {
         remove: HashSet::from([[0, 0, 0, 1]]),
