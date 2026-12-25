@@ -3645,6 +3645,15 @@ def end_clock_commands():
             # End pause/rate operations must leave the Overworld state alone.
             cmd('/time pause'), cmd('/time pause'), cmd('/time resume'),
             cmd('/time rate 2'), cmd('/time rate 2'), cmd('/time rate 1'),
+            # The shipped early_game timeline does not repeat. queryTimelineTicks
+            # prints all its ticks, but wraps the command result modulo Integer.MAX_VALUE.
+            cmd('/time of minecraft:overworld set 2147483647t', expect_result=2147483647),
+            cmd('/time of minecraft:overworld query minecraft:early_game', expect_result=0),
+            cmd('/time of minecraft:overworld add 1t', expect_result=1),
+            cmd('/time of minecraft:overworld query minecraft:early_game', expect_result=1),
+            cmd('/time of minecraft:overworld query minecraft:day', expect_result=11648),
+            cmd('/time of minecraft:overworld query minecraft:day repetition', expect_result=89478),
+            cmd('/time of minecraft:overworld set 30000', expect_result=30000),
             cmd('/time set day'), cmd('/time query minecraft:day'),
             *setup('/execute store result score elapsed audit_time run time query gametime',
                    '/scoreboard players operation elapsed audit_time -= before audit_time'),
