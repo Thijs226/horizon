@@ -6,6 +6,8 @@ import sys
 import tempfile
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from pathlib import Path
 from unittest.mock import patch
 
@@ -197,6 +199,138 @@ class WorldPlayersTests(unittest.TestCase):
         self.assertEqual({p: p.read_bytes() for p in (self.world / 'players').rglob('*')
                           if p.is_file()}, originals)
 
+    def test_sibling_history_cannot_be_a_custom_map_destination(self):
+        other = self.world.parent / 'other'
+        (other / 'players/data').mkdir(parents=True)
+        (other / 'players/data' / f'{self.players[0]}.dat').write_bytes(
+            player_file((3, 64, 4), 'minecraft:overworld', 'synthetic sibling profile'))
+        wp.assign(other, 1)
+        history = other / '.horizon-bot-uuids.json'
+        previous = history.read_bytes()
+        originals = {p: p.read_bytes() for p in (self.world / 'players').rglob('*') if p.is_file()}
+        targets = [history]
+        alias = self.world.parent / 'sibling-map.json'
+        try:
+            alias.symlink_to(history)
+        except (OSError, NotImplementedError):
+            pass  # The direct case is required even on systems without symlink privileges.
+        else:
+            targets.append(alias)
+        for target in targets:
+            with self.subTest(target=target):
+                result = subprocess.run(
+                    [sys.executable, str(wp.ROOT / 'tools/world_players.py'), str(self.world),
+                     '1', '--map', str(target)],
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('reserved bot UUID history', result.stderr)
+                self.assertEqual(history.read_bytes(), previous)
+                self.assertEqual({p: p.read_bytes() for p in (self.world / 'players').rglob('*') if p.is_file()},
+                                 originals)
+        # A map also must not put player data into another copy's coordination file.
+        lock = other / '.horizon-bot-uuids.lock'
+        result = subprocess.run(
+            [sys.executable, str(wp.ROOT / 'tools/world_players.py'), str(self.world),
+             '1', '--map', str(lock)],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('reserved bot UUID preparation lock', result.stderr)
+        self.assertEqual(lock.read_bytes(), b'')
+        self.assertEqual({p: p.read_bytes() for p in (self.world / 'players').rglob('*') if p.is_file()},
+                         originals)
+        self.assertEqual(wp.assign(other, 1, prefix='Again')['Again0']['source'], self.players[0])
+
+    def test_overlapping_preparations_cannot_lose_a_successful_clones_history(self):
+        # Hold a real assign after scanning its original files. The other process
+        # must fail before cloning; after release, it can retry normally.
+        entered, release = Event(), Event()
+        scan = wp.recent_players
+
+        def pause(world):
+            players = scan(world)
+            entered.set()
+            if not release.wait(25):
+                raise RuntimeError('fixture did not release the first preparation')
+            return players
+
+        with ThreadPoolExecutor(max_workers=1) as pool, patch.object(wp, 'recent_players', pause):
+            first = pool.submit(wp.assign, self.world, 1, 'First')
+            try:
+                self.assertTrue(entered.wait(10))
+                result = subprocess.run(
+                    [sys.executable, str(wp.ROOT / 'tools/world_players.py'), str(self.world),
+                     '1', '--prefix', 'Second'],
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('preparation', result.stderr)
+                self.assertFalse((self.world / 'players/data' / f'{wp.offline_uuid("Second0")}.dat').exists())
+            finally:
+                release.set()
+            self.assertEqual(first.result(timeout=10)['First0']['source'], self.players[4])
+
+        # The empty stable lock name is not a permanent reservation.
+        second = wp.assign(self.world, 1, prefix='Second')
+        self.assertEqual(second['Second0']['source'], self.players[4])
+        history = self.world / '.horizon-bot-uuids.json'
+        self.assertEqual(set(json.loads(history.read_text())),
+                         {str(wp.offline_uuid('First0')), str(wp.offline_uuid('Second0'))})
+        self.assertEqual(wp.assign(self.world, 1, prefix='Third')['Third0']['source'], self.players[4])
+        # OS locks are also released if the preparing process exits unexpectedly.
+        code = ("from tools import world_players as wp; from pathlib import Path; import sys\n"
+                "with wp.preparation_lock(Path(sys.argv[1])):\n print('held', flush=True); input()")
+        with subprocess.Popen([sys.executable, '-c', code, str(self.world)], cwd=wp.ROOT,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as holder:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                ready = pool.submit(holder.stdout.readline)
+                try:
+                    self.assertEqual(ready.result(timeout=10).strip(), 'held')
+                finally:
+                    if holder.poll() is None:
+                        holder.terminate()
+                    holder.wait(timeout=10)
+        self.assertEqual(wp.assign(self.world, 1, prefix='Fourth')['Fourth0']['source'], self.players[4])
+
+    def test_preparation_lock_refuses_nonregular_or_nonempty_paths(self):
+        lock = self.world / '.horizon-bot-uuids.lock'
+        lock.mkdir()
+        with self.assertRaisesRegex(RuntimeError, 'preparation lock'):
+            wp.assign(self.world, 1)
+        lock.rmdir()
+        lock.write_text('leave me alone')
+        with self.assertRaisesRegex(RuntimeError, 'preparation lock'):
+            wp.assign(self.world, 1)
+        self.assertEqual(lock.read_text(), 'leave me alone')
+        lock.unlink()
+        external = self.world.parent / 'unrelated.txt'
+        external.write_text('unrelated')
+        try:
+            lock.symlink_to(external)
+        except (OSError, NotImplementedError):
+            pass
+        else:
+            with self.assertRaisesRegex(RuntimeError, 'preparation lock'):
+                wp.assign(self.world, 1)
+            self.assertEqual(external.read_text(), 'unrelated')
+            self.assertTrue(lock.is_symlink())
+            lock.unlink()
+        empty = self.world.parent / 'empty-unrelated.txt'
+        empty.touch()
+        try:
+            os.link(empty, lock)
+        except (OSError, NotImplementedError):
+            pass
+        else:
+            with self.assertRaisesRegex(RuntimeError, 'preparation lock'):
+                wp.assign(self.world, 1)
+            self.assertTrue(os.path.samefile(lock, empty))
+            self.assertEqual(empty.read_bytes(), b'')
+            lock.unlink()
+        self.assertFalse((self.world / 'players/data' / f'{wp.offline_uuid("Bot0")}.dat').exists())
+        self.assertEqual(wp.assign(self.world, 1)['Bot0']['source'], self.players[4])
+
     def test_world_local_history_does_not_exclude_a_sibling_offline_player(self):
         script = str(wp.ROOT / 'tools' / 'world_players.py')
         first = subprocess.run([sys.executable, script, str(self.world), '2'],
@@ -298,7 +432,7 @@ class WorldPlayersTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'bot UUID history.*fresh world copy'):
                 wp.assign(self.world, 1, prefix='Clone')
         self.assertEqual(history.read_bytes(), previous)
-        self.assertEqual({p.name for p in self.world.iterdir()}, {'players', history.name})
+        self.assertEqual({p.name for p in self.world.iterdir()}, {'players', history.name, '.horizon-bot-uuids.lock'})
 
     def test_preparation_and_history_failures_keep_both_reasons_for_callers(self):
         history = self.world / '.horizon-bot-uuids.json'
