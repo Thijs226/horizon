@@ -141,14 +141,24 @@ class BuildFileTests(unittest.TestCase):
 
     def test_a_manifest_preserves_quoted_command_block_payloads(self):
         command = """minecraft:command_block{Command:"execute if data storage fixture:test {key:'a  b'} run say matched"}"""
-        fill = 'minecraft:command_block{Command:"say alpha  beta"}'
-        m, _ = self.run_build(self.manifest([
-            {'tick': 1, 'action': 'command', 'command': f'setblock 0 0 0 {command}'},
-            {'tick': 2, 'action': 'command', 'command': f'fill -1 0 0 1 0 1 {fill}'},
-        ]))
+        block = 'minecraft:command_block{Command:"say alpha  beta"}'
         ox, oy, oz = rd.ORIGIN
-        self.assertEqual(m['events'][1], [f'setblock {ox} {oy} {oz} {command}'])
-        self.assertEqual(m['events'][2], [f'fill {ox - 1} {oy} {oz} {ox + 1} {oy} {oz + 1} {fill}'])
+        cases = [
+            (f'setblock 0 0 0 {command}', f'setblock {ox} {oy} {oz} {command}'),
+            (f'fill -1 0 0 1 0 1 {block}', f'fill {ox - 1} {oy} {oz} {ox + 1} {oy} {oz + 1} {block}'),
+            (f'/setblock -1 0 2 {block}  ', f'setblock {ox - 1} {oy} {oz + 2} {block}  '),
+            (f'fill 0 0 0 -1 2 3  {block}', f'fill {ox} {oy} {oz} {ox - 1} {oy + 2} {oz + 3}  {block}'),
+            (f'clone 0 0 0 1 1 1 -2 0 3 filtered {block}',
+             f'clone {ox} {oy} {oz} {ox + 1} {oy + 1} {oz + 1} {ox - 2} {oy} {oz + 3} filtered {block}'),
+            ('say alpha  beta', 'say alpha  beta'),
+        ]
+        m, _ = self.run_build(self.manifest([
+            {'tick': tick, 'action': 'command', 'command': line}
+            for tick, (line, _) in enumerate(cases, 1)
+        ]))
+        for tick, (line, expected) in enumerate(cases, 1):
+            with self.subTest(line=line):
+                self.assertEqual(m['events'][tick], [expected])
 
     def test_a_schematic_block_entity_keeps_its_tag_types(self):
         custom = compound(tag(11, 'ids', struct.pack('>iii', 2, 1, 2)), tag(12, 'big', struct.pack('>iq', 1, 5)),
@@ -243,19 +253,6 @@ class BuildFileTests(unittest.TestCase):
         self.assertEqual(rd.move('say hi', (10, 20, 30)), 'say hi')
         with self.assertRaises(SystemExit):
             rd.move('data merge block 0 0 0 {Lock:"x"}', (10, 20, 30))
-
-    def test_moving_a_command_preserves_the_suffix_after_its_coordinates(self):
-        block = 'minecraft:command_block{Command:"say alpha  beta"}'
-        cases = [
-            (f'/setblock -1 0 2 {block}  ', f'setblock 9 20 32 {block}  '),
-            (f'fill 0 0 0 -1 2 3  {block}', f'fill 10 20 30 9 22 33  {block}'),
-            (f'clone 0 0 0 1 1 1 -2 0 3 filtered {block}',
-             f'clone 10 20 30 11 21 31 8 20 33 filtered {block}'),
-            ('say alpha  beta', 'say alpha  beta'),
-        ]
-        for line, expected in cases:
-            with self.subTest(line=line):
-                self.assertEqual(rd.move(line, (10, 20, 30)), expected)
 
     def test_moving_a_command_still_refuses_incomplete_or_non_integer_offsets(self):
         for line in ('setblock 0 ~ 0 stone', 'setblock 0 ^1 0 stone', 'setblock 0 0.5 0 stone',
