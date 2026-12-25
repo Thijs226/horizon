@@ -14,6 +14,8 @@ side. With --require-win, no-signal also exits 2.
 The evidence bar (docs/memory-benchmark.md): a win needs every adjacent
 interleaved pair to agree, >= 4 pairs, and a matching hash printed by
 every run; anything less is no-signal (exit 2 with --require-win).
+--callgrind-only skips the paired run records and cannot be combined
+with --require-win.
 """
 
 import argparse
@@ -31,10 +33,11 @@ def main(argv=None):
                     help="results dir containing run records or Callgrind files (or its parent)")
     ap.add_argument("--higher-better", action="append", default=[],
                     help="metric-key substring that is higher-is-better (repeatable)")
-    ap.add_argument("--require-win", action="store_true",
-                    help="exit 2 unless some metric wins every adjacent pair")
-    ap.add_argument("--callgrind-only", action="store_true",
-                    help="only parse callgrind-*.txt Ir totals, skip run records")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--require-win", action="store_true",
+                      help="exit 2 unless some metric wins every adjacent pair")
+    mode.add_argument("--callgrind-only", action="store_true",
+                      help="only parse callgrind-*.txt Ir totals, skip run records")
     args = ap.parse_args(argv)
 
     results = args.results
