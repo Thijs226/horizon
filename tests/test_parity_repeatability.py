@@ -1,5 +1,7 @@
 import io
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -200,6 +202,46 @@ class ArtifactFileTests(unittest.TestCase):
             left.write_text(a + b, encoding="utf-8")
             right.write_text(b + a, encoding="utf-8")
             self.assertEqual(repeatability.compare_artifacts(left, right), (True, None))
+
+    def test_nonstandard_nan_tick_does_not_break_decimal_tick_order(self):
+        # The decoder already tolerates the non-JSON NaN constant inside tick dumps.
+        # It is unordered and unequal to itself; keep that comparison while letting
+        # actual numeric ticks establish the first difference.
+        with tempfile.TemporaryDirectory() as tmp:
+            left, right = Path(tmp) / "run1.jsonl", Path(tmp) / "run2.jsonl"
+            a = '{"tick":NaN,"v":1}\n{"tick":0.5,"v":1}\n{"tick":10,"v":1}\n'
+            left.write_text(a, encoding="utf-8")
+            for b, expected in (
+                (a, "tick nan, tick:"),
+                ('{"tick":10,"v":2}\n{"tick":0.5,"v":2}\n{"tick":NaN,"v":1}\n', "tick 0.5, v:"),
+            ):
+                with self.subTest(b=b):
+                    right.write_text(b, encoding="utf-8")
+                    result = subprocess.run(
+                        [sys.executable, repeatability.__file__, "check", str(left), str(right), "--json"],
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertEqual(result.stderr, "")
+                    self.assertEqual(result.returncode, 1)
+                    report = json.loads(result.stdout)
+                    self.assertFalse(report["identical"])
+                    self.assertIn(expected, report["first_difference"])
+
+    def test_infinite_ticks_keep_numeric_order_with_decimal_ticks(self):
+        # Unlike NaN, infinities have a numeric order, even against a Decimal.
+        with tempfile.TemporaryDirectory() as tmp:
+            left, right = Path(tmp) / "run1.jsonl", Path(tmp) / "run2.jsonl"
+            left.write_text('{"tick":Infinity,"v":1}\n{"tick":0.5,"v":1}\n{"tick":-Infinity,"v":1}\n',
+                            encoding="utf-8")
+            for b, where in (
+                ('{"tick":Infinity,"v":2}\n{"tick":0.5,"v":2}\n{"tick":-Infinity,"v":2}\n', "tick -inf"),
+                ('{"tick":Infinity,"v":2}\n{"tick":0.5,"v":2}\n{"tick":-Infinity,"v":1}\n', "tick 0.5"),
+            ):
+                with self.subTest(b=b):
+                    right.write_text(b, encoding="utf-8")
+                    identical, found = repeatability.compare_artifacts(left, right)
+                    self.assertFalse(identical)
+                    self.assertEqual(found[:2], (where, "v"))
 
     def test_plain_text_starting_with_a_bracket_compares_as_text(self):
         with tempfile.TemporaryDirectory() as tmp:

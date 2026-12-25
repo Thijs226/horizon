@@ -114,10 +114,12 @@ def first_difference(left, right, *, plain_text=True):
 
         def order(key):
             dimension, tick = key
-            # Ticks sort numerically where they are numbers; a dump mixing int and str ticks
-            # must not raise comparing them (the keys are simply different ticks then).
-            return (0, tick, "", str(dimension)) if isinstance(tick, (int, float, Decimal)) and not isinstance(tick, bool) \
-                else (1, 0, str(tick), str(dimension))
+            # Ticks sort numerically where they are ordered numbers. The decoder tolerates
+            # the nonstandard NaN constant, but it is unordered (and comparing it to Decimal
+            # can raise). Sort it with nonnumeric ticks without changing how it compares.
+            if isinstance(tick, (int, float, Decimal)) and not isinstance(tick, bool) and tick == tick:
+                return (0, tick, "", str(dimension))
+            return (1, 0, str(tick), str(dimension))
 
         def present(rows):
             return rows[0] if len(rows) == 1 else rows
