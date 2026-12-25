@@ -116,7 +116,7 @@ def first_difference(left, right, *, plain_text=True):
             dimension, tick = key
             # Ticks sort numerically where they are numbers; a dump mixing int and str ticks
             # must not raise comparing them (the keys are simply different ticks then).
-            return (0, tick, "", str(dimension)) if isinstance(tick, (int, float)) and not isinstance(tick, bool) \
+            return (0, tick, "", str(dimension)) if isinstance(tick, (int, float, Decimal)) and not isinstance(tick, bool) \
                 else (1, 0, str(tick), str(dimension))
 
         def present(rows):
@@ -162,9 +162,8 @@ def load_artifact(path):
     # Python also accepts bare non-finite floats, which are outside JSON.
     if stripped not in ("NaN", "Infinity", "-Infinity"):
         try:
-            # Compare scalar decimals without binary float rounding or overflow.
-            parse_float = float if stripped.startswith(("{", "[")) else Decimal
-            return json.loads(text, parse_float=parse_float), True
+            # Compare decimals at every depth without binary float rounding or overflow.
+            return json.loads(text, parse_float=Decimal), True
         except (json.JSONDecodeError, InvalidOperation):
             pass
     if stripped.startswith(("{", "[")):
@@ -172,8 +171,8 @@ def load_artifact(path):
         try:
             for line in text.splitlines():
                 if line.strip():
-                    rows.append(json.loads(line))
-        except json.JSONDecodeError:
+                    rows.append(json.loads(line, parse_float=Decimal))
+        except (json.JSONDecodeError, InvalidOperation):
             return text, False
         if _is_tick_dump(rows):
             return rows, True

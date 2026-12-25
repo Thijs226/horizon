@@ -131,6 +131,76 @@ class ArtifactFileTests(unittest.TestCase):
                     else:
                         self.assertIn(f"at <document>, {field}:", report["first_difference"])
 
+    def test_check_compares_nested_json_numbers_as_values(self):
+        cases = [
+            ('{"seed":9007199254740993}', '{"seed":9007199254740993.0}', 0, None),
+            ('{"seed":9007199254740992.0}', '{"seed":9007199254740993.0}', 1, 'seed'),
+            ('[{"seeds":[9007199254740993]}]', '[{"seeds":[9007199254740993.0]}]', 0, None),
+            ('[{"seeds":[9007199254740992.0]}]', '[{"seeds":[9007199254740993.0]}]', 1, '[0].seeds[0]'),
+            ('{"value":1e400}', '{"value":2e400}', 1, 'value'),
+            ('{"value":1e-400}', '{"value":2e-400}', 1, 'value'),
+            ('{"pos":[0.125,64.0,1.5]}', '{"pos":[0.125,64,1.5]}', 0, None),
+            ('{"on":true}', '{"on":1.0}', 1, 'on'),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            left, right = Path(tmp) / "run1.json", Path(tmp) / "run2.json"
+            for a, b, expected, field in cases:
+                with self.subTest(a=a, b=b):
+                    left.write_text(a + "\n", encoding="utf-8")
+                    right.write_text(b + "\n", encoding="utf-8")
+                    with redirect_stdout(io.StringIO()) as out:
+                        code = repeatability.main(["check", str(left), str(right), "--json"])
+                    report = json.loads(out.getvalue())
+                    self.assertEqual(code, expected, report)
+                    self.assertEqual(report["identical"], expected == 0)
+                    if field is None:
+                        self.assertIsNone(report["first_difference"])
+                    else:
+                        self.assertIn(f"at <document>, {field}:", report["first_difference"])
+
+    def test_tick_jsonl_compares_decimal_fields_by_value(self):
+        cases = [
+            ('{"tick":1,"seed":9007199254740993}', '{"tick":1,"seed":9007199254740993.0}', 0, None),
+            ('{"tick":1,"seed":9007199254740992.0}', '{"tick":1,"seed":9007199254740993.0}', 1, 'seed'),
+            ('{"tick":1,"value":1e400}', '{"tick":1,"value":2e400}', 1, 'value'),
+            ('{"tick":1,"pos":[0.125,64.0,1.5]}', '{"tick":1,"pos":[0.125,64,1.5]}', 0, None),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            left, right = Path(tmp) / "run1.jsonl", Path(tmp) / "run2.jsonl"
+            for a, b, expected, field in cases:
+                with self.subTest(a=a, b=b):
+                    # A second row forces the JSONL reader rather than the JSON document reader.
+                    tail = '\n{"tick":2,"seed":12345}\n'
+                    left.write_text(a + tail, encoding="utf-8")
+                    right.write_text(b + tail, encoding="utf-8")
+                    with redirect_stdout(io.StringIO()) as out:
+                        code = repeatability.main(["check", str(left), str(right), "--json"])
+                    report = json.loads(out.getvalue())
+                    self.assertEqual(code, expected, report)
+                    self.assertEqual(report["identical"], expected == 0)
+                    if field is None:
+                        self.assertIsNone(report["first_difference"])
+                    else:
+                        self.assertIn(f"at tick 1, {field}:", report["first_difference"])
+
+    def test_decimal_ticks_are_aligned_and_ordered_numerically(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            left, right = Path(tmp) / "run1.jsonl", Path(tmp) / "run2.jsonl"
+            left.write_text('{"tick":10,"v":1}\n{"tick":2.0,"v":1}\n', encoding="utf-8")
+            right.write_text('{"tick":2.0,"v":2}\n{"tick":10,"v":2}\n', encoding="utf-8")
+            identical, found = repeatability.compare_artifacts(left, right)
+            self.assertFalse(identical)
+            self.assertEqual(found[:2], ("tick 2.0", "v"))
+            right.write_text('{"tick":2,"v":1}\n{"tick":10.0,"v":1}\n', encoding="utf-8")
+            self.assertEqual(repeatability.compare_artifacts(left, right), (True, None))
+
+            # Distinct large decimal tick keys must not collapse into one duplicate-tick group.
+            a = '{"tick":9007199254740992.0,"v":1}\n'
+            b = '{"tick":9007199254740993.0,"v":2}\n'
+            left.write_text(a + b, encoding="utf-8")
+            right.write_text(b + a, encoding="utf-8")
+            self.assertEqual(repeatability.compare_artifacts(left, right), (True, None))
+
     def test_plain_text_starting_with_a_bracket_compares_as_text(self):
         with tempfile.TemporaryDirectory() as tmp:
             left = Path(tmp) / "a.log"
