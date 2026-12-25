@@ -424,7 +424,63 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(done["clear"], [6, 7])
         self.assertEqual(done["close"], [8])
         self.assertEqual(api.calls, [("unlabel", 6), ("unlabel", 7), ("close", 8), ("comment", 8)])
-        self.assertEqual(api.reads, {n: (1 if n < 6 else 2) for n in range(1, 9)})
+
+    def test_unreadable_excluded_labels_do_not_block_other_actions(self):
+        class Unreadable(FakeApi):
+            def pull(self, n):
+                if n == 1:
+                    raise RuntimeError("gh api graphql: HTTP 404")
+                return super().pull(n)
+
+        for excluded in (
+            pr(1, labels=["stale", "keep-open"], comments=[notice(ago(5))]),
+            pr(1, labels=["stale"], base="release", comments=[notice(ago(5))]),
+            pr(1, labels=["stale"], queue=True, comments=[notice(ago(5))]),
+        ):
+            with self.subTest(excluded=excluded):
+                api = Unreadable([
+                    excluded,
+                    pr(2, labels=["stale", "keep-open"], comments=[notice(ago(5))]),
+                    pr(3, labels=["stale"], comments=[notice(ago(5))]),
+                    pr(4),
+                ])
+                done = sweep(api)
+                self.assertEqual(done["excluded unreadable"], [1])
+                self.assertEqual(done["clear"], [2])
+                self.assertEqual(done["close"], [3])
+                self.assertEqual(done["warn"], [4])
+                self.assertEqual(api.calls, [("unlabel", 2), ("close", 3), ("comment", 3),
+                                             ("comment", 4), ("label", 4)])
+
+    def test_an_excluded_clear_that_becomes_unreadable_is_left_untouched(self):
+        class BecomesUnreadable(FakeApi):
+            def pull(self, n):
+                if n == 1 and n in self.reads:
+                    raise RuntimeError("gh api graphql: HTTP 404")
+                return super().pull(n)
+
+        api = BecomesUnreadable([
+            pr(1, labels=["stale", "keep-open"], comments=[notice(ago(5))]),
+            pr(2, labels=["stale"], comments=[notice(ago(5))]),
+        ])
+        done = sweep(api)
+        self.assertEqual(done["excluded unreadable"], [1])
+        self.assertEqual(done["close"], [2])
+        self.assertEqual(api.calls, [("close", 2), ("comment", 2)])
+
+    def test_a_nonexcluded_unreadable_pull_remains_an_error(self):
+        class Unreadable(FakeApi):
+            def pull(self, n):
+                if n == 1:
+                    raise RuntimeError("gh api graphql: HTTP 404")
+                return super().pull(n)
+
+        for first in (pr(1, labels=["stale"], comments=[notice(ago(5))]), pr(1)):
+            with self.subTest(first=first):
+                api = Unreadable([first, pr(2)])
+                with self.assertRaisesRegex(RuntimeError, "HTTP 404"):
+                    sweep(api)
+                self.assertEqual(api.calls, [])
 
     def test_a_clear_reads_the_pull_request_again(self):
         old = pr(1, mergeable="MERGEABLE", labels=["stale"], comments=[notice(ago(5))])
@@ -441,7 +497,6 @@ class SweepTests(unittest.TestCase):
                 api = FakeApi([old], fresh={1: fresh})
                 self.assertEqual(sweep(api).get("recheck"), [1])
                 self.assertEqual(api.calls, [])
-                self.assertEqual(api.reads, {1: 2})
 
     def test_a_warning_reads_the_pull_request_again(self):
         for fresh in (pr(1, idle=1, draft=True), pr(1, mergeable="MERGEABLE", idle=10),

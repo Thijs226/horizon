@@ -418,7 +418,17 @@ def sweep(api, days: dict, max_actions: int, now: datetime | None = None, wait=t
     todo = []
     for pr in prs:
         if labelled(pr):
-            pr = api.pull(pr["number"])  # the notice's marker is in the text, which the list leaves out
+            # The notice's marker is in the text, which the list leaves out.
+            try:
+                pr = api.pull(pr["number"])
+            except RuntimeError:
+                if not excluded(pr):
+                    raise
+                # The exclusion was known, but label provenance could not be
+                # read. Leave it untouched without blocking other PRs.
+                done.setdefault("excluded unreadable", []).append(pr["number"])
+                log(f"#{pr['number']} excluded unreadable (left untouched)")
+                continue
         action = decide(pr, now, days)
         if action in ORDER:
             todo.append((ORDER[action], pr["number"], action, pr))
@@ -431,7 +441,15 @@ def sweep(api, days: dict, max_actions: int, now: datetime | None = None, wait=t
             continue
         # The list is minutes old: a push, a comment, becoming ready, a label or a merge to main may
         # have changed it. Recheck even a clear: someone may have replaced our label with their own.
-        planned, pr = action, api.pull(n)
+        planned = action
+        try:
+            pr = api.pull(n)
+        except RuntimeError:
+            if not excluded(pr):
+                raise
+            done.setdefault("excluded unreadable", []).append(n)
+            log(f"#{n} excluded unreadable (left untouched)")
+            continue
         if pr["state"] != "OPEN" or (action := decide(pr, now, days)) != planned:
             done.setdefault("recheck", []).append(n)
             continue
