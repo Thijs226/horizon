@@ -130,7 +130,7 @@ fn take_watchdog_with_env(
     );
     g.watchdog_api = Some(next);
     g.watchdog_driver = None;
-    if std::fs::write(&file, g.serialize()).is_ok() {
+    if horizon_core::settings_file::write(&file, &g.serialize()).is_ok() {
         let _ = std::fs::remove_file(&marker);
     }
     Some(next)
@@ -202,7 +202,7 @@ pub fn take(dir: &std::path::Path) -> Option<String> {
     );
     let mut g = Graphics::parse(&settings);
     g.safe_start = Some(loss.driver.clone());
-    if std::fs::write(&file, g.serialize()).is_ok() {
+    if horizon_core::settings_file::write(&file, &g.serialize()).is_ok() {
         let _ = std::fs::remove_file(&marker);
     }
     Some(loss.driver)
@@ -322,8 +322,16 @@ mod tests {
         assert!(!dir.join(FILE).exists());
 
         std::fs::write(dir.join(FILE), "hdrFailedStart:other\n").unwrap();
+        #[cfg(unix)]
+        let mut open = std::fs::File::open(dir.join(FILE)).unwrap();
         std::fs::write(&marker, loss_text(Some(NV), true).unwrap()).unwrap();
         assert_eq!(take(&dir).as_deref(), Some(NV));
+        #[cfg(unix)]
+        {
+            let mut old = String::new();
+            std::io::Read::read_to_string(&mut open, &mut old).unwrap();
+            assert_eq!(old, "hdrFailedStart:other\n");
+        }
         assert!(!marker.exists());
         let saved = Graphics::parse(&std::fs::read_to_string(dir.join(FILE)).unwrap());
         assert_eq!(saved.safe_start.as_deref(), Some(NV));
@@ -379,6 +387,27 @@ mod tests {
 
         own.lost();
         assert!(own.exit());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_watchdog_hold_keeps_the_previous_settings_readable() {
+        let dir = scratch("watchdog_open");
+        std::fs::write(dir.join(FILE), "fog:false\n").unwrap();
+        let mut open = std::fs::File::open(dir.join(FILE)).unwrap();
+        std::fs::write(dir.join(WATCHDOG_MARKER), "api:auto\n").unwrap();
+        assert_eq!(
+            take_watchdog_with_env(&dir, "windows", false),
+            Some(GraphicsApi::Dx12)
+        );
+        let mut old = String::new();
+        std::io::Read::read_to_string(&mut open, &mut old).unwrap();
+        assert_eq!(old, "fog:false\n");
+        let saved = Graphics::parse(&std::fs::read_to_string(dir.join(FILE)).unwrap());
+        assert!(!saved.fog);
+        assert_eq!(saved.watchdog_api, Some(GraphicsApi::Dx12));
+        assert!(!dir.join(WATCHDOG_MARKER).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

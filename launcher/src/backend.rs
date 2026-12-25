@@ -3577,7 +3577,8 @@ pub fn switch_from_auto(home: &Path, api: &str) -> Result<bool, String> {
         lines.push(format!("graphicsApi:{api}"));
     }
     fs::create_dir_all(home).map_err(|e| format!("{}: {e}", home.display()))?;
-    fs::write(&path, lines.join("\n") + "\n").map_err(|e| format!("{}: {e}", path.display()))?;
+    horizon_platform::settings_file::write(&path, &(lines.join("\n") + "\n"))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(true)
 }
 
@@ -7039,7 +7040,15 @@ pub fn {f}("
             "sky:false\ngraphicsApi:auto\nfog:true\n",
         )
         .unwrap();
+        #[cfg(unix)]
+        let mut open = fs::File::open(home.join(GRAPHICS_FILE)).unwrap();
         assert_eq!(switch_from_auto(&home, "dx12"), Ok(true));
+        #[cfg(unix)]
+        {
+            let mut old = String::new();
+            std::io::Read::read_to_string(&mut open, &mut old).unwrap();
+            assert_eq!(old, "sky:false\ngraphicsApi:auto\nfog:true\n");
+        }
         assert_eq!(
             fs::read_to_string(home.join(GRAPHICS_FILE)).unwrap(),
             "sky:false\ngraphicsApi:dx12\nfog:true\n"

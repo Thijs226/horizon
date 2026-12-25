@@ -2748,6 +2748,7 @@ dependencies = [
  "base64 0.22.1",
  "glam",
  "horizon-addresses",
+ "horizon-platform",
  "png",
  "serde",
  "serde_json",
