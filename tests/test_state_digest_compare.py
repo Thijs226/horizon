@@ -219,6 +219,13 @@ class RandomDigestCompareCliTests(unittest.TestCase):
                       '(id: 14, random: Some((111, None)) vs Some((222, None)))', out)
         self.assertNotIn('minecraft:falling_block', out)
 
+    def test_random_diagnostic_preserves_rng_bearing_traversal_order(self):
+        left = [self._entity(0, 'item', 13, 123), self._entity(1, 'item', 14, 111)]
+        right = [self._entity(0, 'item', 14, 111), self._entity(1, 'item', 13, 123)]
+        # The producer hashes the same ID/word pairs in a different order.
+        out = self._compare(left, right, count_a=2, count_b=2)
+        self.assertIn('first differing component: e 0 minecraft:item (id: 13 vs 14)', out)
+
     def test_random_diagnostic_compares_id_and_random_not_type(self):
         left = [self._entity(0, 'item', 13, 123), self._entity(1, 'item', 14, 111)]
         right = [self._entity(0, 'trident', 13, 123), self._entity(1, 'item', 14, 222)]
