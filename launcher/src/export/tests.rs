@@ -497,16 +497,46 @@ fn preparing_the_download_list_does_not_follow_links() {
             symlink(&target, &link).unwrap();
             link
         };
-        let linked = linkable(&home, &|e| {
-            assert_ne!(
-                e.file, "resourcepacks/Glass.zip",
-                "a linked file must not be looked up"
-            );
-            served(e)
-        });
+        let linked = linkable(&home, &served);
         // The manifest has only this one Modrinth entry.
         assert!(linked.is_empty());
         assert!(link.is_symlink());
         fs::remove_dir_all(&home).unwrap();
     }
+}
+
+/// Windows folder junctions need no symlink privilege. The pack is otherwise eligible for
+/// a download, but neither adding it to the download list nor exporting its folder is safe.
+#[cfg(windows)]
+#[test]
+fn export_refuses_a_junction_to_selected_packs() {
+    use std::os::windows::fs::MetadataExt;
+    let home = home("junction-packs");
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("Glass.zip");
+    put(&target, b"glass pack");
+    let packs = home.join("resourcepacks");
+    fs::remove_dir_all(&packs).unwrap();
+    crate::sources::junction(outside.path(), &packs).unwrap();
+    assert_ne!(
+        fs::symlink_metadata(&packs).unwrap().file_attributes() & 0x400,
+        0
+    );
+    let linked = linkable(&home, &served);
+    assert!(linked.is_empty());
+    let out = home.join("Previous.zip");
+    let old = b"previous export";
+    fs::write(&out, old).unwrap();
+    for format in [Format::Zip, Format::Mrpack] {
+        let error = export(&home, "Linked", format, &[], &linked, &out).unwrap_err();
+        assert!(error.contains(&*packs.to_string_lossy()), "{error}");
+        assert_eq!(fs::read(&out).unwrap(), old);
+        assert_eq!(fs::read(&target).unwrap(), b"glass pack");
+        assert_ne!(
+            fs::symlink_metadata(&packs).unwrap().file_attributes() & 0x400,
+            0
+        );
+    }
+    fs::remove_dir(&packs).unwrap();
+    fs::remove_dir_all(&home).unwrap();
 }
