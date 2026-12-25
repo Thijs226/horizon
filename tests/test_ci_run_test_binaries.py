@@ -338,6 +338,12 @@ printf 'ok a::slow <7.500s>\\nok a::fast <0.001s>\\n' > "$log"
         with self.assertRaises(ValueError):
             runner.auto_jobs(4, 8 * gib, 0)
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux cgroup limits")
+    def test_runner_limits_uses_shared_default_discovery(self):
+        with unittest.mock.patch.object(runner.cargo_jobs, "limits", return_value=(1, 256 << 20)) as limits:
+            self.assertEqual(runner.runner_limits(), (1, 256 << 20))
+        limits.assert_called_once_with()
+
     def test_runner_limits_are_positive_on_any_host(self):
         cpus, memory = runner.runner_limits()
         self.assertGreaterEqual(cpus, 1)

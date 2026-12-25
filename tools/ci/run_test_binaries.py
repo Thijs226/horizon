@@ -95,7 +95,7 @@ def runner_limits() -> tuple[int, int]:
     On the CI runner the job's cgroup, not the host, is the size that matters: nproc there reports every core
     of the host, and the memory limit is what bounds how many test binaries fit."""
     if sys.platform == "linux":
-        return cargo_jobs.limits(Path("/sys/fs/cgroup"))
+        return cargo_jobs.limits()
     cpus = os.cpu_count() or 1
     if hasattr(os, "sched_getaffinity"):
         cpus = len(os.sched_getaffinity(0))
