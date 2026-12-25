@@ -135,6 +135,58 @@ class WorldPlayersTests(unittest.TestCase):
                          {str(wp.offline_uuid('Tester')), str(wp.offline_uuid('Bot0'))})
         self.assertEqual(wp.field(self.saved('Bot0'), 'Marker')[1][2:], b'marker4')
 
+    def test_map_cannot_overwrite_reserved_history_on_a_fresh_copy(self):
+        target = self.world / '.horizon-bot-uuids.json'
+        originals = {p: p.read_bytes() for p in (self.world / 'players').rglob('*') if p.is_file()}
+        result = subprocess.run(
+            [sys.executable, str(wp.ROOT / 'tools' / 'world_players.py'), str(self.world),
+             '1', '--map', str(target)],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('reserved bot UUID history', result.stderr)
+        self.assertFalse(target.exists())
+        self.assertEqual({p: p.read_bytes() for p in (self.world / 'players').rglob('*')
+                          if p.is_file()}, originals)
+
+    def test_relative_map_cannot_overwrite_existing_history(self):
+        wp.assign(self.world, 1)
+        history = self.world / '.horizon-bot-uuids.json'
+        previous = history.read_bytes()
+        originals = {p: p.read_bytes() for p in (self.world / 'players').rglob('*') if p.is_file()}
+        result = subprocess.run(
+            [sys.executable, str(wp.ROOT / 'tools' / 'world_players.py'), str(self.world),
+             '2', '--map', str(history.relative_to(self.world.parent))],
+            cwd=self.world.parent, capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('reserved bot UUID history', result.stderr)
+        self.assertEqual(history.read_bytes(), previous)
+        self.assertEqual({p: p.read_bytes() for p in (self.world / 'players').rglob('*')
+                          if p.is_file()}, originals)
+
+    def test_map_symlink_cannot_overwrite_existing_history(self):
+        wp.assign(self.world, 1)
+        history = self.world / '.horizon-bot-uuids.json'
+        previous = history.read_bytes()
+        originals = {p: p.read_bytes() for p in (self.world / 'players').rglob('*') if p.is_file()}
+        alias = self.world.parent / 'same-history.json'
+        try:
+            alias.symlink_to(history)
+        except (OSError, NotImplementedError):
+            self.skipTest('file symlinks unavailable')
+        result = subprocess.run(
+            [sys.executable, str(wp.ROOT / 'tools' / 'world_players.py'), str(self.world),
+             '2', '--map', str(alias)],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('reserved bot UUID history', result.stderr)
+        self.assertTrue(alias.is_symlink())
+        self.assertEqual(history.read_bytes(), previous)
+        self.assertEqual({p: p.read_bytes() for p in (self.world / 'players').rglob('*')
+                          if p.is_file()}, originals)
+
     def test_world_local_history_does_not_exclude_a_sibling_offline_player(self):
         script = str(wp.ROOT / 'tools' / 'world_players.py')
         first = subprocess.run([sys.executable, script, str(self.world), '2'],

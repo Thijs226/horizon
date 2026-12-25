@@ -334,6 +334,8 @@ def main():
         raise SystemExit(f'{world} is inside the repository: player data is never committed. Use a copy outside it '
                          '(or under the ignored .local/).')
     target = (args.map or world.parent / 'bot-sources.json').resolve()
+    if target == (world / BOT_UUID_HISTORY).resolve():
+        raise SystemExit(f'{target} is the reserved bot UUID history file, choose a different --map')
     if in_repository(target):
         raise SystemExit(f'{target} is inside the repository: the map names real players')
     extras = []
