@@ -28,12 +28,14 @@ import gzip
 import hashlib
 import io
 import json
+import math
 import os
 import shutil
 import struct
 import subprocess
 import sys
 import uuid
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -107,7 +109,10 @@ def write_payload(out, tag, value):
 
 def read_nbt(data):
     """(root name, root compound) of a gzip-compressed NBT file's bytes."""
-    f = io.BytesIO(gzip.decompress(data))
+    try:
+        f = io.BytesIO(gzip.decompress(data))
+    except zlib.error as error:
+        raise ValueError('invalid compressed player data') from error
     tag = f.read(1)[0]
     if tag != 10:
         raise ValueError('the root is not a compound')
@@ -134,10 +139,21 @@ def field(root, key):
 
 def describe(root):
     """((x, y, z), dimension) a player's data says; either may be None."""
-    _, pos = field(root, 'Pos')
-    _, dim = field(root, 'Dimension')
-    xyz = tuple(round(struct.unpack('>d', d)[0]) for d in pos[2]) if pos else None
-    return xyz, dim[2:].decode() if dim else None
+    pos_kind, pos = field(root, 'Pos')
+    dim_kind, dim = field(root, 'Dimension')
+    xyz = dimension = None
+    if pos_kind is not None:
+        if pos_kind != 9 or pos[1] != 6 or len(pos[2]) != 3:
+            raise ValueError('Pos must be a list of three doubles')
+        coordinates = tuple(struct.unpack('>d', d)[0] for d in pos[2])
+        if not all(math.isfinite(value) for value in coordinates):
+            raise ValueError('Pos contains a nonfinite coordinate')
+        xyz = tuple(round(value) for value in coordinates)
+    if dim_kind is not None:
+        if dim_kind != 8 or len(dim) < 2 or struct.unpack('>H', dim[:2])[0] != len(dim) - 2:
+            raise ValueError('Dimension must be a counted NBT string')
+        dimension = dim[2:].decode()
+    return xyz, dimension
 
 
 def with_uuid(root, new):

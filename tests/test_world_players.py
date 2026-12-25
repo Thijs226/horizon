@@ -257,6 +257,63 @@ class WorldPlayersTests(unittest.TestCase):
         result = wp.assign(self.world, 2)
         self.assertEqual([result['Bot0']['source'], result['Bot1']['source']], [self.players[3], self.players[2]])
 
+    def test_bad_deflate_and_invalid_location_skip_to_next_valid_player(self):
+        newest = self.world / 'players/data' / f'{self.players[4]}.dat'
+        bot = str(wp.offline_uuid('Bot0'))
+        good = newest.read_bytes()
+        name, root = wp.read_nbt(good)
+        # Gzip header is intact, but the DEFLATE block has the reserved BTYPE=3.
+        # This raises zlib.error, not gzip.BadGzipFile.
+        broken = bytearray(good)
+        self.assertEqual(broken[:4], b'\x1f\x8b\x08\x00')
+        broken[10] = (broken[10] & 0xf8) | 7
+
+        def replaced(field_name, kind, value):
+            items = [(kind, field_name, value) if n == field_name else (k, n, v)
+                     for k, n, v in root[1]]
+            return wp.write_nbt(name, ('compound', items))
+
+        doubles = lambda values: ('list', 6, [struct.pack('>d', v) for v in values])
+        cases = {
+            'bad-deflate': bytes(broken),
+            'pos-string': replaced(b'Pos', 8, b'\x00\x03bad'),
+            'pos-longs': replaced(b'Pos', 9, ('list', 4, [struct.pack('>q', v) for v in (10, 64, 10)])),
+            'pos-short-list': replaced(b'Pos', 9, doubles((1, 2))),
+            'pos-long-list': replaced(b'Pos', 9, doubles((1, 2, 3, 4))),
+            'pos-infinity': replaced(b'Pos', 9, doubles((1, 2, float('inf')))),
+            'pos-nan': replaced(b'Pos', 9, doubles((1, 2, float('nan')))),
+            'dimension-int': replaced(b'Dimension', 3, struct.pack('>i', 0x6162)),
+            'dimension-compound': replaced(b'Dimension', 10, ('compound', [])),
+            'dimension-empty': replaced(b'Dimension', 8, b'\x00\x00'),
+        }
+        for label, raw in cases.items():
+            with self.subTest(label=label):
+                newest.write_bytes(raw)
+                os.utime(newest, (5000, 5000))
+                originals = {p: p.read_bytes() for p in (self.world / 'players').rglob('*')
+                             if p.is_file() and p.stem != bot}
+                result = subprocess.run(
+                    [sys.executable, str(wp.ROOT / 'tools/world_players.py'), str(self.world), '1'],
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('skip a damaged player file', result.stderr)
+                mapping = json.loads((self.world.parent / 'bot-sources.json').read_text())
+                self.assertEqual(mapping['Bot0']['source'], self.players[3])
+                self.assertEqual(mapping['Bot0']['pos'], [1, 2, 3])
+                self.assertEqual(mapping['Bot0']['dim'], 'minecraft:the_nether')
+                self.assertEqual(wp.field(self.saved('Bot0'), 'Marker')[1][2:], b'marker3')
+                self.assertEqual({p: p.read_bytes() for p in originals}, originals)
+
+    def test_describe_validates_counted_dimension_but_allows_missing_fields(self):
+        self.assertEqual(wp.describe(('compound', [])), (None, None))
+        _, root = wp.read_nbt(player_file((1, 2, 3), 'minecraft:the_end', 'valid'))
+        self.assertEqual(wp.describe(root), ((1, 2, 3), 'minecraft:the_end'))
+        for malformed in (b'\x00', b'\x00\x02a', b'\x00\x01ab'):
+            with self.subTest(malformed=malformed):
+                with self.assertRaises(ValueError):
+                    wp.describe(('compound', [(8, b'Dimension', malformed)]))
+
     def test_a_world_inside_the_repository_is_refused(self):
         self.assertTrue(wp.in_repository(wp.ROOT / 'tools' / 'not-ignored-world'))
         self.assertFalse(wp.in_repository(self.world))
