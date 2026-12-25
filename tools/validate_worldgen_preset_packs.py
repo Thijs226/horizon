@@ -104,6 +104,8 @@ def check_settings(obj, where, errors):
             errors.append(where + ": noise min_y/height out of range: " + repr(noise))
         elif noise["min_y"] + noise["height"] > 320:
             errors.append(where + ": noise top above y=320: " + repr(noise))
+        elif noise["min_y"] % 16 or noise["height"] % 16:
+            errors.append(where + ": noise min_y and height must be multiples of 16: " + repr(noise))
     for key in ("default_block", "default_fluid", "material_rule"):
         value = obj.get(key)
         if not isinstance(value, str) or ":" not in value:
@@ -302,6 +304,12 @@ def self_test(root):
          lambda d: _mutate(d / "pack.mcmeta", lambda o: o["pack"].__setitem__("max_format", [121, False]))),
         ("drowned_sea_level", "drowned_ridges",
          lambda d: _mutate(d / settings("drowned_ridges"), lambda o: o.__setitem__("sea_level", 63))),
+        ("drowned_noise_height_alignment", "drowned_ridges",
+         lambda d: _mutate(d / settings("drowned_ridges"),
+                            lambda o: o["noise"].__setitem__("height", 383))),
+        ("drowned_noise_minimum_alignment", "drowned_ridges",
+         lambda d: _mutate(d / settings("drowned_ridges"),
+                            lambda o: o["noise"].update(min_y=-63, height=368))),
         ("drowned_aquifers", "drowned_ridges",
          lambda d: _mutate(d / settings("drowned_ridges"), lambda o: o.__setitem__("aquifers", {}))),
         ("settings_null_router", "summit_peaks",
