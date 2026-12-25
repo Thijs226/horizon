@@ -420,12 +420,54 @@ class CallgrindParseTests(unittest.TestCase):
                 "fn=(2)\n"
                 "5 60\n"
                 "cob=0\n"
+                "calls=1 0\n"
                 "7 999\n"
                 "summary: 1 2\n"
             )
             summary, funcs = callgrind.parse_callgrind_file(path)
         self.assertEqual(summary, 300)
         self.assertEqual(funcs, {"foo": 240, "bar": 60})
+
+    def test_self_cost_resumes_after_call_associations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "callgrind-branch.out.1").write_text(
+                "# callgrind format\n"
+                "positions: line\n"
+                "events: Ir\n"
+                "summary: 1210\n"
+                "fl=probe.rs\n"
+                "fn=(1) hot\n"
+                "10 10\n"
+                "cfn=(2) helper\n"
+                "calls=1 50\n"
+                "# Calls associate exactly one inclusive cost row.\n"
+                "10 100\n"
+                "\n"
+                "+2 400\n"
+                "cob=(1) probe\n"
+                "cfi=(2) helper.rs\n"
+                "cfn=(3) other\n"
+                "\n"
+                "calls=2 80\n"
+                "* 200\n"
+                "+1 300\n"
+                "cfn=(2)\n"
+                "calls=1 50\n"
+                "*\n"  # Omitted cost is zero, but still consumes this association.
+                "+1 100\n"
+                "cfn=(2)\n"
+                "# A callee reference alone does not change the caller.\n"
+                "+1 100\n"
+                "fn=(2)\n"
+                "50 100\n"
+                "fn=(3)\n"
+                "80 200\n"
+                "totals: 1210\n"
+            )
+            total, top = callgrind.collect_ir(root, "branch")
+        self.assertEqual(total, 1210)
+        self.assertEqual(top, [("hot", 910), ("other", 200), ("helper", 100)])
 
     def test_collect_ir_sums_files_and_aggregates_functions(self):
         with tempfile.TemporaryDirectory() as tmp:
