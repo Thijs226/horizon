@@ -279,7 +279,7 @@ fn an_instance_follows_the_players_answers() {
     put(&main.join("telemetry/consent.json"), r#"{"version":1}"#);
     horizon_platform::no_ai::set(&main, true).unwrap();
     put(&own.join("options.txt"), "fov:70\n");
-    follow_player(&main, &own);
+    follow_player(&main, &own).unwrap();
     assert_eq!(
         fs::read_to_string(own.join("options.txt")).unwrap(),
         "fov:70\n"
@@ -294,9 +294,39 @@ fn an_instance_follows_the_players_answers() {
     );
     assert!(horizon_platform::no_ai::is_on(&own));
     horizon_platform::no_ai::set(&main, false).unwrap();
-    follow_player(&main, &own);
+    follow_player(&main, &own).unwrap();
     assert!(!horizon_platform::no_ai::is_on(&own));
     fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn an_instance_must_inherit_an_opt_out_before_launching() {
+    let dir = tempfile::tempdir().unwrap();
+    let (main, own) = (dir.path().join("main"), dir.path().join("own"));
+    let extras = own.join(horizon_platform::no_ai::FILE);
+    horizon_platform::no_ai::set(&main, true).unwrap();
+    // An unwriteable settings destination is not proof of an applied opt-out.
+    fs::create_dir_all(&extras).unwrap();
+    let refused = follow_player(&main, &own).unwrap_err();
+    assert!(refused.contains(&extras.display().to_string()));
+    assert!(!horizon_platform::no_ai::is_on(&own));
+    fs::remove_dir(&extras).unwrap();
+    put(&extras, "agentControl:true\nnoAi:false\n");
+    follow_player(&main, &own).unwrap();
+    assert!(instance_opted_out(&own));
+    // A duplicate false would override an earlier true in the game.
+    put(&extras, "noAi:true\nnoAi:false\nagentControl:true\n");
+    assert!(!instance_opted_out(&own));
+    follow_player(&main, &own).unwrap();
+    assert!(instance_opted_out(&own));
+    // An invalid trailing line does not override the effective true.
+    put(&extras, "noAi:false\nnoAi:true\nnoAi:invalid\n");
+    follow_player(&main, &own).unwrap();
+    assert!(instance_opted_out(&own));
+    assert_eq!(
+        fs::read_to_string(&extras).unwrap(),
+        "noAi:false\nnoAi:true\nnoAi:invalid\n"
+    );
 }
 
 #[test]

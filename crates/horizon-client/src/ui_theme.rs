@@ -1009,7 +1009,19 @@ mod tests {
         set_preference(&dir, "choice", Some("new"));
         let mut old = String::new();
         std::io::Read::read_to_string(&mut open, &mut old).unwrap();
-        assert_eq!(old, "other:true\nchoice:old\n");
+        use std::os::unix::fs::MetadataExt as _;
+        let replaced = open.metadata().unwrap().ino() != std::fs::metadata(&path).unwrap().ino();
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        assert!(!replaced);
+        // Linux can also retain the inode when replacement cannot preserve its ACL.
+        assert_eq!(
+            old,
+            if replaced {
+                "other:true\nchoice:old\n"
+            } else {
+                "other:true\nchoice:new\n"
+            }
+        );
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "other:true\nchoice:new\n"

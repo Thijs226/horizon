@@ -14,12 +14,69 @@ pub const MARKER: &str = "horizon-device-lost";
 /// Written beside [`FILE`] when [`super::device::arm_search_watchdog`] times out (#19573).
 pub const WATCHDOG_MARKER: &str = "horizon-gpu-watchdog-hung";
 
-static WATCHDOG_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+struct PendingWatchdog {
+    api: GraphicsApi,
+    marker: String,
+    superseded: bool,
+}
+
+struct WatchdogState {
+    dir: std::path::PathBuf,
+    /// The fallback was applied in memory but has not been saved in the settings.
+    pending: Option<PendingWatchdog>,
+}
+
+impl WatchdogState {
+    fn new(dir: &std::path::Path) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+            pending: None,
+        }
+    }
+
+    fn mark(&mut self, api: GraphicsApi) {
+        if std::fs::write(
+            self.dir.join(WATCHDOG_MARKER),
+            format!("api:{}\n", api.name()),
+        )
+        .is_ok()
+            && let Some(pending) = &mut self.pending
+        {
+            // A new timeout is not the previous launch's already-consumed marker.
+            pending.superseded = true;
+        }
+    }
+
+    fn clear(&self) {
+        if self.pending.is_none() {
+            let _ = std::fs::remove_file(self.dir.join(WATCHDOG_MARKER));
+        }
+    }
+
+    fn saved(&mut self, api: Option<GraphicsApi>) {
+        let Some(pending) = &self.pending else {
+            return;
+        };
+        if pending.superseded || api != Some(pending.api) {
+            return;
+        }
+        let marker = self.dir.join(WATCHDOG_MARKER);
+        // Only the marker for this hold can go. A later timeout (even with the
+        // same API) or a different marker written by another run is not ours.
+        if std::fs::read_to_string(&marker).is_ok_and(|text| text == pending.marker)
+            && std::fs::remove_file(&marker).is_ok()
+        {
+            self.pending = None;
+        }
+    }
+}
+
+static WATCHDOG_DIR: std::sync::Mutex<Option<WatchdogState>> = std::sync::Mutex::new(None);
 
 /// Records the settings directory for [`mark_watchdog_hang`] / [`clear_watchdog_hang`].
 pub fn arm_watchdog_dir(dir: &std::path::Path) {
     if let Ok(mut guard) = WATCHDOG_DIR.lock() {
-        *guard = Some(dir.to_path_buf());
+        *guard = Some(WatchdogState::new(dir));
     }
 }
 
@@ -38,25 +95,36 @@ fn mark_watchdog_hang_with_env(
     if env_override {
         return;
     }
-    let Ok(guard) = WATCHDOG_DIR.lock() else {
+    let Ok(mut guard) = WATCHDOG_DIR.lock() else {
         return;
     };
     if searched.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
-    if let Some(dir) = guard.as_ref() {
-        let _ = std::fs::write(dir.join(WATCHDOG_MARKER), format!("api:{}\n", api.name()));
+    if let Some(state) = guard.as_mut() {
+        state.mark(api);
     }
 }
 
-/// Removes [`WATCHDOG_MARKER`] after a successful GPU device search, serialized with
-/// [`mark_watchdog_hang`] under `WATCHDOG_DIR`.
+/// Removes [`WATCHDOG_MARKER`] after a successful GPU device search, unless the
+/// previous launch's fallback is still unsaved. Serialized with [`mark_watchdog_hang`].
 pub fn clear_watchdog_hang() {
     let Ok(guard) = WATCHDOG_DIR.lock() else {
         return;
     };
-    if let Some(dir) = guard.as_ref() {
-        let _ = std::fs::remove_file(dir.join(WATCHDOG_MARKER));
+    if let Some(state) = guard.as_ref() {
+        state.clear();
+    }
+}
+
+/// The graphics file has been saved. A fallback that was held only in memory
+/// can now give up its marker, but never a newer timeout's marker.
+pub(crate) fn watchdog_hold_saved(dir: &std::path::Path, api: Option<GraphicsApi>) {
+    if let Ok(mut guard) = WATCHDOG_DIR.lock()
+        && let Some(state) = guard.as_mut()
+        && state.dir == dir
+    {
+        state.saved(api);
     }
 }
 
@@ -88,6 +156,32 @@ fn take_watchdog_with_env(
     os: &str,
     env_override: bool,
 ) -> Option<GraphicsApi> {
+    if let Ok(mut guard) = WATCHDOG_DIR.lock()
+        && let Some(state) = guard.as_mut()
+        && state.dir == dir
+    {
+        return take_watchdog_with_writer(
+            state,
+            os,
+            env_override,
+            horizon_core::settings_file::write,
+        );
+    }
+    take_watchdog_with_writer(
+        &mut WatchdogState::new(dir),
+        os,
+        env_override,
+        horizon_core::settings_file::write,
+    )
+}
+
+fn take_watchdog_with_writer(
+    state: &mut WatchdogState,
+    os: &str,
+    env_override: bool,
+    write: impl FnOnce(&std::path::Path, &str) -> std::io::Result<()>,
+) -> Option<GraphicsApi> {
+    let dir = &state.dir;
     if env_override {
         return None;
     }
@@ -130,8 +224,14 @@ fn take_watchdog_with_env(
     );
     g.watchdog_api = Some(next);
     g.watchdog_driver = None;
-    if horizon_core::settings_file::write(&file, &g.serialize()).is_ok() {
+    if write(&file, &g.serialize()).is_ok() {
         let _ = std::fs::remove_file(&marker);
+    } else {
+        state.pending = Some(PendingWatchdog {
+            api: next,
+            marker: text,
+            superseded: false,
+        });
     }
     Some(next)
 }
@@ -330,7 +430,21 @@ mod tests {
         {
             let mut old = String::new();
             std::io::Read::read_to_string(&mut open, &mut old).unwrap();
-            assert_eq!(old, "hdrFailedStart:other\n");
+            use std::os::unix::fs::MetadataExt as _;
+            let replaced =
+                open.metadata().unwrap().ino() != std::fs::metadata(dir.join(FILE)).unwrap().ino();
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            assert!(!replaced);
+            // Linux can also retain the inode when replacement cannot preserve its ACL.
+            let current = std::fs::read_to_string(dir.join(FILE)).unwrap();
+            assert_eq!(
+                old,
+                if replaced {
+                    "hdrFailedStart:other\n"
+                } else {
+                    current.as_str()
+                }
+            );
         }
         assert!(!marker.exists());
         let saved = Graphics::parse(&std::fs::read_to_string(dir.join(FILE)).unwrap());
@@ -402,12 +516,115 @@ mod tests {
         );
         let mut old = String::new();
         std::io::Read::read_to_string(&mut open, &mut old).unwrap();
-        assert_eq!(old, "fog:false\n");
+        use std::os::unix::fs::MetadataExt as _;
+        let replaced =
+            open.metadata().unwrap().ino() != std::fs::metadata(dir.join(FILE)).unwrap().ino();
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        assert!(!replaced);
+        // Linux can also retain the inode when replacement cannot preserve its ACL.
+        let current = std::fs::read_to_string(dir.join(FILE)).unwrap();
+        assert_eq!(
+            old,
+            if replaced {
+                "fog:false\n"
+            } else {
+                current.as_str()
+            }
+        );
         let saved = Graphics::parse(&std::fs::read_to_string(dir.join(FILE)).unwrap());
         assert!(!saved.fog);
         assert_eq!(saved.watchdog_api, Some(GraphicsApi::Dx12));
         assert!(!dir.join(WATCHDOG_MARKER).exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn successful_gpu_discovery_does_not_consume_an_unsaved_fallback() {
+        let dir = scratch("watchdog_unsaved");
+        let file = dir.join(FILE);
+        let marker = dir.join(WATCHDOG_MARKER);
+        std::fs::write(&file, "graphicsApi:auto\n").unwrap();
+        std::fs::write(&marker, "api:auto\n").unwrap();
+        let mut state = WatchdogState::new(&dir);
+        assert_eq!(
+            take_watchdog_with_writer(&mut state, "linux", false, |_, _| Err(
+                std::io::Error::other("save failed")
+            )),
+            Some(GraphicsApi::OpenGl),
+        );
+        assert_eq!(
+            Graphics::parse(&std::fs::read_to_string(&file).unwrap()).watchdog_api,
+            None
+        );
+        state.clear();
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "api:auto\n");
+        // Later successfully saving the hold (including the settled driver)
+        // makes the original marker unnecessary.
+        let mut held = Graphics::parse(&std::fs::read_to_string(&file).unwrap());
+        held.watchdog_api = Some(GraphicsApi::OpenGl);
+        held.watchdog_driver = Some(NV.into());
+        horizon_core::settings_file::write(&file, &held.serialize()).unwrap();
+        state.saved(held.watchdog_api);
+        assert!(!marker.exists());
+        assert_eq!(
+            Graphics::parse(&std::fs::read_to_string(&file).unwrap()).watchdog_api,
+            Some(GraphicsApi::OpenGl)
+        );
+        // A successful search without an unsaved previous hold still clears
+        // the marker from its own timeout.
+        state.mark(GraphicsApi::OpenGl);
+        state.clear();
+        assert!(!marker.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn saving_a_pending_hold_does_not_erase_a_new_watchdog_timeout() {
+        // A later timeout might even have written the very same marker text.
+        for newer in [GraphicsApi::Auto, GraphicsApi::Dx12] {
+            let dir = scratch(&format!("watchdog_newer_{}", newer.name()));
+            let file = dir.join(FILE);
+            let marker = dir.join(WATCHDOG_MARKER);
+            std::fs::write(&file, "graphicsApi:auto\n").unwrap();
+            std::fs::write(&marker, "api:auto\n").unwrap();
+            let mut state = WatchdogState::new(&dir);
+            assert_eq!(
+                take_watchdog_with_writer(&mut state, "windows", false, |_, _| Err(
+                    std::io::Error::other("save failed")
+                )),
+                Some(GraphicsApi::Dx12),
+            );
+            state.mark(newer);
+            let mut held = Graphics::parse(&std::fs::read_to_string(&file).unwrap());
+            held.watchdog_api = Some(GraphicsApi::Dx12);
+            horizon_core::settings_file::write(&file, &held.serialize()).unwrap();
+            state.saved(held.watchdog_api);
+            state.clear();
+            assert_eq!(
+                std::fs::read_to_string(&marker).unwrap(),
+                format!("api:{}\n", newer.name())
+            );
+
+            let mut next = WatchdogState::new(&dir);
+            // The new start is allowed to handle a marker using its current
+            // settings; the old one's persistence must not have removed it.
+            let expected = if newer == GraphicsApi::Dx12 {
+                Some(GraphicsApi::OpenGl)
+            } else {
+                None
+            };
+            assert_eq!(
+                take_watchdog_with_writer(
+                    &mut next,
+                    "windows",
+                    false,
+                    horizon_core::settings_file::write
+                ),
+                expected,
+            );
+            assert!(!marker.exists());
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]

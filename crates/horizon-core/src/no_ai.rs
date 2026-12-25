@@ -95,7 +95,20 @@ mod tests {
         {
             let mut old = String::new();
             std::io::Read::read_to_string(&mut open, &mut old).unwrap();
-            assert_eq!(old, "fps:true\nnoAi:true\n");
+            use std::os::unix::fs::MetadataExt as _;
+            let replaced =
+                open.metadata().unwrap().ino() != std::fs::metadata(home.join(FILE)).unwrap().ino();
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            assert!(!replaced);
+            // Linux can also retain the inode when replacement cannot preserve its ACL.
+            assert_eq!(
+                old,
+                if replaced {
+                    "fps:true\nnoAi:true\n"
+                } else {
+                    "fps:true\nnoAi:false\n"
+                }
+            );
         }
         assert_eq!(
             fs::read_to_string(home.join(FILE)).unwrap(),

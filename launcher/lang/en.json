@@ -286,6 +286,7 @@
   "Copy…": "Copy…",
   "Core shaders or modded features in this pack may not work in Horizon.": "Core shaders or modded features in this pack may not work in Horizon.",
   "Could not access the native build cache: {error}": "Could not access the native build cache: {error}",
+  "Could not apply No AI to {path}.": "Could not apply No AI to {path}.",
   "Could not check sign-in": "Could not check sign-in",
   "Could not check this version's dependencies: {error}": "Could not check this version's dependencies: {error}",
   "Could not choose data folder: {error}": "Could not choose data folder: {error}",

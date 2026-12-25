@@ -230,6 +230,7 @@
   "Copying…": "正在复制…",
   "Copy…": "复制…",
   "Could not access the native build cache: {error}": "无法访问原生构建缓存：{error}",
+  "Could not apply No AI to {path}.": "无法将“无 AI”设置应用到 {path}。",
   "Could not change the command line tool: {error}": "无法更改命令行工具：{error}",
   "Conflicting entries in {path} for {file}.": "{path} 中有关 {file} 的条目存在冲突。",
   "Could not check sign-in": "无法检查登录状态",
