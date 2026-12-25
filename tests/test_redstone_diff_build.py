@@ -139,6 +139,17 @@ class BuildFileTests(unittest.TestCase):
         self.assertLessEqual(math.dist(eye, [ox + 1.5, oy + 0.5, oz + 0.5]), 4)
         self.assertEqual(m['events'][5], [f'setblock {ox} {oy + 1} {oz} stone'])
 
+    def test_a_manifest_preserves_quoted_command_block_payloads(self):
+        command = """minecraft:command_block{Command:"execute if data storage fixture:test {key:'a  b'} run say matched"}"""
+        fill = 'minecraft:command_block{Command:"say alpha  beta"}'
+        m, _ = self.run_build(self.manifest([
+            {'tick': 1, 'action': 'command', 'command': f'setblock 0 0 0 {command}'},
+            {'tick': 2, 'action': 'command', 'command': f'fill -1 0 0 1 0 1 {fill}'},
+        ]))
+        ox, oy, oz = rd.ORIGIN
+        self.assertEqual(m['events'][1], [f'setblock {ox} {oy} {oz} {command}'])
+        self.assertEqual(m['events'][2], [f'fill {ox - 1} {oy} {oz} {ox + 1} {oy} {oz + 1} {fill}'])
+
     def test_a_schematic_block_entity_keeps_its_tag_types(self):
         custom = compound(tag(11, 'ids', struct.pack('>iii', 2, 1, 2)), tag(12, 'big', struct.pack('>iq', 1, 5)),
                           tag(7, 'raw', struct.pack('>i', 1) + b'\xc8'), tag(2, 'short', struct.pack('>h', 7)))
@@ -232,6 +243,25 @@ class BuildFileTests(unittest.TestCase):
         self.assertEqual(rd.move('say hi', (10, 20, 30)), 'say hi')
         with self.assertRaises(SystemExit):
             rd.move('data merge block 0 0 0 {Lock:"x"}', (10, 20, 30))
+
+    def test_moving_a_command_preserves_the_suffix_after_its_coordinates(self):
+        block = 'minecraft:command_block{Command:"say alpha  beta"}'
+        cases = [
+            (f'/setblock -1 0 2 {block}  ', f'setblock 9 20 32 {block}  '),
+            (f'fill 0 0 0 -1 2 3  {block}', f'fill 10 20 30 9 22 33  {block}'),
+            (f'clone 0 0 0 1 1 1 -2 0 3 filtered {block}',
+             f'clone 10 20 30 11 21 31 8 20 33 filtered {block}'),
+            ('say alpha  beta', 'say alpha  beta'),
+        ]
+        for line, expected in cases:
+            with self.subTest(line=line):
+                self.assertEqual(rd.move(line, (10, 20, 30)), expected)
+
+    def test_moving_a_command_still_refuses_incomplete_or_non_integer_offsets(self):
+        for line in ('setblock 0 ~ 0 stone', 'setblock 0 ^1 0 stone', 'setblock 0 0.5 0 stone',
+                     'fill 0 0 0 1 2 stone', 'clone 0 0 0 1 1 1 2 2'):
+            with self.subTest(line=line), self.assertRaisesRegex(SystemExit, 'whole-number offsets'):
+                rd.move(line, (10, 20, 30))
 
     def test_commands_with_bare_relative_coordinates_are_refused(self):
         for line in ('summon minecraft:pig ~ ~ ~', 'execute positioned ^ ^ ^1 run say hi', 'tp @s ~ ~5 ~'):
