@@ -235,6 +235,13 @@ class NoticeTests(unittest.TestCase):
     def test_an_exclusion_label_clears(self):
         self.assertEqual(decide(pr(labels=["stale", "keep-open"], comments=[notice(ago(5))])), "clear")
 
+    def test_exclusion_does_not_clear_a_stale_label_without_our_notice(self):
+        for exclusion in ({"labels": ["stale", "keep-open"]}, {"queue": True, "labels": ["stale"]},
+                          {"base": "release", "labels": ["stale"]}):
+            for label_by in ("maintainer", sp.BOT):
+                with self.subTest(exclusion=exclusion, label_by=label_by):
+                    self.assertEqual(decide(pr(**exclusion, label_by=label_by)), "unclear")
+
     def test_a_draft_marked_ready_clears(self):
         for actor in ("author", "maintainer"):
             p = pr(draft=True, labels=["stale"], comments=[notice(ago(2), reasons=(sp.DRAFT,))])
@@ -391,6 +398,50 @@ class SweepTests(unittest.TestCase):
         done = sweep(api)
         self.assertEqual(done["recheck"], [2])
         self.assertEqual(api.calls, [])
+
+    def test_excluded_stale_labels_use_current_notice_provenance(self):
+        class ListWithoutNotice(FakeApi):
+            def open_pulls(self):
+                # The actual list query omits comment bodies and label events.
+                return [{**{k: v for k, v in p.items() if k != "labelEvents"},
+                         "comments": {"nodes": [{k: v for k, v in c.items() if k != "body"}
+                                                     for c in p["comments"]["nodes"]]}}
+                        for p in self.prs]
+
+        requests = [
+            pr(1, labels=["stale", "keep-open"], label_by="maintainer"),
+            pr(2, labels=["stale", "keep-open"]),  # /label stale, no marker
+            pr(3, queue=True, labels=["stale"], label_by="maintainer"),
+            pr(4, base="release", labels=["stale"], label_by="maintainer"),
+            pr(5, labels=["stale"], label_by="maintainer"),
+            pr(6, labels=["stale", "keep-open"], comments=[notice(ago(5))]),
+            pr(7, mergeable="MERGEABLE", labels=["stale"], comments=[notice(ago(5))]),
+            pr(8, labels=["stale"], comments=[notice(ago(5))]),
+        ]
+        api = ListWithoutNotice(requests)
+        done = sweep(api)
+        self.assertEqual(done["unclear"], [1, 2, 3, 4, 5])
+        self.assertEqual(done["clear"], [6, 7])
+        self.assertEqual(done["close"], [8])
+        self.assertEqual(api.calls, [("unlabel", 6), ("unlabel", 7), ("close", 8), ("comment", 8)])
+        self.assertEqual(api.reads, {n: (1 if n < 6 else 2) for n in range(1, 9)})
+
+    def test_a_clear_reads_the_pull_request_again(self):
+        old = pr(1, mergeable="MERGEABLE", labels=["stale"], comments=[notice(ago(5))])
+        for fresh in (
+            pr(1, mergeable="MERGEABLE", labels=["stale"], comments=[notice(ago(5))],
+               label_by="maintainer", label_at=ago(0.1)),
+            pr(1, mergeable="MERGEABLE", labels=["stale"], comments=[notice(ago(5))],
+               label_at=ago(0.1)),  # triage relabel, old notice no longer matches
+            pr(1, labels=["stale"], comments=[notice(ago(5))]),  # no longer resolved
+            pr(1, mergeable="MERGEABLE"),  # already cleared
+            pr(1, mergeable="MERGEABLE", labels=["stale"], comments=[notice(ago(5))], state="CLOSED"),
+        ):
+            with self.subTest(fresh=fresh):
+                api = FakeApi([old], fresh={1: fresh})
+                self.assertEqual(sweep(api).get("recheck"), [1])
+                self.assertEqual(api.calls, [])
+                self.assertEqual(api.reads, {1: 2})
 
     def test_a_warning_reads_the_pull_request_again(self):
         for fresh in (pr(1, idle=1, draft=True), pr(1, mergeable="MERGEABLE", idle=10),
