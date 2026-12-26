@@ -5842,7 +5842,7 @@ mod stand_shulker_join_order_tests {
                 .position(|&id| id == tnt_id)
                 .expect("the TNT ticked");
             assert!(
-                ticked.iter().any(|&id| id == arrow_id),
+                ticked.contains(&arrow_id),
                 "the later arrow ticked in the same tick"
             );
             assert!(
