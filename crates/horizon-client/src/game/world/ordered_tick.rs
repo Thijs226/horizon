@@ -29,6 +29,9 @@ pub(super) struct OrderedTicks {
     /// For each batch of another kind, in tick order (see [`Batch`]): the
     /// lowest join number among it and every batch after it.
     suffix_min: [JoinSeq; Batch::COUNT],
+    /// The earliest waiting armor stand's join this tick, or [`JoinSeq::MAX`]
+    /// when none waits. Projectiles at or after it tick after those stands.
+    late_stand_cut: JoinSeq,
     /// The orbs' lava random, made on first use.
     lava_random: Option<horizon_core::random::LegacyRandom>,
     unsimulated: Option<super::native_ticks::TickRound>,
@@ -69,16 +72,35 @@ impl OrderedTicks {
     }
 
     /// The stands an earlier shulker reaches tick after the mobs. They take
-    /// the projectile batch's place in the join-order suffix: an orb, TNT or
-    /// falling block that joined after one waits for the stand's late tick.
+    /// the projectile batch's place in the join-order suffix: an orb, TNT,
+    /// falling block or projectile that joined after one waits for the stand's
+    /// late tick.
     pub(in crate::game) fn hold_after_late_stands(
         &mut self,
         joins: &std::collections::HashSet<JoinSeq>,
     ) {
         if let Some(join) = joins.iter().copied().min() {
+            self.late_stand_cut = join;
             let slot = &mut self.suffix_min[Batch::Projectiles as usize];
             *slot = (*slot).min(join);
         }
+    }
+
+    /// The earliest waiting armor stand's join this tick, or [`JoinSeq::MAX`].
+    pub(in crate::game) fn late_stand_cut(&self) -> JoinSeq {
+        self.late_stand_cut
+    }
+
+    /// The earliest general row's join, or [`JoinSeq::MAX`] when none is due.
+    pub(in crate::game) fn general_min(&self) -> JoinSeq {
+        self.suffix_min[Batch::General as usize]
+    }
+
+    /// Treat every entity that has joined so far as already announced, so
+    /// the early ordered passes include them (tests of the join-order walk).
+    #[cfg(test)]
+    pub(in crate::game) fn announce_through(&mut self, join: JoinSeq) {
+        self.announced = self.announced.max(join);
     }
 }
 
@@ -216,6 +238,7 @@ impl Game<'_> {
             born: JoinSeq::upcoming(),
             done: None,
             suffix_min,
+            late_stand_cut: JoinSeq::MAX,
             lava_random: None,
             unsimulated: None,
             pending_buf,
@@ -567,6 +590,25 @@ impl Game<'_> {
     /// joined before everything still to tick in the batches from this one on.
     pub(super) fn ordered_before(&mut self, batch: Batch) -> Result<()> {
         let cut = self.ordered.suffix_min[batch as usize];
+        if cut == JoinSeq::MAX {
+            return Ok(());
+        }
+        self.run_ordered_ticks(cut, false)
+    }
+
+    /// Drains the ordered entities that joined before the waiting armor stands
+    /// (and before the earliest general row) ahead of those stands' late tick.
+    pub(in crate::game) fn ordered_before_late_stands(&mut self) -> Result<()> {
+        let cut = self.ordered.late_stand_cut.min(self.ordered.general_min());
+        if cut == JoinSeq::MAX {
+            return Ok(());
+        }
+        self.run_ordered_ticks(cut, false)
+    }
+
+    /// Drains the ordered entities that joined before `cut` and have not
+    /// ticked this tick.
+    pub(in crate::game) fn ordered_before_cut(&mut self, cut: JoinSeq) -> Result<()> {
         if cut == JoinSeq::MAX {
             return Ok(());
         }

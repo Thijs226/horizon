@@ -3399,6 +3399,10 @@ impl Game<'_> {
         if self.region_abandoned() {
             return Ok(());
         }
+        let late_cut = self.ordered.late_stand_cut();
+        if late_cut < horizon_client::join_seq::JoinSeq::MAX {
+            self.ordered_before_late_stands()?;
+        }
         if !late_stands.is_empty() {
             let born = self.ordered.born;
             let moved =
@@ -3406,6 +3410,19 @@ impl Game<'_> {
             if !moved.is_empty() {
                 self.position_stand_riders(&moved);
             }
+        }
+        if late_cut < horizon_client::join_seq::JoinSeq::MAX {
+            let late_projectile_min = self
+                .creatures
+                .projectiles
+                .iter()
+                .filter(|p| p.join >= late_cut)
+                .map(|p| p.join)
+                .min()
+                .unwrap_or(horizon_client::join_seq::JoinSeq::MAX);
+            let cut = late_projectile_min.min(self.ordered.general_min());
+            self.ordered_before_cut(cut)?;
+            self.tick_projectiles_until(late_cut, horizon_client::join_seq::JoinSeq::MAX, false)?;
         }
         self.native_leaves_flush();
         self.recheck_golem_openers();

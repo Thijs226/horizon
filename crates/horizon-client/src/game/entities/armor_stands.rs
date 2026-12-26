@@ -5831,6 +5831,11 @@ mod stand_shulker_join_order_tests {
                 game.tnts[0].id,
                 game.creatures.projectiles[0].id,
             );
+            // The first tick has announced nothing yet; mark the summoned
+            // entities announced so the TNT and arrow take the early passes
+            // this test exercises.
+            game.ordered
+                .announce_through(horizon_client::join_seq::JoinSeq::MAX);
             game.tick_world(true).unwrap();
             let ticked = ticked.lock().unwrap();
             let stand_at = ticked
@@ -5841,13 +5846,17 @@ mod stand_shulker_join_order_tests {
                 .iter()
                 .position(|&id| id == tnt_id)
                 .expect("the TNT ticked");
-            assert!(
-                ticked.contains(&arrow_id),
-                "the later arrow ticked in the same tick"
-            );
+            let arrow_at = ticked
+                .iter()
+                .position(|&id| id == arrow_id)
+                .expect("the later arrow ticked in the same tick");
             assert!(
                 stand_at < tnt_at,
                 "the waiting stand ticks before the TNT that joined after it: {ticked:?}"
+            );
+            assert!(
+                tnt_at < arrow_at,
+                "the TNT ticks before the arrow that joined after it: {ticked:?}"
             );
         });
     }

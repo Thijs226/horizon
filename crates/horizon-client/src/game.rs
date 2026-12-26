@@ -5693,6 +5693,10 @@ impl Game<'_> {
         if running {
             self.ordered_before(ordered_tick::Batch::Mobs)?;
             horizon_client::spans::time("tick_mobs", || self.tick_mobs())?;
+            let late_cut = self.ordered.late_stand_cut();
+            if late_cut < horizon_client::join_seq::JoinSeq::MAX {
+                self.ordered_before_late_stands()?;
+            }
             // The stands an earlier shulker can reach travel now, behind its
             // lid push (delivered with the mobs' events above); stands that
             // joined during the tick wait for the next one, as in vanilla.
@@ -5710,6 +5714,25 @@ impl Game<'_> {
                     // re-run the boat seats, which are not idempotent.
                     self.position_stand_riders(&moved);
                 }
+            }
+            if late_cut < horizon_client::join_seq::JoinSeq::MAX {
+                let late_projectile_min = self
+                    .creatures
+                    .projectiles
+                    .iter()
+                    .filter(|p| p.join >= late_cut)
+                    .map(|p| p.join)
+                    .min()
+                    .unwrap_or(horizon_client::join_seq::JoinSeq::MAX);
+                let cut = late_projectile_min.min(self.ordered.general_min());
+                self.ordered_before_cut(cut)?;
+                horizon_client::spans::time("tick_projectiles_late", || {
+                    self.tick_projectiles_until(
+                        late_cut,
+                        horizon_client::join_seq::JoinSeq::MAX,
+                        false,
+                    )
+                })?;
             }
             // Dead, despawned or gone into a hive.
             span("mods_leaves_flush", || self.native_leaves_flush());
