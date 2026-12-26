@@ -210,7 +210,8 @@ class Api:
                 raise
 
     def labels(self, n: int) -> set[str]:
-        return set(gh("api", f"repos/{self.repo}/issues/{n}/labels", "--jq", ".[].name").splitlines())
+        return set(gh("api", "--paginate", f"repos/{self.repo}/issues/{n}/labels?per_page=100", "--jq",
+                      ".[].name").splitlines())
 
     def open_pulls(self) -> list[dict]:
         raw = gh("pr", "list", "-R", self.repo, "--state", "open", "--limit", "1000", "--json",
@@ -225,10 +226,12 @@ class Api:
         gh("label", "create", name, "-R", self.repo, "--color", color, "--description", description)
 
 
-def plan_event(event: dict, files: list[tuple[str, int]] | None) -> tuple[list[str], str | None]:
+def plan_event(event: dict, files: list[tuple[str, int]] | None,
+               have: set[str] | None = None) -> tuple[list[str], str | None]:
     """(labels to add, label to remove) for one pull_request_target event. `files` is None when they didn't change."""
     pr = event["pull_request"]
-    have = {l["name"] for l in pr.get("labels", [])}
+    if have is None:
+        have = {l["name"] for l in pr.get("labels", [])}
     changes = event.get("changes") or {}
     old_body = (changes.get("body") or {}).get("from")
     old_title = (changes.get("title") or {}).get("from")
@@ -248,11 +251,12 @@ def event(api) -> int:
         ev = json.load(f)
     n = ev["pull_request"]["number"]
     files = None if ev.get("action") == "edited" else api.files(n)
-    add, remove = plan_event(ev, files)
+    # The labels now, not the event's: a manual kind may have been set since then, or the size changed.
+    have = api.labels(n)
+    add, remove = plan_event(ev, files, have)
     removes = [remove] if remove else []
     if files is not None:
-        # The labels now, not the event's: two quick pushes would otherwise each leave their own size.
-        size, stale = size_change(api.labels(n), files)
+        size, stale = size_change(have, files)
         add += [size] if size else []
         removes += stale
     for name in removes:

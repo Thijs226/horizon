@@ -194,8 +194,9 @@ class SizeTests(unittest.TestCase):
         self.assertEqual(pl.size_change({"size: XS", "size: M", "size: XL"}, files),
                          (None, ["size: XL", "size: XS"]))
 
-    def run_event(self, api, action):
-        ev = event(body("bug"), labels=("bug", "size: XS"), action=action)  # older than now
+    def run_event(self, api, action, ev=None):
+        if ev is None:
+            ev = event(body("bug"), labels=("bug", "size: XS"), action=action)  # older than now
         with tempfile.TemporaryDirectory() as d:
             path = Path(d, "event.json")
             path.write_text(json.dumps(ev))
@@ -211,6 +212,47 @@ class SizeTests(unittest.TestCase):
         api = FakeApi(labels={"bug", "size: L"}, files=[("crates/a/src/lib.rs", 200)])
         self.run_event(api, "edited")
         self.assertEqual(api.calls, [])
+
+    def test_event_preserves_a_kind_set_after_webhook_snapshot(self):
+        for action in ("opened", "synchronize"):
+            with self.subTest(action=action):
+                ev = event(body("perf"), action=action)
+                api = FakeApi(labels={"bug", "size: XS"})
+                self.run_event(api, action, ev)
+                self.assertEqual(api.calls, [])
+
+    def test_event_edit_preserves_a_replaced_kind_after_webhook_snapshot(self):
+        ev = event(body("perf"), body("bug"), labels=("bug",))
+        api = FakeApi(labels={"documentation", "size: XS"})
+        self.run_event(api, "edited", ev)
+        self.assertEqual(api.calls, [])
+
+    def test_event_does_not_add_an_area_already_present_live(self):
+        ev = event(body("perf"), action="synchronize")
+        ev["pull_request"]["title"] = "perf(launcher): faster"
+        api = FakeApi(labels={"perf", "launcher", "size: XS"}, files=[("launcher/src/a.rs", 10)])
+        self.run_event(api, "synchronize", ev)
+        self.assertEqual(api.calls, [])
+
+    def test_event_without_stale_labels_still_adds_and_swaps_kind(self):
+        api = FakeApi()
+        self.run_event(api, "opened", event(body("perf"), action="opened"))
+        self.assertEqual(api.calls, [("add", 9, ["perf", "size: XS"])])
+        api = FakeApi(labels={"bug", "size: XS"})
+        self.run_event(api, "edited", event(body("perf"), body("bug"), labels=("bug", "size: XS")))
+        self.assertEqual(api.calls, [("remove", 9, "bug"), ("add", 9, ["perf"])])
+
+    def test_api_labels_reads_all_pages(self):
+        def labels(*args):
+            first_page = "size: XS\nlauncher"
+            if "--paginate" in args and "repos/o/r/issues/7/labels?per_page=100" in args:
+                return first_page + "\nbug"
+            return first_page
+
+        with mock.patch.object(pl, "gh", side_effect=labels) as gh:
+            self.assertEqual(pl.Api("o/r").labels(7), {"size: XS", "launcher", "bug"})
+        gh.assert_called_once_with("api", "--paginate", "repos/o/r/issues/7/labels?per_page=100",
+                                   "--jq", ".[].name")
 
     def test_remove_encodes_the_name_and_ignores_a_missing_label(self):
         with mock.patch.object(pl, "gh") as gh:
