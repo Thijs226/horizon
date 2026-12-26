@@ -203,6 +203,76 @@ fn conditional_advancements_select_before_filtering_and_cache_by_inventory() {
     std::fs::remove_dir_all(data).unwrap();
 }
 
+/// NeoForge judges `tag_empty` and `item_exists` for an advancement as for the
+/// recipe it unlocks. A world pack that fills the item tag gets its own answer,
+/// not the shared tree's.
+#[test]
+fn an_advancements_load_conditions_ask_the_worlds_items() {
+    let root =
+        std::env::temp_dir().join(format!("horizon-advancement-items-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let write = |path: &str, value: serde_json::Value| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, value.to_string()).unwrap();
+    };
+    write("items.json", json!({"minecraft:string": {}}));
+    write(
+        "data/minecraft/tags/item/cords.json",
+        json!({"values": ["minecraft:string"]}),
+    );
+    let filled =
+        |tag: &str| json!({"type":"neoforge:not","value":{"type":"neoforge:tag_empty","tag":tag}});
+    for (name, condition) in [
+        ("cords", filled("minecraft:cords")),
+        ("beads", filled("demo:beads")),
+        (
+            "string",
+            json!({"type":"neoforge:item_exists","item":"minecraft:string"}),
+        ),
+        (
+            "bead",
+            json!({"type":"neoforge:item_exists","item":"demo:bead"}),
+        ),
+    ] {
+        write(
+            &format!("data/demo/advancement/{name}.json"),
+            json!({"criteria":{"never":{"trigger":"minecraft:impossible"}},
+                "neoforge:conditions":[condition]}),
+        );
+    }
+    let data = root.join("data");
+    let loaded = |tree: &Tree| {
+        let mut ids: Vec<_> = tree.list.iter().map(|a| a.id.clone()).collect();
+        ids.sort();
+        ids
+    };
+    let plain = horizon_world::loot::PackOverlay::NONE;
+    let files = [(
+        "tags/demo:item/beads".into(),
+        vec![
+            json!({"values": ["minecraft:string"]})
+                .to_string()
+                .into_bytes(),
+        ],
+    )];
+    let pack = horizon_world::loot::PackOverlay {
+        files: &files,
+        ..plain
+    };
+    // The pack's world first: its answer must not become the shared one.
+    let packed = Tree::shared(&data, &pack);
+    assert_eq!(loaded(&packed), ["demo:beads", "demo:cords", "demo:string"]);
+    let shared = Tree::shared(&data, &plain);
+    assert_eq!(loaded(&shared), ["demo:cords", "demo:string"]);
+    assert!(Arc::ptr_eq(&shared, &Tree::shared(&data, &plain)));
+    // And with the shared tree held, the pack's world still asks for itself.
+    drop(packed);
+    let packed = Tree::shared(&data, &pack);
+    assert_eq!(loaded(&packed), ["demo:beads", "demo:cords", "demo:string"]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn advancement_reward_function_is_optional_and_namespaced() {
     for (raw, expected) in [
@@ -1056,6 +1126,31 @@ fn passenger_predicate_needs_a_matching_passenger() {
     assert!(!entity(&want, &boat, &Flat, [0.0; 3]));
     boat.passengers.push(mob("minecraft:goat"));
     assert!(entity(&want, &boat, &Flat, [0.0; 3]));
+}
+/// `VehiclePredicate.matches` asks a passenger's `getVehicle`, however the passenger was reached.
+#[test]
+fn a_passengers_vehicle_is_what_it_rides() {
+    let mut goat = mob("minecraft:goat");
+    goat.passengers = vec![mob("minecraft:chicken")];
+    let mut boat = mob("minecraft:oak_boat");
+    boat.passengers = vec![goat];
+    let is = |kind: &str| json!({"entity_type": format!("minecraft:{kind}")});
+    for (want, holds) in [
+        (json!({"passenger": {"vehicle": is("oak_boat")}}), true),
+        (json!({"passenger": {"vehicle": is("goat")}}), false),
+        (
+            json!({"passenger": {"passenger": {"vehicle": is("goat")}}}),
+            true,
+        ),
+        (
+            json!({"passenger": {"passenger": {"vehicle": {"vehicle": is("oak_boat")}}}}),
+            true,
+        ),
+        (json!({"passenger": {"vehicle": {"vehicle": {}}}}), false),
+        (json!({"vehicle": {}}), false),
+    ] {
+        assert_eq!(entity(&want, &boat, &Flat, [0.0; 3]), holds, "{want}");
+    }
 }
 /// `EntityNbtPredicate.matches`: the entity's saved compound holds the
 /// pattern (`NbtUtils.compareNbt(…, true)`); without one it fails.
@@ -2668,7 +2763,7 @@ fn a_player_condition_naming_a_predicate_file_asks_for_everything() {
     assert!(!tree.may_look(inline) && !tree.may_test_nbt(inline) && !tree.may_test_slots(inline));
 }
 #[test]
-fn a_command_predicate_asks_only_the_player_facts_it_names() {
+fn a_command_predicate_asks_only_the_facts_it_names() {
     let player = |p: Value| {
         json!({"condition": "minecraft:entity_properties", "entity": "this",
             "predicate": {"type_specific/player": p}})
@@ -2717,6 +2812,24 @@ fn a_command_predicate_asks_only_the_player_facts_it_names() {
                 {"advancements": {"minecraft:story/root": true}}))]}),
             FactsAsked {
                 advancements: true,
+                ..none
+            },
+        ),
+        // What an entity rides, and who rides it.
+        (
+            json!({"condition": "minecraft:entity_properties", "entity": "this",
+            "predicate": {"vehicle": {"entity_type": "minecraft:pig"}}}),
+            FactsAsked {
+                vehicle: true,
+                ..none
+            },
+        ),
+        (
+            json!({"condition": "minecraft:inverted", "term": {
+            "condition": "minecraft:entity_properties", "entity": "this",
+            "predicate": {"minecraft:passenger": {}}}}),
+            FactsAsked {
+                passengers: true,
                 ..none
             },
         ),

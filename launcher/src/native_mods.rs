@@ -1330,6 +1330,9 @@ pub enum Step {
         done: usize,
         total: usize,
     },
+    /// The mods didn't build together and no error says which one is why: some of them compile
+    /// again, a few at a time, to find it.
+    Finding,
     Install,
     /// Another program, usually an antivirus scanning the new files, holds a file of the build
     /// being installed: the install waits for it (#27069).
@@ -1390,6 +1393,8 @@ impl Step {
             Self::Tool | Self::Source(_) | Self::Mixins | Self::CachedMixins => {
                 (Stage::Compile, None)
             }
+            // How many tries it takes isn't known.
+            Self::Finding => (Stage::Compile, None),
             Self::Plan(..)
             | Self::Crates
             | Self::LeftOut(_)
@@ -1438,6 +1443,7 @@ impl Step {
                 &[("revision", &revision[..7])],
             ),
             Self::Mixins => tr("Applying the mixins").into(),
+            Self::Finding => tr("Finding the mod that stops the build").into(),
             Self::CachedMixins => tr("Reusing patched game source").into(),
             Self::Crates => tr("Checking native dependency pins and the game graph").into(),
             Self::Tools { build, done, total } => trf(
@@ -3330,7 +3336,8 @@ fn pipeline(
             .map_err(|error| error.to_string())?;
         let compile = |projects: &[api::Project<'_>],
                        declared: &[Vec<dependencies::Dependency>],
-                       resolution: &dependencies::Resolution| {
+                       resolution: &dependencies::Resolution,
+                       progress: &dyn Fn(Step)| {
             prebuilt::compile(
                 &rust,
                 game,
@@ -3371,6 +3378,8 @@ fn pipeline(
                 "Finding the mod that stops the build: trying [{}]",
                 names.join(", ")
             ))?;
+            // One step for all the tries: each one's own would fill the bar again.
+            progress(Step::Finding);
             let projects = chosen
                 .iter()
                 .map(|&index| api::Project::read(&mods[index]))
@@ -3381,13 +3390,19 @@ fn pipeline(
                 order: (0..chosen.len()).collect(),
                 warnings: Vec::new(),
             };
-            let built = compile(&projects, &declared, &resolution).map(drop);
+            // The timing report is this try's now: it took the place of the last one.
+            let timings = |step: Step| {
+                if matches!(step, Step::Timings(_)) {
+                    progress(step);
+                }
+            };
+            let built = compile(&projects, &declared, &resolution, &timings).map(drop);
             if let Err(error) = &built {
                 append_log(&format!("That build failed too: {error}"))?;
             }
             built
         };
-        let (binary, libraries) = match compile(&projects, &declared, &resolution) {
+        let (binary, libraries) = match compile(&projects, &declared, &resolution, progress) {
             Ok(built) => built,
             // A server export leaves nothing out.
             Err(error) if target == Target::Server => return Err(error.into()),
@@ -3991,6 +4006,15 @@ pub(crate) mod tests {
                 "Building mods",
             ]
         );
+    }
+
+    /// The tries to find the mod that stops a build say so, and don't claim how far they are.
+    #[test]
+    fn finding_the_mod_that_stops_the_build_is_said_without_a_number() {
+        let progress = Step::Finding.progress();
+        assert_eq!((progress.stage, progress.fraction), (Stage::Compile, None));
+        let said = "Finding the mod that stops the build";
+        assert_eq!([Step::Finding.shown(), Step::Finding.label()], [said, said]);
     }
 
     /// A stop during a source's unpack ends it before the next file, as a cancelled build

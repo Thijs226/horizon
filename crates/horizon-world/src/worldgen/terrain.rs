@@ -280,6 +280,13 @@ impl<B: TerrainBlockStates> TerrainBlocks<'_, B> {
         let dy = y.wrapping_sub(self.min_y) as u32;
         (dy < self.height as u32).then_some((dy >> 4) as usize)
     }
+    fn update_non_air(&mut self, section: usize, old_air: bool, new_air: bool, count: u16) {
+        match (old_air, new_air) {
+            (true, false) => self.non_air[section] += count,
+            (false, true) => self.non_air[section] -= count,
+            _ => {}
+        }
+    }
     #[inline]
     fn block(&self, x: i32, y: i32, z: i32) -> BlockStateId {
         let Some(section) = self.section_index(y) else {
@@ -581,7 +588,7 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
         if cached == packed || cached == packed | 1 {
             return cached & 1 == 1;
         }
-        let properties = self.blocks.properties.heightmap_state(state);
+        let properties = self.block_properties(state);
         let result = !properties.has_fluid()
             && self
                 .stage
@@ -837,13 +844,9 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
         let old = self.blocks.sections[section].set(local_index(x, y, z), state)?;
         // Rewriting the same state cannot change the non-air count.
         if old != state {
-            let old_air = self.blocks.properties.heightmap_state(old).is_air();
-            let new_air = self.blocks.properties.heightmap_state(state).is_air();
-            if old_air && !new_air {
-                self.blocks.non_air[section] += 1;
-            } else if !old_air && new_air {
-                self.blocks.non_air[section] -= 1;
-            }
+            let old_air = self.block_properties(old).is_air();
+            let new_air = self.block_properties(state).is_air();
+            self.blocks.update_non_air(section, old_air, new_air, 1);
         }
         Ok(old)
     }
@@ -855,8 +858,8 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
         old: BlockStateId,
         state: BlockStateId,
     ) -> Result<(), TerrainError> {
-        let old_air = self.blocks.properties.heightmap_state(old).is_air();
-        let new_air = self.blocks.properties.heightmap_state(state).is_air();
+        let old_air = self.block_properties(old).is_air();
+        let new_air = self.block_properties(state).is_air();
         let mut left = len;
         while left > 0 {
             let section = self
@@ -872,11 +875,8 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
                 // Written top down; with a single old state the order leaves no trace.
                 storage.fill_run(x & 15, y & 15, z & 15, run, state, self.blocks.air)?;
             }
-            if old_air && !new_air {
-                self.blocks.non_air[section] += run as u16;
-            } else if !old_air && new_air {
-                self.blocks.non_air[section] -= run as u16;
-            }
+            self.blocks
+                .update_non_air(section, old_air, new_air, run as u16);
             y += run;
             left -= run;
         }
@@ -897,16 +897,61 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
             .section_index(y)
             .ok_or(TerrainError::OutsideBuildHeight)?;
         let old = self.blocks.sections[section].set(local_index(x, y, z), state)?;
-        let state_props = self.blocks.properties.heightmap_state(state);
+        let state_props = self.block_properties(state);
         if old != state {
-            let old_air = self.blocks.properties.heightmap_state(old).is_air();
-            if old_air && !state_props.is_air() {
-                self.blocks.non_air[section] += 1;
-            } else if !old_air && state_props.is_air() {
-                self.blocks.non_air[section] -= 1;
-            }
+            let old_air = self.block_properties(old).is_air();
+            self.blocks
+                .update_non_air(section, old_air, state_props.is_air(), 1);
         }
         Ok((old, state_props))
+    }
+    /// Fills the section at `y`, which holds blocks in the column (`x`, `z`) alone, with the
+    /// block most of that column is, so that the other columns only write what differs. None,
+    /// and nothing changed, when no block but air fills three quarters of it.
+    pub(crate) fn base_section(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> Result<Option<BlockStateId>, TerrainError> {
+        let section = (self.blocks.section_index(y)).ok_or(TerrainError::OutsideBuildHeight)?;
+        let column: [BlockStateId; 16] =
+            std::array::from_fn(|i| self.blocks.block(x, y + i as i32, z));
+        let same = |state| column.iter().filter(|&&other| other == state).count();
+        let base = column[4];
+        let base = if same(base) >= 12 { base } else { column[11] };
+        if same(base) < 12 || self.blocks.properties.heightmap_state(base).is_air() {
+            return Ok(None);
+        }
+        self.blocks.sections[section] = BlockSection::uniform(base, self.blocks.registry)?;
+        self.blocks.non_air[section] = 4096;
+        for (state, y) in column.into_iter().zip(y..) {
+            if state != base {
+                self.set_block_raw(x, y, z, state)?;
+            }
+        }
+        Ok(Some(base))
+    }
+    /// [`Self::fill_solid_run`], leaving out the sections that were filled with `state` before
+    /// and hold it here still: `based` has each section's block, from the one at `min_y` up.
+    pub(crate) fn fill_run_over(
+        &mut self,
+        [x, y_top, z]: [i32; 3],
+        len: i32,
+        state: BlockStateId,
+        min_y: i32,
+        based: &[Option<BlockStateId>],
+    ) -> Result<(), TerrainError> {
+        let (mut top, mut left) = (y_top, len);
+        while left > 0 {
+            let take = (((top - min_y) & 15) + 1).min(left);
+            if based[((top - min_y) >> 4) as usize] != Some(state) {
+                self.fill_solid_run(x, top, z, take, state)?;
+            }
+            top -= take;
+            left -= take;
+        }
+        Ok(())
     }
     /// Write a vertical run of one non-air state from `y_top` downward, all
     /// inside the chunk. Returns how many blocks changed from air; section
@@ -958,7 +1003,7 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
             return Err(TerrainError::InvalidState);
         }
         self.ensure_heightmap(kind);
-        let state = self.blocks.properties.heightmap_state(state);
+        let state = self.block_properties(state);
         Ok(self.heightmaps[kind as usize]
             .as_mut()
             .unwrap()
@@ -1023,56 +1068,22 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
                 scan_len += 1;
             }
         }
-        let mut slots = self.heightmaps.each_mut().map(Option::as_mut);
         match scan_len {
-            0 => {}
-            1 => Heightmap::prime(&self.blocks, &mut [slots[scan_order[0]].take().unwrap()])?,
-            2 => Heightmap::prime(
-                &self.blocks,
-                &mut [
-                    slots[scan_order[0]].take().unwrap(),
-                    slots[scan_order[1]].take().unwrap(),
-                ],
-            )?,
-            3 => Heightmap::prime(
-                &self.blocks,
-                &mut [
-                    slots[scan_order[0]].take().unwrap(),
-                    slots[scan_order[1]].take().unwrap(),
-                    slots[scan_order[2]].take().unwrap(),
-                ],
-            )?,
-            4 => Heightmap::prime(
-                &self.blocks,
-                &mut [
-                    slots[scan_order[0]].take().unwrap(),
-                    slots[scan_order[1]].take().unwrap(),
-                    slots[scan_order[2]].take().unwrap(),
-                    slots[scan_order[3]].take().unwrap(),
-                ],
-            )?,
-            5 => Heightmap::prime(
-                &self.blocks,
-                &mut [
-                    slots[scan_order[0]].take().unwrap(),
-                    slots[scan_order[1]].take().unwrap(),
-                    slots[scan_order[2]].take().unwrap(),
-                    slots[scan_order[3]].take().unwrap(),
-                    slots[scan_order[4]].take().unwrap(),
-                ],
-            )?,
-            _ => Heightmap::prime(
-                &self.blocks,
-                &mut [
-                    slots[scan_order[0]].take().unwrap(),
-                    slots[scan_order[1]].take().unwrap(),
-                    slots[scan_order[2]].take().unwrap(),
-                    slots[scan_order[3]].take().unwrap(),
-                    slots[scan_order[4]].take().unwrap(),
-                    slots[scan_order[5]].take().unwrap(),
-                ],
-            )?,
+            0 => Ok(()),
+            1 => self.prime_ordered::<1>(&scan_order),
+            2 => self.prime_ordered::<2>(&scan_order),
+            3 => self.prime_ordered::<3>(&scan_order),
+            4 => self.prime_ordered::<4>(&scan_order),
+            5 => self.prime_ordered::<5>(&scan_order),
+            _ => self.prime_ordered::<6>(&scan_order),
         }
+    }
+
+    // Keep the batch on the stack and preserve the order of the requested maps.
+    fn prime_ordered<const N: usize>(&mut self, order: &[usize; 6]) -> Result<(), TerrainError> {
+        let mut slots = self.heightmaps.each_mut().map(Option::as_mut);
+        let mut maps: [_; N] = std::array::from_fn(|i| slots[order[i]].take().unwrap());
+        Heightmap::prime(&self.blocks, &mut maps)?;
         Ok(())
     }
     /// Before replaying a saved chunk's `PostProcessing` lists.

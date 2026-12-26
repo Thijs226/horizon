@@ -2809,6 +2809,8 @@ struct LootContext<'a, R> {
     keep_empty: bool,
     /// [`BlockLootRoll::dynamic`]; other rolls have none.
     dynamic: &'a [ItemStack],
+    /// A command's test of a condition (`LootContextParamSets.COMMAND`): it answers every one.
+    command: Option<&'a dyn Fn(&Value) -> bool>,
 }
 /// `ContextIntProvider.getInt` outside a roll, for `/item modify`.
 pub fn int_provider(v: &Value, random: &mut impl RandomSource) -> i32 {
@@ -2966,6 +2968,7 @@ impl<'a, R> LootContext<'a, R> {
             live: None,
             keep_empty: false,
             dynamic: &[],
+            command: None,
         }
     }
 }
@@ -3082,6 +3085,9 @@ impl<R: RandomSource> LootContext<'_, R> {
         let Some(_level) = horizon_world::loot::nesting::enter() else {
             return false;
         };
+        if let Some(holds) = self.command {
+            return holds(c);
+        }
         if let Some(holds) = self.stock_condition(c) {
             return holds;
         }
@@ -3632,6 +3638,12 @@ impl<R: RandomSource> LootContext<'_, R> {
                 continue;
             }
             match &*full(f["type"].as_str().or(f["function"].as_str()).unwrap_or("")) {
+                // These read the tool, the block or the attacker, which a command
+                // doesn't have: vanilla refuses them.
+                "minecraft:apply_bonus"
+                | "minecraft:copy_state"
+                | "minecraft:enchanted_count_increase"
+                    if self.command.is_some() => {}
                 "minecraft:set_count" => {
                     let n = Self::int_number(&f["count"], random);
                     let base = if f["add"].as_bool() == Some(true) {
@@ -6668,6 +6680,7 @@ mod tests {
             live: None,
             keep_empty: false,
             dynamic: &[],
+            command: None,
         }
     }
 

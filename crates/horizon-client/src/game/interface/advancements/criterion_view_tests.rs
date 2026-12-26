@@ -264,7 +264,7 @@ fn an_empty_slot_matches_a_predicate_for_no_item() {
         let feet = horizon_items::equipment::FEET;
         zombie.extra.equipment[feet] = Some(ItemStack::new("minecraft:stone", 1));
         let mob = game.mob_entity(&zombie);
-        for view in [&game.player_entity(), &mob] {
+        for view in [&game.player_entity_looking(true, true), &mob] {
             let holds = |slot: &str, item: Value| {
                 game.conditions_hold(&equipment(slot, item), Some(view), view.position)
             };

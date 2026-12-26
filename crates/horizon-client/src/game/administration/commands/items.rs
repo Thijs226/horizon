@@ -1726,6 +1726,18 @@ impl Game<'_> {
                         );
                     }
                     "minecraft:discard" => stack.count = 0,
+                    // Every other function is the one a loot table runs.
+                    _ if stack.count > 0 => {
+                        self.items()
+                            .run_modifier_function(m, &mut stack, rng, &|condition| {
+                                self.conditions_hold(condition, this, origin)
+                            });
+                        // A failed search keeps the input here too.
+                        let before = stack.clone();
+                        if !self.search_loot_maps(&mut stack, Some(origin)) {
+                            stack = before;
+                        }
+                    }
                     _ => {}
                 }
                 (stack.count > 0).then_some(stack)
@@ -4061,6 +4073,8 @@ mod set_custom_data_tests {
 mod item_display_tests;
 #[cfg(test)]
 mod item_entity_contents_tests;
+#[cfg(test)]
+mod modifier_function_tests;
 
 #[cfg(test)]
 mod container_slots_tests {

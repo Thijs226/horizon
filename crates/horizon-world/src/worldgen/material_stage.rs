@@ -1030,6 +1030,11 @@ where
         let mut fluid_updates = vec![false; sy];
         // `cells` from here up are air.
         let mut air_from = 0usize;
+        // Rows from here up reach over a column's top, where the walk writes nothing.
+        let walked = (column_tops.iter().min()).map_or(0, |&top| (top + 1).max(0));
+        // The block each section from `by0` up was filled with, if any: there the walk
+        // writes air, but not that block.
+        let mut based: Vec<Option<BlockStateId>> = vec![None; sy.div_ceil(16)];
         let result = (|| -> Result<(), SurfaceError> {
             for xi in 0..sx {
                 let bx = bx0.wrapping_add(xi as i32);
@@ -1129,6 +1134,9 @@ where
                                 above = 0;
                                 water = i32::MIN;
                                 found_surface &= carved_at(y, &mut filter);
+                                if based[iu >> 4].is_some() {
+                                    chunk.set_block_raw(bx, y, bz, air)?;
+                                }
                             }
                             NoiseCellView::Fluid(state) => {
                                 if water == i32::MIN {
@@ -1145,7 +1153,7 @@ where
                                         .rposition(|&cell| cell != NoiseCellView::Fluid(state))
                                         .map_or(0, |below| below + 1);
                                     let len = (iu - low + 1) as i32;
-                                    chunk.fill_solid_run(bx, y, bz, len, state)?;
+                                    chunk.fill_run_over([bx, y, bz], len, state, by0, &based)?;
                                     for marked in (low..=iu).rev() {
                                         if fluid_updates[marked] {
                                             let y = by0.wrapping_add(marked as i32);
@@ -1227,8 +1235,12 @@ where
                                             blocks.is_uncarvable(fill.block)?;
                                             let props = chunk.block_properties(fill.block);
                                             if !props.is_air() && !props.has_fluid() {
-                                                chunk.fill_solid_run(
-                                                    bx, y, bz, len as i32, fill.block,
+                                                chunk.fill_run_over(
+                                                    [bx, y, bz],
+                                                    len as i32,
+                                                    fill.block,
+                                                    by0,
+                                                    &based,
                                                 )?;
                                                 let more = len as i32 - 1;
                                                 above = above.wrapping_add(more);
@@ -1264,6 +1276,9 @@ where
                                     match substance {
                                         Some(state) if state == air => {
                                             found_surface |= above == 1;
+                                            if based[iu >> 4].is_some() {
+                                                chunk.set_block_raw(bx, y, bz, air)?;
+                                            }
                                             continue;
                                         }
                                         Some(state) => {
@@ -1290,12 +1305,22 @@ where
                                     found_surface = false;
                                 }
                                 if let Some(state) = rule_result {
-                                    chunk.set_block_raw(bx, y, bz, state)?;
+                                    if based[iu >> 4] != Some(state) {
+                                        chunk.set_block_raw(bx, y, bz, state)?;
+                                    }
                                     if chunk.block_properties(state).has_fluid() {
                                         chunk.mark_postprocessing(bx, y, bz);
                                     }
+                                } else if based[iu >> 4].is_some() {
+                                    chunk.set_block_raw(bx, y, bz, air)?;
                                 }
                             }
+                        }
+                    }
+                    if fresh && (xi, zi) == (0, 0) && by0 & 15 == 0 {
+                        for section in 0..walked >> 4 {
+                            let y = by0.wrapping_add(section << 4);
+                            based[section as usize] = chunk.base_section(bx, y, bz)?;
                         }
                     }
                     if let Some(biome) = biome.as_deref()
@@ -1350,6 +1375,7 @@ mod tests {
     use super::*;
     use crate::{
         DATA_VERSION,
+        chunk::PalettedContainer,
         heightmap::{HeightmapState, HeightmapType},
         registry::{BlockRegistry, BlockStateId},
         worldgen::terrain::{PreLightChunkStage, TerrainBlockStates},
@@ -1445,12 +1471,13 @@ mod tests {
         }
     }
     fn assert_same(a: &TerrainChunk<'_, Properties>, b: &TerrainChunk<'_, Properties>) {
+        // Packed as saves are, which drops the order the blocks joined the palette in.
+        let saved = |chunk: &TerrainChunk<'_, Properties>, section| {
+            let tag = chunk.section(section).unwrap().to_nbt().unwrap();
+            PalettedContainer::from_nbt(&tag, 4096, 4).unwrap().to_nbt()
+        };
         for section in 0..a.height() as usize / 16 {
-            assert_eq!(
-                a.section(section).unwrap().to_nbt().unwrap(),
-                b.section(section).unwrap().to_nbt().unwrap(),
-                "section {section}"
-            );
+            assert_eq!(saved(a, section), saved(b, section), "section {section}");
         }
         for kind in HeightmapType::ALL {
             assert_eq!(

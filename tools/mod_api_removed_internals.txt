@@ -1014,3 +1014,5 @@ horizon_client::game::native_panel_recipes::Shown::slots  #29091
 horizon_client::game::initial_spawn::Game<'_>::spawn_area_missing  kind=method  #29248
 # `location_check` reads the live level through LocationSource; the narrow block-only reader is gone.
 horizon_client::game::commands::terrain_cmds::loot_location_block  #29215
+# A command target's view reads the player without its vehicle first: `entity_view_of`, `player_entity_looking`.
+horizon_client::game::advancements::Game<'_>::player_entity  kind=method  #29227
