@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
 from tools import pr_ready
 from tools.ci import pr_labels as pl
@@ -151,9 +152,11 @@ class FakeApi:
 
     def add(self, n, names):
         self.calls.append(("add", n, names))
+        self.now.update(names)
 
     def remove(self, n, name):
         self.calls.append(("remove", n, name))
+        self.now.discard(name)
 
     def open_pulls(self):
         return self.pulls
@@ -227,6 +230,29 @@ class SizeTests(unittest.TestCase):
         self.run_event(api, "edited", ev)
         self.assertEqual(api.calls, [])
 
+    def test_event_edit_only_swaps_a_kind_corroborated_by_the_snapshot(self):
+        for snapshot in ((), ("documentation",), ("bug", "documentation"), ("bug",)):
+            with self.subTest(snapshot=snapshot):
+                ev = event(body("perf"), body("bug"), labels=snapshot)
+                ev["pull_request"]["title"] = "perf(launcher): faster"
+                api = FakeApi(labels={"bug", "size: XS"})
+                self.run_event(api, "edited", ev)
+                kind = "perf" if snapshot == ("bug",) else "bug"
+                self.assertEqual(api.now, {kind, "size: XS", "launcher"})
+
+        # A concurrent removal of all kinds does not block adding the stated kind.
+        api = FakeApi(labels={"size: XS"})
+        self.run_event(api, "edited", event(body("perf"), body("bug"), labels=("bug",)))
+        self.assertEqual(api.now, {"perf", "size: XS"})
+
+    def test_event_title_edit_preserves_a_kind_set_after_webhook_snapshot(self):
+        ev = event(body(), labels=("documentation",))
+        ev["pull_request"]["title"] = "perf(launcher): faster"
+        ev["changes"] = {"title": {"from": "bug: earlier title"}}
+        api = FakeApi(labels={"bug", "size: XS"})
+        self.run_event(api, "edited", ev)
+        self.assertEqual(api.now, {"bug", "size: XS", "launcher"})
+
     def test_event_does_not_add_an_area_already_present_live(self):
         ev = event(body("perf"), action="synchronize")
         ev["pull_request"]["title"] = "perf(launcher): faster"
@@ -244,15 +270,18 @@ class SizeTests(unittest.TestCase):
 
     def test_api_labels_reads_all_pages(self):
         def labels(*args):
+            endpoint = next((urlsplit(arg) for arg in args if urlsplit(arg).path == "repos/o/r/issues/7/labels"),
+                            None)
+            if endpoint is None:
+                return ""
             first_page = "size: XS\nlauncher"
-            if "--paginate" in args and "repos/o/r/issues/7/labels?per_page=100" in args:
+            page = parse_qs(endpoint.query).get("page", ["1"])[0]
+            if "--paginate" in args and page == "1":
                 return first_page + "\nbug"
-            return first_page
+            return {"1": first_page, "2": "bug"}.get(page, "")
 
-        with mock.patch.object(pl, "gh", side_effect=labels) as gh:
+        with mock.patch.object(pl, "gh", side_effect=labels):
             self.assertEqual(pl.Api("o/r").labels(7), {"size: XS", "launcher", "bug"})
-        gh.assert_called_once_with("api", "--paginate", "repos/o/r/issues/7/labels?per_page=100",
-                                   "--jq", ".[].name")
 
     def test_remove_encodes_the_name_and_ignores_a_missing_label(self):
         with mock.patch.object(pl, "gh") as gh:

@@ -230,8 +230,9 @@ def plan_event(event: dict, files: list[tuple[str, int]] | None,
                have: set[str] | None = None) -> tuple[list[str], str | None]:
     """(labels to add, label to remove) for one pull_request_target event. `files` is None when they didn't change."""
     pr = event["pull_request"]
+    snapshot = {l["name"] for l in pr.get("labels", [])}
     if have is None:
-        have = {l["name"] for l in pr.get("labels", [])}
+        have = snapshot
     changes = event.get("changes") or {}
     old_body = (changes.get("body") or {}).get("from")
     old_title = (changes.get("title") or {}).get("from")
@@ -239,6 +240,10 @@ def plan_event(event: dict, files: list[tuple[str, int]] | None,
         old_body = pr.get("body") if old_body is None else old_body  # a title edit: the tick didn't move
         old_title = pr.get("title") if old_title is None else old_title  # a body edit: the title didn't move
     add, remove = kind_change(pr.get("body"), old_body, have, pr.get("title"), old_title)
+    # A kind matching the previous tick may have been set by hand after the event.
+    # Only swap if the event also had exactly that one kind.
+    if remove and snapshot & KIND_LABELS != {remove}:
+        add = remove = None
     new = [add] if add else []
     new += [a for a in titled(pr.get("title"))[1] if a not in have and a not in new]
     if files is not None:
