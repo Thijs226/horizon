@@ -889,6 +889,7 @@ fn a_hidden_roster_whisper_sends_no_incoming_line() {
                 },
                 latency: Arc::new(AtomicI32::new(0)),
                 permission: 0,
+                debug_subscriptions: Vec::new(),
                 chat_visibility: 0,
                 scoreboard: None,
                 place: None,

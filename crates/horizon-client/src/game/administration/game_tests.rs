@@ -680,7 +680,7 @@ impl Game<'_> {
             return;
         }
         if incoming.has_active_work() {
-            self.game_tests.ticker.extend(incoming.ticker.drain(..));
+            self.game_tests.ticker.append(&mut incoming.ticker);
             self.game_tests.runner = incoming.runner.take();
             self.game_tests.ticking = incoming.ticking;
             self.game_tests.halting = incoming.halting;
