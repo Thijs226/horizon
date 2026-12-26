@@ -63,6 +63,9 @@ mod input_trace {
     pub enum InputOrigin { User, Agent, Game }
 }
 mod horizon_client {
+    pub mod window {
+        pub fn minimize_on_focus_lost(_: &super::super::Window) {}
+    }
     pub mod keybinds {
         pub fn key_name(code: i32) -> Option<&'static str> { (code == 1).then_some("key.keyboard.a") }
         pub fn layout_key_name(_: super::super::PhysicalKey, layout: &&'static str) -> Option<&'static str> {
@@ -97,7 +100,7 @@ use winit::event::ElementState;
 enum PhysicalKey { Code(i32), Unidentified(i32) }
 #[derive(Clone, Debug, PartialEq)]
 struct KeyEvent { physical_key: PhysicalKey, text: &'static str, state: ElementState, repeat: bool }
-enum WindowEvent { KeyboardInput { event: KeyEvent, is_synthetic: bool }, Other }
+enum WindowEvent { KeyboardInput { event: KeyEvent, is_synthetic: bool }, Focused(bool), Other }
 fn glfw_modifiers(bits: u32) -> u32 { bits }
 struct Game { window: Option<Window>, modifiers: u32, early: bool, input: bool, unclaimed_window: bool,
               calls: Vec<&'static str>, observed: Vec<(&'static str, Option<&'static str>, u32, KeyAction, u32)> }
