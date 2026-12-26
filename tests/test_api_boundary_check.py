@@ -128,6 +128,29 @@ class ApiBoundaryCheckTests(unittest.TestCase):
                 self.assert_rule(source)
         self.assert_rule("pub fn f() -> ::serde_json::Value { todo!() }", "json-signature")
 
+    def test_absolute_roots_after_type_introducing_syntax(self):
+        for source in (
+            "pub struct S(pub ::horizon_core::geometry::Vec3);",
+            "pub fn f() where ::horizon_core::geometry::Vec3: Clone {}",
+            "pub enum E { V(#[cfg(all())] ::horizon_core::geometry::Vec3) }",
+            "pub struct S(pub(crate) ::horizon_core::geometry::Vec3);",
+            "pub struct S(pub(in crate::local) ::horizon_core::geometry::Vec3);",
+            "pub struct S(#[cfg_attr(all(), doc = \"field\")] ::horizon_core::geometry::Vec3);",
+        ):
+            with self.subTest(source=source):
+                self.assert_rule(source)
+        self.assert_rule("pub struct S(pub ::serde_json::Value);", "json-signature")
+        for source in (
+            "pub struct S(pub ::horizon_core::geometry::Direction);",
+            "pub struct S(pub(crate) ::horizon_core::geometry::Direction);",
+            "pub enum E { V(#[cfg(all())] ::horizon_core::geometry::Direction) }",
+            "pub struct S(pub(crate) crate::horizon_core::Local);",
+            "pub fn f() -> <Local as Trait>::horizon_core { todo!() }",
+            "pub fn f() -> Local::<u8>::horizon_core { todo!() }",
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(self.findings(source), [])
+
     def test_absolute_extern_root_does_not_resolve_local_alias(self):
         self.assert_rule("mod local {} use crate::local as horizon_core; "
                          "pub fn f() -> ::horizon_core::geometry::Vec3 { todo!() }")

@@ -176,22 +176,22 @@ def source_findings(path: Path, source: str):
         if not i:
             return True
         previous = segment[i - 1].value
-        if previous == ">":
-            # A higher-ranked trait bound (for<'a> ::crate::Trait) starts a new path;
-            # a generic/qualified path's closing > continues the old one.
+        if previous in {">", ")", "]"}:
+            # A higher-ranked trait bound (for<'a>), restricted visibility (pub(crate))
+            # or field attribute (#[cfg(...)]) can introduce a type; an ordinary closing
+            # delimiter or a generic/qualified path's closing > does not.
+            opening, introducer = {">": ("<", "for"), ")": ("(", "pub"), "]": ("[", "#")}[previous]
             depth = 0
             for j in range(i - 1, -1, -1):
-                if segment[j].value == ">":
+                if segment[j].value == previous:
                     depth += 1
-                elif segment[j].value == "<":
+                elif segment[j].value == opening:
                     depth -= 1
                     if depth == 0:
-                        return j > 0 and segment[j - 1].value == "for"
-            return False
-        if previous in {")", "]"}:
+                        return j > 0 and segment[j - 1].value == introducer
             return False
         if re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", previous):
-            return previous in {"as", "dyn", "impl", "mut", "const"} or (
+            return previous in {"as", "dyn", "impl", "mut", "const", "pub", "where"} or (
                 i >= 2 and segment[i - 2].value == "'")
         return True
 
