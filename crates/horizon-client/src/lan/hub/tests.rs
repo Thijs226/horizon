@@ -3469,6 +3469,67 @@ fn a_passage_hold_keeps_trailing_uses_for_the_next_tick() {
     );
 }
 
+/// A START or a drop behind a passage crossing passes the hold's gate to be handled, but
+/// the use behind it still waits for the game's passage decision.
+#[test]
+fn a_passage_hold_keeps_a_use_behind_the_start_or_drop_it_lets_through() {
+    use horizon_client::lan::guest::InboxItem;
+    use horizon_protocol::packets::configuration::CustomPayload;
+    use horizon_protocol::passage_sync;
+
+    for action in [0, 4] {
+        let use_on = S::UseItemOn(play::UseItemOn {
+            hand: 0,
+            pos: [0; 3],
+            face: 1,
+            cursor: [0.5, 1.0, 0.5],
+            inside: false,
+            world_border: false,
+            sequence: 1,
+        });
+        let (mut hub, _rx) = hub_with_a_guest();
+        hub.guests.update(0, |g| {
+            g.load_timeout = 0;
+            g.credits_pending = false;
+        });
+        let from = hub.guests[0].position;
+        let data = passage_sync::encode_cross(&passage_sync::Cross { id: 1, from });
+        hub.guests.update(0, |g| {
+            g.inbox
+                .push_back(InboxItem::uncredited(S::CustomPayload(CustomPayload {
+                    channel: passage_sync::CROSS_CHANNEL.into(),
+                    data,
+                })));
+            g.inbox
+                .push_back(InboxItem::uncredited(S::PlayerAction(play::PlayerAction {
+                    action,
+                    pos: [0; 3],
+                    direction: 0,
+                    sequence: 0,
+                })));
+            g.inbox.push_back(InboxItem::uncredited(use_on));
+        });
+        let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        let mut next_entity = 2;
+        let border = crate::worldborder::WorldBorder::default();
+        let mut ctx = make_ctx(&mut world, &mut next_entity, &border);
+        let handled: Vec<S> = hub
+            .drain_packets(&mut ctx)
+            .into_iter()
+            .filter_map(|e| match e {
+                HostEvent::Packet(_, p) => Some(*p),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !handled
+                .iter()
+                .any(|p| matches!(p, S::UseItemOn(_) | S::UseItem(_))),
+            "action {action} cleared the crossing hold: a use overtook the passage decision"
+        );
+    }
+}
+
 /// #8423: a RELEASE_USE_ITEM shoots from the player's position and known
 /// movement of the last move the server handled; the move the client sent
 /// after it waits for the next tick, as vanilla handles the two in order.
