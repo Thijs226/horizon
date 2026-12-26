@@ -79,7 +79,12 @@ impl LocationSource for LiveLocation<'_, '_> {
             return None;
         }
         let key = (pos[0], pos[1], pos[2]);
-        let entity = self.world.block_entities.get(&key)?;
+        let Some(entity) = self.world.block_entities.get(&key) else {
+            // Decorated pots, campfires, chiseled bookshelves and shelves are kept as
+            // saved entities rather than modelled in `block_entities`.
+            let saved = crate::game::spill::saved_entity(self.world, pos)?;
+            return horizon_client::block_entity_nbt::canonical(&saved);
+        };
         let state = self.world.block(pos[0], pos[1], pos[2]);
         let name = self.res.facts().get(state).name.to_string();
         let source = self.world.block_entity_source(key);
@@ -139,7 +144,9 @@ impl LocationSource for LiveLocation<'_, '_> {
             }
             crate::blocks::Fluid::Modded => {
                 let name = self.res.behaviours().fluid(state).kind().name().to_owned();
-                properties.insert("falling".to_owned(), facts.fluid_falling.to_string());
+                let source = facts.fluid_level == 8 && !facts.fluid_falling;
+                properties.insert("source".to_owned(), source.to_string());
+                properties.insert("level".to_owned(), facts.fluid_level.to_string());
                 name
             }
         };
@@ -253,7 +260,10 @@ impl LocationSource for LevelLocation<'_, '_> {
             return None;
         }
         let key = (pos[0], pos[1], pos[2]);
-        let entity = self.level.world.block_entities.get(&key)?;
+        let Some(entity) = self.level.world.block_entities.get(&key) else {
+            let saved = crate::game::spill::saved_entity(self.level.world, pos)?;
+            return horizon_client::block_entity_nbt::canonical(&saved);
+        };
         let state = self.level.world.block(pos[0], pos[1], pos[2]);
         let name = self.level.facts.get(state).name.to_string();
         let source = self.level.world.block_entity_source(key);
@@ -313,10 +323,109 @@ impl LocationSource for LevelLocation<'_, '_> {
             }
             crate::blocks::Fluid::Modded => {
                 let name = self.level.behaviours.fluid(state).kind().name().to_owned();
-                properties.insert("falling".to_owned(), facts.fluid_falling.to_string());
+                let source = facts.fluid_level == 8 && !facts.fluid_falling;
+                properties.insert("source".to_owned(), source.to_string());
+                properties.insert("level".to_owned(), facts.fluid_level.to_string());
                 name
             }
         };
         Some(LootFluid { name, properties })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use horizon_client::{chunk::Chunk, chunk_map::ChunkMap};
+    use horizon_world::loot::{LootPlace, evaluate_location_check_with};
+    use horizon_world::registry::BlockRegistry;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct ChunkSource<'a> {
+        chunks: &'a ChunkMap,
+        registry: &'a BlockRegistry,
+    }
+    impl LocationSource for ChunkSource<'_> {
+        fn block(&self, pos: [i32; 3]) -> Option<LootBlockState> {
+            let chunk = self.chunks.get(&(pos[0] >> 4, pos[2] >> 4))?;
+            let state = self
+                .registry
+                .state(chunk.block(pos[0] & 15, pos[1], pos[2] & 15))?;
+            Some(LootBlockState {
+                name: state.name.clone(),
+                properties: state.properties.clone(),
+            })
+        }
+    }
+
+    /// An offset block check reads a loaded chunk and fails on an unloaded one
+    /// without loading it, as `Level.isLoaded` does.
+    #[test]
+    fn unloaded_offset_fails_without_loading_a_chunk() {
+        let registry = BlockRegistry::from_facts_json(
+            &br#"{"defaults":{"minecraft:air":0,"minecraft:oak_log":1},"states":[
+            ["air",true,false,"","minecraft:air"],
+            ["log",false,false,"",{"id":"minecraft:oak_log","properties":{"axis":"x"}}]
+        ]}"#[..],
+        )
+        .unwrap();
+        let mut positive = Chunk::empty(0, 0);
+        positive.set(5, 200, 4, 1);
+        let mut negative = Chunk::empty(-1, -1);
+        negative.set(13, 200, 12, 1);
+        let mut chunks = ChunkMap::default();
+        chunks.insert((0, 0), Arc::new(positive));
+        chunks.insert((-1, -1), Arc::new(negative));
+        let source = ChunkSource {
+            chunks: &chunks,
+            registry: &registry,
+        };
+        let holder_set = |_: &str, value: &serde_json::Value| match value {
+            serde_json::Value::String(s) => vec![s.clone()],
+            serde_json::Value::Array(a) => a
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            _ => Vec::new(),
+        };
+        let condition = json!({"type":"minecraft:location_check","offsetX":1,
+            "predicate":{"block":{"blocks":"minecraft:oak_log","state":{"axis":"x"}}}});
+        let place = |origin: [f64; 3]| LootPlace {
+            origin: Some(origin),
+            ..Default::default()
+        };
+        assert!(evaluate_location_check_with(
+            &condition,
+            Some(&place([4.0, 200.0, 4.0])),
+            None,
+            &holder_set,
+            Some(&source),
+        ));
+        assert!(evaluate_location_check_with(
+            &condition,
+            Some(&place([-4.0, 200.0, -4.0])),
+            None,
+            &holder_set,
+            Some(&source),
+        ));
+        assert!(!evaluate_location_check_with(
+            &condition,
+            Some(&place([8.0, 200.0, 4.0])),
+            None,
+            &holder_set,
+            Some(&source),
+        ));
+        let count = chunks.len();
+        assert!(!evaluate_location_check_with(
+            &condition,
+            Some(&place([32.0, 200.0, 32.0])),
+            None,
+            &holder_set,
+            Some(&source),
+        ));
+        assert_eq!(chunks.len(), count, "no chunk is loaded as a side effect");
     }
 }

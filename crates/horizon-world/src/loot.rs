@@ -2620,14 +2620,12 @@ pub fn evaluate_location_check_with(
         let Some(dimension) = dimension.as_str() else {
             return false;
         };
-        let have: Option<&str> = if at_origin {
-            place
-                .and_then(|p| p.level.as_ref())
-                .map(|level| level.dimension.as_str())
-                .or_else(|| live.and_then(|l| l.dimension()))
-        } else {
-            live.and_then(|l| l.dimension())
-        };
+        // The dimension is a level-wide fact: a captured place's level answers at
+        // any offset, and the live level only fills in a place that had none.
+        let have = place
+            .and_then(|p| p.level.as_ref())
+            .map(|level| level.dimension.as_str())
+            .or_else(|| live.and_then(|l| l.dimension()));
         let Some(have) = have else {
             return false;
         };
@@ -8067,6 +8065,64 @@ mod location_check_live_tests {
     }
 
     #[test]
+    fn captured_dimension_survives_offsets_without_live() {
+        let p = place();
+        let overworld = serde_json::json!({
+            "type": "minecraft:location_check",
+            "offsetY": 1,
+            "predicate": {"dimension": "minecraft:overworld"}
+        });
+        assert!(check(overworld.clone(), &p, None));
+        let nether = FakeLive {
+            dimension: Some("minecraft:the_nether".to_owned()),
+            ..FakeLive::default()
+        };
+        // The captured level answers at any offset, even when a live level disagrees.
+        assert!(check(overworld, &p, Some(&nether)));
+        let wants_nether = serde_json::json!({
+            "type": "minecraft:location_check",
+            "offsetY": 1,
+            "predicate": {"dimension": "minecraft:the_nether"}
+        });
+        assert!(!check(wants_nether, &p, Some(&nether)));
+    }
+
+    #[test]
+    fn nested_vehicle_location_reads_live() {
+        #[derive(Debug)]
+        struct AtBlock {
+            at: [i32; 3],
+            block: LootBlockState,
+        }
+        impl LocationSource for AtBlock {
+            fn block(&self, pos: [i32; 3]) -> Option<LootBlockState> {
+                (pos == self.at).then(|| self.block.clone())
+            }
+        }
+        let root = std::env::temp_dir().join(format!("loot-live-vehicle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("data/minecraft/loot_table")).unwrap();
+        fs::write(root.join("items.json"), "{}").unwrap();
+        let data = load_test_loot(&root);
+        let _ = fs::remove_dir_all(&root);
+        let mut vehicle = LootEntity::new("minecraft:boat");
+        vehicle.position = Some([10.5, 64.0, 0.5]);
+        let mut rider = LootEntity::new("minecraft:zombie");
+        rider.position = Some([0.5, 64.0, 0.5]);
+        rider.vehicle = Some(Box::new(vehicle));
+        let live = AtBlock {
+            at: [10, 64, 0],
+            block: block("minecraft:stone", &[]),
+        };
+        let predicate = serde_json::json!({
+            "minecraft:vehicle": {
+                "minecraft:location": {"block": {"blocks": "minecraft:stone"}}
+            }
+        });
+        assert!(data.entity_matches_at_with(&predicate, Some(&rider), Some(&place()), Some(&live)));
+    }
+
+    #[test]
     fn unloaded_live_positions_fail_every_field() {
         let live = FakeLive::default();
         let p = place();
@@ -8733,7 +8789,9 @@ impl LootData {
                     _ => false,
                 }
             }),
-            "minecraft:vehicle" => self.entity_matches_at(v, e.vehicle.as_deref(), place),
+            "minecraft:vehicle" => {
+                self.entity_matches_at_with(v, e.vehicle.as_deref(), place, live)
+            }
             _ => false,
         })
     }
