@@ -1,5 +1,5 @@
 //! `horizon-report [SECONDS]` and `horizon-trace [SECONDS]` on the dedicated server's console, and `HORIZON_TRACE`: record a window of ticks into `reports/profile-<time>Z.hzperf`; the words they take live in `horizon_gameplay::dedicated::report`.
-use super::super::memory::{MEMORY_EVERY_S, flatten_report};
+use super::super::memory::MEMORY_EVERY_S;
 use super::super::{
     Dim, Game,
     perf_remote::{Asked, Done},
@@ -240,6 +240,7 @@ impl Game<'_> {
         let t = state.perf_epoch.elapsed().as_secs_f64();
         match state.perf.start_capture(t, Path::new("reports"), options) {
             Ok(path) => {
+                state.perf.record_regions(&self.regions.tasks.profile);
                 log::info!("Horizon: capturing to {}", path.display());
                 Some(path)
             }
@@ -397,7 +398,7 @@ impl Game<'_> {
     }
 
     fn take_server_memory_snapshot(&self, state: &mut super::ServerState, label: &str) {
-        let rows = flatten_report(&self.memory_value());
+        let rows = self.capture_memory_rows(None, None);
         let t = state.perf_epoch.elapsed().as_secs_f64();
         state.perf.memory_snapshot(t, label, &rows);
     }

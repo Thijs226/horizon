@@ -238,23 +238,30 @@ python3 tools/server_bench.py --servers horizon --regions alternate --repeat 2 \
 
 Change one condition at a time.
 
-- Omit `--grid` for players together at spawn. One group may never form resident regions.
+- Pass `--grid 0` for players together at spawn (omitting `--grid` uses `HORIZON_BENCH_GRID` when it is set).
+  One group may never form resident regions.
 - Add `--grid-group 5` to put five players at each location. The grid uses the original 13 columns at Y 169,
   with 45 seconds to settle after teleporting. `HORIZON_BENCH_GRID` still supplies the default spacing.
   The readiness gate runs **before** teleportation. Inspect `ready_min` and chunk throughput afterwards.
   A location is not guaranteed to become a separate region.
 - Use `--behaviour walk` for movement or `explore` for terrain generation. Check new and total chunks per
   second, waits and pullbacks. Use `--churn` or `--hop` separately to exercise joins or dimension transfers.
-- Repeat without `--region-profile` to check measurement overhead. Use the existing `--profile` capture for
+- Repeat without `--region-profile` (and with `HORIZON_REGION_PROFILE` unset) to check measurement overhead. Use the existing `--profile` capture for
   function-level attribution. Do not mix instrumented and uninstrumented runs in a speedup claim.
 
 ### Reading the report
+
+The benchmark applies its selected `--regions` mode to the Horizon child process even if the shell sets
+`HORIZON_REGIONS`. Regions-on runs also enable parallel ticking and region threads for that process.
 
 `region_pairs` compares each alternate round against regions off. Positive percentages mean higher cost.
 Pairs with errors, incomplete populations, missing CPU or chunk samples, no measured region ticks, or
 unequal work under the benchmark's chunk rule carry an exclusion reason. Equal chunk rates alone do not
 guarantee equal simulation work. Check tick counts, deadlines and world load before interpreting CPU savings.
 
+- Runs with regions enabled omit `tps` and explain why in `tps_unavailable_reason`. The `mspt` and
+  `mspt_worst_p99` fields use `/tick query`, which measures the global server thread. The run marks
+  that scope as `mspt_scope: global_server_thread`. Use `region_windows` for region tick timings.
 - `cpu_ms_per_player_second` covers the whole server process tree per connected player per real second.
   `worker_cpu_ms_per_player_server_tick` covers only measured region workers, divided by the server ticks
   in those windows and the player count. It requires CPU samples for every reported region tick.

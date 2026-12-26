@@ -1,6 +1,7 @@
 //! The sign-in chain against a local mock of the Microsoft, Xbox Live and Minecraft endpoints
 //! (recorded response shapes, mock tokens only), and the keychain abstraction in memory.
 use super::*;
+use crate::test_lock::poison_lock;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -1091,6 +1092,11 @@ impl Items for FullItems {
         Ok(self.items.lock().unwrap().remove(key).is_some())
     }
 }
+impl SeenItems for FullItems {
+    fn holds(&self, key: &str) -> Result<bool, String> {
+        Ok(self.items.lock().unwrap().contains_key(key))
+    }
+}
 
 #[test]
 fn a_secret_the_keychain_cant_finish_keeps_the_old_one() {
@@ -1132,9 +1138,14 @@ fn a_split_secret_folds_into_one_item() {
         items: Mutex::default(),
         room: 99,
     };
-    let secret = "s".repeat(2 * PIECE + 1);
+    let secret = format!("{{\"refresh_token\":\"{}\"}}", "s".repeat(2 * PIECE));
     set_pieces(&items, UUID, &secret).unwrap();
     assert_eq!(items.items.lock().unwrap().len(), 3);
+    // Without its last piece it isn't written over the others: another launcher is at work on it.
+    let last = items.items.lock().unwrap().remove(&piece_key(UUID, 2));
+    get_item(&items, UUID).unwrap();
+    assert_eq!(items.items.lock().unwrap().len(), 2);
+    items.write(&piece_key(UUID, 2), &last.unwrap()).unwrap();
     // The first read answers the whole secret and leaves a single item behind.
     assert_eq!(get_item(&items, UUID).unwrap(), Some(secret.clone()));
     assert_eq!(items.items.lock().unwrap().len(), 1);
@@ -1143,8 +1154,72 @@ fn a_split_secret_folds_into_one_item() {
     set_item(&items, UUID, "short").unwrap();
     assert_eq!(items.items.lock().unwrap().len(), 1);
     assert_eq!(get_item(&items, UUID).unwrap(), Some("short".into()));
-    delete_pieces(&items, UUID).unwrap();
+    delete_item(&items, UUID).unwrap();
     assert_eq!(get_item(&items, UUID).unwrap(), None);
+}
+
+/// The first reader to reach the last piece gives the other reader half a second to
+/// finish, which it can't while this one holds the lock.
+struct Interleaved {
+    items: FullItems,
+    waited: std::sync::atomic::AtomicBool,
+    finished: (Mutex<bool>, std::sync::Condvar),
+}
+impl Items for Interleaved {
+    fn read(&self, key: &str) -> Result<Option<String>, String> {
+        if key == piece_key(UUID, 2) && !self.waited.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let (finished, told) = &self.finished;
+            let _ = told
+                .wait_timeout_while(
+                    finished.lock().unwrap(),
+                    Duration::from_millis(500),
+                    |finished| !*finished,
+                )
+                .unwrap();
+        }
+        self.items.read(key)
+    }
+    fn write(&self, key: &str, piece: &str) -> Result<(), String> {
+        self.items.write(key, piece)
+    }
+    fn remove(&self, key: &str) -> Result<bool, String> {
+        self.items.remove(key)
+    }
+}
+impl SeenItems for Interleaved {
+    fn holds(&self, key: &str) -> Result<bool, String> {
+        self.items.holds(key)
+    }
+}
+
+#[test]
+fn two_readers_at_the_start_both_get_a_split_sign_in_whole() {
+    let items = Interleaved {
+        items: FullItems {
+            items: Mutex::default(),
+            room: 99,
+        },
+        waited: false.into(),
+        finished: Default::default(),
+    };
+    let secret = format!("{{\"refresh_token\":\"{}\"}}", "s".repeat(2 * PIECE));
+    set_pieces(&items.items, UUID, &secret).unwrap();
+    std::thread::scope(|readers| {
+        for _ in 0..2 {
+            readers.spawn(|| {
+                let read = get_item(&items, UUID).unwrap();
+                *items.finished.0.lock().unwrap() = true;
+                items.finished.1.notify_all();
+                assert!(read.as_ref() == Some(&secret), "a sign-in cut short");
+            });
+        }
+    });
+    assert!(
+        items.items.read(UUID).unwrap() == Some(secret),
+        "kept cut short"
+    );
+    assert_eq!(items.items.items.lock().unwrap().len(), 1);
 }
 
 /// Items that answer `left` removals, then refuse them, as a keychain denying a delete does.
@@ -1170,37 +1245,176 @@ impl Items for RefusedDeletes {
     }
 }
 
+/// A login keychain as macOS keeps it for apps without a Developer ID: an item is readable only by
+/// the build that made it, and any build may remove it (measured on macOS 15 and 26 with two ad hoc
+/// signed builds). Adding an item that is there is an error.
+struct BuildItems<'a> {
+    build: u32,
+    /// The build that made each item, and its secret.
+    items: &'a Mutex<HashMap<String, (u32, String)>>,
+    /// Changes still allowed before `refuses` more are refused.
+    allows: std::cell::Cell<usize>,
+    refuses: std::cell::Cell<usize>,
+}
+impl<'a> BuildItems<'a> {
+    fn new(build: u32, items: &'a Mutex<HashMap<String, (u32, String)>>) -> Self {
+        Self {
+            build,
+            items,
+            allows: usize::MAX.into(),
+            refuses: 0.into(),
+        }
+    }
+    fn change(&self) -> Result<(), String> {
+        if let Some(left) = self.allows.get().checked_sub(1) {
+            self.allows.set(left);
+        } else if let Some(left) = self.refuses.get().checked_sub(1) {
+            self.refuses.set(left);
+            return Err("the keychain refused".into());
+        }
+        Ok(())
+    }
+}
+impl Items for BuildItems<'_> {
+    fn read(&self, key: &str) -> Result<Option<String>, String> {
+        match self.items.lock().unwrap().get(key) {
+            Some((build, _)) if *build != self.build => Err(macos_keychain_refused().into()),
+            item => Ok(item.map(|(_, piece)| piece.clone())),
+        }
+    }
+    fn write(&self, key: &str, piece: &str) -> Result<(), String> {
+        self.change()?;
+        let mut items = self.items.lock().unwrap();
+        if items.contains_key(key) {
+            return Err("the item already exists".into());
+        }
+        items.insert(key.into(), (self.build, piece.into()));
+        Ok(())
+    }
+    fn remove(&self, key: &str) -> Result<bool, String> {
+        self.change()?;
+        Ok(self.items.lock().unwrap().remove(key).is_some())
+    }
+}
+impl SeenItems for BuildItems<'_> {
+    fn holds(&self, key: &str) -> Result<bool, String> {
+        Ok(self.items.lock().unwrap().contains_key(key))
+    }
+}
+
+/// The old build's sign-in "old": in one item, or in the pieces of a launcher from before #4912.
+fn old_sign_in(old: &BuildItems, split: bool) {
+    if split {
+        old.write(UUID, "o").unwrap();
+        old.write(&piece_key(UUID, 1), "l").unwrap();
+        old.write(&piece_key(UUID, 2), "d").unwrap();
+    } else {
+        old.write(UUID, "old").unwrap();
+    }
+}
+
+#[test]
+fn a_new_sign_in_replaces_one_macos_wont_let_an_updated_launcher_read() {
+    for split in [false, true] {
+        let items = Mutex::default();
+        let old = BuildItems::new(1, &items);
+        let updated = BuildItems::new(2, &items);
+        old_sign_in(&old, split);
+        // The refused read is an error, not a missing sign-in, and loses nothing.
+        assert_eq!(
+            get_item(&updated, UUID).unwrap_err(),
+            macos_keychain_refused()
+        );
+        assert_eq!(items.lock().unwrap().len(), if split { 3 } else { 1 });
+        set_item(&updated, UUID, "new").unwrap();
+        assert_eq!(get_item(&updated, UUID).unwrap(), Some("new".into()));
+        assert_eq!(items.lock().unwrap().len(), 1);
+        // Signing out needs no read either.
+        delete_item(&old, UUID).unwrap();
+        assert_eq!(get_item(&updated, UUID).unwrap(), None);
+    }
+}
+
+#[test]
+fn a_keychain_refusing_any_step_of_a_sign_in_never_loses_both_secrets() {
+    // `build` 1 renews its own sign-in, 2 replaces another build's. One refusal, or a keychain
+    // that refuses everything from some step on (it locked meanwhile).
+    for (build, split, refuses, allows) in [1, 2]
+        .into_iter()
+        .flat_map(|build| [false, true].map(|split| (build, split)))
+        .flat_map(|(build, split)| [1, usize::MAX].map(|refuses| (build, split, refuses)))
+        .flat_map(|(build, split, refuses)| {
+            (0..9).map(move |allows| (build, split, refuses, allows))
+        })
+    {
+        let case = format!("build {build}, split {split}, {refuses} refused after {allows}");
+        let items = Mutex::default();
+        let old = BuildItems::new(1, &items);
+        old_sign_in(&old, split);
+        let writer = BuildItems::new(build, &items);
+        writer.allows.set(allows);
+        writer.refuses.set(refuses);
+        match set_item(&writer, UUID, "new") {
+            Ok(()) => assert_eq!(get_item(&writer, UUID), Ok(Some("new".into())), "{case}"),
+            Err(_) => assert_eq!(get_item(&old, UUID), Ok(Some("old".into())), "{case}"),
+        }
+        // Whatever it left behind, the next sign-in and sign-out work.
+        writer.refuses.set(0);
+        set_item(&writer, UUID, "newer").unwrap();
+        assert_eq!(get_item(&writer, UUID), Ok(Some("newer".into())), "{case}");
+        delete_item(&writer, UUID).unwrap();
+        assert_eq!(get_item(&writer, UUID), Ok(None), "{case}");
+    }
+}
+
+#[test]
+fn a_sign_out_the_keychain_refuses_never_brings_an_older_sign_in_back() {
+    let items = Mutex::default();
+    let launcher = BuildItems::new(1, &items);
+    // A sign-in that only got as far as the spare, beside a whole older one.
+    launcher.write(UUID, "current").unwrap();
+    launcher.write(&spare_key(UUID), "stale").unwrap();
+    for allows in 0..3 {
+        launcher.allows.set(allows);
+        launcher.refuses.set(1);
+        assert!(delete_item(&launcher, UUID).is_err());
+        let read = get_item(&launcher, UUID).unwrap();
+        assert!(
+            matches!(read.as_deref(), None | Some("current")),
+            "{read:?}"
+        );
+    }
+    delete_item(&launcher, UUID).unwrap();
+    assert!(items.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_refused_keychain_read_tells_the_player_what_to_do() {
+    struct Refused;
+    impl SecretStore for Refused {
+        fn get(&self, _: &str) -> Result<Option<String>, String> {
+            Err(macos_keychain_refused().into())
+        }
+        fn set(&self, _: &str, _: &str) -> Result<(), String> {
+            unreachable!("a status read writes nothing")
+        }
+        fn delete(&self, _: &str) -> Result<(), String> {
+            unreachable!("a status read removes nothing")
+        }
+        fn persistent(&self) -> bool {
+            true
+        }
+    }
+    let status = session::status(&Refused, UUID);
+    assert_eq!(status.state, session::State::Retry);
+    assert_eq!(status.message, macos_keychain_refused());
+}
+
 #[test]
 fn a_refused_delete_puts_the_split_secret_back() {
-    // The layout launchers before #4912 wrote, in memory.
     let old = "o".repeat(2 * PIECE + 1);
     let pieces: Vec<String> = split_secret(&old).iter().map(|p| p.to_string()).collect();
-    for left in [0, 1] {
-        let items = RefusedDeletes {
-            items: Mutex::new(
-                pieces
-                    .iter()
-                    .enumerate()
-                    .map(|(n, p)| (piece_key(UUID, n), p.clone()))
-                    .collect(),
-            ),
-            left: Mutex::new(left),
-        };
-        // The fold's clean-up is refused, halfway or at once: the read still answers the whole
-        // secret, and every old item is back behind it.
-        assert_eq!(get_item(&items, UUID).unwrap(), Some(old.clone()));
-        assert_eq!(items.items.lock().unwrap().len(), pieces.len());
-        assert_eq!(get_item(&items, UUID).unwrap(), Some(old.clone()));
-        // A writer's set over the split layout fails the same way, and reads back the same.
-        *items.left.lock().unwrap() = left;
-        assert_eq!(
-            set_item(&items, UUID, "new").unwrap_err(),
-            "the keychain refused the delete"
-        );
-        assert_eq!(get_item(&items, UUID).unwrap(), Some(old.clone()));
-        assert_eq!(items.items.lock().unwrap().len(), pieces.len());
-    }
-    // Windows' set_pieces rolls a refused leftover delete back the same way.
+    // Windows' set_pieces rolls a refused leftover delete back.
     let items = RefusedDeletes {
         items: Mutex::new(
             pieces
@@ -1262,6 +1476,32 @@ fn has_owner_asks_the_selected_account_first() {
 }
 
 #[test]
+fn has_owner_asks_later_accounts_lazily() {
+    let store = MemoryStore::default();
+    // The selected account doesn't own it; the first of the rest does, and the last (whose
+    // read could ask a keychain) is never read.
+    let mut accounts = Accounts::default();
+    for (uuid, owns) in [("a", false), ("b", true), ("c", false)] {
+        store
+            .set(
+                uuid,
+                &serde_json::to_string(&secrets("token", owns)).unwrap(),
+            )
+            .unwrap();
+        accounts.accounts.push(Account {
+            uuid: uuid.into(),
+            name: uuid.into(),
+            skin: None,
+            cape: None,
+        });
+    }
+    accounts.selected = Some("a".into());
+    let reading = Reading(&store, Mutex::default());
+    assert!(accounts.has_owner(&reading));
+    assert_eq!(*reading.1.lock().unwrap(), vec!["a", "b"]);
+}
+
+#[test]
 fn credential_manager_error_8_says_the_store_is_full() {
     let said = credential_manager_says(8).unwrap();
     assert!(said.contains("Credential Manager is full"));
@@ -1272,14 +1512,163 @@ fn credential_manager_error_8_says_the_store_is_full() {
 }
 
 #[test]
-fn macos_removed_executable_error_requests_a_restart_and_new_sign_in() {
-    let said = macos_keychain_says(100002).unwrap();
-    assert_eq!(said, MACOS_LAUNCHER_RESTART);
-    assert!(said.contains("Restart the launcher"));
-    assert!(said.contains("sign in with Microsoft again"));
-    for code in [0, 2, -25300, -25293, -25291, 100001, 100003] {
+fn macos_removed_launcher_errors_request_a_restart_and_new_sign_in() {
+    for code in [100002, -67068] {
+        let said = macos_keychain_says(code).unwrap();
+        assert!(said.contains("Restart the launcher"), "OSStatus {code}");
+        assert!(said.contains("sign in with Microsoft again"));
+        assert!(needs_launcher_restart(said));
+    }
+    assert!(!needs_launcher_restart(macos_keychain_refused()));
+    assert!(!needs_launcher_restart(MACOS_LAUNCHER_UNVERIFIED));
+    for code in [0, 2, -25300, -25291, 100001, 100003, -67061, -67063] {
         assert_eq!(macos_keychain_says(code), None, "OSStatus {code}");
     }
+}
+
+/// Refuses writes with the OSStatus in `.1`; 0 takes them.
+struct MacKeychain(std::sync::Arc<MemoryStore>, std::sync::Arc<Mutex<i32>>);
+impl SecretStore for MacKeychain {
+    fn get(&self, key: &str) -> Result<Option<String>, String> {
+        self.0.get(key)
+    }
+    fn set(&self, key: &str, secret: &str) -> Result<(), String> {
+        match *self.1.lock().unwrap() {
+            0 => self.0.set(key, secret),
+            code => Err(macos_keychain_says(code).unwrap().into()),
+        }
+    }
+    fn delete(&self, key: &str) -> Result<(), String> {
+        self.0.delete(key)
+    }
+    fn persistent(&self) -> bool {
+        true
+    }
+}
+
+/// errSecCSInfoPlistFailed and errSecCSStaticCodeChanged (#27130): the player can play now, and
+/// nothing else the Keychain refuses is taken for that.
+#[test]
+fn a_sign_in_macos_cannot_verify_the_launcher_for_lasts_this_run() {
+    let items = std::sync::Arc::new(MemoryStore::default());
+    let code = std::sync::Arc::new(Mutex::new(0));
+    let store = ThisRun::new(Box::new(MacKeychain(items.clone(), code.clone())));
+    let get = |key: &str| store.get(key).unwrap();
+    store.set("a", "old").unwrap();
+    assert!(store.keeps("a"));
+
+    for refusal in [-67030, -67034] {
+        *code.lock().unwrap() = refusal;
+        store.set("a", "new").unwrap();
+        assert_eq!(get("a").as_deref(), Some("new"));
+        assert_eq!(items.get("a").unwrap().as_deref(), Some("old"));
+        assert!(!store.keeps("a"), "the player is told");
+        assert!(store.keeps("token"), "only about this one");
+        *code.lock().unwrap() = 0;
+        store.set("a", "old").unwrap();
+        assert!(store.keeps("a"), "the Keychain has it again");
+    }
+
+    *code.lock().unwrap() = -67030;
+    store.set("a", "new").unwrap();
+    store.delete("a").unwrap();
+    assert_eq!(get("a"), None, "signed out of both");
+
+    *code.lock().unwrap() = -25293;
+    assert!(store.set("b", "secret").is_err());
+    assert_eq!(get("b"), None);
+}
+
+#[test]
+fn only_the_account_macos_refused_is_said_to_last_this_run() {
+    let code = std::sync::Arc::new(Mutex::new(-67030));
+    let store = ThisRun::new(Box::new(MacKeychain(Default::default(), code.clone())));
+    let alex = Account {
+        uuid: "alex".into(),
+        name: "Alex".into(),
+        ..notch()
+    };
+    store.set(&alex.uuid, "secret").unwrap();
+    *code.lock().unwrap() = 0;
+    store.set(UUID, "secret").unwrap();
+    assert_eq!(this_run_only(&store, &[notch()]), None);
+    let said = this_run_only(&store, &[notch(), alex.clone()]).unwrap();
+    assert!(said.starts_with("Alex: "), "{said}");
+    assert!(this_run_only(&store, &[alex]).is_some());
+}
+
+/// A sign-in the Keychain had, renewed while macOS can't verify the launcher.
+#[test]
+fn a_renewal_that_lasts_only_this_run_is_said_once() {
+    let _guard = unsaved_guard();
+    let _ = take_unsaved();
+    let (_, ep) = mock(|_| {});
+    let items = std::sync::Arc::new(MemoryStore::default());
+    signed_in(&items, &secrets("old-token", true));
+    let code = std::sync::Arc::new(Mutex::new(-67030));
+    let store = ThisRun::new(Box::new(MacKeychain(items, code)));
+    let status = session::refresh_with(&ep, Some("test-client"), &store, &notch(), &nowhere());
+    assert_eq!(status.state, session::State::Ready);
+    let said = take_unsaved().expect("the player is told");
+    assert!(said.contains("lasts only until you close it"), "{said}");
+    // The next renewal starts from the renewed token, not the one still in the Keychain.
+    let kept = secrets_in(&store, UUID).unwrap();
+    assert_eq!(kept.refresh_token, "ms-refresh-2");
+    keep_renewed(&store, UUID, "Notch", "renewed again").unwrap();
+    assert_eq!(take_unsaved(), None, "said once");
+    // Two accounts at once are both named.
+    for name in ["Alex", "Steve"] {
+        keep_renewed(&store, name, name, "renewed").unwrap();
+    }
+    let said = take_unsaved().unwrap();
+    assert!(
+        said.contains("Alex: ") && said.contains("Steve: "),
+        "{said}"
+    );
+}
+
+/// `account refresh` ends right after, and a renewed sign-in only in its memory with it.
+#[test]
+fn a_command_is_not_ready_with_a_sign_in_nobody_can_use_after_it() {
+    let status = |state| session::Status {
+        state,
+        expires_at: None,
+        message: "before".into(),
+    };
+    let unkept = || Some("Alex: not kept".to_string());
+    let ready = status(session::State::Ready).after_this_process(unkept());
+    assert_eq!(ready.state, session::State::Retry);
+    assert_eq!(ready.message, "Alex: not kept");
+    let needs = status(session::State::OwnershipRequired).after_this_process(unkept());
+    assert_eq!(needs.state, session::State::OwnershipRequired);
+    assert_eq!(needs.message, "before\nAlex: not kept");
+    let kept = status(session::State::Ready).after_this_process(None);
+    assert_eq!(kept.state, session::State::Ready);
+}
+
+/// Play renews the sign-in, then the game doesn't start.
+#[test]
+fn a_launch_that_fails_still_says_the_sign_in_lasts_only_this_run() {
+    let _guard = unsaved_guard();
+    let _ = take_unsaved();
+    let (_, ep) = mock(|_| {});
+    let items = std::sync::Arc::new(MemoryStore::default());
+    let stale = Secrets {
+        minecraft_expires_at: now() + 60,
+        ..secrets("old-token", true)
+    };
+    let mut accounts = signed_in(&items, &stale);
+    let code = std::sync::Arc::new(Mutex::new(-67030));
+    let store = ThisRun::new(Box::new(MacKeychain(items, code)));
+    launch(&ep, Some("test-client"), &store, &mut accounts).unwrap();
+    let said = with_unsaved(Some("The game's files are missing.".into())).unwrap();
+    assert!(
+        said.starts_with("The game's files are missing.\n"),
+        "{said}"
+    );
+    assert!(said.contains("lasts only until you close it"), "{said}");
+    let next = with_unsaved(Some("Another error.".into()));
+    assert_eq!(next.as_deref(), Some("Another error."), "said once");
 }
 
 /// Constructs native errors, without creating or reading any Keychain entry.
@@ -1289,20 +1678,22 @@ fn only_the_typed_macos_removed_executable_failure_gets_the_restart_message() {
     let failure = |code| {
         keyring::Error::PlatformFailure(Box::new(security_framework::base::Error::from_code(code)))
     };
-    assert_eq!(write_error(failure(100002)), MACOS_LAUNCHER_RESTART);
-    for code in [-25300, -25293, -25291, 100003] {
+    assert_eq!(keyring_error(failure(100002)), MACOS_LAUNCHER_RESTART);
+    assert_eq!(keyring_error(failure(-67030)), MACOS_LAUNCHER_UNVERIFIED);
+    assert_eq!(keyring_error(failure(-25293)), macos_keychain_refused());
+    for code in [-25300, -25291, 100003] {
         let error = failure(code);
         let original = error.to_string();
         assert_ne!(original, MACOS_LAUNCHER_RESTART);
-        assert_eq!(write_error(error), original);
+        assert_eq!(keyring_error(error), original);
     }
     let unrelated = keyring::Error::PlatformFailure(Box::new(std::io::Error::other(
         "OSStatus 100002: unrelated provider",
     )));
     let original = unrelated.to_string();
-    assert_eq!(write_error(unrelated), original, "not a string match");
+    assert_eq!(keyring_error(unrelated), original, "not a string match");
     assert_eq!(
-        write_error(keyring::Error::NoEntry),
+        keyring_error(keyring::Error::NoEntry),
         keyring::Error::NoEntry.to_string()
     );
 }
@@ -1571,6 +1962,167 @@ fn a_file_sealed_under_the_old_key_is_read_and_sealed_again() {
         FileStore::new(path.clone()).get("a").unwrap().as_deref(),
         Some("old-secret")
     );
+    remove_secrets_dir(&path);
+}
+
+#[test]
+fn a_cached_secrets_file_sees_an_external_overwrite_of_the_same_length() {
+    let path = secrets_file("cache-overwrite");
+    let store = FileStore::new(path.clone());
+    store.set("a", "first").unwrap();
+    assert_eq!(store.get("a").unwrap().as_deref(), Some("first"));
+    // Another process (or an external edit) replaces the sealed file with one of the same
+    // length, without going through this instance.
+    let mut other = std::collections::BTreeMap::new();
+    other.insert("a".to_string(), "other".to_string());
+    let sealed = store.seal(&serde_json::to_vec(&other).unwrap()).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap().len(), sealed.len());
+    std::fs::write(&path, &sealed).unwrap();
+    assert_eq!(store.get("a").unwrap().as_deref(), Some("other"));
+    remove_secrets_dir(&path);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cached_secrets_file_sees_a_same_length_overwrite_with_the_mtime_kept() {
+    let path = secrets_file("cache-overwrite-mtime");
+    let store = FileStore::new(path.clone());
+    store.set("a", "first").unwrap();
+    assert_eq!(store.get("a").unwrap().as_deref(), Some("first"));
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let mut other = std::collections::BTreeMap::new();
+    other.insert("a".to_string(), "other".to_string());
+    let sealed = store.seal(&serde_json::to_vec(&other).unwrap()).unwrap();
+    std::fs::write(&path, &sealed).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert_eq!(store.get("a").unwrap().as_deref(), Some("other"));
+    remove_secrets_dir(&path);
+}
+
+#[test]
+fn a_cached_secrets_file_sees_another_stores_change() {
+    let path = secrets_file("cache-two-stores");
+    let first = FileStore::new(path.clone());
+    let second = FileStore::new(path.clone());
+    first.set("a", "one").unwrap();
+    assert_eq!(first.get("a").unwrap().as_deref(), Some("one"));
+    second.set("a", "two").unwrap();
+    assert_eq!(first.get("a").unwrap().as_deref(), Some("two"));
+    second.delete("a").unwrap();
+    assert_eq!(first.get("a").unwrap(), None);
+    remove_secrets_dir(&path);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_save_keeps_the_cached_secrets_file_at_its_last_good_state() {
+    use std::os::unix::fs::PermissionsExt;
+    let path = secrets_file("failed-save");
+    let store = FileStore::new(path.clone());
+    store.set("a", "old").unwrap();
+    assert_eq!(store.get("a").unwrap().as_deref(), Some("old"));
+    let dir = path.parent().unwrap().to_path_buf();
+    let permissions = std::fs::metadata(&dir).unwrap().permissions();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let set = store.set("a", "new");
+    let delete = store.delete("a");
+    std::fs::set_permissions(&dir, permissions).unwrap();
+    assert!(set.is_err(), "a read-only folder refuses the new file");
+    assert!(
+        delete.is_err(),
+        "a read-only folder refuses removing the file"
+    );
+    assert_eq!(store.get("a").unwrap().as_deref(), Some("old"));
+    // Writable again: a failed save didn't leave the cache holding a value it never wrote.
+    store.set("a", "new").unwrap();
+    assert_eq!(store.get("a").unwrap().as_deref(), Some("new"));
+    remove_secrets_dir(&path);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_reseal_still_reads_the_old_file_and_seals_it_when_able() {
+    use chacha20poly1305::{aead::Aead, KeyInit};
+    use std::os::unix::fs::PermissionsExt;
+    let path = secrets_file("failed-reseal");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let nonce = [7u8; 12];
+    let sealed = chacha20poly1305::ChaCha20Poly1305::new(&super::file_key_v1())
+        .encrypt(&nonce.into(), &b"{\"a\":\"old-secret\"}"[..])
+        .unwrap();
+    std::fs::write(&path, [b"HZSECv1\n".as_slice(), &nonce, &sealed].concat()).unwrap();
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("lock"))
+        .unwrap();
+    let dir = path.parent().unwrap().to_path_buf();
+    let permissions = std::fs::metadata(&dir).unwrap().permissions();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let store = FileStore::new(path.clone());
+    assert_eq!(store.get("a").unwrap().as_deref(), Some("old-secret"));
+    assert_eq!(store.get("a").unwrap().as_deref(), Some("old-secret"));
+    assert!(std::fs::read(&path).unwrap().starts_with(b"HZSECv1\n"));
+    std::fs::set_permissions(&dir, permissions).unwrap();
+    assert_eq!(store.get("a").unwrap().as_deref(), Some("old-secret"));
+    assert!(std::fs::read(&path).unwrap().starts_with(b"HZSECv2\n"));
+    assert!(path.with_extension("key").exists());
+    remove_secrets_dir(&path);
+}
+
+#[test]
+fn statuses_and_has_owner_read_many_accounts_from_the_file() {
+    let path = secrets_file("statuses-batch");
+    let store = FileStore::new(path.clone());
+    let rows = [
+        ("a", secrets("one", true)),
+        (
+            "b",
+            Secrets {
+                sign_in_required: true,
+                ..secrets("two", true)
+            },
+        ),
+        (
+            "c",
+            Secrets {
+                owns: false,
+                ..secrets("three", true)
+            },
+        ),
+    ];
+    let mut accounts = Accounts::default();
+    for (uuid, saved) in &rows {
+        store
+            .set(uuid, &serde_json::to_string(saved).unwrap())
+            .unwrap();
+        accounts.accounts.push(Account {
+            uuid: (*uuid).into(),
+            name: (*uuid).to_uppercase(),
+            skin: None,
+            cape: None,
+        });
+    }
+    accounts.selected = Some("c".into());
+    let uuids: Vec<String> = rows.iter().map(|(uuid, _)| (*uuid).into()).collect();
+    let statuses = session::statuses(&store, &uuids);
+    let states: Vec<session::State> = statuses.iter().map(|status| status.state).collect();
+    assert_eq!(
+        states,
+        [
+            session::State::Ready,
+            session::State::SignInRequired,
+            session::State::OwnershipRequired
+        ]
+    );
+    // `c` is selected and doesn't own the game; `a` does, found in the batch of the rest.
+    assert!(accounts.has_owner(&store));
     remove_secrets_dir(&path);
 }
 
@@ -1991,6 +2543,79 @@ fn a_hand_over_never_writes_over_a_token_renewed_meanwhile() {
 }
 
 #[test]
+fn a_batched_hand_over_settles_what_it_handed_and_keeps_the_rest() {
+    let path = secrets_file("batch-half");
+    let file = FileStore::new(path.clone());
+    for key in ["A", "B", "C", "D"] {
+        file.set(key, &format!("secret-{key}")).unwrap();
+    }
+    file.put("signed-out", SIGNED_OUT).unwrap();
+    let keychain = Arc::new(Keychain::default());
+    keychain.kept.set("signed-out", "old-copy").unwrap();
+    keychain.refuses.lock().unwrap().push("C".into());
+    let started = launcher_with(&keychain, &path);
+    // A and B were handed before C was refused; the batch settlement removed only them.
+    assert_eq!(keychain.kept.get("A").unwrap(), Some("secret-A".into()));
+    assert_eq!(keychain.kept.get("B").unwrap(), Some("secret-B".into()));
+    assert_eq!(keychain.kept.get("C").unwrap(), None);
+    assert_eq!(
+        keychain.kept.get("signed-out").unwrap(),
+        Some("old-copy".into())
+    );
+    let remaining = FileStore::new(path.clone());
+    assert_eq!(remaining.get("A").unwrap(), None);
+    assert_eq!(remaining.get("B").unwrap(), None);
+    assert_eq!(remaining.get("C").unwrap().as_deref(), Some("secret-C"));
+    assert_eq!(remaining.get("D").unwrap().as_deref(), Some("secret-D"));
+    assert_eq!(
+        remaining.get("signed-out").unwrap().as_deref(),
+        Some(SIGNED_OUT)
+    );
+    assert_eq!(started.get("C").unwrap().as_deref(), Some("secret-C"));
+    // The next start hands the rest over and removes the file.
+    keychain.refuses.lock().unwrap().clear();
+    let later = launcher_with(&keychain, &path);
+    assert!(!path.exists());
+    assert_eq!(keychain.kept.get("signed-out").unwrap(), None);
+    assert_eq!(keychain.kept.get("C").unwrap(), Some("secret-C".into()));
+    assert_eq!(later.get("C").unwrap().as_deref(), Some("secret-C"));
+    assert_eq!(started.get("C").unwrap().as_deref(), Some("secret-C"));
+    remove_secrets_dir(&path);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_batched_hand_over_write_keeps_every_key_for_the_next_start() {
+    use std::os::unix::fs::PermissionsExt;
+    let path = secrets_file("batch-fail-write");
+    let file = FileStore::new(path.clone());
+    file.set("A", "secret-a").unwrap();
+    file.set("B", "secret-b").unwrap();
+    let keychain = Arc::new(Keychain::default());
+    let dir = path.parent().unwrap().to_path_buf();
+    let permissions = std::fs::metadata(&dir).unwrap().permissions();
+    *keychain.while_taking.lock().unwrap() = Some(Box::new(move || {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    }));
+    let started = launcher_with(&keychain, &path);
+    let dir = path.parent().unwrap().to_path_buf();
+    std::fs::set_permissions(&dir, permissions).unwrap();
+    // Both secrets reached the keychain, but the one settlement write failed: the file still holds
+    // both, so nothing is lost and the next start can settle them.
+    assert_eq!(keychain.kept.get("A").unwrap(), Some("secret-a".into()));
+    assert_eq!(keychain.kept.get("B").unwrap(), Some("secret-b".into()));
+    assert_eq!(started.get("A").unwrap().as_deref(), Some("secret-a"));
+    let remaining = FileStore::new(path.clone());
+    assert_eq!(remaining.get("A").unwrap().as_deref(), Some("secret-a"));
+    assert_eq!(remaining.get("B").unwrap().as_deref(), Some("secret-b"));
+    let later = launcher_with(&keychain, &path);
+    assert!(!path.exists());
+    assert_eq!(later.get("A").unwrap().as_deref(), Some("secret-a"));
+    assert_eq!(later.get("B").unwrap().as_deref(), Some("secret-b"));
+    remove_secrets_dir(&path);
+}
+
+#[test]
 fn the_secrets_file_counts_only_sign_ins() {
     let path = secrets_file("counts");
     let file = FileStore::new(path.clone());
@@ -2058,6 +2683,29 @@ impl SecretStore for Silent {
 /// How long the tests' keyrings get: short, the behaviour is the same as with [`KEYCHAIN_WAIT`].
 const SILENT_WAIT: Duration = Duration::from_millis(300);
 
+/// A launcher's store with an account lock of its own. [`Layered`] takes the process-wide one,
+/// which any test running beside this one can hold, and a Play behind a held lock says something
+/// else about a silent keyring than one that isn't.
+struct OwnLock(Layered, Mutex<()>);
+
+impl SecretStore for OwnLock {
+    fn get(&self, key: &str) -> Result<Option<String>, String> {
+        self.0.get(key)
+    }
+    fn set(&self, key: &str, secret: &str) -> Result<(), String> {
+        self.0.set(key, secret)
+    }
+    fn delete(&self, key: &str) -> Result<(), String> {
+        self.0.delete(key)
+    }
+    fn persistent(&self) -> bool {
+        self.0.persistent()
+    }
+    fn operations(&self) -> &Mutex<()> {
+        &self.1
+    }
+}
+
 #[test]
 fn a_keyring_that_never_answers_ends_play_with_what_is_wrong() {
     let path = secrets_file("silent");
@@ -2068,10 +2716,11 @@ fn a_keyring_that_never_answers_ends_play_with_what_is_wrong() {
         hung: hung.clone(),
         asked: asked.clone(),
     };
-    let store = Arc::new(Layered::new(
+    let launcher = Layered::new(
         Box::new(Bounded::new(keyring, SILENT_WAIT)),
         FileStore::new(path.clone()),
-    ));
+    );
+    let store = Arc::new(OwnLock(launcher, Mutex::default()));
     let mut accounts = signed_in(&MemoryStore::default(), &secrets("mc-token", true));
     let started = Instant::now();
     // The window's sign-in check at start-up asks first, and holds the account lock meanwhile.
@@ -2103,7 +2752,10 @@ fn a_keyring_that_never_answers_ends_play_with_what_is_wrong() {
     let status = checking.join().unwrap();
     assert_eq!(status.state, session::State::Retry);
     // Not "sign in with an account that owns Minecraft": the player is signed in.
-    let said = format!("Can't read Notch's sign-in: {KEYCHAIN_AWAY}");
+    let said = format!(
+        "Can't read Notch's sign-in: {}",
+        keyring_no_answer(SILENT_WAIT)
+    );
     assert_eq!(refused.keyring.as_deref(), Some(said.as_str()));
     assert_eq!(
         (refused.to_string(), refused.in_window()),
@@ -2120,6 +2772,7 @@ fn a_keyring_that_never_answers_ends_play_with_what_is_wrong() {
         )),
         FileStore::new(path.clone()),
     );
+    let restarted = OwnLock(restarted, Mutex::default());
     let mut accounts = signed_in(&MemoryStore::default(), &secrets("mc-token", true));
     let refused = launch(&offline(), Some("test-client"), &restarted, &mut accounts).unwrap_err();
     assert_eq!(
@@ -2164,6 +2817,193 @@ fn a_keyring_given_up_on_is_not_asked_again_until_it_answers() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(keyring.get("A"), Ok(None));
+}
+
+/// What a read of a [`SecretStore`] ends with.
+type Found = Result<Option<String>, String>;
+
+/// A wallet that holds each read until the test answers it.
+#[derive(Default)]
+struct Prompts {
+    waiting: Mutex<HashMap<String, std::sync::mpsc::Sender<Found>>>,
+    asked: std::sync::atomic::AtomicUsize,
+    /// Answers every read at once.
+    open: std::sync::atomic::AtomicBool,
+}
+
+impl Prompts {
+    fn answer(&self, key: &str, answer: Found) {
+        let read = self.waiting.lock().unwrap().remove(key).unwrap();
+        read.send(answer).unwrap();
+    }
+    fn asked(&self) -> usize {
+        self.asked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+struct SharedPrompts(Arc<Prompts>);
+
+impl SecretStore for SharedPrompts {
+    fn get(&self, key: &str) -> Result<Option<String>, String> {
+        self.0
+            .asked
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.0.open.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(Some(format!("secret-{key}")));
+        }
+        let (answer, read) = std::sync::mpsc::channel();
+        self.0.waiting.lock().unwrap().insert(key.into(), answer);
+        read.recv().unwrap()
+    }
+    fn set(&self, _: &str, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn delete(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn persistent(&self) -> bool {
+        true
+    }
+}
+
+/// Waits until `done`, for what a keyring thread does after it got its answer.
+fn until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "never happened: {what}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// A launcher whose two reads at the start, of A and B, both wait on the wallet's prompt and were
+/// given up on.
+struct TwoReads {
+    wallet: Arc<Prompts>,
+    calls: Arc<Mutex<Calls>>,
+    late: &'static std::sync::atomic::AtomicU64,
+    run: Layered,
+    path: PathBuf,
+}
+
+impl TwoReads {
+    fn start(name: &str) -> Self {
+        let path = secrets_file(name);
+        let wallet = Arc::new(Prompts::default());
+        let late: &'static _ = Box::leak(Box::default());
+        let bounded = Bounded::wallet(SharedPrompts(wallet.clone()), SILENT_WAIT, late);
+        let calls = bounded.calls.clone();
+        let run = Layered::new(Box::new(bounded), FileStore::new(path.clone()));
+        std::thread::scope(|reads| {
+            for key in ["A", "B"] {
+                let run = &run;
+                reads.spawn(move || {
+                    assert_eq!(run.get(key), Err(keyring_no_answer(SILENT_WAIT)));
+                });
+            }
+        });
+        assert_eq!(wallet.asked(), 2);
+        Self {
+            wallet,
+            calls,
+            late,
+            run,
+            path,
+        }
+    }
+    fn late(&self) -> u64 {
+        self.late.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn answer(&self, key: &str, answer: Found) {
+        let before = self.calls.lock().unwrap().running;
+        self.wallet.answer(key, answer);
+        until("the read ends", || {
+            self.calls.lock().unwrap().running < before
+        });
+    }
+}
+
+#[test]
+fn a_wallet_unlocked_late_is_read_again_once_every_waiting_read_has_ended() {
+    for (first, last) in [("A", "B"), ("B", "A")] {
+        let start = TwoReads::start(&format!("late-{first}"));
+        // Reading again now would only find the other read still waiting.
+        start.answer(first, Ok(Some("a secret".into())));
+        assert_eq!(start.late(), 0, "{last} is still waiting");
+        assert!(start.run.get(first).is_err());
+        start.answer(last, Ok(Some("a secret".into())));
+        assert_eq!(start.late(), 1, "nothing waits any more");
+        start
+            .wallet
+            .open
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        for key in ["A", "B"] {
+            assert_eq!(start.run.get(key), Ok(Some(format!("secret-{key}"))));
+        }
+        // Renewals go to the wallet again, not to the file.
+        start.run.set("A", "renewed").unwrap();
+        assert!(!start.path.exists());
+        assert_eq!(start.late(), 1);
+        remove_secrets_dir(&start.path);
+    }
+}
+
+#[test]
+fn a_prompt_dismissed_late_is_not_shown_again_whatever_else_answered() {
+    let dismissed = || Err("the prompt was dismissed".to_string());
+    for refused_first in [true, false] {
+        let start = TwoReads::start(&format!("dismissed-late-{refused_first}"));
+        if refused_first {
+            start.answer("A", dismissed());
+            start.answer("B", Ok(None));
+        } else {
+            start.answer("B", Ok(None));
+            start.answer("A", dismissed());
+        }
+        assert_eq!(start.late(), 0);
+        assert_eq!(start.run.get("A"), dismissed());
+        assert!(start.run.get("B").is_err());
+        assert_eq!(start.wallet.asked(), 2, "no third prompt");
+        remove_secrets_dir(&start.path);
+    }
+}
+
+#[test]
+fn a_late_answer_waits_for_a_read_not_given_up_on_yet() {
+    let wallet = Arc::new(Prompts::default());
+    let late: &'static std::sync::atomic::AtomicU64 = Box::leak(Box::default());
+    let count = || late.load(std::sync::atomic::Ordering::SeqCst);
+    let wait = Duration::from_secs(1);
+    let run = Bounded::wallet(SharedPrompts(wallet.clone()), wait, late);
+    std::thread::scope(|reads| {
+        let first = reads.spawn(|| run.get("A"));
+        std::thread::sleep(wait / 2);
+        let second = reads.spawn(|| run.get("B"));
+        assert_eq!(first.join().unwrap(), Err(keyring_no_answer(wait)));
+        wallet.answer("A", Ok(None));
+        until("the first read ends", || {
+            run.calls.lock().unwrap().stuck == 0
+        });
+        assert_eq!(count(), 0, "the second read is under way");
+        wallet.answer("B", Ok(None));
+        assert_eq!(second.join().unwrap(), Ok(None));
+    });
+    until("the window hears of it", || count() == 1);
+}
+
+#[test]
+fn only_the_wallet_counts_late_answers_and_keeps_a_late_refusal() {
+    // The macOS and Windows keychains, and the Tailscale token's: each call stands alone there.
+    let keychain = Arc::new(Prompts::default());
+    let run = Bounded::new(SharedPrompts(keychain.clone()), SILENT_WAIT);
+    let before = late_answers();
+    for answer in [Ok(None), Err("denied".to_string())] {
+        assert_eq!(run.get("A"), Err(keyring_no_answer(SILENT_WAIT)));
+        keychain.answer("A", answer);
+        until("the read ends", || run.calls.lock().unwrap().running == 0);
+        // A sign-in saved next isn't refused for a read denied before it.
+        assert_eq!(run.set("B", "secret-b"), Ok(()));
+    }
+    assert_eq!(late_answers(), before);
 }
 
 #[test]
@@ -2224,8 +3064,17 @@ fn a_refresh_saves_a_renewed_profile_and_leaves_an_unchanged_one() {
     let file = dir.join("accounts.json");
     accounts.save_to(&file).unwrap();
     // The services' profile has a skin and a cape now; the saved one has neither.
-    let status = session::refresh_with(&ep, Some("test-client"), &store, &notch(), &file);
-    assert_eq!(status.state, session::State::Ready);
+    let refreshed = session::refresh_account_tracked(
+        &ep,
+        Some("test-client"),
+        &store,
+        &notch(),
+        &file,
+        true,
+        &|_| {},
+    );
+    assert_eq!(refreshed.status.state, session::State::Ready);
+    assert!(refreshed.profile_changed, "the saved profile changed");
     let saved = Accounts::load_from(&file);
     let account = saved.find(UUID).unwrap();
     assert!(account.skin.is_some() && account.cape.is_some());
@@ -2234,8 +3083,56 @@ fn a_refresh_saves_a_renewed_profile_and_leaves_an_unchanged_one() {
     let text = serde_json::to_string(&saved).unwrap();
     std::fs::write(&file, &text).unwrap();
     let renewed = saved.find(UUID).unwrap().clone();
-    session::refresh_with(&ep, Some("test-client"), &store, &renewed, &file);
+    let unchanged = session::refresh_account_tracked(
+        &ep,
+        Some("test-client"),
+        &store,
+        &renewed,
+        &file,
+        false,
+        &|_| {},
+    );
+    assert_eq!(unchanged.status.state, session::State::Ready);
+    assert!(
+        !unchanged.profile_changed,
+        "an unchanged profile does not reload accounts"
+    );
     assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_refresh_that_cannot_save_its_profile_does_not_report_a_change() {
+    use std::os::unix::fs::PermissionsExt;
+    let store = MemoryStore::default();
+    let accounts = signed_in(&store, &secrets("original-minecraft", true));
+    let (_, ep) = mock(|_| {});
+    let dir = std::env::temp_dir().join(format!(
+        "horizon-launcher-refresh-fail-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let file = dir.join("accounts.json");
+    accounts.save_to(&file).unwrap();
+    let saved = Accounts::load_from(&file);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let refreshed = session::refresh_account_tracked(
+        &ep,
+        Some("test-client"),
+        &store,
+        &notch(),
+        &file,
+        true,
+        &|_| {},
+    );
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(refreshed.status.state, session::State::Ready);
+    assert!(
+        !refreshed.profile_changed,
+        "a failed save leaves the profile as it was"
+    );
+    assert_eq!(Accounts::load_from(&file), saved);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2421,7 +3318,14 @@ fn expiry_is_refreshable_and_a_missing_credential_needs_sign_in() {
 #[test]
 fn refresh_serializes_with_sign_out_and_cannot_restore_a_deleted_credential() {
     let store = Arc::new(MemoryStore::default());
-    let mut accounts = signed_in(&store, &secrets("old-minecraft", true));
+    let dir = std::env::temp_dir().join(format!(
+        "horizon-launcher-refresh-sign-out-{}",
+        std::process::id()
+    ));
+    let file = dir.join("accounts.json");
+    signed_in(&store, &secrets("old-minecraft", true))
+        .save_to(&file)
+        .unwrap();
     let (_, ep) = mock(|_| {});
     let refresh_store = store.clone();
     let refresh = std::thread::spawn(move || {
@@ -2433,9 +3337,208 @@ fn refresh_serializes_with_sign_out_and_cannot_restore_a_deleted_credential() {
             &nowhere(),
         )
     });
-    accounts.remove(&*store, UUID).unwrap();
+    Accounts::sign_out_from(&*store, UUID, &file).unwrap();
     let _ = refresh.join().unwrap();
     assert!(store.get(UUID).unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn refresh_and_sign_out_share_the_secrets_file_without_a_stale_cache() {
+    let path = secrets_file("refresh-sign-out");
+    let dir = path.parent().unwrap().parent().unwrap().to_path_buf();
+    let accounts_path = dir.join("accounts.json");
+    let store = Arc::new(FileStore::new(path.clone()));
+    let mut accounts = Accounts::default();
+    accounts
+        .add(&*store, notch(), &secrets("old-minecraft", true))
+        .unwrap();
+    accounts.save_to(&accounts_path).unwrap();
+    // A cached read before another store signs out must not hide the sign-out.
+    assert_eq!(session::status(&*store, UUID).state, session::State::Ready);
+    let other = FileStore::new(path.clone());
+    Accounts::sign_out_from(&other, UUID, &accounts_path).unwrap();
+    assert_eq!(store.get(UUID).unwrap(), None);
+    assert_eq!(
+        session::status(&*store, UUID).state,
+        session::State::SignInRequired
+    );
+    // Interleaved refresh: whichever operation takes the account lock first, the sign-out wins
+    // and the refresh never restores the credential.
+    accounts
+        .add(&*store, notch(), &secrets("old-minecraft", true))
+        .unwrap();
+    accounts.save_to(&accounts_path).unwrap();
+    let (_, ep) = mock(|_| {});
+    let refresh_store = store.clone();
+    let refresh = std::thread::spawn(move || {
+        session::refresh_with(
+            &ep,
+            Some("test-client"),
+            &*refresh_store,
+            &notch(),
+            &nowhere(),
+        )
+    });
+    let signed_out = Accounts::sign_out_from(&other, UUID, &accounts_path).unwrap();
+    let _ = refresh.join().unwrap();
+    assert_eq!(store.get(UUID).unwrap(), None);
+    assert!(signed_out.accounts.is_empty());
+    remove_secrets_dir(&path);
+}
+
+/// A memory store that tells when an operation is about to wait for its lock.
+struct Signalling(MemoryStore, std::sync::mpsc::Sender<()>);
+impl SecretStore for Signalling {
+    fn get(&self, key: &str) -> Result<Option<String>, String> {
+        self.0.get(key)
+    }
+    fn set(&self, key: &str, secret: &str) -> Result<(), String> {
+        self.0.set(key, secret)
+    }
+    fn delete(&self, key: &str) -> Result<(), String> {
+        self.0.delete(key)
+    }
+    fn persistent(&self) -> bool {
+        self.0.persistent()
+    }
+    fn operations(&self) -> &Mutex<()> {
+        let _ = self.1.send(());
+        self.0.operations()
+    }
+}
+
+/// Two sign-outs that both wait behind another account operation: both accounts are gone after,
+/// and the one that plays still does.
+#[test]
+fn sign_outs_waiting_on_the_lock_do_not_undo_each_other() {
+    let (reached, waiting) = std::sync::mpsc::channel();
+    let store = Arc::new(Signalling(MemoryStore::default(), reached));
+    let dir = std::env::temp_dir().join(format!(
+        "horizon-launcher-two-sign-outs-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let file = dir.join("accounts.json");
+    let mut accounts = signed_in(&store.0, &secrets("mc-token", true));
+    for uuid in ["first", "second"] {
+        store.set(uuid, "{}").unwrap();
+        accounts.accounts.push(Account {
+            uuid: uuid.into(),
+            ..notch()
+        });
+    }
+    accounts.save_to(&file).unwrap();
+
+    let holding = store.0.operations().lock().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    for uuid in ["first", "second"] {
+        let (tx, store, file) = (tx.clone(), store.clone(), file.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Accounts::sign_out_from(&*store, uuid, &file).map(|_| ()));
+        });
+    }
+    for _ in 0..2 {
+        waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+    drop(holding);
+    for _ in 0..2 {
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(Ok(())));
+    }
+
+    let saved = Accounts::load_from(&file);
+    let uuids: Vec<&str> = saved.accounts.iter().map(|a| a.uuid.as_str()).collect();
+    assert_eq!(uuids, [UUID]);
+    assert_eq!(saved.selected.as_deref(), Some(UUID));
+    assert_eq!(store.get("first").unwrap(), None);
+    assert_eq!(store.get("second").unwrap(), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An account list that can't be read stays as it is, and so does the credential.
+#[test]
+fn a_sign_out_from_an_unreadable_list_changes_nothing() {
+    let store = MemoryStore::default();
+    store.set(UUID, "{}").unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "horizon-launcher-unreadable-sign-out-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("accounts.json");
+    let cut = r#"{"accounts": [{"uuid": "#;
+    std::fs::write(&file, cut).unwrap();
+    assert!(Accounts::sign_out_from(&store, UUID, &file).is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), cut);
+    assert_eq!(store.get(UUID).unwrap().as_deref(), Some("{}"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A keyring that names an account lock file, as the system's does; what it keeps is in a file,
+/// so that processes share it.
+struct SystemLike(FileStore, PathBuf);
+
+impl SecretStore for SystemLike {
+    fn get(&self, key: &str) -> Result<Option<String>, String> {
+        self.0.get(key)
+    }
+    fn set(&self, key: &str, secret: &str) -> Result<(), String> {
+        self.0.set(key, secret)
+    }
+    fn delete(&self, key: &str) -> Result<(), String> {
+        self.0.delete(key)
+    }
+    fn persistent(&self) -> bool {
+        true
+    }
+    fn lock_file(&self) -> Option<PathBuf> {
+        Some(self.1.clone())
+    }
+}
+
+/// The Linux launcher's store over such a keyring, its files in `dir`.
+fn linux_launcher(dir: &Path) -> Layered {
+    let keyring = SystemLike(
+        FileStore::new(dir.join("keyring").join(SECRETS_FILE)),
+        dir.join("account-session.lock"),
+    );
+    Layered::new(Box::new(keyring), FileStore::new(dir.join(SECRETS_FILE)))
+}
+
+#[test]
+fn launcher_processes_take_turns_at_an_account() {
+    // The other process is this test again, told the folder and whether to find the account busy.
+    const OTHER: &str = "HORIZON_TEST_OTHER_LAUNCHER";
+    if let Ok(spec) = std::env::var(OTHER) {
+        let (busy, dir) = spec.split_once(':').unwrap();
+        let launcher = linux_launcher(Path::new(dir));
+        let taken = session::lock_within(&launcher, Some(Duration::ZERO));
+        assert_eq!(
+            taken.err().as_deref(),
+            (busy == "busy").then_some(session::BUSY)
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let other = |busy: &str| {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--include-ignored",
+                "--exact",
+                "account::tests::launcher_processes_take_turns_at_an_account",
+            ])
+            .env(OTHER, format!("{busy}:{}", dir.path().display()))
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}");
+    };
+    let launcher = linux_launcher(dir.path());
+    // Held as a renewal, a sign-out or a launch holds it.
+    let renewing = session::lock(&launcher).unwrap();
+    other("busy");
+    drop(renewing);
+    other("free");
 }
 
 #[test]
@@ -2627,20 +3730,6 @@ fn a_status_read_gives_up_behind_a_long_operation() {
     assert!(session::lock_within(&store, Some(std::time::Duration::from_secs(5))).is_ok());
 }
 
-/// Poisons `lock` with a scoped thread that panics holding it, as a panicking launcher thread would.
-fn poison_lock<T: Send>(lock: &std::sync::Mutex<T>) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        std::thread::scope(|scope| {
-            let thread = scope.spawn(|| {
-                let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                panic!("deliberately poisoned lock");
-            });
-            let _ = thread.join();
-        });
-    }));
-    assert!(lock.lock().is_err(), "the lock is poisoned");
-}
-
 #[test]
 fn a_poisoned_memory_store_and_operation_lock_recover() {
     let store = MemoryStore::default();
@@ -2758,9 +3847,11 @@ fn joining_a_service_id_tells_mojangs_session_server() {
         "svc-42",
     )
     .unwrap();
-    let log = m.lock().unwrap().log.clone();
-    let joins: Vec<_> = log.iter().filter(|(_, p, _)| p.contains("/join")).collect();
-    assert_eq!(joins.len(), 1);
+    let joins = {
+        let m = m.lock().unwrap();
+        m.log.iter().filter(|(_, p, _)| p.contains("/join")).count()
+    };
+    assert_eq!(joins, 1);
     // Mojang refuses: the error says to sign in again.
     m.lock().unwrap().join_refused = true;
     let refused = session::join_server_with(
@@ -3095,16 +4186,10 @@ fn not_tls() -> u16 {
     answering(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
 }
 
-/// A loopback port the tests own that nothing listens on: the local end of a connection held open
-/// for the whole run, so no other program can take the port. Connecting to it is refused.
+/// A loopback port nothing listens on. Holding one instead doesn't work everywhere: macOS drops connections
+/// to a socket that is only bound, and Linux can give a held connection's port to another peer.
 fn refused_port() -> u16 {
-    static HELD: OnceLock<(std::net::TcpStream, std::net::TcpStream)> = OnceLock::new();
-    let (client, _) = HELD.get_or_init(|| {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        (client, listener.accept().unwrap().0)
-    });
-    client.local_addr().unwrap().port()
+    1
 }
 
 /// What a secret looks like in the log: as text, or as the decimal bytes ureq prints a cut-off

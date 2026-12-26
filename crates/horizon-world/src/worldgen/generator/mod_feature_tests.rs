@@ -289,8 +289,13 @@ fn a_mod_feature_queries_the_chosen_biome_in_fixed_and_multi_noise_worlds() {
         Arc::new(BiomeMarkerType) as Arc<dyn ModFeatureType>,
     )]);
 
+    // A generator decodes its features while it is built, so the type is registered by then.
+    let generator = |fixed_biome, target: &str| {
+        with_test_types(&types, || biome_marker_generator(1, fixed_biome, target))
+    };
+
     // Fixed-biome world (`minecraft:the_void`): marker places gold at the corner surface.
-    let fixed = biome_marker_generator(1, Some("minecraft:the_void"), "minecraft:plains");
+    let fixed = generator(Some("minecraft:the_void"), "minecraft:plains");
     let (chunk, _) = with_test_types(&types, || decorate(&fixed, center));
     let marker_y = (-64..320)
         .rev()
@@ -302,7 +307,7 @@ fn a_mod_feature_queries_the_chosen_biome_in_fixed_and_multi_noise_worlds() {
 
     // Multi-noise overworld: first determine the biome chosen at the corner surface, then
     // verify the marker places diamond when `target` matches that biome and emerald otherwise.
-    let probe_gen = biome_marker_generator(1, None, "");
+    let probe_gen = generator(None, "");
     let (probe_chunk, _) = with_test_types(&types, || decorate(&probe_gen, center));
     let surface_y = (-64..320)
         .rev()
@@ -312,7 +317,7 @@ fn a_mod_feature_queries_the_chosen_biome_in_fixed_and_multi_noise_worlds() {
     let chosen_name = probe_gen.data().biome_name(chosen_id).to_owned();
     assert_ne!(chosen_name, "minecraft:the_void");
 
-    let targeted = biome_marker_generator(1, None, &chosen_name);
+    let targeted = generator(None, &chosen_name);
     let (targeted_chunk, _) = with_test_types(&types, || decorate(&targeted, center));
     assert_eq!(
         targeted_chunk.block_name(x, surface_y, z),

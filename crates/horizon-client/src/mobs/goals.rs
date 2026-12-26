@@ -316,7 +316,6 @@ impl Mob {
         let z = self.random.next_int_bound(2 * h + 1).unwrap_or(0) - h;
         [x, y, z]
     }
-    #[allow(clippy::too_many_arguments)]
     fn random_direction_within(
         &mut self,
         min: f64,
@@ -628,7 +627,6 @@ impl Mob {
     /// HoverRandomPos.getPos: a stable spot within the radians of a
     /// direction, raised a random `hover_min..=hover_max` blocks above the
     /// solid ground it is in, out of water and free of path maluses.
-    #[allow(clippy::too_many_arguments)]
     pub fn hover_random_pos(
         &mut self,
         w: &MobWorld,
@@ -1050,7 +1048,9 @@ impl Mob {
         }
     }
     /// TargetingConditions.forCombat().test for the player: alive, not
-    /// creative, within range scaled by visibility, optionally visible.
+    /// creative or invulnerable (the ability, the `Invulnerable` flag or its
+    /// window, as `PlayerView.invulnerable` folds them), within range scaled
+    /// by visibility, optionally visible.
     pub fn can_target_player(&mut self, w: &MobWorld, range: f64, check_sight: bool) -> bool {
         let Some(p) = w.selected_player() else {
             return false;
@@ -1059,7 +1059,7 @@ impl Mob {
             return false;
         }
         // TargetingConditions.isCombat: never an ally or a hidden player.
-        if p.creative || p.hidden || p.allies.contains(&self.id) {
+        if p.creative || p.invulnerable || p.hidden || p.allies.contains(&self.id) {
             return false;
         }
         self.player_in_range(w, range, check_sight, true)
@@ -1171,8 +1171,7 @@ impl Goal for ClimbOnTopOfPowderSnow {
         if !super::ai::in_powder_snow(m, cx.w)
             || !cx
                 .w
-                .data
-                .entity_has("minecraft:powder_snow_walkable_mobs", &m.kind.id)
+                .entity_type_is("minecraft:powder_snow_walkable_mobs", &m.kind.id)
         {
             return false;
         }
@@ -1901,6 +1900,28 @@ fn illager_spares(attacker: Species, target: &Seen) -> bool {
     ) && target.baby
         && matches!(target.species, Species::Villager | Species::WanderingTrader)
 }
+/// `Entity.isAlliedTo`: scoreboard teams and the two-way ally hooks used by illagers.
+fn target_is_ally(
+    w: &MobWorld,
+    attacker_team: Option<&crate::scoreboard::Team>,
+    attacker_is_illager: bool,
+    attacker_is_illager_friend: bool,
+    target_team: Option<&crate::scoreboard::Team>,
+    target_seen: Option<&Seen>,
+) -> bool {
+    let scoreboard_ally =
+        attacker_team.is_some_and(|own| crate::scoreboard::teams_allied(Some(own), target_team));
+    let illager_ally = attacker_team.is_none()
+        && target_team.is_none()
+        && ((attacker_is_illager
+            && target_seen
+                .is_some_and(|s| w.entity_type_is("minecraft:illager_friends", &s.kind.id)))
+            // `Entity.isAlliedTo` asks both entities, so a data-pack illager in the
+            // friends tag is allied to a target that is itself an illager.
+            || (attacker_is_illager_friend
+                && target_seen.is_some_and(crate::mobs::llama::is_illager)));
+    scoreboard_ally || illager_ally
+}
 /// `Mob.canAttackType` (`IronGolem.canAttackType`): a Ghast is never a mob's target, and a
 /// Creeper never an iron golem's. `TargetingConditions.test` asks it when a target is found
 /// and when it is kept.
@@ -1911,12 +1932,16 @@ pub fn refuses_attack_type(attacker: Species, target: Species) -> bool {
 /// TargetGoal.canContinueToUse
 pub fn target_continue(st: &mut TargetState, must_see: bool, m: &mut Mob, cx: &mut Cx) -> bool {
     let Some(who) = m.ai.target else { return false };
-    if let Who::Mob(id) = who
-        && cx
-            .w
-            .seen(id)
-            .is_some_and(|s| illager_spares(m.species(), s))
-    {
+    let target_seen = match who {
+        Who::Mob(id) => cx.w.seen(id),
+        Who::Player => None,
+    };
+    if target_seen.is_some_and(|s| illager_spares(m.species(), s)) {
+        return false;
+    }
+    // `TargetGoal.canContinueToUse` drops targets on the mob's own team.
+    let own = cx.w.teams.of(Who::Mob(m.id));
+    if own.is_some() && crate::scoreboard::teams_allied(own, cx.w.teams.of(who)) {
         return false;
     }
     let Some(t) = cx.w.target_info(who) else {
@@ -1927,11 +1952,6 @@ pub fn target_continue(st: &mut TargetState, must_see: bool, m: &mut Mob, cx: &m
         || (t.is_player && t.creative)
         || m.spares_target(cx.w, who)
     {
-        return false;
-    }
-    // A target on the mob's own team is dropped (`mobTeam != null && targetTeam == mobTeam`).
-    let own = cx.w.teams.of(Who::Mob(m.id));
-    if own.is_some() && crate::scoreboard::teams_allied(own, cx.w.teams.of(who)) {
         return false;
     }
     let follow = m.attrs.follow_range * st.follow_scale;
@@ -1998,20 +2018,24 @@ impl Goal for NearestTarget {
                 let pos = Vec3::new(m.position.x, m.eye_y(), m.position.z);
                 let id = m.id;
                 let attacker = m.species();
+                let attacker_is_illager = matches!(
+                    attacker,
+                    Species::Pillager | Species::Vindicator | Species::Evoker | Species::Illusioner
+                );
                 let area = self.area.map(|f| f(m, range));
-                // `TargetingConditions.test` for combat: never an ally (`isAlliedTo`, the teams).
-                let teams = &cx.w.teams;
-                let own = teams.of(Who::Mob(id));
                 let w = cx.w;
+                let own = w.teams.of(Who::Mob(id));
+                let attacker_is_illager_friend =
+                    w.entity_type_is("minecraft:illager_friends", &m.kind.id);
                 let accepts = move |s: &Seen| {
                     s.id != id
                         && s.targetable
+                        // `LivingEntity.canBeSeenAsEnemy`.
+                        && !s.invulnerable
                         && !s.playing_dead
                         && !illager_spares(attacker, s)
                         && !refuses_attack_type(attacker, s.species)
                         && area.is_none_or(|a| s.bounds.intersects(a))
-                        && (own.is_none()
-                            || !crate::scoreboard::teams_allied(own, teams.of(Who::Mob(s.id))))
                         && match prey {
                             Prey::Species(list) | Prey::PlayerOrSpecies(list) => {
                                 list.contains(&s.species)
@@ -2028,6 +2052,14 @@ impl Goal for NearestTarget {
                             accepts(s)
                                 && m.distance_sqr(cpos) <= w.reach_sqr(s.id, m, range)
                                 && !self.beyond_sqr.is_some_and(|d| m.distance_sqr(cpos) <= d)
+                                && !target_is_ally(
+                                    w,
+                                    own,
+                                    attacker_is_illager,
+                                    attacker_is_illager_friend,
+                                    w.teams.of(Who::Mob(s.id)),
+                                    Some(s),
+                                )
                                 && m.sees(w, Who::Mob(s.id))
                         })
                     }
@@ -2036,6 +2068,14 @@ impl Goal for NearestTarget {
                         accepts(s)
                             && m.distance_sqr(cpos) <= w.reach_sqr(s.id, m, range)
                             && !self.beyond_sqr.is_some_and(|d| m.distance_sqr(cpos) <= d)
+                            && !target_is_ally(
+                                w,
+                                own,
+                                attacker_is_illager,
+                                attacker_is_illager_friend,
+                                w.teams.of(Who::Mob(s.id)),
+                                Some(s),
+                            )
                             && m.sees(w, Who::Mob(s.id))
                     }),
                 };
@@ -2165,6 +2205,26 @@ impl Goal for HurtByTarget {
         {
             return false;
         }
+        let target_seen = match by {
+            Who::Mob(id) => cx.w.seen(id),
+            Who::Player => None,
+        };
+        let attacker_is_illager = matches!(
+            m.species(),
+            Species::Pillager | Species::Vindicator | Species::Evoker | Species::Illusioner
+        );
+        let attacker_is_illager_friend =
+            cx.w.entity_type_is("minecraft:illager_friends", &m.kind.id);
+        if target_is_ally(
+            cx.w,
+            cx.w.teams.of(Who::Mob(m.id)),
+            attacker_is_illager,
+            attacker_is_illager_friend,
+            cx.w.teams.of(by),
+            target_seen,
+        ) {
+            return false;
+        }
         let Some(t) = cx.w.target_info(by) else {
             return false;
         };
@@ -2201,6 +2261,14 @@ impl Goal for HurtByTarget {
             let tamable = m.is_tamable_animal();
             let owner = m.extra.tame.then_some(m.extra.owner).flatten();
             let player = cx.w.selected_player().map(|p| p.uuid);
+            // `HurtByTargetGoal.alertOthers` treats each recipient as the
+            // attacker and the original attacker as its target. Resolve the
+            // target snapshot once before filtering recipients.
+            let attacker_team = cx.w.teams.of(by);
+            let attacker_seen = match by {
+                Who::Mob(id) => cx.w.seen(id),
+                Who::Player => None,
+            };
             let ids: Vec<u32> =
                 cx.w.others
                     .iter()
@@ -2229,6 +2297,24 @@ impl Goal for HurtByTarget {
                             && s.tame
                             && s.owner.is_some()
                             && s.owner == player)
+                    })
+                    // `HurtByTargetGoal.alertOthers` skips recipients allied
+                    // with the attacker, including scoreboard-team allies.
+                    .filter(|s| {
+                        !target_is_ally(
+                            cx.w,
+                            cx.w.teams.of(Who::Mob(s.id)),
+                            matches!(
+                                s.species,
+                                Species::Pillager
+                                    | Species::Vindicator
+                                    | Species::Evoker
+                                    | Species::Illusioner
+                            ),
+                            cx.w.entity_type_is("minecraft:illager_friends", &s.kind.id),
+                            attacker_team,
+                            attacker_seen,
+                        )
                     })
                     .map(|s| s.id)
                     .collect();
@@ -2332,6 +2418,7 @@ impl AvoidEntity {
         let seen_when = self.seen_when;
         let hit = cx.w.nearest_species(m.position, max, list, move |s| {
             s.id != id
+                && !s.invulnerable
                 && list.contains(&s.species)
                 && seen_when.is_none_or(|f| f(s))
                 && (s.position.y - y).abs() <= 3.0 + max
@@ -4199,6 +4286,102 @@ mod peaceful_targets_tests {
         );
     }
 
+    /// `TargetingConditions.forCombat().test` for the player: an invulnerable
+    /// player (the `Invulnerable` flag or its window) is no combat target,
+    /// as a creative one is not.
+    #[test]
+    #[ignore = "daily"]
+    fn an_invulnerable_player_is_no_for_combat_target() {
+        assert!(
+            with_test_world(&[], |w, types| {
+                let mut w = w.clone();
+                w.player = Some(test_player(Vec3::new(2.5, 64.0, 0.5)));
+                let kind = Arc::new(types.types["minecraft:wolf"].clone());
+                let mut wolf = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+                assert!(wolf.can_target_player(&w, 16.0, false), "normal");
+
+                let mut covered = w.clone();
+                covered.player.as_mut().unwrap().invulnerable = true;
+                assert!(
+                    !wolf.can_target_player(&covered, 16.0, false),
+                    "invulnerable"
+                );
+            }),
+            "vanilla data is missing"
+        );
+    }
+
+    /// `TargetingConditions.forCombat().test` asks `LivingEntity.canAttack`, which refuses a mob
+    /// that is `Entity.isInvulnerable`: `NearestAttackableTargetGoal` and `HurtByTargetGoal`
+    /// never take one, `TargetGoal.canContinueToUse` drops a target that becomes one, and
+    /// `AvoidEntityGoal` does not flee one.
+    #[test]
+    #[ignore = "daily"]
+    fn goals_leave_an_invulnerable_mob_alone() {
+        let mut targets = Vec::new();
+        let mut flees = Vec::new();
+        let ran = with_test_world(&[], |w, types| {
+            let mob = |id: u32, name: &str, x: f64| {
+                let kind = Arc::new(types.types[name].clone());
+                Mob::new(id, kind, Vec3::new(x, 64.0, 0.5), 0.0)
+            };
+            let mut level = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            for hurt_by in [false, true] {
+                // Whether the cow is invulnerable at each of the zombie's two goal ticks.
+                for flags in [[false, false], [false, true], [true, true]] {
+                    let mut zombie = mob(1, "minecraft:zombie", 0.5);
+                    let mut goals = GoalSelector::default();
+                    if hurt_by {
+                        zombie.ai.last_hurt_by = Some(Who::Mob(2));
+                        zombie.ai.last_hurt_by_time = 5;
+                        goals.add(1, HurtByTarget::default());
+                    } else {
+                        goals.add(1, NearestTarget::species(&[Species::Cow], true).interval(0));
+                    }
+                    let mut cow = mob(2, "minecraft:cow", 2.5);
+                    targets.push(flags.map(|invulnerable| {
+                        cow.invulnerable_flag = invulnerable;
+                        let seen = [cow.seen(None, &crate::items::Items::empty())];
+                        let world = MobWorld {
+                            others: &seen,
+                            ..w.clone()
+                        };
+                        let mut cx = Cx {
+                            w: &world,
+                            level: &mut level.level(),
+                            events: &mut events,
+                        };
+                        goals.tick(&mut zombie, &mut cx);
+                        zombie.ai.target
+                    }));
+                }
+            }
+            for invulnerable in [false, true] {
+                let mut creeper = mob(1, "minecraft:creeper", 0.5);
+                let mut cat = mob(2, "minecraft:cat", 2.5);
+                cat.invulnerable_flag = invulnerable;
+                let seen = [cat.seen(None, &crate::items::Items::empty())];
+                let world = MobWorld {
+                    others: &seen,
+                    ..w.clone()
+                };
+                let mut cx = Cx {
+                    w: &world,
+                    level: &mut level.level(),
+                    events: &mut events,
+                };
+                let mut goal = AvoidEntity::new(Avoid::Species(vec![Species::Cat]), 6.0, 1.0, 1.2);
+                flees.push(goal.avoid_target(&mut creeper, &mut cx).is_some());
+            }
+        });
+        assert!(ran, "vanilla data is missing");
+        let cow = Some(Who::Mob(2));
+        let expected = [[cow, cow], [cow, None], [None, None]];
+        assert_eq!(targets, [expected; 2].concat());
+        assert_eq!(flees, [true, false]);
+    }
+
     /// `Mob.canAttack` refuses a Ghast, and `HurtByTargetGoal.canUse` ends
     /// with `canAttack(lastHurtByMob)`: a ghast's fireball is not retaliated.
     #[test]
@@ -4243,6 +4426,118 @@ mod peaceful_targets_tests {
                     HurtByTarget::default().can_use(&mut m, &mut cx),
                     "a zombie attacker is retaliated against"
                 );
+            }),
+            "vanilla data is missing"
+        );
+    }
+}
+
+#[cfg(test)]
+mod hurt_by_ally_tests {
+    use super::*;
+    use crate::health::TestLevel;
+    use crate::mobs::world::with_test_world;
+    use horizon_core::geometry::Vec3;
+    use std::sync::Arc;
+
+    /// `HurtByTargetGoal.canUse` refuses an attacker on the victim's scoreboard team before
+    /// `alertOthers`, so a team mate's hit neither starts retaliation nor wakes nearby allies.
+    #[test]
+    #[ignore = "daily"]
+    fn a_hurt_mob_does_not_retaliate_against_a_scoreboard_ally_or_alert_others() {
+        assert!(
+            with_test_world(&[], |w, types| {
+                let kind = Arc::new(types.types["minecraft:zombie"].clone());
+                let seen = [
+                    Mob::new(2, kind.clone(), Vec3::new(2.5, 64.0, 0.5), 0.0)
+                        .seen(None, &crate::items::Items::empty()),
+                    Mob::new(3, kind.clone(), Vec3::new(3.5, 64.0, 0.5), 0.0)
+                        .seen(None, &crate::items::Items::empty()),
+                ];
+                let mut board = crate::scoreboard::Scoreboard::default();
+                board.add_team("red");
+                let red = board.teams.iter().find(|team| team.name == "red");
+                let mut w = w.clone();
+                w.others = &seen;
+                w.teams = Arc::new(crate::mobs::Teams {
+                    player: None,
+                    mobs: [(1, red), (2, red)]
+                        .into_iter()
+                        .filter_map(|(id, team)| Some((id, team?)))
+                        .collect(),
+                });
+                let mut victim = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+                victim.ai.last_hurt_by = Some(Who::Mob(2));
+                victim.ai.last_hurt_by_time = 5;
+                let mut goal = HurtByTarget::new().alert();
+                let mut level = TestLevel::new(0);
+                let mut events = Vec::new();
+                let mut cx = Cx {
+                    w: &w,
+                    level: &mut level.level(),
+                    events: &mut events,
+                };
+                assert!(!goal.can_use(&mut victim, &mut cx));
+                assert_eq!(victim.ai.target, None);
+                assert!(events.is_empty());
+            }),
+            "vanilla data is missing"
+        );
+    }
+
+    /// `HurtByTargetGoal.alertOthers` skips recipients allied with the attacker, while
+    /// an unaffiliated recipient still receives the attacker's target.
+    #[test]
+    #[ignore = "daily"]
+    fn alert_others_skips_the_attackers_scoreboard_allies() {
+        assert!(
+            with_test_world(&[], |w, types| {
+                let kind = Arc::new(types.types["minecraft:zombie"].clone());
+                let seen = [
+                    Mob::new(2, kind.clone(), Vec3::new(2.5, 64.0, 0.5), 0.0)
+                        .seen(None, &crate::items::Items::empty()),
+                    Mob::new(3, kind.clone(), Vec3::new(3.5, 64.0, 0.5), 0.0)
+                        .seen(None, &crate::items::Items::empty()),
+                    Mob::new(4, kind.clone(), Vec3::new(4.5, 64.0, 0.5), 0.0)
+                        .seen(None, &crate::items::Items::empty()),
+                ];
+                let mut board = crate::scoreboard::Scoreboard::default();
+                board.add_team("red");
+                let red = board.teams.iter().find(|team| team.name == "red");
+                let mut w = w.clone();
+                w.others = &seen;
+                w.teams = Arc::new(crate::mobs::Teams {
+                    player: None,
+                    mobs: [(2, red), (3, red)]
+                        .into_iter()
+                        .filter_map(|(id, team)| Some((id, team?)))
+                        .collect(),
+                });
+                let mut victim = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+                victim.ai.last_hurt_by = Some(Who::Mob(2));
+                victim.ai.last_hurt_by_time = 5;
+                let mut goal = HurtByTarget::new().alert();
+                let mut level = TestLevel::new(0);
+                let mut events = Vec::new();
+                let mut cx = Cx {
+                    w: &w,
+                    level: &mut level.level(),
+                    events: &mut events,
+                };
+                assert!(goal.can_use(&mut victim, &mut cx));
+                goal.start(&mut victim, &mut cx);
+                let alerted: Vec<_> = events
+                    .iter()
+                    .filter_map(|event| match event {
+                        MobEvent::SetTarget {
+                            mob,
+                            target: Who::Mob(2),
+                            ..
+                        } => Some(*mob),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(alerted, [4]);
             }),
             "vanilla data is missing"
         );

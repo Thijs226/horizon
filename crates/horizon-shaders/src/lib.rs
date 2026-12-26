@@ -23,8 +23,10 @@ mod config;
 mod custom;
 mod discover;
 mod glsl;
+mod kill_slice;
 mod lang;
 mod macros;
+mod mip_reads;
 mod options;
 mod pack;
 mod post;
@@ -52,8 +54,10 @@ pub use discover::{Found, discover};
 pub use glsl::{
     GLSL_NESTING_LIMIT, GLSL_PARSE_STACK, on_glsl_stack, parse_glsl, spawn_on_glsl_stack,
 };
+pub use kill_slice::{DepthPrepassShaders, KillSliceStats, build_depth_prepass};
 pub use lang::Lang;
 pub use macros::{MC_VERSION, Macros, RENDER_STAGES, render_stage};
+pub use mip_reads::module_mip_read_bindings;
 pub use options::{
     PackOption, apply as apply_options, chosen_file, chosen_text, options, parse_chosen,
     properties_macros, read_properties, switches_on, value_options, with_options,
@@ -61,8 +65,9 @@ pub use options::{
 pub use pack::{Pack, PackError};
 pub use post::{
     Blend, BufferObject, BufferSize, CELESTIAL_BLEND, CustomImage, Factor, GameInputs, Group,
-    ImageSize, IndirectDispatch, Post, PostProgram, STARS_BLEND, ShadowCulling, TRANSLUCENT_BLEND,
-    dimension_folder, dimension_folder_named, load_post,
+    ImageSize, IndirectDispatch, ModPassSlot, ModPostProgram, ModProgramRequest, Post, PostProgram,
+    STARS_BLEND, ShadowCulling, TRANSLUCENT_BLEND, dimension_folder, dimension_folder_named,
+    load_post,
 };
 pub use post_coverage::post_overwrite_locations;
 pub use preprocess::{Diagnostic, Origin, Preprocessed, preprocess};

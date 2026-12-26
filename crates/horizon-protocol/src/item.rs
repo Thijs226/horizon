@@ -1,9 +1,10 @@
 //! Item stacks on the wire (ItemStack.OPTIONAL_STREAM_CODEC): a count, the
 //! item's registry id and a data component patch, plus the hashed form the
 //! client sends back in container clicks (HashedStack).
+use crate::adapter::stand_in;
 use crate::{
     Result,
-    adapter::ids,
+    adapter::{ids, pinned_ids::item::BARRIER},
     buf::{Codec, Reader, Writer, pack_block_pos, unpack_block_pos, varint_size},
 };
 use horizon_core::nbt::Tag;
@@ -333,6 +334,16 @@ impl Component {
         if kind == component::PROFILE && ids::quirks().optional_profile_fields {
             return read_optional_profile(r).map(Self::Profile);
         }
+        if kind == component::BEES
+            && matches!(ids::active(), Some((ids, ids::Way::Up)) if ids.quirks.bees_without_entity_type)
+        {
+            return read_untyped_bees(r).map(Self::Raw);
+        }
+        if (kind == component::ENTITY_DATA || kind == component::BLOCK_ENTITY_DATA)
+            && let Some((active, ids::Way::Up)) = ids::active()
+        {
+            return typed_entity_data_up(kind, active, r).map(Self::Raw);
+        }
         if let Some(bytes) = v1_21_5::read(kind, r)? {
             return Ok(Self::Raw(bytes));
         }
@@ -427,39 +438,23 @@ impl Component {
                 Self::AttackRange(values)
             }
             PROFILE => {
-                fn properties(r: &mut Reader) -> Result<Vec<(String, String, Option<String>)>> {
-                    let n = r.count(1024)?;
-                    let mut out = r.vec_for(n)?;
-                    for _ in 0..n {
-                        let name = r.string(32767)?;
-                        let value = r.string(32767)?;
-                        let signature = if r.bool()? {
-                            Some(r.string(32767)?)
-                        } else {
-                            None
-                        };
-                        Reader::grow_charged(&mut out, n);
-                        out.push((name, value, signature));
-                    }
-                    Ok(out)
-                }
                 // Either<GameProfile, Partial>: the partial form carries
                 // optional fields, the resolved one a UUID, a name and the
                 // properties.
-                let (name, id, properties) = if r.u8()? == 0 {
+                let (name, id) = if r.u8()? == 0 {
                     let name = if r.bool()? { Some(r.string(64)?) } else { None };
                     let id = if r.bool()? { Some(r.uuid()?) } else { None };
-                    (name, id, properties(r)?)
+                    (name, id)
                 } else {
                     let id = Some(r.uuid()?);
                     let name = Some(r.string(64)?);
-                    (name, id, properties(r)?)
+                    (name, id)
                 };
                 // PlayerSkin.Patch: three texture ids and the model type.
                 Self::Profile(Profile {
                     name,
                     id,
-                    properties,
+                    properties: read_profile_properties(r, 1024, 32767)?,
                     skin: SkinPatch::read(r)?,
                 })
             }
@@ -710,9 +705,11 @@ impl Component {
                 color,
                 rest,
             } => {
+                // A potion an older client lacks goes out as none.
+                let potion = potion.and_then(ids::potion_down);
                 w.bool(potion.is_some());
                 if let Some(id) = potion {
-                    w.varint(*id);
+                    w.varint(id);
                 }
                 w.bool(color.is_some());
                 if let Some(color) = color {
@@ -736,23 +733,7 @@ impl Component {
                     return;
                 }
                 w.u8(0);
-                w.bool(p.name.is_some());
-                if let Some(name) = &p.name {
-                    w.string(name);
-                }
-                w.bool(p.id.is_some());
-                if let Some(id) = p.id {
-                    w.uuid(id);
-                }
-                w.varint(p.properties.len() as i32);
-                for (name, value, signature) in &p.properties {
-                    w.string(name);
-                    w.string(value);
-                    w.bool(signature.is_some());
-                    if let Some(signature) = signature {
-                        w.string(signature);
-                    }
-                }
+                write_optional_profile(p, w);
                 p.skin.write(w);
             }
             Self::CustomModelData {
@@ -795,11 +776,15 @@ impl Component {
                 kept().for_each(|h| w.varint(h));
             }
             Self::Stacks(stacks) => {
-                w.varint(stacks.iter().filter(|s| sendable_template(s)).count() as i32);
-                stacks
-                    .iter()
-                    .filter(|s| sendable_template(s))
-                    .for_each(|s| Template::write(s, w));
+                // A client names a bundle's item by its place in the list, so there one it lacks keeps its
+                // place as a barrier. Loaded projectiles have no such places.
+                let kept = || {
+                    stacks
+                        .iter()
+                        .filter(|s| kind != component::CHARGED_PROJECTILES || sendable_template(s))
+                };
+                w.varint(kept().count() as i32);
+                kept().for_each(|s| Template::write(s, w));
             }
             Self::Fireworks { flight, explosions } => {
                 w.varint(*flight);
@@ -856,26 +841,34 @@ impl Component {
     }
 }
 
-fn read_optional_profile(r: &mut Reader) -> Result<Profile> {
-    let name = if r.bool()? { Some(r.string(16)?) } else { None };
-    let id = if r.bool()? { Some(r.uuid()?) } else { None };
-    let n = r.count(16)?;
-    let mut properties = r.vec_for(n)?;
+fn read_profile_properties(
+    r: &mut Reader,
+    count_limit: usize,
+    name_limit: usize,
+) -> Result<Vec<(String, String, Option<String>)>> {
+    let n = r.count(count_limit)?;
+    let mut out = r.vec_for(n)?;
     for _ in 0..n {
-        let name = r.string(64)?;
+        let name = r.string(name_limit)?;
         let value = r.string(32767)?;
         let signature = if r.bool()? {
             Some(r.string(32767)?)
         } else {
             None
         };
-        Reader::grow_charged(&mut properties, n);
-        properties.push((name, value, signature));
+        Reader::grow_charged(&mut out, n);
+        out.push((name, value, signature));
     }
+    Ok(out)
+}
+
+fn read_optional_profile(r: &mut Reader) -> Result<Profile> {
+    let name = if r.bool()? { Some(r.string(16)?) } else { None };
+    let id = if r.bool()? { Some(r.uuid()?) } else { None };
     Ok(Profile {
         name,
         id,
-        properties,
+        properties: read_profile_properties(r, 16, 64)?,
         skin: SkinPatch::default(),
     })
 }
@@ -928,6 +921,137 @@ fn write_legacy_container(bytes: &[u8]) -> Result<Vec<u8>> {
         };
         write_slot(stack.as_ref(), &mut w);
     }
+    Ok(w.data)
+}
+/// Bees as a client before 1.21.9 writes them (a creative slot, a click), read into the pinned layout: each occupant
+/// gets the entity type VarInt of a bee (a bee nest holds nothing else); its entity data (a compound) and the two
+/// tick counts are kept as they are. A pre-1.21.5 sender's embedded custom names are JSON strings, normalized to
+/// components like [`v1_21_5::read`] does for the typed layouts it can still read. The reverse of
+/// [`write_untyped_bees`].
+fn read_untyped_bees(r: &mut Reader) -> Result<Vec<u8>> {
+    let mut w = Writer::new();
+    let n = r.count(65536)?;
+    w.varint(n as i32);
+    for _ in 0..n {
+        w.varint(crate::adapter::pinned_ids::entity_type::BEE);
+        if ids::quirks().components_before_1_21_5 {
+            let mut tag = r.nbt()?;
+            crate::adapter::client_session::text_down::sign_text_up(&mut tag);
+            w.nbt(&tag);
+        } else {
+            let start = r.position();
+            r.nbt()?;
+            w.bytes(r.since(start));
+        }
+        w.varint(r.varint()?);
+        w.varint(r.varint()?);
+    }
+    Ok(w.data)
+}
+
+/// A pinned `entity_data`, `block_entity_data` or `bees` value with the name of each entity or block entity type put into
+/// its compound as `id`, which is how a client before 1.21.9 reads them (`CustomData`: the compound's `id` is the type).
+/// The type VarInts stay, for [`v1_21_5::write`] to renumber and for [`typed_entity_data_down`] and
+/// [`write_untyped_bees`] to drop. A compound that already has an `id` keeps it. `None` for a client that reads the
+/// type as a VarInt, for bytes that are not that layout and for a type without a name: the value then goes as it is.
+fn with_type_names(kind: i32, bytes: &[u8]) -> Option<Vec<u8>> {
+    use crate::adapter::pinned_ids::{block_entity_type, entity_type};
+    if !ids::quirks_written().bees_without_entity_type {
+        return None;
+    }
+    let names = if kind == component::BLOCK_ENTITY_DATA {
+        block_entity_type::NAMES
+    } else {
+        entity_type::NAMES
+    };
+    let mut r = Reader::new(bytes);
+    let mut w = Writer::new();
+    let bees = kind == component::BEES;
+    let count = if bees { r.count(65536).ok()? } else { 1 };
+    if bees {
+        w.varint(count as i32);
+    }
+    for _ in 0..count {
+        let id = r.varint().ok()?;
+        w.varint(id);
+        let mut tag = r.nbt().ok()?;
+        if tag.get("id").is_none()
+            && let Tag::Compound(map) = &mut tag
+        {
+            let name = names.get(usize::try_from(id).ok()?)?;
+            map.insert(
+                horizon_core::nbt::JavaString::from("id"),
+                Tag::String(horizon_core::nbt::JavaString::from(*name)),
+            );
+        }
+        w.nbt(&tag);
+        if bees {
+            w.varint(r.varint().ok()?);
+            w.varint(r.varint().ok()?);
+        }
+    }
+    (r.remaining() == 0).then_some(w.data)
+}
+
+/// Bees for a client before 1.21.9: each occupant's entity type VarInt is left out, its entity data (a
+/// compound) and the two tick counts are kept as they are.
+fn write_untyped_bees(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut r = Reader::new(bytes);
+    let mut w = Writer::new();
+    let n = r.count(65536)?;
+    w.varint(n as i32);
+    for _ in 0..n {
+        r.varint()?;
+        let start = r.position();
+        r.nbt()?;
+        w.bytes(r.since(start));
+        w.varint(r.varint()?);
+        w.varint(r.varint()?);
+    }
+    Ok(w.data)
+}
+
+/// entity_data and block_entity_data for an older client, after `v1_21_5::write` renumbered the type id to the
+/// client's registry (and put the text in the older form). From 1.21.9 both are TypedEntityData: the id, then the
+/// compound, so they stay as they are. Before 1.21.9 (`bees_without_entity_type`) the id is left out and the
+/// compound stands alone. `None` keeps the value as it is.
+fn typed_entity_data_down(bytes: &[u8]) -> Option<Vec<u8>> {
+    let Some((active, ids::Way::Down)) = ids::active() else {
+        return None;
+    };
+    if !active.quirks.bees_without_entity_type {
+        return Some(bytes.to_vec());
+    }
+    let mut r = Reader::new(bytes);
+    r.varint().ok()?;
+    let start = r.position();
+    r.nbt().ok()?;
+    if r.remaining() != 0 {
+        return None;
+    }
+    Some(r.since(start).to_vec())
+}
+
+/// entity_data and block_entity_data from an older client, the way back of [`typed_entity_data_down`]. From 1.21.9
+/// the client's registry id comes first and is renumbered to the pinned one (a client's type that has no pinned
+/// counterpart is refused). Before 1.21.9 the client sends a bare compound that names its type only as text, and
+/// the engine has no table from such a name to a pinned id, so that is refused instead of misread as a type id.
+fn typed_entity_data_up(kind: i32, active: &ids::Ids, r: &mut Reader) -> Result<Vec<u8>> {
+    if active.quirks.bees_without_entity_type {
+        return Err(crate::Error::new("entity data without a type id"));
+    }
+    let id = r.varint()?;
+    let start = r.position();
+    r.nbt()?;
+    let id = if kind == component::BLOCK_ENTITY_DATA {
+        active.block_entity_type.up(id)
+    } else {
+        active.entity_type.up(id)
+    }
+    .ok_or_else(|| crate::Error::new("entity data type absent from the pinned registry"))?;
+    let mut w = Writer::new();
+    w.varint(id);
+    w.bytes(r.since(start));
     Ok(w.data)
 }
 /// A direct instrument (holder 0) before 26.3 has no durability_damage VarInt after its range: sound,
@@ -1205,6 +1329,19 @@ fn older_layout(kind: i32, r: &mut Reader) -> Result<Older> {
                 pot_templates(r, &mut w)?;
             }
             Older::Rewritten(w.data)
+        }
+        // Before 1.21.9 these are bare compounds without the type VarInt (`bees_without_entity_type`):
+        // read the way a direct client's are, not as a typed value.
+        ENTITY_DATA | BLOCK_ENTITY_DATA
+            if ids::reading_older() && quirks.bees_without_entity_type =>
+        {
+            match ids::active() {
+                Some((active, _)) => Older::Rewritten(typed_entity_data_up(kind, active, r)?),
+                None => Older::Pinned,
+            }
+        }
+        BEES if ids::reading_older() && quirks.bees_without_entity_type => {
+            Older::Rewritten(read_untyped_bees(r)?)
         }
         // TypedEntityData (entity_data, block_entity_data): the type id takes its pinned
         // numbering; the bundled compound passes through byte-identical.
@@ -1524,6 +1661,34 @@ impl WirePatch {
         }
         Ok((added, read_removed(&mut r, negative)?))
     }
+
+    /// Whether [`Self::decode`] of `patch` could add or remove one of `kinds`, read from the
+    /// component ids alone. A caller that wants a component or two asks this first: decoding
+    /// parses and allocates every value in the patch. A patch whose ids can't be read answers
+    /// true, so decoding it decides.
+    pub fn mentions(patch: &[u8], kinds: &[i32]) -> bool {
+        fn scan(patch: &[u8], kinds: &[i32]) -> Result<bool> {
+            let wanted =
+                |raw| ids::dropped_component(raw).is_none() && kinds.contains(&ids::component(raw));
+            let mut r = Reader::new(patch);
+            let positive = r.count(65536)?;
+            let negative = r.count(65536)?;
+            for _ in 0..positive {
+                if wanted(r.varint()?) {
+                    return Ok(true);
+                }
+                let len = r.count(r.remaining())?;
+                r.bytes(len)?;
+            }
+            for _ in 0..negative {
+                if wanted(r.varint()?) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        scan(patch, kinds).unwrap_or(true)
+    }
 }
 impl PartialEq for WirePatch {
     fn eq(&self, _: &Self) -> bool {
@@ -1532,7 +1697,7 @@ impl PartialEq for WirePatch {
 }
 
 /// A non-empty item stack.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Stack {
     pub item: i32,
     pub count: i32,
@@ -1541,6 +1706,25 @@ pub struct Stack {
     /// The patch as it was read; [`DelimitedSlot`] writes it in place of
     /// `added` and `removed` when set. Only for a stack nobody has edited.
     pub wire: WirePatch,
+}
+/// The derive's equality, but `removed` element by element: `Vec`'s is a
+/// `memcmp`, which on two empty lists (nearly every stack, compared each tick
+/// it is tracked) costs AVX-512 CPUs a suppressed fault each time.
+impl PartialEq for Stack {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            item,
+            count,
+            added,
+            removed,
+            wire,
+        } = self;
+        *item == other.item
+            && *count == other.count
+            && *added == other.added
+            && removed.iter().eq(&other.removed)
+            && *wire == other.wire
+    }
 }
 impl Stack {
     pub fn new(item: i32, count: i32) -> Self {
@@ -1574,15 +1758,15 @@ impl Codec<Option<Stack>> for Slot {
 }
 fn write_slot(v: Option<&Stack>, w: &mut Writer) {
     if v1_20_3::writing() {
-        v1_20_3::write_stack(v, w);
+        v1_20_3::write_stack(v.map(stand_in::mark).as_deref(), w);
         return;
     }
     if v1_21_1::writing() {
-        v1_21_1::write_stack(v, w);
+        v1_21_1::write_stack(v.map(stand_in::mark).as_deref(), w);
         return;
     }
     if v1_21_4::writing() {
-        v1_21_4::write_stack(v, w);
+        v1_21_4::write_stack(v.map(stand_in::mark).as_deref(), w);
         return;
     }
     // An item an older client has no stand-in for reaches it as nothing.
@@ -1593,7 +1777,7 @@ fn write_slot(v: Option<&Stack>, w: &mut Writer) {
     };
     w.varint(s.count);
     w.varint(item);
-    write_patch(s, w);
+    write_patch(&stand_in::mark(s), w);
 }
 
 /// A component value as the version being written for reads it. Values kept as their pinned bytes that hold
@@ -1754,11 +1938,13 @@ fn value_down(kind: i32, quirks: ids::Quirks, pinned: &[u8]) -> Result<Vec<u8>> 
         POT_DECORATIONS => {
             let mut sides = Vec::with_capacity(4);
             for _ in 0..4 {
-                sides.push(if r.bool()? {
+                let side = if r.bool()? {
                     Some(read_pinned(&mut r)?)
                 } else {
                     None
-                });
+                };
+                // A sherd the older side lacks leaves its side bare.
+                sides.push(side.filter(sendable_template));
             }
             if quirks.pot_decorations_are_items {
                 // ByteBufCodecs.registry(ITEM).apply(list(4)): a brick for an undecorated side.
@@ -1803,7 +1989,7 @@ fn value_down(kind: i32, quirks: ids::Quirks, pinned: &[u8]) -> Result<Vec<u8>> 
         _ => {
             let stack = read_pinned(&mut r)?;
             if quirks.stacks_in_components {
-                Slot::write(&Some(stack), &mut w);
+                Slot::write(&Some(never_empty(&stack).into_owned()), &mut w);
             } else {
                 Template::write(&stack, &mut w);
             }
@@ -1831,6 +2017,31 @@ fn raw_for_client(kind: i32, bytes: &[u8]) -> Result<Option<Vec<u8>>> {
         && matches!(ids::active(), Some((ids, ids::Way::Down)) if ids.quirks.count_first_templates)
     {
         return Ok(write_legacy_container(bytes).ok());
+    }
+    if kind == component::BEES
+        && matches!(ids::active(), Some((ids, ids::Way::Down)) if ids.quirks.bees_without_entity_type)
+    {
+        // A pre-1.21.5 client also reads the occupants' text as JSON strings: convert first (the
+        // pinned type VarInts are still there), then leave those VarInts out.
+        let named = with_type_names(kind, bytes);
+        let source = named.as_deref().unwrap_or(bytes);
+        let converted = match v1_21_5::write(kind, source)? {
+            Some(converted) => converted,
+            None => source.to_vec(),
+        };
+        return write_untyped_bees(&converted).map(Some);
+    }
+    if (kind == component::ENTITY_DATA || kind == component::BLOCK_ENTITY_DATA)
+        && matches!(ids::active(), Some((ids, ids::Way::Down)) if ids.quirks.bees_without_entity_type)
+    {
+        // The type is renumbered (and the pre-1.21.5 text converted) first; before 1.21.9 the
+        // client reads no type at all, so a type its registry lacks is no reason to keep it.
+        let named = with_type_names(kind, bytes);
+        let source = named.as_deref().unwrap_or(bytes);
+        return Ok(match v1_21_5::write(kind, source)? {
+            Some(converted) => typed_entity_data_down(&converted),
+            None => typed_entity_data_down(source),
+        });
     }
     if kind == component::DAMAGE_RESISTANT && bare_tag_resistance_down() {
         // A direct-list holder set has no bare-tag form: an error, so it is left out.
@@ -1894,6 +2105,14 @@ fn write_patch(s: &Stack, w: &mut Writer) {
 /// has a length in front (DataComponentPatch.DELIMITED_STREAM_CODEC). The
 /// patch is also kept, in the delimited form, for [`Stack::wire`].
 fn read_stack(r: &mut Reader, delimited: bool) -> Result<Option<Stack>> {
+    let mut stack = read_stack_as_sent(r, delimited)?;
+    if let Some(stack) = &mut stack {
+        stand_in::restore(stack);
+    }
+    Ok(stack)
+}
+
+fn read_stack_as_sent(r: &mut Reader, delimited: bool) -> Result<Option<Stack>> {
     if v1_20_3::reading() {
         return v1_20_3::read_stack(r);
     }
@@ -1986,15 +2205,15 @@ impl Codec<Option<Stack>> for DelimitedSlot {
     }
     fn write(v: &Option<Stack>, w: &mut Writer) {
         if v1_20_3::writing() {
-            v1_20_3::write_stack(v.as_ref(), w);
+            v1_20_3::write_stack(v.as_ref().map(stand_in::mark).as_deref(), w);
             return;
         }
         if v1_21_1::writing() {
-            v1_21_1::write_stack(v.as_ref(), w);
+            v1_21_1::write_stack(v.as_ref().map(stand_in::mark).as_deref(), w);
             return;
         }
         if v1_21_4::writing() {
-            v1_21_4::write_stack(v.as_ref(), w);
+            v1_21_4::write_stack(v.as_ref().map(stand_in::mark).as_deref(), w);
             return;
         }
         // What the other side lacks (-1) is left out, as `write_slot` does: an item as an empty slot,
@@ -2006,6 +2225,7 @@ impl Codec<Option<Stack>> for DelimitedSlot {
         };
         w.varint(s.count);
         w.varint(item);
+        let s = &*stand_in::mark(s);
         // The patch as read holds the pinned version's component ids: written again from the values when
         // they are being renumbered.
         if let Some(patch) = &s.wire.0
@@ -2051,33 +2271,43 @@ impl Codec<Stack> for Template {
             }
         }
         let removed = read_removed(r, negative)?;
-        Ok(Stack {
+        let mut stack = Stack {
             item,
             count,
             added,
             removed,
             wire: WirePatch::default(),
-        })
+        };
+        stand_in::restore(&mut stack);
+        Ok(stack)
     }
     fn write(s: &Stack, w: &mut Writer) {
+        let s = &*never_empty(s);
         if matches!(ids::active(),Some((ids,ids::Way::Down)) if ids.quirks.count_first_templates) {
             write_slot(Some(s), w);
             return;
         }
         w.varint(ids::item(s.item));
         w.varint(s.count);
-        write_patch(s, w);
+        write_patch(&stand_in::mark(s), w);
     }
 }
 
-/// Whether a template is written for the side it is written for: an item that side lacks has no empty
-/// form (a slot has one), so the list or slot holding it leaves the stack out. Where a count comes first
-/// (`write_slot`) the empty stack is written as before.
-fn sendable_template(s: &Stack) -> bool {
+/// The stack to write where an older client takes no empty one and refuses an unknown item: a barrier of the
+/// same count for an item it lacks.
+pub(crate) fn never_empty(s: &Stack) -> Cow<'_, Stack> {
     match ids::active() {
-        Some((old, ids::Way::Down)) => old.quirks.count_first_templates || ids::item(s.item) >= 0,
-        _ => true,
+        Some((_, ids::Way::Down)) if ids::item(s.item) < 0 => {
+            Cow::Owned(Stack::new(BARRIER, s.count))
+        }
+        _ => Cow::Borrowed(s),
     }
+}
+
+/// Whether the side a template is written for has its item: the list, slot or pot side holding one it lacks
+/// leaves it out.
+fn sendable_template(s: &Stack) -> bool {
+    ids::item(s.item) >= 0 || !matches!(ids::active(), Some((_, ids::Way::Down)))
 }
 
 /// HashedStack: what the client believes a slot holds. Component values are
@@ -2412,12 +2642,9 @@ mod tests {
         use crate::adapter::{ServerVersion, ids::Way};
         let old = ServerVersion::V1_21_5.ids().unwrap();
         // An item whose id moved since 1.21.5.
-        let moved = {
-            let _down = ids::renumbering(old, Way::Down);
-            (1..2000)
-                .find(|&id| ids::item(id) >= 0 && ids::item(id) != id)
-                .unwrap()
-        };
+        let moved = (1..2000)
+            .find(|&id| old.item.down(id).is_some_and(|there| there != id))
+            .unwrap();
         let hashed = Some(Hashed {
             item: moved,
             count: 3,
@@ -2719,6 +2946,35 @@ mod tests {
                 }
             )]
         );
+    }
+
+    /// 26.3's `Potions` ends at `infested` (45); 26.4's `freezing` (46) and `long_freezing` (47) follow it.
+    #[test]
+    fn a_potion_an_older_client_lacks_is_written_as_no_potion() {
+        use crate::adapter::{
+            ServerVersion,
+            ids::{self, Way},
+        };
+        let written = |version: ServerVersion, potion: i32| {
+            let _down = ids::renumbering(version.ids().unwrap(), Way::Down);
+            let contents = Component::Potion {
+                potion: Some(potion),
+                color: None,
+                rest: Vec::new(),
+            };
+            let mut w = Writer::new();
+            write_value(component::POTION_CONTENTS, &contents, &mut w);
+            w.data
+        };
+        // Potion, colour, custom effects, and the custom name 1.21.1 has no field for.
+        for lacked in [46, 47] {
+            assert_eq!(written(ServerVersion::V26_3, lacked), [0, 0, 0, 0]);
+            assert_eq!(written(ServerVersion::V1_21_8, lacked), [0, 0, 0, 0]);
+            assert_eq!(written(ServerVersion::V1_21_1, lacked), [0, 0, 0]);
+        }
+        assert_eq!(written(ServerVersion::V26_3, 45), [1, 45, 0, 0, 0]);
+        assert_eq!(written(ServerVersion::V1_21_1, 45), [1, 45, 0, 0]);
+        assert_eq!(written(ServerVersion::V26_4, 46), [1, 46, 0, 0, 0]);
     }
 
     #[test]
@@ -3158,13 +3414,13 @@ mod tests {
     }
 
     #[test]
-    fn stacks_the_older_side_lacks_are_left_out_of_a_bundle() {
+    fn stacks_the_older_side_lacks_are_left_out_of_a_crossbow() {
         use crate::adapter::{ServerVersion, ids::Way};
         let _down = ids::renumbering(ServerVersion::V26_1.ids().unwrap(), Way::Down);
         // Pinned 38 is sulfur, which 26.1 has no id for; pinned 1 is stone, which it has as 1.
         let stacks = Component::Stacks(vec![Stack::new(38, 1), Stack::new(1, 2)]);
         let mut w = Writer::new();
-        stacks.write(component::BUNDLE_CONTENTS, &mut w);
+        stacks.write(component::CHARGED_PROJECTILES, &mut w);
         // The count of the stacks left, then stone as an ItemStackTemplate: item, count, no components.
         assert_eq!(w.data, [1, 1, 2, 0, 0]);
     }
@@ -3308,6 +3564,29 @@ mod tests {
         assert!(WirePatch::adds(&w.data, component::CAN_BREAK));
         assert!(!WirePatch::adds(&w.data, component::ENCHANTMENTS));
         assert!(!WirePatch::adds(&[], component::CAN_BREAK));
+    }
+
+    #[test]
+    fn a_wire_patch_mentions_what_decoding_it_would_change() {
+        let mut w = Writer::new();
+        w.varint(1);
+        w.varint(1);
+        w.varint(component::DAMAGE);
+        w.byte_array(&[3]);
+        w.varint(component::EQUIPPABLE);
+        let (added, removed) = WirePatch::decode(&w.data).unwrap();
+        assert_eq!(
+            (added[0].0, removed[0]),
+            (component::DAMAGE, component::EQUIPPABLE)
+        );
+        assert!(WirePatch::mentions(&w.data, &[component::DAMAGE]));
+        assert!(WirePatch::mentions(
+            &w.data,
+            &[component::GLIDER, component::EQUIPPABLE]
+        ));
+        assert!(!WirePatch::mentions(&w.data, &[component::GLIDER]));
+        // A patch that can't be read is left to `decode`.
+        assert!(WirePatch::mentions(&[], &[component::GLIDER]));
     }
 
     #[test]
@@ -4022,6 +4301,166 @@ mod tests {
             written(ServerVersion::V26_2, vec![(component::DAMAGE_TYPE, raw(5))]),
             [1, 0x9e, 0x07, 1, 0, 8, 5]
         );
+    }
+
+    #[test]
+    fn bees_lose_the_entity_type_before_1_21_9() {
+        use crate::adapter::{ServerVersion, ids::Way};
+        // Two occupants, each: entity type, an empty compound, ticks in hive, minimum ticks.
+        let pinned = Component::Raw(vec![2, 5, 0x0a, 0, 100, 10, 1, 0x0a, 0, 0, 0]);
+        let mut w = Writer::new();
+        pinned.write(component::BEES, &mut w);
+        assert_eq!(w.data, [2, 5, 0x0a, 0, 100, 10, 1, 0x0a, 0, 0, 0]);
+        // 1.21.8 holds CustomData: the entity type is not there, it is the compound's `id`.
+        let mut w = Writer::new();
+        {
+            let _down = ids::renumbering(ServerVersion::V1_21_8.ids().unwrap(), Way::Down);
+            pinned.write(component::BEES, &mut w);
+        }
+        let mut r = Reader::new(&w.data);
+        assert_eq!(r.count(65536).unwrap(), 2);
+        for (name, ticks) in [("armor_stand", (100, 10)), ("acacia_chest_boat", (0, 0))] {
+            let occupant = r.nbt().unwrap();
+            assert_eq!(
+                occupant.get("id"),
+                Some(&Tag::String(format!("minecraft:{name}").as_str().into()))
+            );
+            assert_eq!((r.varint().unwrap(), r.varint().unwrap()), ticks);
+        }
+        assert_eq!(r.remaining(), 0);
+        // 1.21.10 holds TypedEntityData: the type stays.
+        let mut w = Writer::new();
+        {
+            let _down = ids::renumbering(ServerVersion::V1_21_10.ids().unwrap(), Way::Down);
+            pinned.write(component::BEES, &mut w);
+        }
+        assert_eq!(w.data, [2, 5, 0x0a, 0, 100, 10, 1, 0x0a, 0, 0, 0]);
+    }
+
+    /// A client before 1.21.9 writes bees without the entity type: reading its creative slot puts a bee's type back.
+    #[test]
+    fn bees_from_a_client_before_1_21_9_get_the_bee_type() {
+        use crate::adapter::{ServerVersion, ids::Way};
+        let older = [2, 0x0a, 0, 100, 10, 0x0a, 0, 0, 0];
+        let read = |version: ServerVersion| {
+            let _up = ids::renumbering(version.ids().unwrap(), Way::Up);
+            Component::read(component::BEES, &mut Reader::new(&older)).unwrap()
+        };
+        // Pinned bee is 11; the two compounds, ticks in hive and minimum ticks stay.
+        let expected = vec![2, 11, 0x0a, 0, 100, 10, 11, 0x0a, 0, 0, 0];
+        assert!(matches!(read(ServerVersion::V1_21_8), Component::Raw(b) if b == expected));
+        assert!(matches!(read(ServerVersion::V1_20_6), Component::Raw(b) if b == expected));
+    }
+
+    #[test]
+    fn entity_data_and_block_entity_data_follow_the_older_layout() {
+        use crate::adapter::{ServerVersion, ids::Way};
+        // The pinned pig and an empty compound; 1.21.10 numbers the pig differently.
+        let pig = crate::adapter::pinned_ids::entity_type::PIG as u8;
+        let pig_1_21_10 = {
+            let _down = ids::renumbering(ServerVersion::V1_21_10.ids().unwrap(), Way::Down);
+            ids::entity_type(i32::from(pig)) as u8
+        };
+        let pinned = Component::Raw(vec![pig, 0x0a, 0]);
+        let mut w = Writer::new();
+        pinned.write(component::ENTITY_DATA, &mut w);
+        assert_eq!(w.data, [pig, 0x0a, 0]);
+        // 1.21.8 holds CustomData: the type id is not there, it is the compound's `id`.
+        let mut w = Writer::new();
+        {
+            let _down = ids::renumbering(ServerVersion::V1_21_8.ids().unwrap(), Way::Down);
+            pinned.write(component::ENTITY_DATA, &mut w);
+        }
+        let tag = Reader::new(&w.data).nbt().unwrap();
+        assert_eq!(tag.get("id"), Some(&Tag::String("minecraft:pig".into())));
+        // A compound that names its own `id` keeps it, and a block entity's type is named from its own registry.
+        let mut named = Writer::new();
+        named.varint(i32::from(pig));
+        named.nbt(&Tag::compound([(
+            "id",
+            Tag::String("minecraft:cow".into()),
+        )]));
+        let mut w = Writer::new();
+        {
+            let _down = ids::renumbering(ServerVersion::V1_21_8.ids().unwrap(), Way::Down);
+            Component::Raw(named.data).write(component::ENTITY_DATA, &mut w);
+        }
+        let tag = Reader::new(&w.data).nbt().unwrap();
+        assert_eq!(tag.get("id"), Some(&Tag::String("minecraft:cow".into())));
+        let mut w = Writer::new();
+        {
+            let _down = ids::renumbering(ServerVersion::V1_21_8.ids().unwrap(), Way::Down);
+            Component::Raw(vec![0x21, 0x0a, 0]).write(component::BLOCK_ENTITY_DATA, &mut w);
+        }
+        let tag = Reader::new(&w.data).nbt().unwrap();
+        assert_eq!(
+            tag.get("id"),
+            Some(&Tag::String("minecraft:beehive".into()))
+        );
+        // 1.21.10 holds TypedEntityData: the pig has its own id there.
+        let mut w = Writer::new();
+        {
+            let _down = ids::renumbering(ServerVersion::V1_21_10.ids().unwrap(), Way::Down);
+            pinned.write(component::ENTITY_DATA, &mut w);
+        }
+        assert_eq!(w.data, [pig_1_21_10, 0x0a, 0]);
+        // A beehive is block entity type 33 in 26.3 and 34 in 1.21.10.
+        let hive = Component::Raw(vec![0x21, 0x0a, 0]);
+        let mut w = Writer::new();
+        {
+            let _down = ids::renumbering(ServerVersion::V1_21_10.ids().unwrap(), Way::Down);
+            hive.write(component::BLOCK_ENTITY_DATA, &mut w);
+        }
+        assert_eq!(w.data, [0x22, 0x0a, 0]);
+        // Entity type 33 (a cushion) is not in 1.21.10: the value is kept as it is.
+        let cushion = Component::Raw(vec![0x21, 0x0a, 0]);
+        let mut w = Writer::new();
+        {
+            let _down = ids::renumbering(ServerVersion::V1_21_10.ids().unwrap(), Way::Down);
+            cushion.write(component::ENTITY_DATA, &mut w);
+        }
+        assert_eq!(w.data, [0x21, 0x0a, 0]);
+    }
+
+    /// The slot path (`older_layout`) reads a pre-1.21.9 client's bare entity data and bees as bare compounds too,
+    /// not as a type VarInt followed by one: the bee gets its type back, a bare entity data is refused.
+    #[test]
+    fn older_layout_reads_bare_compounds_before_1_21_9() {
+        use crate::adapter::{ServerVersion, ids::Way};
+        let _up = ids::renumbering(ServerVersion::V1_21_8.ids().unwrap(), Way::Up);
+        let bees = [1, 0x0a, 0, 100, 10];
+        let Ok(Older::Rewritten(bytes)) = older_layout(component::BEES, &mut Reader::new(&bees))
+        else {
+            panic!("bare bees are rewritten");
+        };
+        let bee = crate::adapter::pinned_ids::entity_type::BEE as u8;
+        assert_eq!(bytes, [1, bee, 0x0a, 0, 100, 10]);
+        assert!(older_layout(component::ENTITY_DATA, &mut Reader::new(&[0x0a, 0])).is_err());
+    }
+
+    /// The way back: a 1.21.10 client's pig (97) and beehive (34) are the pinned 101 and 33, once, not twice.
+    /// A client before 1.21.9 sends a bare compound, which is refused instead of read as a type id.
+    #[test]
+    fn entity_data_and_block_entity_data_from_a_client_are_renumbered_once() {
+        use crate::adapter::{ServerVersion, ids::Way};
+        let pig = crate::adapter::pinned_ids::entity_type::PIG as u8;
+        let pig_1_21_10 = {
+            let _down = ids::renumbering(ServerVersion::V1_21_10.ids().unwrap(), Way::Down);
+            ids::entity_type(i32::from(pig)) as u8
+        };
+        let read = |version: ServerVersion, kind: i32, bytes: &[u8]| {
+            let _up = ids::renumbering(version.ids().unwrap(), Way::Up);
+            Component::read(kind, &mut Reader::new(bytes))
+        };
+        assert!(matches!(
+            read(ServerVersion::V1_21_10, component::ENTITY_DATA, &[pig_1_21_10, 0x0a, 0]),
+            Ok(Component::Raw(b)) if b == [pig, 0x0a, 0]
+        ));
+        assert!(matches!(
+            read(ServerVersion::V1_21_10, component::BLOCK_ENTITY_DATA, &[0x22, 0x0a, 0]),
+            Ok(Component::Raw(b)) if b == [0x21, 0x0a, 0]
+        ));
+        assert!(read(ServerVersion::V1_21_8, component::ENTITY_DATA, &[0x0a, 0]).is_err());
     }
 
     /// The pinned damage_resistant is a holder set: a 0, then the tag. A 1.21.11 client reads the bare tag.

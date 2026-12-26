@@ -8,12 +8,16 @@
 //! ([`ClientSession`], roadmap `older-clients`), when its owner lets such clients join.
 pub mod client_session;
 pub mod ids;
+pub mod layout_1_20_1;
 pub mod layout_26_2;
 mod legacy;
+#[cfg(test)]
+mod particle_tests;
 #[doc(hidden)]
 pub mod pinned_ids;
 pub mod session;
 pub mod splash_sound;
+pub(crate) mod stand_in;
 mod translate;
 pub(crate) use translate::v1_20_2::read_component as read_legacy_component;
 pub mod v1_20_2;
@@ -195,6 +199,8 @@ impl ServerVersion {
             tag_slot_display_is_id: true,
             pot_decorations_are_items: true,
             trim_material_asset_group: true,
+            simple_water_particles: true,
+            potions_end_at_infested: true,
             ..ids::Quirks::NONE
         };
         // Before 26.1 registry entries in components were EitherHolders, damage resistance a tag,
@@ -211,7 +217,11 @@ impl ServerVersion {
             ..v26_4_ids::IDS
         };
         static V26_3: ids::Ids = ids::Ids {
-            quirks: ids::Quirks::NONE,
+            quirks: ids::Quirks {
+                simple_water_particles: true,
+                potions_end_at_infested: true,
+                ..ids::Quirks::NONE
+            },
             ..v26_3_ids::IDS
         };
         static V26_2: ids::Ids = ids::Ids {
@@ -285,6 +295,7 @@ impl ServerVersion {
                 count_first_templates: true,
                 optional_profile_fields: true,
                 simple_spell_particles: true,
+                bees_without_entity_type: true,
                 blocks_attacks_bypass_is_tag: true,
                 ..BEFORE_26_1
             },

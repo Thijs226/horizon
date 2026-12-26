@@ -558,6 +558,7 @@ impl Mixer {
     }
 }
 
+#[derive(Default)]
 struct StreamSamples {
     used: usize,
     slack: usize,
@@ -577,11 +578,7 @@ impl StreamBudget {
     fn new(max_workers: usize, max_samples: usize) -> Self {
         Self {
             workers: AtomicUsize::new(0),
-            samples: Mutex::new(StreamSamples {
-                used: 0,
-                slack: 0,
-                trim_requested: false,
-            }),
+            samples: Mutex::default(),
             trimmed: std::sync::Condvar::new(),
             max_workers,
             max_samples,
@@ -921,7 +918,7 @@ fn probe_devices(default_seen: Option<String>, cards_seen: Option<String>) -> De
     // devices can change the list, and it is cheap.
     let devices = (default != default_seen
         || cards_changed(cards_seen.as_deref(), cards.as_deref()))
-    .then(output_devices);
+    .then(list_output_devices);
     DeviceProbe {
         default,
         cards,
@@ -2180,7 +2177,6 @@ fn mix_block(
 /// constants `glide` = `[levels, speed]` in seconds), as `mix_channel` mixes a settled one.
 /// Answers where it got to; a glide within `SETTLED` of its target arrives.
 #[cfg_attr(not(feature = "audio"), allow(dead_code))]
-#[allow(clippy::too_many_arguments)]
 fn mix_gliding(
     position: &mut f64,
     state: &mut State,
@@ -2285,6 +2281,121 @@ fn advance_inaudible(
         }
     }
 }
+#[cfg(feature = "audio")]
+fn prepare_audio_thread() {
+    #[cfg(target_os = "linux")]
+    if let Err(e) = horizon_threads::isolate_audio_thread() {
+        log::warn!("Horizon: could not isolate audio thread scheduling: {e}");
+    }
+}
+
+/// Plays the sound file at `path` in the resources at `root` once on the default output, at
+/// `volume` on the output named `device` (the system default when empty or gone), for at most
+/// `seconds` (faded out over the last 0.3 s), on a thread of its own: the
+/// boot sound, before the game's mixer exists. Silent where [`output_disabled`] says so or
+/// the file is missing (resources not prepared yet).
+#[cfg(feature = "audio")]
+pub fn play_once(
+    root: std::path::PathBuf,
+    path: &'static str,
+    volume: f32,
+    seconds: f32,
+    device: String,
+) {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    if let Some(why) = output_disabled(|k| std::env::var_os(k)) {
+        log::info!("Horizon: boot sound skipped, {why}");
+        return;
+    }
+    std::thread::spawn(move || {
+        let source = ResourceSource::directory(root);
+        let Some((samples, rate, channels)) =
+            decode(&source, path, DecodeLimits::STATIC, None, || false)
+        else {
+            log::info!("Horizon: boot sound skipped, {path} is not prepared yet");
+            return;
+        };
+        prepare_audio_thread();
+        let host = cpal::default_host();
+        let named = (!device.is_empty())
+            .then(|| host.output_devices().ok())
+            .flatten()
+            .and_then(|mut all| all.find(|d| d.name().is_ok_and(|n| n == device)));
+        let Some(device) = named.or_else(|| host.default_output_device()) else {
+            return;
+        };
+        let Ok(config) = device.default_output_config() else {
+            return;
+        };
+        let (out_channels, channels) = (config.channels() as usize, channels.max(1) as usize);
+        let step = rate as f32 / config.sample_rate().0 as f32;
+        let frames = (samples.len() / channels).min((seconds * rate as f32) as usize);
+        let fade = 0.3 * rate as f32;
+        let mut position = 0.0f32;
+        let fill = move |data: &mut [f32]| {
+            for frame in data.chunks_mut(out_channels) {
+                let (at, k) = (position as usize, position.fract());
+                let gain = volume * ((frames as f32 - position) / fade).clamp(0.0, 1.0);
+                for (c, out) in frame.iter_mut().enumerate() {
+                    let c = c.min(channels - 1);
+                    let sample = |f: usize| samples[f.min(frames - 1) * channels + c];
+                    // Linear between neighbours: the file's rate rarely matches the device's.
+                    *out = if at < frames {
+                        (sample(at) + (sample(at + 1) - sample(at)) * k) * gain
+                    } else {
+                        0.0
+                    };
+                }
+                position += step;
+            }
+        };
+        // Any sample format, like `open_device`: fill in f32, then convert.
+        fn open<T: cpal::SizedSample + cpal::FromSample<f32>>(
+            device: &cpal::Device,
+            config: &cpal::StreamConfig,
+            mut fill: impl FnMut(&mut [f32]) + Send + 'static,
+        ) -> std::result::Result<cpal::Stream, cpal::BuildStreamError> {
+            let mut scratch = Vec::new();
+            device.build_output_stream(
+                config,
+                move |data: &mut [T], _| {
+                    scratch.resize(data.len(), 0.0f32);
+                    fill(&mut scratch);
+                    for (out, s) in data.iter_mut().zip(&scratch) {
+                        *out = T::from_sample(*s);
+                    }
+                },
+                |e| log::warn!("Horizon: boot sound stream error: {e}"),
+                None,
+            )
+        }
+        use cpal::SampleFormat as F;
+        let stream_config = config.config();
+        let stream = match config.sample_format() {
+            F::F32 => open::<f32>(&device, &stream_config, fill),
+            F::F64 => open::<f64>(&device, &stream_config, fill),
+            F::I16 => open::<i16>(&device, &stream_config, fill),
+            F::I32 => open::<i32>(&device, &stream_config, fill),
+            F::I8 => open::<i8>(&device, &stream_config, fill),
+            F::U16 => open::<u16>(&device, &stream_config, fill),
+            F::U32 => open::<u32>(&device, &stream_config, fill),
+            F::U8 => open::<u8>(&device, &stream_config, fill),
+            other => {
+                log::info!("Horizon: boot sound skipped, sample format {other}");
+                return;
+            }
+        };
+        if let Ok(stream) = stream
+            && stream.play().is_ok()
+        {
+            std::thread::sleep(std::time::Duration::from_secs_f32(
+                frames as f32 / rate as f32 + 0.2,
+            ));
+        }
+    });
+}
+#[cfg(not(feature = "audio"))]
+pub fn play_once(_: std::path::PathBuf, _: &'static str, _: f32, _: f32, _: String) {}
 /// Why the game should not open an output, if it should not:
 /// `HORIZON_NO_AUDIO`, or a virtual screen (`vscreen`), where agents and
 /// harnesses run the game and must stay off the user's speakers.
@@ -2342,12 +2453,67 @@ impl OpenedOutput {
 #[cfg(not(feature = "audio"))]
 type OpenedOutput = std::convert::Infallible;
 
-/// An output stream on `device` in its default configuration, whatever its
-/// sample format: the mixer works in f32 and converts.
+/// Keep the selected endpoint when its default sample format cannot open.
 #[cfg(feature = "audio")]
 fn open_device(device: &cpal::Device, mixer: Arc<Mutex<Mixer>>) -> Result<OpenedOutput> {
+    open_format(
+        device.default_output_config()?,
+        || device.supported_output_configs().into_iter().flatten(),
+        |config| open_config(device, mixer.clone(), config),
+    )
+}
+
+#[cfg(feature = "audio")]
+fn open_format<T, I: Iterator<Item = cpal::SupportedStreamConfigRange>>(
+    default: cpal::SupportedStreamConfig,
+    supported: impl FnOnce() -> I,
+    mut open: impl FnMut(cpal::SupportedStreamConfig) -> Result<T>,
+) -> Result<T> {
+    use cpal::{BuildStreamError, SampleFormat as F};
+    let unsupported = |error: &(dyn std::error::Error + 'static)| {
+        matches!(
+            error.downcast_ref::<BuildStreamError>(),
+            Some(BuildStreamError::StreamConfigNotSupported)
+        )
+    };
+    let error = match open(default.clone()) {
+        Err(err) if unsupported(err.as_ref()) => err,
+        result => return result,
+    };
+
+    // WASAPI can reject the mix format after cpal converts it back to a
+    // WAVEFORMATEXTENSIBLE. The advertised ranges have passed IsFormatSupported
+    // with that conversion. Only change the sample representation (#17512).
+    let compatible: Vec<_> = supported()
+        .filter(|range| range.channels() == default.channels())
+        .filter_map(|range| range.try_with_sample_rate(default.sample_rate()))
+        .collect();
+    for format in [F::F32, F::I32, F::I16] {
+        if format != default.sample_format()
+            && let Some(config) = compatible.iter().find(|c| c.sample_format() == format)
+        {
+            log::info!(
+                "Horizon: audio output refused {} at {} Hz, {} channels; trying {format}",
+                default.sample_format(),
+                default.sample_rate().0,
+                default.channels()
+            );
+            match open(config.clone()) {
+                Err(err) if unsupported(err.as_ref()) => continue,
+                result => return result,
+            }
+        }
+    }
+    Err(error)
+}
+
+#[cfg(feature = "audio")]
+fn open_config(
+    device: &cpal::Device,
+    mixer: Arc<Mutex<Mixer>>,
+    config: cpal::SupportedStreamConfig,
+) -> Result<OpenedOutput> {
     use cpal::SampleFormat as F;
-    let config = device.default_output_config()?;
     let token = Arc::new(StreamToken::default());
     let build = |stream_config: &cpal::StreamConfig| match config.sample_format() {
         F::F32 => build_stream::<f32>(device, &config, stream_config, mixer.clone(), token.clone()),
@@ -2378,7 +2544,7 @@ fn open_device(device: &cpal::Device, mixer: Arc<Mutex<Mixer>>) -> Result<Opened
         Err(e) => return Err(e),
     };
     stream.play()?;
-    Ok(OpenedOutput {
+    let stream = OpenedOutput {
         stream,
         output: AudioOutput {
             device_name: device.name().unwrap_or_default(),
@@ -2387,33 +2553,40 @@ fn open_device(device: &cpal::Device, mixer: Arc<Mutex<Mixer>>) -> Result<Opened
             sample_format: config.sample_format().to_string(),
         },
         token,
-    })
+    };
+    let output = &stream.output;
+    log::info!(
+        "Horizon: audio output {} ({} Hz, {} channels, {})",
+        output.device_name,
+        output.sample_rate,
+        output.channels,
+        output.sample_format
+    );
+    Ok(stream)
 }
-/// Try one output device for `open`: skip it when it was already tried, log it
-/// when it opens, and keep its error when it does not.
 #[cfg(feature = "audio")]
-fn try_open_device(
-    device: &cpal::Device,
-    mixer: Arc<Mutex<Mixer>>,
+enum OutputAttempt {
+    Preferred,
+    SystemDefault,
+    Alternative,
+}
+
+#[cfg(feature = "audio")]
+fn try_open_device<T>(
+    source: OutputAttempt,
+    name: String,
     tried: &mut Vec<String>,
     errors: &mut Vec<String>,
-) -> Option<OpenedOutput> {
-    let name = device.name().unwrap_or_else(|_| "unnamed device".into());
-    if tried.contains(&name) {
+    open: impl FnOnce() -> Result<T>,
+) -> Option<T> {
+    // WASAPI endpoints can share a friendly name. Always give the system
+    // default its own attempt, then skip repeated names in the fallback scan.
+    if matches!(source, OutputAttempt::Alternative) && tried.contains(&name) {
         return None;
     }
     tried.push(name.clone());
-    match open_device(device, mixer) {
-        Ok(stream) => {
-            let output = &stream.output;
-            log::info!(
-                "Horizon: audio output {name} ({} Hz, {} channels, {})",
-                output.sample_rate,
-                output.channels,
-                output.sample_format
-            );
-            Some(stream)
-        }
+    match open() {
+        Ok(stream) => Some(stream),
         Err(e) => {
             errors.push(format!("{name}: {e}"));
             None
@@ -2477,6 +2650,10 @@ fn target_buffer_size(
     steps: u32,
     var: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Option<cpal::BufferSize> {
+    // A broken backend range would panic in clamp before we could fall back.
+    if range.0 > range.1 || range.1 == 0 {
+        return None;
+    }
     if let Some(val) = var("HORIZON_AUDIO_BUFFER").and_then(|v| v.into_string().ok()) {
         if val == "default" {
             return Some(cpal::BufferSize::Default);
@@ -2575,9 +2752,31 @@ fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
 /// Available audio output device names.
 #[cfg(feature = "audio")]
 pub fn output_devices() -> Vec<String> {
+    // CPAL's ALSA enumeration actually opens playback and capture PCMs. Keep
+    // plugin initialization off the render thread even for a synchronous list.
+    #[cfg(target_os = "linux")]
+    {
+        match std::thread::Builder::new()
+            .name("audio-devices".into())
+            .spawn(list_output_devices)
+        {
+            Ok(worker) => worker.join().unwrap_or_default(),
+            Err(e) => {
+                log::warn!("Horizon: could not list audio devices: {e}");
+                Vec::new()
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    list_output_devices()
+}
+
+#[cfg(feature = "audio")]
+fn list_output_devices() -> Vec<String> {
     if output_disabled(|name| std::env::var_os(name)).is_some() {
         return Vec::new();
     }
+    prepare_audio_thread();
     let host = cpal::default_host();
     let mut names = Vec::new();
     if let Ok(devices) = host.output_devices() {
@@ -2602,11 +2801,21 @@ impl Audio {
         Self::with_device(root, "", false)
     }
     pub fn with_device(root: &ResourceSource, device_name: &str, directional: bool) -> Self {
-        Self::with_output(root, true, device_name, directional)
+        Self::with_registry(root, SoundRegistry::load(root), device_name, directional)
+    }
+    /// [`Self::with_device`] with the root's sound events already read
+    /// (`SoundRegistry::load`, which the loader runs off the main thread).
+    pub fn with_registry(
+        root: &ResourceSource,
+        registry: SoundRegistry,
+        device_name: &str,
+        directional: bool,
+    ) -> Self {
+        Self::with_output(root, registry, true, device_name, directional)
     }
     /// No output device: the dedicated server.
     pub fn silent(root: &ResourceSource) -> Self {
-        Self::with_output(root, false, "", false)
+        Self::with_output(root, SoundRegistry::load(root), false, "", false)
     }
     /// `Options.directionalAudio`: the primary player owns the shared stereo output.
     pub fn set_directional_audio(&mut self, enabled: bool) {
@@ -2636,14 +2845,14 @@ impl Audio {
         self.engine.set_loop_context(context);
         self.engine.notify_loaded();
     }
-    /// `SoundEngine.loadLibrary`: load the registry and configure the chosen output.
+    /// `SoundEngine.loadLibrary`: take the registry and configure the chosen output.
     fn with_output(
         root: &ResourceSource,
+        registry: SoundRegistry,
         output: bool,
         target_device: &str,
         directional: bool,
     ) -> Self {
-        let registry = SoundRegistry::load(root);
         if output && registry.is_empty() {
             // The game then plays nothing on a working output (#1035, #1076).
             log::warn!(
@@ -2755,6 +2964,7 @@ impl Audio {
         let thread = std::thread::Builder::new()
             .name("Audio output".into())
             .spawn(move || {
+                prepare_audio_thread();
                 match open(mixer.clone(), &target)
                     .and_then(|candidate| candidate.activate(&mixer, || {}))
                 {
@@ -2795,34 +3005,47 @@ impl Audio {
             return Err(reason.into());
         }
         let host = cpal::default_host();
-        if !target.is_empty()
-            && let Ok(devices) = host.output_devices()
-        {
-            for device in devices {
-                let name = device.name().unwrap_or_else(|_| "unnamed device".into());
-                if name == target {
-                    match open_device(&device, mixer.clone()) {
-                        Ok(stream) => {
-                            let output = &stream.output;
-                            log::info!(
-                                "Horizon: audio output {name} ({} Hz, {} channels, {})",
-                                output.sample_rate,
-                                output.channels,
-                                output.sample_format
-                            );
-                            return Ok(stream);
-                        }
-                        Err(e) => {
-                            log::warn!(
-                                "Horizon: could not open audio device '{target}': {e}; falling back to default"
-                            );
-                        }
-                    }
-                    break;
-                }
+        let mut errors = Vec::new();
+        let mut tried = Vec::new();
+        let mut attempt = |source, device: &cpal::Device, errors: &mut Vec<String>| {
+            let name = device.name().unwrap_or_else(|_| "unnamed device".into());
+            try_open_device(source, name, &mut tried, errors, || {
+                open_device(device, mixer.clone())
+            })
+        };
+        if !target.is_empty() {
+            if let Some(device) = host.output_devices().ok().and_then(|mut devices| {
+                devices.find(|device| device.name().is_ok_and(|name| name == target))
+            }) && let Some(stream) = attempt(OutputAttempt::Preferred, &device, &mut errors)
+            {
+                return Ok(stream);
+            }
+            let reason = errors.last().map_or(target, String::as_str);
+            log::warn!(
+                "Horizon: preferred audio output unavailable ({reason}); trying the default"
+            );
+        }
+        // Try the default before enumerating alternatives: ALSA probes every PCM.
+        if let Some(device) = host.default_output_device() {
+            if let Some(stream) = attempt(OutputAttempt::SystemDefault, &device, &mut errors) {
+                return Ok(stream);
+            }
+            log::warn!(
+                "Horizon: default audio output failed ({}); trying other devices",
+                errors.join("; ")
+            );
+        } else {
+            log::warn!("Horizon: no default audio output; trying other devices");
+        }
+        for device in host.output_devices().into_iter().flatten() {
+            if let Some(stream) = attempt(OutputAttempt::Alternative, &device, &mut errors) {
+                return Ok(stream);
             }
         }
-        Self::open(mixer)
+        if errors.is_empty() {
+            return Err(format!("no audio output device on the {} host", host.id().name()).into());
+        }
+        Err(format!("no audio output device opened ({})", errors.join("; ")).into())
     }
     /// Another local player's listener says the first player's device, the one it is heard on.
     pub fn follow_device(&mut self, name: &str) {
@@ -2880,34 +3103,6 @@ impl Audio {
         }
         self.device_name = name.to_owned();
         Ok(())
-    }
-    #[cfg(feature = "audio")]
-    fn open(mixer: Arc<Mutex<Mixer>>) -> Result<OpenedOutput> {
-        if let Some(reason) = output_disabled(|name| std::env::var_os(name)) {
-            return Err(reason.into());
-        }
-        let host = cpal::default_host();
-        let mut errors = Vec::new();
-        // The default device first: it is what plays, and listing the others
-        // probes every PCM, which is slow and prints ALSA's errors for the
-        // plugins this system lacks.
-        let mut tried = Vec::new();
-        if let Some(device) = host.default_output_device()
-            && let Some(stream) = try_open_device(&device, mixer.clone(), &mut tried, &mut errors)
-        {
-            return Ok(stream);
-        }
-        // A default that cannot open (busy, or a stale ALSA default) should not
-        // leave the game silent when another device works.
-        for device in host.output_devices().into_iter().flatten() {
-            if let Some(stream) = try_open_device(&device, mixer.clone(), &mut tried, &mut errors) {
-                return Ok(stream);
-            }
-        }
-        if errors.is_empty() {
-            return Err(format!("no audio output device on the {} host", host.id().name()).into());
-        }
-        Err(format!("no audio output device opened ({})", errors.join("; ")).into())
     }
     fn bound(&mut self) -> Bound<'_, MixerBackend> {
         Bound {
@@ -3843,7 +4038,11 @@ impl Audio {
             f64::from(pos[2]) + 0.5,
         ];
         let event = crate::sound_events::normalize_cow(event);
-        let instance = SoundInstance::for_jukebox_song(&event, at, crate::random_source::create());
+        // Keep the sound's random stream inside the audio engine. Allocating a
+        // new RandomSource here runs on the game thread and shifts entity
+        // RandomSource.create() draws in local parity runs.
+        let instance =
+            SoundInstance::for_jukebox_song(&event, at, LegacyRandom::new(self.random.next_long()));
         self.play_instance(instance, true).0
     }
     /// Stop and drop a held instance.

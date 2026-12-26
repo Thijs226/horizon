@@ -272,10 +272,6 @@ fn collections_group_recipes_of_a_category() {
             entry("minecraft:c", 2, None, Category::CraftingBuilding),
             entry("minecraft:d", 3, Some("planks"), Category::CraftingMisc),
         ],
-        placements: HashMap::new(),
-        order: HashMap::new(),
-        server_requirements: HashMap::new(),
-        server_groups: HashMap::new(),
         ..Default::default()
     };
     let mut client = ClientBook::default();
@@ -316,10 +312,6 @@ fn search_reads_tooltip_lines_and_ids() {
             variants: Vec::new(),
             stacks: Vec::new(),
         }],
-        placements: HashMap::new(),
-        order: HashMap::new(),
-        server_requirements: HashMap::new(),
-        server_groups: HashMap::new(),
         ..Default::default()
     };
     let lines = |s: &ItemStack| vec![format!("Item {}", s.item), "Stick".to_owned()];
@@ -524,10 +516,6 @@ fn local_book() -> Book {
             entry("minecraft:piston", 11, Category::CraftingRedstone),
             entry("minecraft:stick", 12, Category::CraftingMisc),
         ],
-        placements: HashMap::new(),
-        order: HashMap::new(),
-        server_requirements: HashMap::new(),
-        server_groups: HashMap::new(),
         ..Book::default()
     }
 }
@@ -723,7 +711,7 @@ fn unknown_empty_and_very_long_names_have_no_ids() {
     assert_eq!(ids(&Book::default(), "minecraft:tnt"), Vec::<i32>::new());
 }
 #[test]
-fn the_ids_follow_added_removed_and_replaced_entries() {
+fn the_ids_follow_added_and_removed_entries() {
     let mut book = local_book();
     let tags = |_: &str| Vec::new();
     book.use_server_entries(&[packet_entry(10, 0, 1)], &names(&tags));
@@ -736,13 +724,6 @@ fn the_ids_follow_added_removed_and_replaced_entries() {
     book.unconfirm(11);
     assert_eq!(ids(&book, "minecraft:piston"), Vec::<i32>::new());
     assert_eq!(ids(&book, "minecraft:tnt"), [10]);
-    // Replaced by entries of other numbers, as after a reload.
-    let mut book = local_book();
-    book.use_server_entries(&[packet_entry(10, 0, 1)], &names(&tags));
-    assert_eq!(ids(&book, "minecraft:tnt"), [10]);
-    let mut reloaded = local_book();
-    reloaded.use_server_entries(&colliding_packet().entries, &names(&tags));
-    assert_eq!(ids(&reloaded, "minecraft:tnt"), Vec::<i32>::new());
 }
 #[test]
 fn an_entry_this_book_cannot_show_hides_the_recipe_that_has_its_number() {

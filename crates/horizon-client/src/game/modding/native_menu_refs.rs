@@ -375,7 +375,7 @@ impl Game<'_> {
         self.player(remote.profile)
     }
 
-    fn local_client_menu(&self) -> Option<MenuRef> {
+    pub(in crate::game) fn local_client_menu(&self) -> Option<MenuRef> {
         let remote = self.remote.as_ref()?;
         let open = remote.menu.as_ref();
         Self::inventory_screen_slot(open.map_or("inventory", |entry| entry.1.as_str()), 0)?;
@@ -644,6 +644,17 @@ impl Game<'_> {
             return self.inventory_menu_slot_gives(name, slot);
         }
         let rules = self.native_menu_rules(menu, slot)?;
+        // The result slot of a crafting menu without a block is the mod's to fill, and a click on
+        // it the mod's to answer: the game has made no craft there to compare it with.
+        if self
+            .native_menu_guest(menu)
+            .and_then(|guest| guest.menu.as_ref())
+            .filter(|open| open.slots == Slots::Native)
+            .and_then(|open| open.mod_type?.crafting)
+            .is_some_and(|crafting| crafting.result == slot)
+        {
+            return Some(true);
+        }
         Some(rules.slot_gives(&self.menu_env(), slot))
     }
 
@@ -670,6 +681,10 @@ impl Game<'_> {
                 let kind = match entity.and_then(|e| machine_menu(e, open.mod_type)) {
                     Some((kind, _)) => kind,
                     None if name == Some("minecraft:shulker_box") => Kind::Shulker,
+                    // A mod's menu type has the slots it declares, not rows of nine.
+                    None if open.mod_type.is_some_and(|t| t.slots == open.size) => {
+                        Kind::Mod(open.mod_type?)
+                    }
                     None if open.size == 5 => Kind::Hopper,
                     None if open.size == 9 => Kind::Dispenser,
                     None => Kind::Chest(open.size / 9),
@@ -1741,38 +1756,42 @@ mod tests {
         g
     }
 
+    fn host_guest(game: &mut Game<'_>) {
+        let config = HubConfig {
+            default_game_mode: 0,
+            guest_commands: false,
+            force_game_mode: false,
+            hardcore: false,
+            view_distance: 4,
+            simulation_distance: 4,
+            dimension: "minecraft:overworld".into(),
+            allow_flight: true,
+            seed: 0,
+            max_players: 10,
+            integrated: true,
+            levels: game.level_shapes,
+            level_seeds: game.levels.runtime.seeds(),
+        };
+        let mut net = NetConfig::lan(0, "test".into(), 10);
+        net.listen = false;
+        game.lan_host(
+            LanSettings {
+                port: 0,
+                guest_commands: false,
+                force_game_mode: false,
+            },
+            net,
+            config,
+        )
+        .unwrap();
+        game.lan.as_mut().unwrap().hub.guests.push(guest());
+    }
+
     #[test]
     #[ignore = "daily"]
     fn a_server_closes_a_guests_menu_and_sets_their_selected_slot() {
         with_game(|game| {
-            let config = HubConfig {
-                default_game_mode: 0,
-                guest_commands: false,
-                force_game_mode: false,
-                hardcore: false,
-                view_distance: 4,
-                simulation_distance: 4,
-                dimension: "minecraft:overworld".into(),
-                allow_flight: true,
-                seed: 0,
-                max_players: 10,
-                integrated: true,
-                levels: game.level_shapes,
-                level_seeds: game.levels.runtime.seeds(),
-            };
-            let mut net = NetConfig::lan(0, "test".into(), 10);
-            net.listen = false;
-            game.lan_host(
-                LanSettings {
-                    port: 0,
-                    guest_commands: false,
-                    force_game_mode: false,
-                },
-                net,
-                config,
-            )
-            .unwrap();
-            game.lan.as_mut().unwrap().hub.guests.push(guest());
+            host_guest(game);
             let player = game.player(123).unwrap();
 
             // The selected slot: a slot past the hotbar is refused, a real one is held.
@@ -1840,34 +1859,7 @@ mod tests {
     #[ignore = "daily"]
     fn a_server_discards_a_guests_carried_stack() {
         with_game(|game| {
-            let config = HubConfig {
-                default_game_mode: 0,
-                guest_commands: false,
-                force_game_mode: false,
-                hardcore: false,
-                view_distance: 4,
-                simulation_distance: 4,
-                dimension: "minecraft:overworld".into(),
-                allow_flight: true,
-                seed: 0,
-                max_players: 10,
-                integrated: true,
-                levels: game.level_shapes,
-                level_seeds: game.levels.runtime.seeds(),
-            };
-            let mut net = NetConfig::lan(0, "test".into(), 10);
-            net.listen = false;
-            game.lan_host(
-                LanSettings {
-                    port: 0,
-                    guest_commands: false,
-                    force_game_mode: false,
-                },
-                net,
-                config,
-            )
-            .unwrap();
-            game.lan.as_mut().unwrap().hub.guests.push(guest());
+            host_guest(game);
             let player = game.player(123).unwrap();
             let stone = ItemStack::new("minecraft:stone", 4);
             let host = game.lan.as_mut().unwrap();
@@ -1962,34 +1954,7 @@ mod tests {
     #[ignore = "daily"]
     fn menus_read_storage_and_invalidate_on_replacement_wrap_and_reconnect() {
         with_game(|game| {
-            let config = HubConfig {
-                default_game_mode: 0,
-                guest_commands: false,
-                force_game_mode: false,
-                hardcore: false,
-                view_distance: 4,
-                simulation_distance: 4,
-                dimension: "minecraft:overworld".into(),
-                allow_flight: true,
-                seed: 0,
-                max_players: 10,
-                integrated: true,
-                levels: game.level_shapes,
-                level_seeds: game.levels.runtime.seeds(),
-            };
-            let mut net = NetConfig::lan(0, "test".into(), 10);
-            net.listen = false;
-            game.lan_host(
-                LanSettings {
-                    port: 0,
-                    guest_commands: false,
-                    force_game_mode: false,
-                },
-                net,
-                config,
-            )
-            .unwrap();
-            game.lan.as_mut().unwrap().hub.guests.push(guest());
+            host_guest(game);
             let player = game.player(123).unwrap();
             let inventory = game.player_container_menu(player).unwrap();
             assert_eq!(inventory.container_id(game), Some(0));
@@ -2283,7 +2248,7 @@ mod tests {
                     }
                 ]
             }))
-            .unwrap();
+            .unwrap().into();
             game.creative_screen.tabs[0].items[1] = ItemStack::new("minecraft:air", 0);
             game.creative_screen.forget_items();
             game.creative_screen.select(0);

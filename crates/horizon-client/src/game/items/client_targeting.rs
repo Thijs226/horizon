@@ -254,6 +254,7 @@ mod tests {
             login::Serverbound::LoginAcknowledged(_)
         ));
         server.recv().unwrap(); // Brand.
+        server.recv().unwrap(); // Mod list.
         server.recv().unwrap(); // Client information.
         server
             .send(&cfg::Clientbound::FinishConfiguration(Empty).encode())

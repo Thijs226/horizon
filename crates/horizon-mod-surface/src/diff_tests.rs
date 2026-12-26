@@ -420,6 +420,8 @@ fn a_removed_behaviour_needs_a_change_note() {
         file: "pool-merging.toml".into(),
         why: "Additions are no longer merged.".into(),
         migrate: None,
+        refuses_wasm: None,
+        breaks_published: None,
     };
     assert!(
         d.attach(&note, &["behaviour:pool_merging".into()])
@@ -710,11 +712,6 @@ fn an_impl_gained_is_additive_and_one_lost_breaks_by_name() {
             vec![]
         )
     );
-    // A derive that becomes a hand-written impl is the same entry: nothing changed.
-    assert_eq!(
-        diff(&with_impls(&["Default"]), &with_impls(&["Default"])).verdict,
-        Verdict::Identical
-    );
 }
 
 fn wired(wire: bool, form: Option<&str>) -> Surface {
@@ -778,6 +775,8 @@ fn breaking_changes_come_first_and_notes_declare_them() {
         file: "rename.toml".into(),
         why: "Shorter name.".into(),
         migrate: Some("Call `b`.".into()),
+        refuses_wasm: None,
+        breaks_published: None,
     };
     let stale = d.attach(&note, &["fn:a".into(), "fn:never".into()]);
     assert_eq!(stale, ["fn:never"]);
@@ -806,6 +805,8 @@ fn a_note_may_name_a_folded_member() {
         file: "off.toml".into(),
         why: "Two hands.".into(),
         migrate: None,
+        refuses_wasm: None,
+        breaks_published: None,
     };
     assert!(d.attach(&note, &["type:Hand.Off".into()]).is_empty());
     assert_eq!(d.changes[0].notes, [note]);

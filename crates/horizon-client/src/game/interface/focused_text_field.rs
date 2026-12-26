@@ -94,7 +94,11 @@ impl Game<'_> {
                 Some(state)
             }
             Screen::Inventory if self.recipe_search_focused() => {
-                Some(visit_box(self.recipe_ui.search.as_mut()?, edited))
+                let state = visit_box(self.recipe_ui.search.as_mut()?, edited);
+                if edited.is_some() {
+                    self.recipe_search_responder();
+                }
+                Some(state)
             }
             Screen::Inventory if self.station_typing() => {
                 let state = visit_box(&mut self.station.as_mut()?.rename, edited);

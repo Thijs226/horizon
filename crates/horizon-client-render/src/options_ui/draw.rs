@@ -35,7 +35,6 @@ pub(super) enum FrameDraw {
     RadialName,
     SplitSetup,
     SplitProfiles,
-    Studio([f32; 4]),
     Mods,
     Packs,
     Standard(std::sync::Arc<OptionsLayout>),
@@ -96,12 +95,13 @@ impl OptionsUi {
         } else if page == Page::ControllerRadialName && self.radial.screen.naming.is_some() {
             ui::menu_background(batch, atlas, 0.0, 0.0, w.ceil(), h.ceil(), in_world);
             FrameDraw::RadialName
-        } else if let Some(shell) = self.shell_mut() {
+        } else if let Some(shell) = {
+            self.graphics.screen.framebuffer = [w, h].map(|v| (v * batch.scale).round() as i32);
+            self.shell_mut()
+        } {
             shell.draw_background(s, batch, atlas, in_world, waiting);
             self.size = (w, h);
             FrameDraw::Shell(page)
-        } else if page == Page::Studio {
-            FrameDraw::Studio(self.studio.draw_background(batch, atlas, in_world))
         } else if matches!(
             page,
             Page::SplitSetup | Page::SplitProfiles | Page::Mods | Page::Packs
@@ -189,10 +189,6 @@ impl OptionsUi {
                 cursor,
                 self.pad_glyphs,
             )),
-            FrameDraw::Studio(rect) => {
-                self.studio.draw_contents(batch, atlas, cursor, rect);
-                FrameDraw::Complete
-            }
             kind @ (FrameDraw::Mods | FrameDraw::Packs) => {
                 let size = (batch.width, batch.height);
                 let blink = self.pack_focus.elapsed().as_millis() as u64;
@@ -204,7 +200,9 @@ impl OptionsUi {
                     screen.bind_icons(&mut draws, atlas, &mut batch.patches);
                     draws
                 } else {
+                    let mouse_input = self.mouse_input;
                     let screen = self.packs(atlas, size);
+                    screen.mouse_input = mouse_input;
                     let mut draws = screen.draw(&m, mouse, blink, crate::hud_overlays::now_ms());
                     screen.bind_icons(&mut draws, atlas, &mut batch.patches);
                     draws
@@ -492,10 +490,8 @@ impl OptionsUi {
                     // never run. A press on it is a click `OptionsUi::click`
                     // focuses, with no activation.
                     crate::widgets::target_as(rect, crate::widgets::Kind::Button);
-                    // `hover` carries both focus paths: this screen's own
-                    // Tab sets `is_focused`, the shared keyboard/pad focus
-                    // moves the pointer onto the target instead.
-                    if hover {
+                    // focus only, the mouse alone draws no box
+                    if is_focused || self.nav_focus == Some(rect) {
                         batch.fill(atlas, rect[0], rect[1], rect[2], rect[3], u32::MAX);
                         batch.fill(
                             atlas,
@@ -507,6 +503,34 @@ impl OptionsUi {
                         );
                     }
                     batch.text_styled(atlas, text, tx, wd.y + 4.0, u32::MAX, true);
+                }
+                WKind::Field {
+                    value,
+                    max_len,
+                    act,
+                    message,
+                } => {
+                    let focused_box = self.native_box.as_ref().filter(|((i, j, k), _)| {
+                        is_focused && *act == Act::NativeField(*i, *j, *k)
+                    });
+                    let mut edit = if let Some((_, edit)) = focused_box {
+                        edit.clone()
+                    } else {
+                        let mut edit = ui::EditBox::new(0.0, 0.0, wd.w, wd.h);
+                        edit.max_length = *max_len;
+                        edit.value.clone_from(value);
+                        edit.key(winit::keyboard::KeyCode::Home, false, false);
+                        edit.focused = false;
+                        edit
+                    };
+                    [edit.x, edit.y, edit.width, edit.height] = [wd.x, wd.y, wd.w, wd.h];
+                    let hovered = edit.hovered_at(cursor);
+                    edit.draw_hovered(batch, atlas, None, hovered);
+                    crate::widgets::last_narratable(|n| {
+                        if let crate::widgets::What::EditBox { message: named, .. } = &mut n.what {
+                            named.clone_from(message);
+                        }
+                    });
                 }
                 WKind::LanguageRow {
                     label, selected, ..

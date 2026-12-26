@@ -9,11 +9,13 @@
 use crate::auth::AuthSession;
 pub mod ingress;
 mod known_packs;
-use known_packs::{fill_known_entries, select_known_packs};
+pub use known_packs::with_own_entry;
+use known_packs::{fill_known_entries, select_known_packs, type_attribute_values};
 #[cfg(test)]
 #[path = "net/mod_packet_tests.rs"]
 mod mod_packet_tests;
 pub(crate) mod queued_writer;
+mod server_version;
 use horizon_protocol::{
     PROTOCOL_VERSION,
     connection::{ConnReader, Connection, Counters},
@@ -24,7 +26,7 @@ use horizon_protocol::{
     packets::{Empty, configuration as cfg, handshake, login, play},
     registry::Dynamic,
     rsa::RsaPublicKey,
-    servers::parse_address,
+    servers::parse_address_with_query,
     text::{Language, plain, translatable},
 };
 use queued_writer::QueuedWriter;
@@ -606,6 +608,8 @@ impl Session {
                     &thread_cancelled,
                 )
             });
+            // A disconnect or transfer right after a MAIN payload still runs its handler.
+            thread_payloads.wait_main();
             thread_payloads.close();
             thread_far.cancel();
             let from_server = result.is_ok();
@@ -1238,32 +1242,49 @@ fn older_servers_setting(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_none_or(|v| v != "0")
 }
 
+/// The adapter pinned by a `HORIZON_SERVER_PROTOCOL` value, for servers behind a proxy whose ping reports
+/// the client's own protocol. `None`: unset or not a known protocol, so the caller pings as usual;
+/// `Some(None)`: pinned to the current protocol, so no adapter.
+fn pinned_older_server(
+    value: Option<&str>,
+) -> Option<Option<horizon_protocol::adapter::ServerVersion>> {
+    use horizon_protocol::adapter::ServerVersion;
+    let protocol = value?.trim().parse::<i32>().ok()?;
+    let version = ServerVersion::from_protocol(protocol)?;
+    Some((version != ServerVersion::Current).then_some(version))
+}
+
 /// The older release a server speaks, by its status ping, when Horizon can translate it; `None` for the
 /// pinned version, an unknown one, a failed ping, or with the feature off.
 fn older_server(address: &str) -> Option<horizon_protocol::adapter::ServerVersion> {
-    use horizon_protocol::adapter::ServerVersion;
     if !older_servers_enabled() {
         return None;
     }
-    let (json, _) = match ping(address, Duration::from_secs(5)) {
-        Ok(res) => res,
-        Err(e) => {
-            log::warn!("older_server ping failed for {address}: {e}");
-            return None;
-        }
-    };
-    let Some(protocol) = json["version"]["protocol"]
-        .as_i64()
-        .and_then(|p| i32::try_from(p).ok())
-    else {
-        log::warn!("older_server ping for {address} returned no valid protocol number");
-        return None;
-    };
-    let Some(version) = ServerVersion::from_protocol(protocol) else {
-        log::warn!("older_server ping for {address} returned unrecognized protocol {protocol}");
-        return None;
-    };
-    (version != ServerVersion::Current).then_some(version)
+    // Behind a proxy (Velocity) the ping reports the client's own protocol: let the user pin the server's.
+    if let Some(pinned) =
+        pinned_older_server(std::env::var("HORIZON_SERVER_PROTOCOL").ok().as_deref())
+    {
+        return pinned;
+    }
+    server_version::ask(address)
+}
+
+/// The release a status ping states. horizon-server's proxy answers for a game that is restarting with the
+/// protocol it was asked in and its own release's name, so that name counts when it is an older release's.
+/// Other proxies name themselves (`Velocity 1.7.2-26.4.1`), which is no release.
+fn pinged_version(
+    protocol: i32,
+    name: Option<&str>,
+) -> Option<horizon_protocol::adapter::ServerVersion> {
+    use horizon_protocol::adapter::ServerVersion;
+    let version = ServerVersion::from_protocol(protocol)?;
+    if version != ServerVersion::Current {
+        return Some(version);
+    }
+    let named = ServerVersion::ALL
+        .into_iter()
+        .find(|v| Some(v.name()) == name);
+    Some(named.unwrap_or(version))
 }
 
 /// `Connection.exceptionCaught`: a read that timed out ends with
@@ -1377,7 +1398,6 @@ fn wait_out_rate_limit(
 /// over a local pipe, which cannot be reopened, the join is retried in place.
 /// A LAN entry that goes on after a failed join keeps doing so at once, rate
 /// limit included. `Ok(None)`: joined, or going on without it.
-#[allow(clippy::too_many_arguments)]
 fn join_server_waiting(
     auth: Option<&AuthSession>,
     hash: &str,
@@ -1456,8 +1476,13 @@ fn login_once(
     reached: &AtomicU8,
     cancelled: &AtomicBool,
     rate_limit_waits: &mut usize,
+    // In: the release the server named when asked again. Out, in `guess`: the one joined as
+    // when it was a guess ([`server_version::changed`]).
+    asked: Option<Option<horizon_protocol::adapter::ServerVersion>>,
+    guess: &mut Option<Option<horizon_protocol::adapter::ServerVersion>>,
 ) -> Result<LoginAttempt, Reason> {
     let fresh_socket = local.is_none();
+    let mut query_suffix = String::new();
     let (host, port, mut c) = if let Some(pipe) = local {
         (address.to_owned(), 0, Connection::local(pipe))
     } else {
@@ -1465,11 +1490,11 @@ fn login_once(
             Some(code) => join_friend(code, lang, send)?,
             None => {
                 let target = if lan {
-                    lan_target(address)
+                    lan_target(address).map(|(host, port)| (host, port, String::new()))
                 } else {
-                    parse_address(address)
+                    parse_address_with_query(address)
                 };
-                let Some(target) = target else {
+                let Some((host, port, suffix)) = target else {
                     // A refusal: never retried (`horizon.multiplayer
                     // .invalid_address` is in reconnect's key list).
                     return Err(Reason::keyed_arg(
@@ -1478,6 +1503,7 @@ fn login_once(
                         address,
                     ));
                 };
+                query_suffix = suffix;
                 status(
                     send,
                     &tr(
@@ -1489,10 +1515,19 @@ fn login_once(
                         },
                     ),
                 );
-                log_connecting(&target.0, target.1);
-                (target.0, target.1, Vec::new())
+                log_connecting(&host, port);
+                (host, port, Vec::new())
             }
         };
+        if auth.is_some() {
+            crate::auth::warm_session();
+        }
+        let lookup = (!address.starts_with(FRIEND)).then(|| {
+            asked.map_or_else(
+                || server_version::Lookup::start(address),
+                server_version::Lookup::Settled,
+            )
+        });
         let (mut c, host, port) =
             connect_tcp(&host, port, address.starts_with(FRIEND), READ_TIMEOUT)
                 .map_err(|e| connect_failed(&e, lang))?;
@@ -1505,11 +1540,13 @@ fn login_once(
                 .write_raw(&token)
                 .map_err(|e| Reason::plain(e.to_string()))?;
         }
-        if !address.starts_with(FRIEND)
-            && let Some(version) = older_server(address)
-        {
-            log::info!("Joining {address} as a {} server", version.name());
-            c.adapt(version);
+        if let Some(lookup) = lookup {
+            let (version, unsure) = lookup.finish();
+            *guess = unsure.then_some(version);
+            if let Some(version) = version {
+                log::info!("Joining {address} as a {} server", version.name());
+                c.adapt(version);
+            }
         }
         (host, port, c)
     };
@@ -1521,7 +1558,7 @@ fn login_once(
     c.send(
         &handshake::Serverbound::Intention(handshake::Intention {
             protocol: PROTOCOL_VERSION,
-            host: host.clone(),
+            host: format!("{host}{query_suffix}"),
             port,
             intent: if transferred {
                 handshake::TRANSFER
@@ -1692,7 +1729,7 @@ fn login_once(
                 let keys = SessionKeys::derive(
                     &shared,
                     SessionInfo {
-                        protocol: PROTOCOL_VERSION,
+                        protocol: c.session_protocol(),
                         salt: hello.salt,
                         authentication_requested: hello.should_authenticate,
                     },
@@ -1799,11 +1836,14 @@ fn run(
     // join in place instead ([`login_once`]).
     let mut local = local;
     let mut rate_limit_waits = 0usize;
+    crate::chunk_ref_net::connect(address);
+    let mut asked = None;
     let (mut c, profile) = loop {
         if cancelled.load(Ordering::Acquire) {
             return Err(aborted(lang));
         }
-        match login_once(
+        let mut guess = None;
+        let attempt = login_once(
             local.take(),
             address,
             name,
@@ -1817,7 +1857,21 @@ fn run(
             reached,
             cancelled,
             &mut rate_limit_waits,
-        )? {
+            asked,
+            &mut guess,
+        );
+        // A server updated since it was pinged refuses the version it used to speak.
+        if matches!(attempt, Err(_) | Ok(LoginAttempt::Ended(_)))
+            && asked.is_none()
+            && !cancelled.load(Ordering::Acquire)
+            && let Some(used) = guess
+            && let Some(version) = server_version::changed(address, used)
+        {
+            asked = Some(version);
+            reached.store(Reached::Connecting as u8, Ordering::Release);
+            continue;
+        }
+        match attempt? {
             LoginAttempt::LoggedIn(c, profile) => break (c, profile),
             LoginAttempt::Ended(result) => return result,
             LoginAttempt::RateLimited(error) => {
@@ -1834,11 +1888,21 @@ fn run(
     let e = |e: horizon_protocol::Error| connection_lost(e, lang);
     status(send, &tr(lang, "connect.joining"));
     // ClientHandshakePacketListenerImpl.handleLoginFinished: the brand, then
-    // the client information.
+    // vanilla's empty mod list, then the client information. Horizon's own
+    // list in `configure` stays Horizon-servers-only.
     c.send(
         &cfg::Serverbound::CustomPayload(cfg::CustomPayload {
             channel: "minecraft:brand".into(),
             data: brand(),
+        })
+        .try_encode()
+        .map_err(e)?,
+    )
+    .map_err(e)?;
+    c.send(
+        &cfg::Serverbound::CustomPayload(cfg::CustomPayload {
+            channel: horizon_protocol::mod_list::VANILLA_CHANNEL.into(),
+            data: horizon_protocol::mod_list::encode_vanilla(&[]),
         })
         .try_encode()
         .map_err(e)?,
@@ -1915,7 +1979,11 @@ fn emit(send: &ingress::Producer<Event>, batch: &mut Option<Vec<Event>>, event: 
 }
 
 fn bundle_refusal(refused: ingress::Refused<Event>) -> Reason {
-    match refused.reason {
+    refusal_reason(refused.reason)
+}
+
+fn refusal_reason(refusal: ingress::Refusal) -> Reason {
+    match refusal {
         ingress::Refusal::Pressure => Reason::plain("bundle exceeds the incoming byte budget"),
         ingress::Refusal::Closed => Reason::plain("Disconnected"),
     }
@@ -2012,7 +2080,6 @@ impl KeepAliveLookahead {
         result
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn poll_for_room(
         &mut self,
         reader: &mut ConnReader,
@@ -2100,7 +2167,6 @@ impl KeepAliveLookahead {
 
 /// Route one event the game must not lose: into the open bundle, or waiting
 /// for room outside one, as `deliver` does (#18380).
-#[allow(clippy::too_many_arguments)]
 fn emit_waiting(
     lookahead: &mut KeepAliveLookahead,
     reader: &mut ConnReader,
@@ -2277,13 +2343,16 @@ fn receive_play(
                 match bundling.take() {
                     Some(bundle) if bundle.is_empty() => {}
                     Some(bundle) => {
+                        // `bundle_bytes` stays: what its references expand to adds to it.
                         batch = Some(Vec::with_capacity(bundle.len()));
                         batch_left = bundle.len();
                         pending.extend(bundle);
                     }
-                    None => bundling = Some(Vec::new()),
+                    None => {
+                        bundling = Some(Vec::new());
+                        bundle_bytes = 0;
+                    }
                 }
-                bundle_bytes = 0;
                 continue;
             }
             if let Some(bundle) = bundling.as_mut() {
@@ -2297,10 +2366,11 @@ fn receive_play(
                     ));
                 }
                 let entry = bundle_entry_bytes(payload.capacity(), &packet);
-                let retained = send.stats().reserved_bytes.saturating_add(bundle_bytes);
-                if retained.saturating_add(entry) > send.capacity() {
-                    return Err(Reason::plain("bundle exceeds the incoming byte budget"));
-                }
+                // The queue's backlog is the game's to drain, so wait for it
+                // as other packets do. Only a bundle that could never fit is
+                // refused.
+                send.wait_for_bytes(bundle_bytes.saturating_add(entry))
+                    .map_err(refusal_reason)?;
                 if bundle.len() >= 4096 {
                     return Err(Reason::exception(
                         "Too many packets in a bundle",
@@ -2312,6 +2382,31 @@ fn receive_play(
                 continue;
             }
             (id, payload, packet)
+        };
+        // A reference becomes its chunk here, before anything records or applies it.
+        let (id, payload, packet) = match crate::chunk_ref_net::ingress(&payload, &packet) {
+            crate::chunk_ref_net::Ingress::Pass => (id, payload, packet),
+            crate::chunk_ref_net::Ingress::Chunk(payload, packet) => {
+                // In a closed bundle the chunk is staged like any entry of it.
+                if batch.is_some() {
+                    bundle_bytes = bundle_bytes
+                        .saturating_add(bundle_entry_bytes(payload.capacity(), &packet));
+                    if send.stats().reserved_bytes.saturating_add(bundle_bytes) > send.capacity() {
+                        return Err(Reason::plain("bundle exceeds the incoming byte budget"));
+                    }
+                }
+                (
+                    horizon_protocol::ids::play::clientbound::LEVEL_CHUNK_WITH_LIGHT,
+                    payload,
+                    *packet,
+                )
+            }
+            crate::chunk_ref_net::Ingress::Miss(miss) => {
+                if let Some(w) = shared_writer.lock().unwrap().as_mut() {
+                    let _ = w.send(&miss.encode());
+                }
+                (id, payload, packet)
+            }
         };
         if let Some(rec) = recorder.lock().unwrap().as_ref()
             && rec.is_active()
@@ -2336,6 +2431,7 @@ fn receive_play(
                 let _ = emit(send, &mut batch, Event::PackPop(p.id));
             }
             play::Clientbound::StartConfiguration(_) => {
+                payloads.wait_main();
                 payloads.begin_configuration();
                 let next_epoch = {
                     // The game encodes its answers by `configuring`, read under this
@@ -2489,6 +2585,9 @@ fn receive_play(
                     receive_brand(&p, send);
                 }
             }
+            // Read already, above (`chunk_ref_net`).
+            play::Clientbound::CustomPayload(p)
+                if p.channel == horizon_protocol::chunk_ref::CHANNEL => {}
             // A far tile, straight to the sampler waiting for it.
             play::Clientbound::CustomPayload(p) if p.channel == crate::lod_net::CHANNEL => {
                 far.deliver(p.data);
@@ -2706,8 +2805,10 @@ fn configure(
 ) -> Result<Dynamic, Reason> {
     let mut registries = Dynamic::default();
     let mut content_verified = false;
+    let mut announced_mods = false;
     let mut reset_chat = false;
     payloads.begin_configuration();
+    crate::chunk_ref_net::close();
     let mut negotiation =
         horizon_protocol::payload_negotiation::Negotiation::new(payloads.local.manifest.clone());
     crate::datapack_net::clear_received();
@@ -2742,10 +2843,11 @@ fn configure(
                 .map_err(|error| Reason::plain(error.to_string()))?,
         }))
     };
-    // A failed negotiation names both builds when they differ.
+    // A failed negotiation names the missing mod, or both builds when they differ.
     let refused = |error: horizon_protocol::payload_negotiation::Error,
+                   negotiation: &horizon_protocol::payload_negotiation::Negotiation,
                    server_build: &Option<String>| {
-        negotiation_refused(initial, server_build.as_deref(), &error.to_string())
+        negotiation_refused(initial, server_build.as_deref(), negotiation, &error)
     };
     // Wait for the server to initiate negotiation (either via a Query on horizon:payloads
     // or by identifying itself as Horizon via minecraft:brand) so vanilla servers receive
@@ -2763,10 +2865,10 @@ fn configure(
                 if p.channel == horizon_protocol::payload_negotiation::CHANNEL =>
             {
                 let control = horizon_protocol::payload_negotiation::Control::decode(&p.data)
-                    .map_err(|error| refused(error, &server_build))?;
+                    .map_err(|error| refused(error, &negotiation, &server_build))?;
                 if let Some(control) = negotiation
                     .receive(control)
-                    .map_err(|error| refused(error, &server_build))?
+                    .map_err(|error| refused(error, &negotiation, &server_build))?
                 {
                     send_control(control, &mut build_sent)?;
                 }
@@ -2788,12 +2890,21 @@ fn configure(
                     data: hash.to_vec(),
                 }))?;
             }
+            cfg::Clientbound::CustomPayload(p) if crate::chunk_ref_net::asked(&p) => {
+                if let Some(answer) =
+                    crate::chunk_ref_net::answer(&p.data).map_err(Reason::plain)?
+                {
+                    reply(answer)?;
+                }
+            }
             cfg::Clientbound::CustomPayload(p) if crate::viewed_levels_net::asked(&p) => {
                 reply(crate::viewed_levels_net::answer(&p.data).map_err(Reason::plain)?)?
             }
             cfg::Clientbound::CustomPayload(p) if crate::menu_extra_net::asked(&p) => {
                 reply(crate::menu_extra_net::answer(&p.data).map_err(Reason::plain)?)?;
-                registries.menu_extra_revision = horizon_protocol::menu_extra::REVISION;
+                registries.menu_extra_revision =
+                    horizon_protocol::menu_extra::negotiated_revision(&p.data)
+                        .map_err(|error| Reason::plain(error.to_string()))?;
             }
             cfg::Clientbound::CustomPayload(p) if p.channel == crate::datapack_net::CHANNEL => {
                 crate::datapack_net::accept_chunk(&p.data).map_err(Reason::plain)?;
@@ -2837,6 +2948,7 @@ fn configure(
                         channel: "minecraft:brand".into(),
                         data: w.data,
                     }))?;
+                    announced_mods = true;
                     // Announce before replying to known packs, even when the
                     // server has no mods. Never disclose this to vanilla servers.
                     reply(cfg::Serverbound::CustomPayload(cfg::CustomPayload {
@@ -2853,6 +2965,11 @@ fn configure(
                         }))?;
                     }
                 }
+                if announced_mods && p.channel == horizon_protocol::mod_list::CHANNEL {
+                    use horizon_protocol::mod_list;
+                    registries.matching_mods = mod_list::decode(&p.data)
+                        .is_ok_and(|mods| mod_list::compare(&mods, &mod_list::local()).is_empty());
+                }
                 receive_brand(&p, send);
             }
             cfg::Clientbound::Ping(p) => reply(cfg::Serverbound::Pong(p))?,
@@ -2866,6 +2983,7 @@ fn configure(
             }
             cfg::Clientbound::RegistryData(mut r) => {
                 fill_known_entries(&mut r, resources.root());
+                type_attribute_values(&mut r);
                 registries
                     .try_add(r)
                     .map_err(|detail| Reason::peer_limit(lang, detail))?;
@@ -2922,7 +3040,7 @@ fn configure(
                 } else {
                     negotiation.finish_without_offer().map(|()| false)
                 }
-                .map_err(|error| refused(error, &server_build))?;
+                .map_err(|error| refused(error, &negotiation, &server_build))?;
                 if silent {
                     log::info!(
                         "The server did not answer horizon:payloads: Horizon's negotiated extensions are off"
@@ -2983,25 +3101,36 @@ fn configure(
 /// appends ` (Velocity)` to the brand the server sent, so we accept both
 /// `"horizon"` and `"horizon (Velocity)"` explicitly without matching
 /// arbitrary `"horizon (...)"` prefixes.
-fn horizon_server_brand(brand: &str) -> bool {
+pub fn horizon_server_brand(brand: &str) -> bool {
     matches!(brand, "horizon" | "horizon (Velocity)")
 }
 
-/// A failed `horizon:payloads` negotiation. In the first configuration it names the server's
-/// build (`None`: one from before builds were named, so older) and this one, unless they are the
-/// same; a reconfiguration keeps the negotiation's own error.
-fn negotiation_refused(initial: bool, server_build: Option<&str>, error: &str) -> Reason {
-    let this = crate::build_mismatch::this_build();
-    match initial
-        .then(|| crate::build_mismatch::refusal(server_build, Some(&this), error))
-        .flatten()
-    {
+/// A failed `horizon:payloads` negotiation. A mod one end lacks is named. Else, in the first
+/// configuration it names the server's build (`None`: one from before builds were named, so
+/// older) and this one, unless they are the same; a reconfiguration keeps the negotiation's own
+/// error.
+fn negotiation_refused(
+    initial: bool,
+    server_build: Option<&str>,
+    negotiation: &horizon_protocol::payload_negotiation::Negotiation,
+    error: &horizon_protocol::payload_negotiation::Error,
+) -> Reason {
+    let detail = error.to_string();
+    let mods = mod_api::__private::loaded_mods();
+    let text =
+        crate::build_mismatch::missing_mod(negotiation, error, false, mods.iter()).or_else(|| {
+            let this = crate::build_mismatch::this_build();
+            initial
+                .then(|| crate::build_mismatch::refusal(server_build, Some(&this), &detail))
+                .flatten()
+        });
+    match text {
         Some(text) => Reason {
             text: text.plain(),
             key: Some(crate::build_mismatch::KEY.to_owned()),
             exception: None,
         },
-        None => Reason::plain(error),
+        None => Reason::plain(detail),
     }
 }
 
@@ -3168,14 +3297,28 @@ pub fn ping(
     timeout: Duration,
 ) -> Result<(serde_json::Value, u128), horizon_protocol::Error> {
     use horizon_protocol::packets::status;
-    let (host, port) =
-        parse_address(address).ok_or_else(|| horizon_protocol::Error::new("Invalid address"))?;
+    let (mut c, json) = status_exchange(address, timeout)?;
+    server_version::remember(address, &json);
+    let start = std::time::Instant::now();
+    c.send(&status::Serverbound::PingRequest(status::Ping { time: 1 }).encode())?;
+    let _ = c.recv()?;
+    Ok((json, start.elapsed().as_millis()))
+}
+
+/// The status request and its answer, on the connection it came back on.
+fn status_exchange(
+    address: &str,
+    timeout: Duration,
+) -> Result<(Connection, serde_json::Value), horizon_protocol::Error> {
+    use horizon_protocol::packets::status;
+    let (host, port, query) = parse_address_with_query(address)
+        .ok_or_else(|| horizon_protocol::Error::new("Invalid address"))?;
     let (mut c, _, _) = open_server_socket(&host, port, timeout, false)?;
     c.reader.set_read_timeout(Some(timeout))?;
     c.send(
         &handshake::Serverbound::Intention(handshake::Intention {
             protocol: PROTOCOL_VERSION,
-            host: host.clone(),
+            host: format!("{host}{query}"),
             port,
             intent: handshake::STATUS,
         })
@@ -3188,10 +3331,7 @@ pub fn ping(
             .map_err(|e| horizon_protocol::Error::new(e.to_string()))?,
         _ => return Err(horizon_protocol::Error::new("unexpected status reply")),
     };
-    let start = std::time::Instant::now();
-    c.send(&status::Serverbound::PingRequest(status::Ping { time: 1 }).encode())?;
-    let _ = c.recv()?;
-    Ok((json, start.elapsed().as_millis()))
+    Ok((c, json))
 }
 
 /// What a server that answers only the legacy ping reports
@@ -3250,7 +3390,7 @@ fn legacy_ping_request(host: &str, port: u16) -> Vec<u8> {
 /// `ServerStatusPinger.pingLegacyServer`: ask a server that does not answer
 /// the status handshake with the pre-1.7 ping.
 pub fn ping_legacy(address: &str, timeout: Duration) -> Result<LegacyStatus, String> {
-    let (host, port) = parse_address(address).ok_or("Invalid address")?;
+    let (host, port, query) = parse_address_with_query(address).ok_or("Invalid address")?;
     let (mut c, _, _) =
         open_server_socket(&host, port, timeout, false).map_err(|e| e.to_string())?;
     c.reader
@@ -3258,7 +3398,7 @@ pub fn ping_legacy(address: &str, timeout: Duration) -> Result<LegacyStatus, Str
         .map_err(|e| e.to_string())?;
     let e = |e: horizon_protocol::Error| e.to_string();
     c.writer
-        .write_raw(&legacy_ping_request(&host, port))
+        .write_raw(&legacy_ping_request(&format!("{host}{query}"), port))
         .map_err(e)?;
     let head = c.reader.read_raw(3).map_err(e)?;
     if head[0] != 255 {
@@ -3321,6 +3461,88 @@ mod tests {
         }
     }
 
+    /// The login connection and its intention, already read. Older-server detection pings on a
+    /// second connection, which may arrive first: it is dropped, leaving the release unknown.
+    fn accept_login(
+        listener: &std::net::TcpListener,
+        timeout: Duration,
+    ) -> (Connection, handshake::Intention) {
+        loop {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(timeout)).unwrap();
+            let mut server = Connection::from_stream(stream).unwrap();
+            let (id, body) = server.recv().unwrap();
+            let handshake::Serverbound::Intention(packet) =
+                handshake::Serverbound::decode(id, &body).unwrap()
+            else {
+                panic!("expected a handshake")
+            };
+            if packet.intent == handshake::LOGIN {
+                return (server, packet);
+            }
+        }
+    }
+
+    /// The server was updated since the server list pinged it, and answers no ping now.
+    #[test]
+    fn a_stale_remembered_release_costs_one_retry_as_the_current_one() {
+        let (root, data) = empty_item_data("stale-release");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        server_version::remember(
+            &address,
+            &serde_json::json!({"version": {"protocol": 777, "name": "26.3"}}),
+        );
+        let session = Session::connect(
+            &address,
+            "Probe",
+            None,
+            cfg::ClientInformation::new(8),
+            Arc::new(Language::new()),
+            data,
+        );
+        // Every login is refused, and its protocol noted.
+        let (send, protocols) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            loop {
+                let (mut server, intention) = accept_login(&listener, Duration::from_secs(60));
+                server
+                    .send(
+                        &login::Clientbound::Disconnect(login::Disconnect {
+                            reason_json: r#"{"translate":"multiplayer.disconnect.incompatible"}"#
+                                .into(),
+                        })
+                        .encode(),
+                    )
+                    .unwrap();
+                send.send(intention.protocol).unwrap();
+            }
+        });
+        let next = || protocols.recv_timeout(Duration::from_secs(20)).ok();
+        assert_eq!((next(), next()), (Some(777), Some(PROTOCOL_VERSION)));
+        drop(session);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn connection_id_shorthand_is_replayed_in_the_intention_host() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let probe = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut c = Connection::from_stream(stream).unwrap();
+            let (id, payload) = c.recv().unwrap();
+            handshake::Serverbound::decode(id, &payload).unwrap()
+        });
+        let _ = super::ping(&format!("panel@127.0.0.1:{port}"), Duration::from_secs(2));
+        let handshake::Serverbound::Intention(intention) = probe.join().unwrap() else {
+            panic!("expected an intention handshake");
+        };
+        assert_eq!(intention.host, "127.0.0.1?_id=panel");
+        assert_eq!(intention.port, port);
+        assert_eq!(intention.intent, handshake::STATUS);
+    }
+
     #[test]
     fn a_refused_address_stays_out_of_the_logged_reason() {
         // The text is in the player's language and holds what they typed; the key says which
@@ -3340,6 +3562,38 @@ mod tests {
         assert!(super::older_servers_setting(None));
         assert!(super::older_servers_setting(Some(OsStr::new("1"))));
         assert!(!super::older_servers_setting(Some(OsStr::new("0"))));
+    }
+
+    #[test]
+    fn a_restarting_older_server_is_known_by_its_release_name() {
+        use horizon_protocol::{PROTOCOL_VERSION, adapter::ServerVersion};
+        let ping = super::pinged_version;
+        // horizon-server's proxy while its 26.3 game restarts, asked by this client.
+        assert_eq!(
+            ping(PROTOCOL_VERSION, Some("26.3")),
+            Some(ServerVersion::V26_3)
+        );
+        assert_eq!(ping(777, Some("26.3")), Some(ServerVersion::V26_3));
+        for name in [Some("26.4.1"), Some("Velocity 1.7.2-26.3"), None] {
+            assert_eq!(ping(PROTOCOL_VERSION, name), Some(ServerVersion::Current));
+        }
+        assert_eq!(ping(99999, Some("26.3")), None);
+    }
+
+    #[test]
+    fn pinned_server_protocol_is_used_only_when_known() {
+        use horizon_protocol::adapter::ServerVersion;
+        assert!(matches!(
+            super::pinned_older_server(Some("776")),
+            Some(Some(ServerVersion::V26_2))
+        ));
+        assert!(matches!(
+            super::pinned_older_server(Some(" 776 ")),
+            Some(Some(ServerVersion::V26_2))
+        ));
+        assert!(super::pinned_older_server(None).is_none());
+        assert!(super::pinned_older_server(Some("abc")).is_none());
+        assert!(super::pinned_older_server(Some("99999")).is_none());
     }
 
     #[test]
@@ -3580,17 +3834,18 @@ mod tests {
         crate::raw_payloads::Endpoint,
         ingress::Producer<Event>,
     ) {
-        configure_announced(name, payloads, initial, None, negotiation)
+        configure_announced(name, payloads, initial, None, negotiation, &[])
     }
 
     /// [`configure_on`] with a server that names its `build` before negotiating, as one
-    /// does since crate::build_mismatch.
+    /// does since crate::build_mismatch, and sends `registries`.
     fn configure_announced(
         name: &str,
         payloads: &Arc<crate::raw_payloads::Transport>,
         initial: bool,
         build: Option<&str>,
         negotiation: &[Vec<u8>],
+        registries: &[cfg::RegistryData],
     ) -> (
         Result<Dynamic, Reason>,
         crate::raw_payloads::Endpoint,
@@ -3652,6 +3907,9 @@ mod tests {
                 horizon_protocol::payload_negotiation::CHANNEL,
                 control.clone(),
             ));
+        }
+        for registry in registries {
+            let _ = server.send(&cfg::Clientbound::RegistryData(registry.clone()).encode());
         }
         let _ = server.send(&cfg::Clientbound::FinishConfiguration(Empty).encode());
         let result = thread.join().unwrap();
@@ -3723,6 +3981,130 @@ mod tests {
         assert!(result.err().unwrap().text.contains("missing response"));
     }
 
+    /// #27794: a limbo behind a proxy sends whole numbers in the smallest tag that holds them,
+    /// which vanilla reads as numbers; then the lobby configures the connection again, with
+    /// vanilla's own tags. Each configuration is read as its own server sent it.
+    #[test]
+    fn two_configurations_in_a_row_read_numbers_of_any_tag() {
+        use crate::lan::data::world::Definitions;
+        use horizon_core::nbt::Tag;
+        use horizon_protocol::payload_negotiation::{Control, Manifest};
+        let _looks = crate::mobs::pack_variants::looks_test_guard();
+        let double = |v: f64| Tag::Double(v.to_bits());
+        let one = |registry: &str, id: &str, data: Tag| cfg::RegistryData {
+            registry: format!("minecraft:{registry}"),
+            entries: vec![cfg::RegistryEntry {
+                id: id.into(),
+                data: Some(data),
+            }],
+        };
+        // The last keyframe's ticks, and the tags for a small, a middling and a zero number.
+        let server = |timeline: &str, small: Tag, middling: Tag, zero: Tag| {
+            let key = |ticks: &Tag, value: f64| {
+                Tag::compound([("ticks", ticks.clone()), ("value", double(value))])
+            };
+            let track = Tag::compound([(
+                "keyframes",
+                Tag::List(vec![key(&zero, 0.25), key(&small, 0.5)]),
+            )]);
+            // Attributes that hold a number and a boolean, both sent as 0 and 1.
+            let either = Tag::compound([(
+                "keyframes",
+                Tag::List(vec![Tag::compound([
+                    ("ticks", zero.clone()),
+                    ("value", zero.clone()),
+                ])]),
+            )]);
+            vec![
+                one(
+                    "world_clock",
+                    "minecraft:overworld",
+                    Tag::Compound(Default::default()),
+                ),
+                one(
+                    "timeline",
+                    timeline,
+                    Tag::compound([
+                        ("clock", Tag::String("minecraft:overworld".into())),
+                        ("period_ticks", middling.clone()),
+                        (
+                            "time_markers",
+                            Tag::compound([("minecraft:wake_up_from_sleep", zero.clone())]),
+                        ),
+                        (
+                            "tracks",
+                            Tag::compound([
+                                ("minecraft:visual/star_brightness", track),
+                                ("minecraft:gameplay/sky_light_level", either.clone()),
+                                ("minecraft:gameplay/creaking_active", either),
+                            ]),
+                        ),
+                    ]),
+                ),
+                one(
+                    "dimension_type",
+                    "minecraft:overworld",
+                    Tag::compound([
+                        ("min_y", zero.clone()),
+                        ("height", middling.clone()),
+                        ("logical_height", middling),
+                        ("ambient_light", zero.clone()),
+                        ("monster_spawn_block_light_limit", zero),
+                        ("has_skylight", Tag::Byte(0)),
+                        ("has_ceiling", Tag::Byte(1)),
+                    ]),
+                ),
+            ]
+        };
+        let payloads =
+            crate::raw_payloads::Transport::capture(crate::raw_payloads::Side::Client).unwrap();
+        let offer = [Control::Offer(Manifest::default()).encode().unwrap()];
+        for (initial, timeline, small, sent) in [
+            (
+                true,
+                "limbo:day",
+                92,
+                server("limbo:day", Tag::Byte(92), Tag::Short(256), Tag::Byte(0)),
+            ),
+            (
+                false,
+                "minecraft:day",
+                93,
+                server("minecraft:day", Tag::Int(93), Tag::Int(256), Tag::Int(0)),
+            ),
+        ] {
+            let (result, ..) = configure_announced(
+                "two-configurations",
+                &payloads,
+                initial,
+                None,
+                &offer,
+                &sent,
+            );
+            let registries = result.unwrap_or_else(|error| panic!("{timeline}: {}", error.text));
+            let definitions = Definitions::received(&registries).unwrap();
+            assert_eq!(
+                definitions.timelines.keys().collect::<Vec<_>>(),
+                [timeline],
+                "only this configuration's entries"
+            );
+            let day = &definitions.timelines[timeline];
+            assert_eq!(day.tracks.len(), 3);
+            let stars = |t: &&horizon_world::environment_timeline::Track| {
+                t.attribute.id == "visual/star_brightness"
+            };
+            let track = day.tracks.iter().find(stars).unwrap();
+            let ticks: Vec<i32> = track.keyframe_ticks().collect();
+            assert_eq!(ticks, [0, small]);
+            let dimension = registries.dimension(0);
+            assert_eq!((dimension.min_y, dimension.height), (0, 256));
+            assert!(!dimension.has_skylight && dimension.has_ceiling);
+            let (_, json) = registries.dimension_json(0).unwrap();
+            assert_eq!(json["monster_spawn_block_light_limit"], 0);
+            assert_eq!(json["has_skylight"], false);
+        }
+    }
+
     /// A Horizon server of another build that can't negotiate: the refusal names both builds, and
     /// one that never named its build is older. Never retried.
     #[test]
@@ -3744,6 +4126,7 @@ mod tests {
                 true,
                 server,
                 &[vec![0, RAW_PROTOCOL + 1]],
+                &[],
             );
             let error = result.err().unwrap();
             assert!(
@@ -3767,6 +4150,43 @@ mod tests {
                 false
             ));
         }
+    }
+
+    /// #27627: a server without a mod's payload says nothing about its build.
+    #[test]
+    fn a_server_without_a_mod_is_refused_by_naming_the_mod() {
+        use horizon_protocol::payload_negotiation::{Flow, Manifest, RegistrationPhase};
+        let mut builder = Manifest::builder();
+        builder
+            .register(
+                RegistrationPhase::Play,
+                "smart_inventory:action",
+                Flow::ToServer,
+                "1",
+                false,
+            )
+            .unwrap();
+        let local = crate::raw_payloads::Local::for_manifest(builder.finish().unwrap());
+        let payloads =
+            crate::raw_payloads::Transport::new(local, crate::raw_payloads::Side::Client);
+        let (result, ..) = configure_announced("missing-mod", &payloads, true, None, &[], &[]);
+        let error = result.err().unwrap();
+        assert_eq!(
+            error.text.lines().next(),
+            Some(
+                "This server doesn't have the mod smart_inventory, and the mod only works if the server has it too. Turn the mod off to join."
+            )
+        );
+        assert!(
+            error
+                .text
+                .contains("incompatible payload smart_inventory:action")
+        );
+        assert!(!crate::reconnect::allowed(
+            &error.text,
+            error.key.as_deref(),
+            false
+        ));
     }
 
     #[test]
@@ -3938,15 +4358,59 @@ mod tests {
         // Each brand's configuration completes and reinstalls the
         // process-global synced looks: keep it out of the looks tests.
         let _looks = crate::mobs::pack_variants::looks_test_guard();
-        for (server_brand, expected_mods) in [
-            ("vanilla", false),
-            ("vanilla (Velocity)", false),
-            ("horizon (custom)", false),
-            ("horizon (Proxy)", false),
-            ("horizon", true),
-            ("horizon (Velocity)", true),
+        #[derive(Clone, Copy)]
+        enum ModListReply {
+            Ignored,
+            Echo,
+            Incompatible,
+        }
+        for (case, server_brand, expected_mods, mod_list_reply, matching_mods) in [
+            ("vanilla", "vanilla", false, ModListReply::Ignored, false),
+            (
+                "vanilla-velocity",
+                "vanilla (Velocity)",
+                false,
+                ModListReply::Ignored,
+                false,
+            ),
+            (
+                "horizon-custom",
+                "horizon (custom)",
+                false,
+                ModListReply::Ignored,
+                false,
+            ),
+            (
+                "horizon-proxy",
+                "horizon (Proxy)",
+                false,
+                ModListReply::Ignored,
+                false,
+            ),
+            ("horizon", "horizon", true, ModListReply::Echo, true),
+            (
+                "horizon-velocity",
+                "horizon (Velocity)",
+                true,
+                ModListReply::Echo,
+                true,
+            ),
+            (
+                "horizon-no-reply",
+                "horizon",
+                true,
+                ModListReply::Ignored,
+                false,
+            ),
+            (
+                "horizon-incompatible",
+                "horizon",
+                true,
+                ModListReply::Incompatible,
+                false,
+            ),
         ] {
-            let (root, data) = empty_item_data(&format!("mod-list-{server_brand}"));
+            let (root, data) = empty_item_data(&format!("mod-list-{case}"));
             let (client, server) = horizon_protocol::connection::Pipe::pair();
             let (mut reader, writer) = Connection::local(client).split();
             reader
@@ -4051,13 +4515,47 @@ mod tests {
                         if p.channel == horizon_protocol::mod_list::CHANNEL =>
                     {
                         declared_mods = true;
+                        let reply = match mod_list_reply {
+                            ModListReply::Ignored => None,
+                            ModListReply::Echo => Some(p.data.clone()),
+                            ModListReply::Incompatible => {
+                                use horizon_protocol::mod_list::{Entry, Side};
+                                let mut list = horizon_protocol::mod_list::local();
+                                if let Some(first) = list.iter_mut().find(|e| e.side == Side::Both)
+                                {
+                                    first.version = if first.version == "incompatible" {
+                                        "other".into()
+                                    } else {
+                                        "incompatible".into()
+                                    };
+                                } else {
+                                    list.push(Entry {
+                                        id: "incompatible".into(),
+                                        version: "1".into(),
+                                        side: Side::Both,
+                                    });
+                                }
+                                Some(horizon_protocol::mod_list::encode(&list))
+                            }
+                        };
+                        if let Some(data) = reply {
+                            server
+                                .send(
+                                    &cfg::Clientbound::CustomPayload(cfg::CustomPayload {
+                                        channel: p.channel,
+                                        data,
+                                    })
+                                    .encode(),
+                                )
+                                .unwrap();
+                        }
                     }
                     cfg::Serverbound::SelectKnownPacks(_) => break,
                     _ => {}
                 }
             }
-            assert_eq!(declared_mods, expected_mods, "{server_brand}");
-            assert_eq!(saw_offer, expected_mods, "{server_brand}");
+            assert_eq!(declared_mods, expected_mods, "{case}");
+            assert_eq!(saw_offer, expected_mods, "{case}");
             server
                 .send(&cfg::Clientbound::FinishConfiguration(Empty).encode())
                 .unwrap();
@@ -4066,10 +4564,11 @@ mod tests {
                 cfg::Serverbound::decode(id, &body).unwrap(),
                 cfg::Serverbound::FinishConfiguration(Empty)
             );
-            thread
+            let registries = thread
                 .join()
                 .unwrap()
                 .unwrap_or_else(|reason| panic!("configuration failed: {}", reason.text));
+            assert_eq!(registries.matching_mods, matching_mods, "{case}");
             drop(shared_writer);
             std::fs::remove_dir_all(root).unwrap();
         }
@@ -4186,6 +4685,83 @@ mod tests {
         assert_eq!(select_known_packs(vec![]), vec![]);
     }
 
+    /// #27794: an older server's entry the client can't read gives way to the client's own copy,
+    /// in its place, unless there is no better copy or the registry must be the server's.
+    #[test]
+    fn an_unreadable_entry_gives_way_to_the_clients_own_copy() {
+        use crate::lan::data::world::{Definitions, Refused};
+        let root = tempfile::tempdir().unwrap();
+        for (kind, json) in [
+            (
+                "timeline",
+                r#"{"clock": "overworld", "period_ticks": 24000}"#,
+            ),
+            ("dimension_type", r#"{"min_y": 0}"#),
+        ] {
+            let dir = root.path().join("data/minecraft").join(kind);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("day.json"), json).unwrap();
+        }
+        let entry = |id: &str, data: Tag| cfg::RegistryEntry {
+            id: id.into(),
+            data: Some(data),
+        };
+        let clock = |clock: Tag| Tag::compound([("clock", clock)]);
+        let overworld = || clock(Tag::String("minecraft:overworld".into()));
+        // The unreadable timeline stands between two others.
+        let sent = |broken: &str| {
+            let mut registries = Dynamic::default();
+            for (registry, entries) in [
+                (
+                    "world_clock",
+                    vec![entry(
+                        "minecraft:overworld",
+                        Tag::Compound(Default::default()),
+                    )],
+                ),
+                (
+                    "timeline",
+                    vec![
+                        entry("limbo:first", overworld()),
+                        entry(broken, clock(Tag::Int(7))),
+                        entry("limbo:last", overworld()),
+                    ],
+                ),
+                (
+                    "dimension_type",
+                    vec![entry("minecraft:day", Tag::Compound(Default::default()))],
+                ),
+            ] {
+                registries.add(cfg::RegistryData {
+                    registry: format!("minecraft:{registry}"),
+                    entries,
+                });
+            }
+            registries
+        };
+        let registries = sent("minecraft:day");
+        let error = Definitions::received(&registries).err().unwrap();
+        let (kind, fixed) = with_own_entry(&registries, &*error, root.path()).unwrap();
+        assert_eq!(kind, "timeline");
+        for (id, name) in ["limbo:first", "minecraft:day", "limbo:last"]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(fixed.name("minecraft:timeline", id as i32), Some(name));
+        }
+        let timelines = Definitions::received(&fixed).unwrap().timelines;
+        assert_eq!(timelines["minecraft:day"].period, Some(24000));
+        assert_eq!(timelines["limbo:last"].period, None);
+
+        // The client's own copy failing too, no copy at all, and a dimension type.
+        assert!(with_own_entry(&fixed, &*error, root.path()).is_none());
+        let registries = sent("limbo:day");
+        let error = Definitions::received(&registries).err().unwrap();
+        assert!(with_own_entry(&registries, &*error, root.path()).is_none());
+        let refused = Refused::new("dimension_type", "minecraft:day", "unreadable");
+        assert!(with_own_entry(&registries, &refused, root.path()).is_none());
+    }
+
     #[test]
     fn a_known_entry_takes_its_data_from_the_clients_pack() {
         let root = std::env::temp_dir().join(format!("hz-known-entries-{}", std::process::id()));
@@ -4247,7 +4823,7 @@ mod tests {
     #[test]
     fn the_connecting_line_is_vanillas() {
         let line = |address: &str| {
-            let (host, port) = parse_address(address).unwrap();
+            let (host, port) = horizon_protocol::servers::parse_address(address).unwrap();
             connecting_line(&host, port)
         };
         assert_eq!(
@@ -4283,33 +4859,8 @@ mod tests {
                 Arc::new(Language::new()),
                 Arc::clone(&data),
             );
-            let (stream, _) = listener.accept().unwrap();
-            // Older-server detection pings the address on a second connection before the login
-            // handshake goes out; dropping that one leaves the release unknown, so this one
-            // (the login) is the one under test. With detection off no second one arrives.
-            listener.set_nonblocking(true).unwrap();
-            let waited = std::time::Instant::now();
-            while waited.elapsed() < Duration::from_secs(2) {
-                match listener.accept() {
-                    Ok(_) => break,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                    Err(e) => panic!("accept: {e}"),
-                }
-            }
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut server = Connection::from_stream(stream).unwrap();
-            let (id, body) = server.recv().unwrap();
-            let handshake::Serverbound::Intention(packet) =
-                handshake::Serverbound::decode(id, &body).unwrap()
-            else {
-                panic!("expected login handshake")
-            };
+            let (mut server, packet) = accept_login(&listener, Duration::from_secs(5));
             assert_eq!((packet.host.as_str(), packet.port), ("localhost", port));
-            assert_eq!(packet.intent, handshake::LOGIN);
             server.recv().unwrap(); // login profile
             server
                 .send(
@@ -4330,13 +4881,21 @@ mod tests {
                 login::Serverbound::decode(id, &body).unwrap(),
                 login::Serverbound::LoginAcknowledged(_)
             ));
-            // handleLoginFinished: the brand first, then the information.
+            // handleLoginFinished: the brand, then vanilla's mod list, then the information.
             let (id, body) = server.recv().unwrap();
             assert_eq!(
                 cfg::Serverbound::decode(id, &body).unwrap(),
                 cfg::Serverbound::CustomPayload(cfg::CustomPayload {
                     channel: "minecraft:brand".into(),
                     data: b"\x07vanilla".to_vec(),
+                })
+            );
+            let (id, body) = server.recv().unwrap();
+            assert_eq!(
+                cfg::Serverbound::decode(id, &body).unwrap(),
+                cfg::Serverbound::CustomPayload(cfg::CustomPayload {
+                    channel: horizon_protocol::mod_list::VANILLA_CHANNEL.into(),
+                    data: vec![0],
                 })
             );
             let (id, body) = server.recv().unwrap();
@@ -5258,6 +5817,122 @@ mod tests {
         assert!(play.shut().is_err());
     }
 
+    /// #26733: behind a proxy, a server that never asked for the chunk cache must not write to
+    /// the store of the one before it, whatever hash it names.
+    #[test]
+    fn a_server_that_does_not_ask_leaves_the_last_ones_chunks_alone() {
+        use horizon_protocol::{
+            chunk::{ChunkData, LightData},
+            chunk_ref::{self, Message},
+        };
+        let _looks = crate::mobs::pack_variants::looks_test_guard();
+        fn next(play: &mut PlayLoop) -> play::Clientbound {
+            loop {
+                let (event, _credit) = play.events.recv_timeout_owned(WAIT).unwrap().into_parts();
+                if let Event::Packet(packet) = event {
+                    return *packet;
+                }
+            }
+        }
+        /// Configured again, by a server that asks for `world`'s chunks or does not ask: the answer.
+        fn configured(play: &mut PlayLoop, world: Option<u64>) -> Option<Vec<u32>> {
+            play.send(play::Clientbound::StartConfiguration(Empty));
+            assert_eq!(
+                play.reply(),
+                play::Serverbound::ConfigurationAcknowledged(Empty)
+            );
+            let held = world.map(|world| {
+                let query = cfg::Clientbound::CustomPayload(cfg::CustomPayload {
+                    channel: chunk_ref::CHANNEL.into(),
+                    data: chunk_ref::query(world),
+                });
+                play.server.send(&query.encode()).unwrap();
+                match play.configuration_reply() {
+                    cfg::Serverbound::CustomPayload(p) => chunk_ref::read_answer(&p.data).unwrap(),
+                    other => panic!("{other:?}"),
+                }
+            });
+            play.server
+                .send(&cfg::Clientbound::FinishConfiguration(Empty).encode())
+                .unwrap();
+            assert_eq!(
+                play.configuration_reply(),
+                cfg::Serverbound::FinishConfiguration(Empty)
+            );
+            // Taken as the game takes them: the queue holds one `Reconfiguring` at a time.
+            loop {
+                let (event, _credit) = play.events.recv_timeout_owned(WAIT).unwrap().into_parts();
+                if matches!(event, Event::Reconfigured(..)) {
+                    return held;
+                }
+            }
+        }
+        let terrain = |byte: u8| {
+            play::Clientbound::LevelChunkWithLight(play::LevelChunkWithLight {
+                x: 3,
+                z: -4,
+                chunk: ChunkData {
+                    heightmaps: Vec::new(),
+                    buffer: vec![byte; 64],
+                    block_entities: Vec::new(),
+                },
+                light: LightData {
+                    sky_mask: Vec::new(),
+                    block_mask: Vec::new(),
+                    empty_sky_mask: Vec::new(),
+                    empty_block_mask: Vec::new(),
+                    sky: Vec::new(),
+                    block: Vec::new(),
+                },
+            })
+        };
+        let message = |m: Message| {
+            play::Clientbound::CustomPayload(cfg::CustomPayload {
+                channel: chunk_ref::CHANNEL.into(),
+                data: chunk_ref::encode(&m),
+            })
+        };
+        let at = chunk_ref::Chunk {
+            x: 3,
+            z: -4,
+            hash: 77,
+        };
+        // The payload after the one-byte packet id.
+        let payload = terrain(1).encode()[1..].to_vec();
+        let tags = chunk_ref::tags_range(&payload).unwrap();
+        let digest = crate::chunk_store::digest(&payload[..tags.start], &payload[tags.end..]);
+        let reference = message(Message::Reference(
+            at,
+            digest,
+            payload[tags.clone()].to_vec(),
+        ));
+
+        let mut play = PlayLoop::start("chunk-cache-proxy", 1 << 24);
+        assert_eq!(configured(&mut play, Some(5)), Some(Vec::new()));
+        play.send(message(Message::Store(at, tags.clone())));
+        play.send(terrain(1));
+        assert_eq!(next(&mut play), terrain(1));
+        play.send(reference.clone());
+        assert_eq!(next(&mut play), terrain(1));
+
+        // Another server of the proxy, with other terrain at the same place.
+        configured(&mut play, None);
+        play.send(message(Message::Store(at, tags)));
+        play.send(terrain(2));
+        assert_eq!(next(&mut play), terrain(2));
+
+        // Back, once the closed store's writer has written the chunk.
+        let deadline = std::time::Instant::now() + WAIT;
+        while configured(&mut play, Some(5)) != Some(vec![77]) {
+            assert!(std::time::Instant::now() < deadline, "never written");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        play.send(reference);
+        assert_eq!(next(&mut play), terrain(1));
+        assert!(play.shut().is_err());
+        let _ = std::fs::remove_dir_all(crate::chunk_store::root().unwrap());
+    }
+
     /// #18380: waiting for room ends when the game drops its end, and a packet that could
     /// never fit is refused with that reason instead of a bare "Disconnected".
     #[test]
@@ -5283,12 +5958,12 @@ mod tests {
         assert!(!crate::reconnect::allowed(&text, key.as_deref(), false));
     }
 
-    #[test]
-    fn local_send_rejects_unknown_oversize_payload_before_writing() {
-        let (client, server) = horizon_protocol::connection::Pipe::pair();
-        let (_, writer) = Connection::local(client).split();
-        let (_, events) = event_channel();
-        let session = Session {
+    fn local_test_session(
+        writer: horizon_protocol::connection::ConnWriter,
+        events: ingress::Consumer<Event>,
+        name: &str,
+    ) -> Session {
+        Session {
             events,
             payload_events: event_channel().0,
             payloads: crate::raw_payloads::Transport::empty(),
@@ -5298,7 +5973,7 @@ mod tests {
             client_play_epoch: Arc::new(AtomicU64::new(0)),
             thread: None,
             address: "local".into(),
-            name: "Player".into(),
+            name: name.into(),
             counters: Arc::new(Mutex::new(None)),
             cookies: Cookies::default(),
             debug: false,
@@ -5307,7 +5982,15 @@ mod tests {
             serial: next_serial(),
             reached: Arc::default(),
             cancelled: Arc::new(AtomicBool::new(false)),
-        };
+        }
+    }
+
+    #[test]
+    fn local_send_rejects_unknown_oversize_payload_before_writing() {
+        let (client, server) = horizon_protocol::connection::Pipe::pair();
+        let (_, writer) = Connection::local(client).split();
+        let (_, events) = event_channel();
+        let session = local_test_session(writer, events, "Player");
         let mut server = Connection::local(server);
         let payload = |size| {
             play::Serverbound::CustomPayload(cfg::CustomPayload {
@@ -5336,26 +6019,7 @@ mod tests {
         let (client, server) = horizon_protocol::connection::Pipe::pair();
         let (mut reader, writer) = Connection::local(client).split();
         let (send, events) = event_channel();
-        let session = Session {
-            events,
-            payload_events: event_channel().0,
-            payloads: crate::raw_payloads::Transport::empty(),
-            writer: Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap()))),
-            configuring: Arc::new(AtomicBool::new(false)),
-            play_epoch: Arc::new(AtomicU64::new(0)),
-            client_play_epoch: Arc::new(AtomicU64::new(0)),
-            thread: None,
-            address: "local".into(),
-            name: "Player".into(),
-            counters: Arc::new(Mutex::new(None)),
-            cookies: Cookies::default(),
-            debug: false,
-            far: Arc::default(),
-            recorder: Arc::new(Mutex::new(None)),
-            serial: next_serial(),
-            reached: Arc::default(),
-            cancelled: Arc::new(AtomicBool::new(false)),
-        };
+        let session = local_test_session(writer, events, "Player");
         let (thread_writer, thread_configuring, thread_play_epoch, thread_recorder) = (
             session.writer.clone(),
             session.configuring.clone(),
@@ -5501,6 +6165,7 @@ mod tests {
         let transfer = play::Clientbound::Transfer(cfg::Transfer {
             host: "example.net".into(),
             port: 25566,
+            properties: Vec::new(),
         });
         server.send(&transfer.encode()).unwrap();
         assert!(thread.join().unwrap().is_ok());
@@ -5551,14 +6216,9 @@ mod tests {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             let worker = std::thread::spawn(move || {
-                let (stream, _) = listener.accept().unwrap();
                 // Generous: a debug build's key generation on a busy CI runner takes seconds. A pass
                 // never waits for these.
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(60)))
-                    .unwrap();
-                let mut server = Connection::from_stream(stream).unwrap();
-                server.recv().unwrap(); // intention
+                let (mut server, _) = accept_login(&listener, Duration::from_secs(60));
                 server.recv().unwrap(); // profile
                 let key = horizon_protocol::crypto::KeyExchange::generate().unwrap();
                 let public_der = key.public_key_der();
@@ -5723,26 +6383,7 @@ mod tests {
         let (client, server) = horizon_protocol::connection::Pipe::pair();
         let (mut reader, writer) = Connection::local(client).split();
         let (send, events) = event_channel();
-        let session = Session {
-            events,
-            payload_events: event_channel().0,
-            payloads: crate::raw_payloads::Transport::empty(),
-            writer: Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap()))),
-            configuring: Arc::new(AtomicBool::new(false)),
-            play_epoch: Arc::new(AtomicU64::new(0)),
-            client_play_epoch: Arc::new(AtomicU64::new(0)),
-            thread: None,
-            address: "local".into(),
-            name: "StudioTester".into(),
-            counters: Arc::new(Mutex::new(None)),
-            cookies: Cookies::default(),
-            debug: false,
-            far: Arc::default(),
-            recorder: Arc::new(Mutex::new(None)),
-            serial: next_serial(),
-            reached: Arc::default(),
-            cancelled: Arc::new(AtomicBool::new(false)),
-        };
+        let session = local_test_session(writer, events, "StudioTester");
         let recorder = TestRecorder::default();
         session.start_recording(recorder.clone(), |_| {});
         assert!(session.is_recording());
@@ -5938,6 +6579,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
+    /// A client behind a busy server has a full queue: a bundle arriving then
+    /// waits for the game to drain it, it does not end the connection.
+    #[test]
+    fn a_bundle_waits_for_room_in_a_full_queue() {
+        let (root, data) = empty_item_data("bundle-full-queue");
+        let (client, server) = horizon_protocol::connection::Pipe::pair();
+        let (mut reader, writer) = Connection::local(client).split();
+        let writer = Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap())));
+        let filler = Event::Packet(Box::new(play::Clientbound::Unknown(1, vec![0; 64 * 1024])));
+        let capacity = filler.ingress_charge()
+            + horizon_mod_runtime::byte_channel::message_overhead::<Event>();
+        let (send, events) = event_channel_with_capacity(capacity);
+        send.send(filler).unwrap();
+        let thread_writer = writer.clone();
+        let thread = std::thread::spawn(move || {
+            receive_play(
+                &mut reader,
+                &thread_writer,
+                &Arc::new(AtomicBool::new(false)),
+                &Arc::new(AtomicU64::new(0)),
+                &Language::new(),
+                &send,
+                &Cookies::default(),
+                &crate::lod_net::Inbox::default(),
+                &data,
+                &Arc::new(Mutex::new(None)),
+                &crate::raw_payloads::Transport::empty(),
+            )
+        });
+        let mut server = Connection::local(server);
+        let delimiter = play::Clientbound::BundleDelimiter(Empty).encode();
+        server.send(&delimiter).unwrap();
+        server
+            .send(&play::Clientbound::Ping(cfg::Ping { id: 7 }).encode())
+            .unwrap();
+        server.send(&delimiter).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!thread.is_finished(), "a full queue ended the connection");
+        drop(events.try_recv_owned().unwrap());
+        let (event, _credit) = events
+            .recv_timeout_owned(Duration::from_secs(5))
+            .unwrap()
+            .into_parts();
+        assert!(matches!(event, Event::Bundle(bundle) if bundle.len() == 1));
+        writer.lock().unwrap().take().unwrap().shutdown();
+        assert!(thread.join().unwrap().is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn a_bundle_is_dispatched_only_when_its_closing_delimiter_arrives() {
         let (root, data) = empty_item_data("bundle");
@@ -6105,6 +6795,7 @@ mod tests {
         let transfer = play::Clientbound::Transfer(cfg::Transfer {
             host: "example.net".into(),
             port: 25566,
+            properties: Vec::new(),
         })
         .encode();
         server.send(&delimiter).unwrap();
@@ -6323,6 +7014,7 @@ mod tests {
                 &play::Clientbound::Transfer(cfg::Transfer {
                     host: "example.net".into(),
                     port: 25566,
+                    properties: Vec::new(),
                 })
                 .encode(),
             )
@@ -6640,26 +7332,7 @@ mod tests {
         let (client, server) = horizon_protocol::connection::Pipe::pair();
         let (_, writer) = Connection::local(client).split();
         let (_, events) = event_channel();
-        let session = Session {
-            events,
-            payload_events: event_channel().0,
-            payloads: crate::raw_payloads::Transport::empty(),
-            writer: Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap()))),
-            configuring: Arc::new(AtomicBool::new(false)),
-            play_epoch: Arc::new(AtomicU64::new(0)),
-            client_play_epoch: Arc::new(AtomicU64::new(0)),
-            thread: None,
-            address: "local".into(),
-            name: "Player".into(),
-            counters: Arc::new(Mutex::new(None)),
-            cookies: Cookies::default(),
-            debug: false,
-            far: Arc::default(),
-            recorder: Arc::new(Mutex::new(None)),
-            serial: next_serial(),
-            reached: Arc::default(),
-            cancelled: Arc::new(AtomicBool::new(false)),
-        };
+        let session = local_test_session(writer, events, "Player");
         let mut server = Connection::local(server);
         let tick_end = play::Serverbound::ClientTickEnd(Empty);
         let stale_ping =

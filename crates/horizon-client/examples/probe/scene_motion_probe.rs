@@ -225,8 +225,7 @@ fn snapshot(out: &mut impl Write, player: &PlayerMotion) -> Result<()> {
                 if *bubble { 0.2f64 } else { 1.0 }.to_bits()
             )),
             MotionEvent::Drown(_) => Some("broadcast 67".into()),
-            // The oracle marks every getAdvancements call (ENTER_BLOCK.trigger) so.
-            MotionEvent::EnterBlock { .. } => Some("hurt-criterion".into()),
+            MotionEvent::EnterBlock { .. } => Some("enter-block".into()),
             MotionEvent::Waypoint { receiver, enabled } => Some(format!(
                 "waypoint {} {enabled}",
                 if *receiver { "receive" } else { "transmit" }
@@ -514,6 +513,7 @@ pub fn main() -> Result<()> {
                 "air" => world.player.air = op["value"].as_i64().unwrap() as i32,
                 "pitch" => world.player.pitch = single(&op["value"]),
                 "swimming" => world.player.swimming = op["value"].as_bool().unwrap(),
+                "no_gravity" => world.player.no_gravity = op["value"].as_bool().unwrap(),
                 "effect" => {
                     let on = op["value"].as_bool().unwrap();
                     let status = &mut world.player.status;

@@ -45,6 +45,7 @@ fn scoped_host_reads_live_other_mob_before_stale_snapshot() {
             m: &mut actor,
             w: &world,
             host: game,
+            blows: None,
         };
         assert_eq!(entity.rotation(&context), Some([37.0, -12.0]));
         assert_eq!(LivingRef::new(entity).max_health(&context), Some(73.0));
@@ -60,6 +61,101 @@ fn scoped_host_reads_live_other_mob_before_stale_snapshot() {
         assert!(context.lookup_entity(other.id).is_some());
         assert!(context.lookup_entity(stale.id).is_none());
         assert!(context.lookup_entity(9999).is_none());
+    });
+}
+
+/// Inside a goal too, `LivingEntity.isBaby` goes by the type as well as the
+/// age: the ticking mob is of a content type with `"baby": true`, the other
+/// one a frog, which vanilla never lets be a baby (`Frog.canBeABaby`).
+#[test]
+#[ignore = "daily"]
+fn scoped_host_living_baby_goes_by_the_type_as_well_as_the_age() {
+    with_game(|game| {
+        let mut always_baby = game.res.mob_types()["minecraft:creeper"].clone();
+        std::sync::Arc::make_mut(&mut always_baby).always_baby = true;
+        let mut actor = Mob::new(9001, always_baby, Vec3::ZERO, 0.0);
+        let frog = game.res.mob_types()["minecraft:frog"].clone();
+        let mut other = Mob::new(9002, frog, Vec3::ZERO, 0.0);
+        other.extra.age = -24000;
+        let live = OneMob(&other);
+        let mut world = game.mob_world_base(&[]);
+        world.goal_host = Some(game);
+        world.live_mobs = Some(&live);
+        let context = GoalCx {
+            m: &mut actor,
+            w: &world,
+            host: game,
+            blows: None,
+        };
+        let own = context.mob_handle().living();
+        let other = LivingRef::new(context.lookup_entity(9002).unwrap());
+        assert_eq!(
+            (own.baby(&context), other.baby(&context)),
+            (Some(true), Some(false))
+        );
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn scoped_host_reads_follow_the_types_that_answer_for_themselves() {
+    with_game(|game| {
+        let mob = |kind: &str| Mob::new(9001, game.res.mob_types()[kind].clone(), Vec3::ZERO, 0.0);
+        let mut other = mob("minecraft:zombie");
+        other.id = 9002;
+        let live = OneMob(&other);
+        let mut world = game.mob_world_base(&[]);
+        world.goal_host = Some(game);
+        world.live_mobs = Some(&live);
+        let reads = |mut actor: Mob| {
+            let context = GoalCx {
+                m: &mut actor,
+                w: &world,
+                host: game,
+                blows: None,
+            };
+            let own = context.mob_handle().living();
+            let target = context.lookup_entity(9002).unwrap();
+            [
+                own.is_sleeping(&context),
+                own.is_climbing(&context),
+                own.has_line_of_sight(&context, target),
+                own.can_breathe_underwater(&context),
+            ]
+            .map(Option::unwrap)
+        };
+        assert_eq!(reads(mob("minecraft:fox")), [false, false, true, false]);
+        let mut fox = mob("minecraft:fox");
+        fox.extra.ints[0] |= horizon_client::mobs::fox::SLEEPING;
+        assert_eq!(reads(fox), [true, false, true, false]);
+        let mut spider = mob("minecraft:spider");
+        spider.climbing = true;
+        assert_eq!(reads(spider), [false, true, true, false]);
+        let mut ravager = mob("minecraft:ravager");
+        ravager.extra.counter2 = 40;
+        assert_eq!(reads(ravager), [false, false, false, false]);
+        let mut ghast = mob("minecraft:happy_ghast");
+        ghast.extra.age = -24000;
+        assert_eq!(reads(ghast), [false, false, true, true]);
+
+        // Without a live view, another ravager answers from its snapshot.
+        for (stunned, sees) in [(0, true), (40, false)] {
+            let mut ravager = mob("minecraft:ravager");
+            (ravager.id, ravager.extra.counter2) = (9003, stunned);
+            let snapshot = [crate::game::creatures::seen(&ravager, None, game.items())];
+            let mut world = game.mob_world_base(&snapshot);
+            world.goal_host = Some(game);
+            let mut actor = mob("minecraft:zombie");
+            let context = GoalCx {
+                m: &mut actor,
+                w: &world,
+                host: game,
+                blows: None,
+            };
+            let other = LivingRef::new(context.lookup_entity(9003).unwrap());
+            let own = context.mob_handle().entity();
+            assert_eq!(other.has_line_of_sight(&context, own), Some(sees));
+        }
     });
 }
 
@@ -91,6 +187,7 @@ fn scoped_host_known_uuid_reads_none_for_goal_mobs_without_minting() {
             m: &mut actor,
             w: &world,
             host: game,
+            blows: None,
         };
         // A fresh mob has no UUID: neither mob has been given one.
         assert!(!game.persist.uuids.contains_key(&9001));
@@ -137,6 +234,7 @@ fn scoped_host_known_uuid_answers_saved_uuids_for_goal_mobs() {
             m: &mut actor,
             w: &world,
             host: game,
+            blows: None,
         };
         // Inside a goal the ticking mob and a disjoint live mob answer the
         // UUID the game already knows them by (#21548).
@@ -182,6 +280,7 @@ fn scoped_host_known_uuid_answers_snapshot_mobs_and_none_without_one() {
             m: &mut actor,
             w: &world,
             host: game,
+            blows: None,
         };
         assert_eq!(
             own.known_uuid(&context),
@@ -252,6 +351,7 @@ fn scoped_host_known_uuid_still_answers_for_players_in_a_goal() {
             m: &mut actor,
             w: &world,
             host: game,
+            blows: None,
         };
         let selected = context.lookup_player(12).expect("selected guest is online");
         let other = context.lookup_player(13).expect("other guest is online");
@@ -311,6 +411,7 @@ fn scoped_host_resolves_other_real_players_from_the_game() {
             m: &mut actor,
             w: &world,
             host: game,
+            blows: None,
         };
         let player = context.lookup_player(13).expect("other guest is online");
         assert_eq!(player.entity().id(), 13);
@@ -401,6 +502,7 @@ fn scoped_host_reads_collision_flags_and_fall_distance() {
             m: &mut actor,
             w: &world,
             host: game,
+            blows: None,
         };
         let own = context.mob_handle().entity();
         assert_eq!(own.horizontal_collision(&context), Some(false));

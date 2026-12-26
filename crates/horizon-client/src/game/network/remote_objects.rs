@@ -189,6 +189,7 @@ impl Game<'_> {
                     age: 0,
                     dimensions_override: None,
                     render_bounds_override: None,
+                    pickable_override: None,
                     fall_distance: 0.0,
                     payload_version: catalog.payload_version(type_slot),
                     payload_bytes: Vec::new(),
@@ -281,7 +282,10 @@ impl Game<'_> {
                 }
             } else if let Some(a) = self.armor_stands.iter_mut().find(|a| a.id == id) {
                 match (index, value) {
-                    (0, Value::Byte(flags)) => a.invisible = flags & 0x20 != 0,
+                    (0, Value::Byte(flags)) => {
+                        a.fire_ticks = i32::from(flags & 1);
+                        a.invisible = flags & 0x20 != 0;
+                    }
                     // Entity.DATA_CUSTOM_NAME and DATA_CUSTOM_NAME_VISIBLE.
                     (2, Value::OptText(name)) => {
                         a.custom_name = name.as_ref().map(horizon_client::entity_nbt::name_text);
@@ -303,6 +307,11 @@ impl Game<'_> {
                         a.marker = flags & 16 != 0;
                     }
                     _ => {}
+                }
+            } else if let Some(d) = self.dropped.iter_mut().find(|d| d.id == id) {
+                // Entity.DATA_SHARED_FLAGS_ID's on-fire bit.
+                if let (0, Value::Byte(flags)) = (index, value) {
+                    d.fire_ticks = i32::from(flags & 1);
                 }
             } else if let Some(c) = self.cushions.iter_mut().find(|c| c.id == id) {
                 // Cushion.DATA_COLOR (DyeColor, a byte-backed id).
@@ -606,6 +615,9 @@ impl Game<'_> {
         self.paintings.clear();
         self.orbs.clear();
         self.resident_entities.general.rows.clear();
+        // The next level gives its entities ids of its own.
+        *self.distant_mobs.get_mut() = Default::default();
+        *self.distant_entities.get_mut() = Default::default();
         // A new session's server owns the maps again: per-map mod data from the
         // previous one is not this server's, and the next server's packets own
         // what their ids name (`ClientLevel` starts over the same way).
@@ -708,5 +720,20 @@ mod tests {
         assert!((yaw - 370.0).abs() < 1e-3, "{yaw}");
         // No steps left: the yaw is left alone.
         assert_eq!(lerp_yaw_step(5.0, 90.0, 0), 5.0);
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_new_level_reusing_an_id_does_not_start_it_out_far() {
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            let far = |game: &mut Game<'_>, blocks: f64| {
+                let far = game.distant_entities.get_mut();
+                far.is_far(7, blocks * blocks, 16)
+            };
+            assert!(far(game, 19.0));
+            assert!(far(game, 17.0), "stays far inside the margin");
+            game.clear_remote_objects();
+            assert!(!far(game, 17.0), "another entity's answer is gone");
+        });
     }
 }

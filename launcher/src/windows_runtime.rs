@@ -90,6 +90,16 @@ fn plain_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+const ERROR_SHARING_VIOLATION: i32 = 32;
+
+/// The run folder is this instance's alone, and something still uses it.
+fn still_running() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ResourceBusy,
+        crate::i18n::tr("this instance is still running, or another Horizon launcher is using it. Close the game and any other launcher, then press Play again."),
+    )
+}
+
 fn stage(source: &Path, slot: &Path) -> io::Result<Guard> {
     plain_directory(slot)?;
     let lock = fs::OpenOptions::new()
@@ -98,7 +108,11 @@ fn stage(source: &Path, slot: &Path) -> io::Result<Guard> {
         .create(true)
         .truncate(false)
         .open(slot.join("run.lock"))?;
-    lock.try_lock().map_err(io::Error::other)?;
+    // Held from Play until that game ends, by the launcher that started it.
+    lock.try_lock().map_err(|error| match error {
+        fs::TryLockError::WouldBlock => still_running(),
+        fs::TryLockError::Error(error) => error,
+    })?;
     // Retain the original exe's protection against deletion/rebuild while playing.
     let source_file = fs::OpenOptions::new()
         .read(true)
@@ -111,7 +125,11 @@ fn stage(source: &Path, slot: &Path) -> io::Result<Guard> {
     fs::copy(
         source.join(crate::backend::CLIENT),
         game.join(crate::backend::CLIENT),
-    )?;
+    )
+    .map_err(|error| match error.raw_os_error() {
+        Some(ERROR_SHARING_VIOLATION) => still_running(),
+        _ => error,
+    })?;
     for entry in fs::read_dir(&game)? {
         let entry = entry?;
         if entry.file_name() == crate::backend::CLIENT {
@@ -164,7 +182,6 @@ pub(crate) fn in_use(source: &Path) -> bool {
 /// MCP server, `horizon-server`, `horizon-prepare`. They start from there, not from a runtime
 /// slot, and Windows refuses both to open a running image for writing and to delete it.
 fn runs_program(dir: &Path) -> bool {
-    const ERROR_SHARING_VIOLATION: i32 = 32;
     fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -217,6 +234,17 @@ fn in_use_in(source: &Path, root: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows can hold the file of a program that has just ended a moment longer.
+    fn released(source: &Path, slots: &Path) -> bool {
+        (0..100).any(|_| {
+            let used = in_use_in(source, slots);
+            if used {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            !used
+        })
+    }
 
     #[test]
     fn the_staged_game_finds_every_unit_it_leases_registered() {
@@ -328,7 +356,7 @@ mod tests {
         let _ = child.kill();
         child.wait().unwrap();
         assert!(running && protected);
-        assert!(!in_use_in(&version, &slots));
+        assert!(released(&version, &slots));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -360,8 +388,12 @@ mod tests {
         let _ = child.kill();
         child.wait().unwrap();
         assert!(running && protected);
-        assert!(replacement.is_err());
-        assert!(!in_use_in(&source, &root.join("run")));
+        // The launcher that held the lock is gone: Windows itself refuses the running file.
+        assert_eq!(
+            replacement.err().unwrap().kind(),
+            io::ErrorKind::ResourceBusy
+        );
+        assert!(released(&source, &root.join("run")));
         drop(prepare_in(&cmd, &root.join("run")).unwrap());
         fs::remove_dir_all(root).unwrap();
     }
@@ -441,7 +473,9 @@ mod tests {
         fs::write(game.join("removed.dll"), "old").unwrap();
         let second = command("v2");
         assert_eq!(first.get_program(), second.get_program());
-        assert!(prepare_in(&second, &root.join("run")).is_err());
+        let refused = prepare_in(&second, &root.join("run")).err().unwrap();
+        assert_eq!(refused.kind(), io::ErrorKind::ResourceBusy);
+        assert!(refused.to_string().contains("still running"), "{refused}");
         assert_eq!(fs::read_to_string(first.get_program()).unwrap(), "v1");
         drop(lock);
         assert!(!in_use_in(&root.join("v1"), &root.join("run")));

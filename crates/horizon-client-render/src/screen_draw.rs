@@ -8,7 +8,7 @@
 use crate::{
     font::Font,
     hud::{HudAtlas, HudBatch},
-    text::{Style, Text},
+    text::{Style, Text, legacy_format},
 };
 
 /// The screen-owned boundaries between its background, contents and overlays.
@@ -285,107 +285,269 @@ impl Measure<'_> {
     /// the rest of a broken part takes the style found at the break, legacy
     /// codes counted from the root style.
     pub fn split(&self, t: &Text, max: i32) -> Vec<Text> {
-        let max = (max as f32).max(1.0);
-        let mut parts: Vec<(Vec<char>, Style)> = t
+        let mut lines = Vec::new();
+        self.for_each_line(t, max, |line| {
+            lines.push(line);
+            true
+        });
+        lines
+    }
+    /// Feed split lines to `emit` until it returns false. The line splitter
+    /// keeps a cursor into the spans instead of rebuilding the formatted
+    /// characters and flat part list for every line, so splitting is linear
+    /// in the length of `t`.
+    fn for_each_line(&self, t: &Text, max: i32, mut emit: impl FnMut(Text) -> bool) {
+        let mut splitter = LineSplitter::new(self.0, t, max);
+        while let Some(line) = splitter.next_line() {
+            if !emit(line) {
+                break;
+            }
+        }
+    }
+    /// `split(t, max).len().min(max_rows)` without building the lines.
+    pub(crate) fn line_count(&self, t: &Text, max: i32, max_rows: usize) -> usize {
+        if max_rows == 0 {
+            return 0;
+        }
+        let mut splitter = LineSplitter::new(self.0, t, max);
+        let mut count = 0;
+        while count < max_rows && splitter.count_next_line() {
+            count += 1;
+        }
+        count
+    }
+}
+
+/// A span slice of a line splitter: the remaining text of one input span
+/// with the style it currently carries (a split can restyle its remainder).
+struct SplitPart<'a> {
+    text: &'a str,
+    style: Style,
+}
+
+/// Linear `Measure::split`: a cursor over [`SplitPart`]s plus the current
+/// scan, preserving the legacy `StringDecomposer`/`FlatComponents` result
+/// exactly (including restyled remainders and skipped newline/space).
+struct LineSplitter<'a, 't> {
+    font: &'a Font,
+    max: f32,
+    parts: Vec<SplitPart<'t>>,
+    head: usize,
+    start_byte: usize,
+    force_new_line: bool,
+}
+
+impl<'a, 't> LineSplitter<'a, 't> {
+    fn new(font: &'a Font, t: &'t Text, max: i32) -> Self {
+        let parts = t
             .spans
             .iter()
-            .filter(|s| !s.text.is_empty())
-            .map(|s| (s.text.chars().collect(), s.style.clone()))
+            .filter(|span| !span.text.is_empty())
+            .map(|span| SplitPart {
+                text: span.text.as_str(),
+                style: span.style.clone(),
+            })
             .collect();
-        let mut lines = Vec::new();
-        let mut force_new_line = false;
-        let root = Style::default();
-        'restart: loop {
-            let (mut width, mut had_visible) = (0.0f32, false);
-            let (mut last_space, mut last_space_style) = (None::<usize>, Style::default());
-            let mut offset = 0;
-            for (pi, (contents, style)) in parts.iter().enumerate() {
-                let s: String = contents.iter().collect();
-                for (i, c, st) in formatted(&s, style, &root) {
-                    let at = i + offset;
-                    let brk = if c == '\n' {
-                        Some((at, st.clone()))
-                    } else {
-                        if c == ' ' {
-                            last_space = Some(at);
-                            last_space_style = st.clone();
-                        }
-                        let w = self.0.advance(c, &st);
-                        width += w;
-                        if !had_visible || width <= max {
-                            had_visible |= w != 0.0;
-                            None
-                        } else {
-                            Some(match last_space {
-                                Some(p) => (p, last_space_style.clone()),
-                                None => (at, st.clone()),
-                            })
-                        }
-                    };
-                    if let Some((at, split_style)) = brk {
-                        let flat: Vec<char> =
-                            parts.iter().flat_map(|p| p.0.iter().copied()).collect();
-                        let first = flat.get(at).copied().unwrap_or(' ');
-                        let new_line = first == '\n';
-                        let skip = usize::from(new_line || first == ' ');
-                        force_new_line = new_line;
-                        // FlatComponents.splitAt.
-                        let mut line = Text::empty();
-                        let mut position = at;
-                        let mut rest = Vec::new();
-                        let mut in_skip = false;
-                        let mut done = false;
-                        for (contents, style) in parts.drain(..) {
-                            if done {
-                                rest.push((contents, style));
-                                continue;
-                            }
-                            let size = contents.len();
-                            if !in_skip {
-                                if position > size {
-                                    line.push(Text::styled(
-                                        contents.iter().collect::<String>(),
-                                        style,
-                                    ));
-                                    position -= size;
-                                    continue;
-                                }
-                                let before: String = contents[..position].iter().collect();
-                                if !before.is_empty() {
-                                    line.push(Text::styled(before, style.clone()));
-                                }
-                                position += skip;
-                                in_skip = true;
-                            }
-                            if position <= size {
-                                if position < size {
-                                    rest.push((contents[position..].to_vec(), split_style.clone()));
-                                }
-                                done = true;
-                                continue;
-                            }
-                            position -= size;
-                        }
-                        let _ = pi;
-                        parts = rest;
-                        lines.push(line);
-                        continue 'restart;
-                    }
+        Self {
+            font,
+            max: (max as f32).max(1.0),
+            parts,
+            head: 0,
+            start_byte: 0,
+            force_new_line: false,
+        }
+    }
+
+    fn advance_head(&mut self) {
+        self.head += 1;
+        self.start_byte = 0;
+    }
+
+    fn next_line(&mut self) -> Option<Text> {
+        if self.head >= self.parts.len() {
+            return self.emit_remaining();
+        }
+        match self.next_break() {
+            Some((at, split_style, skip, new_line)) => {
+                self.force_new_line = new_line;
+                let mut line = Text::empty();
+                self.consume_line(at, split_style, skip, Some(&mut line));
+                Some(line)
+            }
+            None => self.emit_remaining(),
+        }
+    }
+
+    /// Advance past the next line without building its text; true when a
+    /// line was consumed.
+    fn count_next_line(&mut self) -> bool {
+        if self.head >= self.parts.len() {
+            if self.force_new_line {
+                self.force_new_line = false;
+                return true;
+            }
+            return false;
+        }
+        match self.next_break() {
+            Some((at, split_style, skip, new_line)) => {
+                self.force_new_line = new_line;
+                self.consume_line(at, split_style, skip, None);
+                true
+            }
+            None => {
+                self.consume_remaining();
+                true
+            }
+        }
+    }
+
+    /// Find the next break: `(raw char offset, style at the break, skip the
+    /// break character, the break was a newline)`.
+    fn next_break(&mut self) -> Option<(usize, Style, bool, bool)> {
+        let reset = Style::default();
+        let (mut width, mut had_visible, mut offset) = (0.0f32, false, 0usize);
+        let mut last_space: Option<(usize, Style)> = None;
+        for pi in self.head..self.parts.len() {
+            let part = &self.parts[pi];
+            let start_byte = if pi == self.head { self.start_byte } else { 0 };
+            let mut style = part.style.clone();
+            let mut raw = 0usize;
+            let mut chars = part.text[start_byte..].chars();
+            while let Some(c) = chars.next() {
+                if c == '§' {
+                    raw += 1;
+                    let Some(code) = chars.next() else { break };
+                    raw += 1;
+                    style = legacy_format(&style, code, &reset);
+                    continue;
                 }
-                offset += contents.len();
+                let at = offset + raw;
+                raw += 1;
+                if c == '\n' {
+                    return Some((at, style, true, true));
+                }
+                if c == ' ' {
+                    last_space = Some((at, style.clone()));
+                }
+                let step = self.font.advance(c, &style);
+                width += step;
+                if had_visible && width > self.max {
+                    let (at, split_style, skip) = match last_space {
+                        Some((at, style)) => (at, style, true),
+                        None => (at, style, false),
+                    };
+                    return Some((at, split_style, skip, false));
+                }
+                had_visible |= step != 0.0;
             }
-            break;
+            offset += raw;
         }
-        if !parts.is_empty() {
-            let mut line = Text::empty();
-            for (contents, style) in parts {
-                line.push(Text::styled(contents.iter().collect::<String>(), style));
+        None
+    }
+
+    /// Split at the raw character index `at` of the current cursor: consume
+    /// the prefix (into `line` when given), skip the break character when
+    /// `skip` is set, and restyle the remainder at the break as
+    /// `FlatComponents.splitAt` does.
+    fn consume_line(
+        &mut self,
+        at: usize,
+        split_style: Style,
+        skip: bool,
+        mut line: Option<&mut Text>,
+    ) {
+        let mut remaining = at;
+        let mut inside = at == 0;
+        while remaining > 0 {
+            let part = &self.parts[self.head];
+            let suffix = &part.text[self.start_byte..];
+            let (end, chars, complete) = bounded_prefix(suffix, remaining);
+            if let Some(line) = line.as_deref_mut() {
+                let slice = &suffix[..end];
+                if !slice.is_empty() {
+                    line.push(styled_run(slice, &part.style));
+                }
             }
-            lines.push(line);
-        } else if force_new_line {
-            lines.push(Text::empty());
+            if complete {
+                remaining -= chars;
+                self.advance_head();
+                inside = false;
+            } else {
+                self.start_byte += end;
+                remaining = 0;
+                inside = true;
+            }
         }
-        lines
+        let head_before = self.head;
+        if skip && self.head < self.parts.len() {
+            let part = &self.parts[self.head];
+            let ch = part.text[self.start_byte..]
+                .chars()
+                .next()
+                .expect("a break points at a character");
+            self.start_byte += ch.len_utf8();
+            if self.start_byte >= part.text.len() {
+                self.advance_head();
+            }
+        }
+        if (skip || inside) && self.head == head_before && self.head < self.parts.len() {
+            self.parts[self.head].style = split_style;
+        }
+    }
+
+    fn consume_remaining(&mut self) {
+        self.head = self.parts.len();
+        self.start_byte = 0;
+        self.force_new_line = false;
+    }
+
+    fn emit_remaining(&mut self) -> Option<Text> {
+        if self.head >= self.parts.len() {
+            if self.force_new_line {
+                self.force_new_line = false;
+                return Some(Text::empty());
+            }
+            return None;
+        }
+        let mut line = Text::empty();
+        for pi in self.head..self.parts.len() {
+            let part = &self.parts[pi];
+            let slice = if pi == self.head {
+                &part.text[self.start_byte..]
+            } else {
+                part.text
+            };
+            if !slice.is_empty() {
+                line.push(styled_run(slice, &part.style));
+            }
+        }
+        self.consume_remaining();
+        Some(line)
+    }
+}
+
+/// Byte index of the `chars`-th character of `s` (or its length).
+/// The first at most `max` characters of `s`: their byte length, how many
+/// characters they are, and whether that reached the end of `s`. It walks only
+/// the prefix it returns (plus one character to tell whether more remain).
+fn bounded_prefix(s: &str, max: usize) -> (usize, usize, bool) {
+    let mut count = 0;
+    for (byte, _) in s.char_indices() {
+        if count == max {
+            return (byte, count, false);
+        }
+        count += 1;
+    }
+    (s.len(), count, true)
+}
+
+/// One output span of a split line, with the style and local origin
+/// `Text::styled` produced before the splitter became cursor-based.
+fn styled_run(s: &str, style: &Style) -> Text {
+    if *style == Style::default() {
+        Text::literal(s.to_owned())
+    } else {
+        Text::literal(s.to_owned()).map_styles(|own| own.clone_from(style))
     }
 }
 
@@ -428,20 +590,31 @@ pub fn label_lines(
     max_rows: usize,
     ellipsis: &Style,
 ) -> Vec<(Text, i32)> {
-    let split = m.split(message, max_width);
-    let n = split.len().min(max_rows);
-    let mut out = Vec::new();
-    for (i, line) in split.iter().take(n).enumerate() {
-        if i == n - 1 && n == max_rows && n != split.len() {
-            let clipped = m.head(line, m.width(line) - m.width_str("..."));
-            let with = clipped.append(Text::styled("...", ellipsis.clone()));
-            let w = m.width(&with);
-            out.push((with, w));
-        } else {
-            out.push((line.clone(), m.width(line)));
-        }
+    if max_rows == 0 {
+        return Vec::new();
     }
-    out
+    let mut lines = Vec::new();
+    let mut more = false;
+    m.for_each_line(message, max_width, |line| {
+        if lines.len() == max_rows {
+            more = true;
+            return false;
+        }
+        lines.push(line);
+        true
+    });
+    if more {
+        let last = lines.pop().expect("max_rows > 0 and another line followed");
+        let clipped = m.head(&last, m.width(&last) - m.width_str("..."));
+        lines.push(clipped.append(Text::styled("...", ellipsis.clone())));
+    }
+    lines
+        .into_iter()
+        .map(|line| {
+            let w = m.width(&line);
+            (line, w)
+        })
+        .collect()
 }
 /// `MultiLineTextWidget.getWidth`.
 pub fn label_width(lines: &[(Text, i32)], max_width: i32) -> i32 {
@@ -922,7 +1095,8 @@ impl TextField {
     }
     /// [`Self::draw`] with the pointer's hover over the field: a hovered box
     /// asks for the I-beam, or the forbidden sign when it takes no input
-    /// (`EditBox.handleCursor`); not hovered asks for nothing.
+    /// (`EditBox.handleCursor`), and is highlighted (`isHighlighted`); not
+    /// hovered asks for nothing.
     pub fn draw_hovered(
         &self,
         out: &mut Vec<Draw>,
@@ -940,11 +1114,15 @@ impl TextField {
         ];
         crate::widgets::target_as(rect, crate::widgets::Kind::Field);
         crate::widgets::narratable(|| {
-            crate::widgets::Narratable::edit_box(self.message.clone(), self.value.clone(), rect)
+            let value = match format {
+                Some(f) => f(&self.value, 0).plain(),
+                None => self.value.clone(),
+            };
+            crate::widgets::Narratable::edit_box(self.message.clone(), value, rect)
                 .focused(self.focused)
         });
         if self.bordered {
-            let s = if self.focused {
+            let s = if self.focused || hovered {
                 "widget/text_field_highlighted"
             } else {
                 "widget/text_field"
@@ -1210,418 +1388,16 @@ pub fn paint_tooltip(
 }
 
 #[cfg(test)]
-mod button_label_tests {
-    use super::*;
-
-    fn atlas() -> HudAtlas {
-        HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
-            (std::path::Path::new("/nonexistent/horizon-test-assets")).to_owned(),
-        ))
-        .unwrap()
-    }
-    /// A label made of `n` copies of one letter.
-    fn label(n: usize) -> Text {
-        Text::literal("W".repeat(n))
-    }
-    /// The calls of one button: its sprite, then (the scissor,) the label.
-    fn draw(m: &Measure, text: &Text, w: i32, now_ms: i64) -> Vec<Draw> {
-        let mut out = Vec::new();
-        button(&mut out, m, text, 10, 20, w, 20, true, false, now_ms);
-        out
-    }
-    /// `WithInactiveMessage`: a disabled button's message is grey, not white.
-    #[test]
-    fn an_inactive_buttons_label_is_grey() {
-        let atlas = atlas();
-        let m = Measure(&atlas.font);
-        let mut out = Vec::new();
-        button(
-            &mut out,
-            &m,
-            &Text::literal("Go"),
-            10,
-            20,
-            100,
-            20,
-            false,
-            false,
-            0,
-        );
-        let color = out
-            .iter()
-            .find_map(|d| match d {
-                Draw::Text { text, .. } => text.spans.iter().find_map(|s| s.style.color),
-                _ => None,
-            })
-            .expect("the label is drawn with its inactive style");
-        assert_eq!(color & 0xFF_FFFF, 0xA0_A0A0);
-    }
-    fn scissor_of(draws: &[Draw]) -> Option<[i32; 4]> {
-        draws.iter().find_map(|d| match d {
-            Draw::Scissor { x0, y0, x1, y1 } => Some([*x0, *y0, *x1, *y1]),
-            _ => None,
-        })
-    }
-    fn text_x(draws: &[Draw]) -> i32 {
-        draws
-            .iter()
-            .find_map(|d| match d {
-                Draw::Text { x, .. } => Some(*x),
-                _ => None,
-            })
-            .expect("the label is drawn")
-    }
-    /// A button `overflow` px too narrow for `text`, whatever the font.
-    fn width_overflowing_by(m: &Measure, text: &Text, overflow: i32) -> i32 {
-        m.width(text) - overflow + 4
-    }
-
-    /// `defaultScrollingHelper`: `pos` runs from the far end (`maxPosition`, at
-    /// time 0) to 0 at half the period (`max(maxPosition * 0.5, 3)` seconds)
-    /// and back, with `maxPosition / 2` a quarter of the way.
-    #[test]
-    fn the_offset_follows_the_vanilla_period_and_easing() {
-        // 8 px over: a 4 s period. At 3 s the cosine is a hair below 0, so
-        // `pos` is a hair below 4 and the `(int)` cast truncates it to 3.
-        let at = |ms| scroll_offset(8, ms);
-        assert_eq!(
-            [at(0), at(1000), at(2000), at(3000), at(4000)],
-            [8, 4, 0, 3, 8]
-        );
-        // 1 px over: the 3 s minimum period, so 1.5 s is the other end.
-        assert_eq!([scroll_offset(1, 0), scroll_offset(1, 1500)], [1, 0]);
-        // 40 px over: a 20 s period.
-        assert_eq!(
-            [
-                scroll_offset(40, 0),
-                scroll_offset(40, 5000),
-                scroll_offset(40, 10000),
-                scroll_offset(40, 20000)
-            ],
-            [40, 20, 0, 40]
-        );
-        // It never leaves [0, maxPosition], and the minimum period is 3 s even
-        // for a tiny overflow.
-        for max in 1..200 {
-            for ms in (0..60_000).step_by(37) {
-                let pos = scroll_offset(max, ms);
-                assert!((0..=max).contains(&pos), "{max} {ms} {pos}");
-            }
-        }
-        assert_eq!(scroll_offset(2, 1500), 0);
-        // tools/test_pack_screen_parity.py runs vanilla's own
-        // `defaultScrollingHelper` at fixed clocks for the scrolling labels.
-    }
-
-    /// The bug: a label wider than the button panicked in `i32::clamp`. Now it
-    /// is left-aligned, clipped to the button's contents and slides with the
-    /// clock, and every pixel of it stays inside that box.
-    #[test]
-    fn a_label_wider_than_its_button_scrolls_inside_its_box() {
-        let atlas = atlas();
-        let m = Measure(&atlas.font);
-        let text = label(24);
-        let w = width_overflowing_by(&m, &text, 8);
-        let (left, right) = (10 + 2, 10 + w - 2);
-        for (ms, x) in [(0, left - 8), (1000, left - 4), (2000, left)] {
-            let draws = draw(&m, &text, w, ms);
-            assert_eq!(scissor_of(&draws), Some([left, 20, right, 40]), "{ms}");
-            assert_eq!(text_x(&draws), x, "{ms}");
-            // The scissor wraps the text and nothing else.
-            assert!(matches!(draws[1], Draw::Scissor { .. }));
-            assert!(matches!(draws[2], Draw::Text { .. }));
-            assert_eq!(draws[3], Draw::NoScissor);
-            assert_eq!(draws.len(), 4);
-            // Painted, no vertex of the label leaves the box.
-            let mut batch = HudBatch::scratch([320, 240]);
-            {
-                let batch = &mut batch;
-                let atlas = &atlas;
-                let draws = &draws[1..];
-                let tooltip = paint(batch, atlas, draws);
-                paint_tooltip(batch, atlas, draws, tooltip);
-            };
-            assert!(!batch.vertices.is_empty());
-            for v in &batch.vertices {
-                assert!(
-                    (left as f32..=right as f32).contains(&v.pos[0])
-                        && (20.0..=40.0).contains(&v.pos[1]),
-                    "{ms}: {:?}",
-                    v.pos
-                );
-            }
-        }
-    }
-
-    /// A label as wide as the room is centred as before and takes no scissor;
-    /// one pixel more scrolls.
-    #[test]
-    fn the_scroll_starts_one_pixel_past_the_room() {
-        let atlas = atlas();
-        let m = Measure(&atlas.font);
-        let text = label(10);
-        let lw = m.width(&text);
-        let fits = draw(&m, &text, lw + 4, 0);
-        assert_eq!(scissor_of(&fits), None);
-        assert_eq!(text_x(&fits), 10 + 2);
-        assert_eq!(fits.len(), 2);
-        let over = draw(&m, &text, lw + 3, 0);
-        assert_eq!(scissor_of(&over), Some([12, 20, 10 + lw + 3 - 2, 40]));
-        // maxPosition 1: the far end at time 0, the near one 1.5 s later.
-        assert_eq!(text_x(&over), 12 - 1);
-        assert_eq!(text_x(&draw(&m, &text, lw + 3, 1500)), 12);
-    }
-
-    /// A label that fits stays where it was: centred on the button.
-    #[test]
-    fn a_label_that_fits_is_centred() {
-        let atlas = atlas();
-        let m = Measure(&atlas.font);
-        let text = label(6);
-        let lw = m.width(&text);
-        for w in [lw + 5, lw + 6, 150, 200] {
-            let draws = draw(&m, &text, w, 12345);
-            assert_eq!(scissor_of(&draws), None);
-            let (left, right) = (10 + 2, 10 + w - 2);
-            assert_eq!(text_x(&draws), (left + right) / 2 - lw / 2, "{w}");
-        }
-    }
-
-    /// An empty label, and a button too narrow to hold anything (a 1-px one
-    /// has a negative room), neither panic nor draw outside it.
-    #[test]
-    fn empty_labels_and_tiny_buttons_do_not_panic() {
-        let atlas = atlas();
-        let m = Measure(&atlas.font);
-        for text in [Text::empty(), label(1), label(30)] {
-            for w in [-5, 0, 1, 2, 3, 4, 5, 150] {
-                for ms in [0, 1, 1499, 1500, 123_456_789] {
-                    let draws = draw(&m, &text, w, ms);
-                    let mut batch = HudBatch::scratch([320, 240]);
-                    {
-                        let batch = &mut batch;
-                        let atlas = &atlas;
-                        let draws = &draws;
-                        let tooltip = paint(batch, atlas, draws);
-                        paint_tooltip(batch, atlas, draws, tooltip);
-                    };
-                    if let Some([x0, _, x1, _]) = scissor_of(&draws) {
-                        // Whatever scrolled is clipped to the (maybe empty) box.
-                        for v in batch.vertices.iter().skip(sprite_vertices(&atlas, w)) {
-                            assert!(
-                                x1 <= x0 || (x0 as f32..=x1 as f32).contains(&v.pos[0]),
-                                "{w} {ms}: {:?}",
-                                v.pos
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        // 4 px wide leaves no room: an empty label fits it (0 <= 0).
-        assert_eq!(scissor_of(&draw(&m, &Text::empty(), 4, 0)), None);
-        // 1 px wide: the room is -3 px, even an empty label overflows it.
-        assert!(scissor_of(&draw(&m, &Text::empty(), 1, 0)).is_some());
-    }
-
-    /// The vertices of the button's sprite alone.
-    fn sprite_vertices(atlas: &HudAtlas, w: i32) -> usize {
-        let mut batch = HudBatch::scratch([320, 240]);
-        let mut out = Vec::new();
-        sprite(&mut out, "widget/button", 10, 20, w, 20);
-        {
-            let batch = &mut batch;
-            let draws = &out;
-            let tooltip = paint(batch, atlas, draws);
-            paint_tooltip(batch, atlas, draws, tooltip);
-        };
-        batch.vertices.len()
-    }
-}
+mod button_label_tests;
 
 #[cfg(test)]
-mod scissor_tests {
-    use super::*;
-
-    fn atlas() -> HudAtlas {
-        HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
-            std::path::PathBuf::from("/nonexistent/horizon-test-assets"),
-        ))
-        .unwrap()
-    }
-
-    /// The bounds of every quad's six vertices, in draw order.
-    fn quads(batch: &HudBatch) -> Vec<[f32; 4]> {
-        batch
-            .vertices
-            .as_chunks::<6>()
-            .0
-            .iter()
-            .map(|q| {
-                let (mut x0, mut y0) = (f32::MAX, f32::MAX);
-                let (mut x1, mut y1) = (f32::MIN, f32::MIN);
-                for v in q {
-                    x0 = x0.min(v.pos[0]);
-                    y0 = y0.min(v.pos[1]);
-                    x1 = x1.max(v.pos[0]);
-                    y1 = y1.max(v.pos[1]);
-                }
-                [x0, y0, x1, y1]
-            })
-            .collect()
-    }
-
-    fn fill(x0: i32, y0: i32, x1: i32, y1: i32) -> Draw {
-        Draw::Fill {
-            x0,
-            y0,
-            x1,
-            y1,
-            color: -1,
-        }
-    }
-
-    fn scissor(x0: i32, y0: i32, x1: i32, y1: i32) -> Draw {
-        Draw::Scissor { x0, y0, x1, y1 }
-    }
-
-    /// `GuiGraphicsExtractor.ScissorStack.push`: a scissor inside another is
-    /// intersected with it (`ScreenRectangle.intersection`), and the outer one
-    /// still clips what is drawn after the inner one closes.
-    #[test]
-    fn a_nested_scissor_is_intersected_with_the_one_around_it() {
-        let atlas = atlas();
-        let mut batch = HudBatch::scratch([320, 240]);
-        {
-            let batch = &mut batch;
-            let atlas = &atlas;
-            let draws = &[
-                scissor(10, 10, 100, 100),
-                fill(0, 0, 200, 200),
-                scissor(50, 50, 300, 300),
-                fill(0, 0, 400, 400),
-                Draw::NoScissor,
-                fill(0, 0, 200, 200),
-                Draw::NoScissor,
-            ];
-            let tooltip = paint(batch, atlas, draws);
-            paint_tooltip(batch, atlas, draws, tooltip);
-        };
-        assert_eq!(
-            quads(&batch),
-            [
-                [10.0, 10.0, 100.0, 100.0],
-                [50.0, 50.0, 100.0, 100.0],
-                [10.0, 10.0, 100.0, 100.0],
-            ]
-        );
-    }
-
-    /// A scissor with no scissor around it is cut to the screen, as
-    /// `ScissorStack.push` intersects with the screen while the stack is empty.
-    #[test]
-    fn a_scissor_wider_than_the_screen_is_cut_to_it() {
-        let atlas = atlas();
-        let mut batch = HudBatch::scratch([320, 240]);
-        {
-            let batch = &mut batch;
-            let atlas = &atlas;
-            let draws = &[
-                scissor(-50, -50, 500, 500),
-                fill(-100, -100, 600, 600),
-                Draw::NoScissor,
-            ];
-            let tooltip = paint(batch, atlas, draws);
-            paint_tooltip(batch, atlas, draws, tooltip);
-        };
-        assert_eq!(quads(&batch), [[0.0, 0.0, 320.0, 240.0]]);
-    }
-
-    /// A scissor that misses the one around it intersects to
-    /// `ScreenRectangle.empty()`: nothing inside it is drawn, and the outer
-    /// scissor takes over again when it closes.
-    #[test]
-    fn a_scissor_outside_the_one_around_it_draws_nothing() {
-        let atlas = atlas();
-        let mut batch = HudBatch::scratch([320, 240]);
-        {
-            let batch = &mut batch;
-            let atlas = &atlas;
-            let draws = &[
-                scissor(10, 10, 50, 50),
-                fill(0, 0, 200, 200),
-                scissor(60, 60, 90, 90),
-                fill(0, 0, 200, 200),
-                Draw::NoScissor,
-                fill(0, 0, 200, 200),
-                Draw::NoScissor,
-                fill(0, 0, 200, 200),
-            ];
-            let tooltip = paint(batch, atlas, draws);
-            paint_tooltip(batch, atlas, draws, tooltip);
-        };
-        assert_eq!(
-            quads(&batch),
-            [
-                [10.0, 10.0, 50.0, 50.0],
-                [10.0, 10.0, 50.0, 50.0],
-                [0.0, 0.0, 200.0, 200.0],
-            ]
-        );
-    }
-}
+mod scissor_tests;
 
 #[cfg(test)]
-mod max_length_tests {
-    use super::*;
+mod max_length_tests;
 
-    fn atlas() -> HudAtlas {
-        HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
-            "/nonexistent/horizon-test-assets".into(),
-        ))
-        .unwrap()
-    }
+#[cfg(test)]
+pub(crate) mod test_hash;
 
-    /// `EditBox.maxLength` counts Java `String.length()` (UTF-16 code units),
-    /// and the chat box is this field: ChatScreen's 256 takes 128 emoji, not
-    /// 256, and a half-fitted emoji is dropped rather than split.
-    #[test]
-    fn the_chat_box_maximum_counts_utf16_units() {
-        let atlas = atlas();
-        let m = Measure(&atlas.font);
-        let mut field = TextField::new(0, 0, 200, 20);
-        field.max_length = 3;
-        field.insert_text(&m, "ab😀");
-        assert_eq!(
-            field.value, "ab",
-            "three units: a, b and one of the emoji's"
-        );
-        field.set_value(&m, "");
-        field.max_length = 4;
-        field.insert_text(&m, "ab😀");
-        assert_eq!(field.value, "ab😀", "four units, both of the emoji's");
-    }
-
-    #[test]
-    fn a_hovered_chat_field_requests_its_cursor() {
-        use crate::widgets::{Cursor, take_cursor};
-        let atlas = atlas();
-        let m = Measure(&atlas.font);
-        let mut field = TextField::new(0, 0, 200, 20);
-        field.set_value(&m, "abc");
-        let draw = |field: &TextField, hovered: bool| {
-            let _ = take_cursor();
-            field.draw_hovered(&mut Vec::new(), &m, 0, None, hovered);
-            take_cursor()
-        };
-        assert_eq!(draw(&field, true), Cursor::Ibeam);
-        assert_eq!(draw(&field, false), Cursor::Arrow);
-        // A read-only field asks for the forbidden sign instead.
-        field.editable = false;
-        assert_eq!(draw(&field, true), Cursor::NotAllowed);
-        // The plain draw asks for nothing.
-        let _ = take_cursor();
-        field.draw(&mut Vec::new(), &m, 0, None);
-        assert_eq!(take_cursor(), Cursor::Arrow);
-    }
-}
+#[cfg(test)]
+mod split_tests;

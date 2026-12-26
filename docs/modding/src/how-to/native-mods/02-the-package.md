@@ -5,7 +5,7 @@ The project and its `.hmod` have the same flat layout, with no mod-id directory 
 ```text
 my_mod/
   horizon-mod.toml        # the only manifest; mod identity and build pins
-  icon.png               # optional launcher icon
+  icon.png               # optional icon, in the launcher and on the Mods screen
   assets/my_mod/
   data/my_mod/
   Cargo.toml             # one crate; Cargo metadata is not mod identity
@@ -26,7 +26,7 @@ contract and `capabilities = ["registries"]`. A native mod adds:
 
 ```toml
 [native]
-game = "26.4"
+game = "26.4.1"
 horizon = "<exact 40-character lowercase Horizon commit>"
 mixins = "<exact 40-character lowercase horizon-mixins commit>"
 ```

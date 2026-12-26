@@ -202,6 +202,8 @@ fn guest_suggestions_select_players_by_the_execution_role() {
     with_guests(|game| {
         game.build_registries();
         let rx = listen(game, 12);
+        // This fixture skips the tick that publishes the guests.
+        game.lan.as_ref().unwrap().hub.publish_roster();
         for (role, dedicated, local) in [
             (ExecutionRole::IntegratedServer, false, false),
             (ExecutionRole::DedicatedServer, false, false),
@@ -259,6 +261,81 @@ fn set_game_rule_local_feedback_follows_the_execution_role() {
                 "{role:?} dedicated={dedicated}: local lines {lines:?}"
             );
         }
+    });
+}
+
+/// One server-wide tick sample reaches subscribed guests in both the server hub and a
+/// region hub, through the shared roster, with the permission gate applied and the same
+/// packet bytes for every subscriber.
+#[test]
+#[ignore = "daily"]
+fn dedicated_tick_samples_reach_region_subscribers_once() {
+    use horizon_protocol::packets::play::{
+        Clientbound, debug_subscription::DEDICATED_SERVER_TICK_TIME,
+    };
+    fn samples(rx: &mpsc::Receiver<Out>) -> Vec<(Vec<i64>, i32)> {
+        let mut found = Vec::new();
+        for out in rx.try_iter() {
+            let bodies = match out {
+                Out::Packet(body) => vec![body],
+                Out::Packets(bodies) => bodies,
+                Out::Disconnect(_) => panic!("unexpected disconnect"),
+            };
+            for body in bodies {
+                let mut r = Reader::new(&body);
+                let id = r.varint().unwrap();
+                if id != horizon_protocol::ids::play::clientbound::DEBUG_SAMPLE {
+                    continue;
+                }
+                let Clientbound::DebugSample(sample) =
+                    Clientbound::decode(id, &body[r.position()..]).unwrap()
+                else {
+                    panic!("not a debug sample");
+                };
+                found.push((sample.sample, sample.kind));
+            }
+        }
+        found
+    }
+
+    with_guests(|game| {
+        let rx12 = listen(game, 12);
+        let rx13 = listen(game, 13);
+        guest_at(game, 12, ExecutionRole::DedicatedServer, false, 4);
+        guest_at(game, 13, ExecutionRole::DedicatedServer, false, 0);
+        let host = game.lan.as_mut().unwrap();
+        host.hub.request_debug_subscriptions(12, &[DEDICATED_SERVER_TICK_TIME]);
+        host.hub.request_debug_subscriptions(13, &[DEDICATED_SERVER_TICK_TIME]);
+        host.hub.publish_roster();
+        let mut region = host.hub.region_shell();
+        let i = host
+            .hub
+            .guests
+            .iter()
+            .position(|g| g.conn == 13)
+            .unwrap();
+        region.guests.push(host.hub.guests.remove(i));
+        region.publish_roster();
+
+        game.emit_dedicated_tick_sample(Instant::now(), Duration::from_millis(5));
+        assert_eq!(samples(&rx12).len(), 1);
+        assert!(
+            samples(&rx13).is_empty(),
+            "a region subscriber below permission 2 gets no sample"
+        );
+
+        region.guests.update(0, |g| g.permission = 4);
+        region.publish_roster();
+        game.emit_dedicated_tick_sample(Instant::now(), Duration::from_millis(7));
+        let local = samples(&rx12);
+        let remote = samples(&rx13);
+        assert_eq!(local.len(), 1, "the server-hub subscriber gets one sample");
+        assert_eq!(remote.len(), 1, "the region subscriber gets one sample");
+        assert_eq!(
+            local[0], remote[0],
+            "both hubs receive the identical server-wide sample"
+        );
+        assert_eq!(remote[0].0[1], 7_000_000);
     });
 }
 
@@ -348,6 +425,9 @@ fn dedicated_tick_samples_reach_subscribers_only_on_a_dedicated_server() {
         );
         let sent = samples(&rx);
         assert_eq!(sent.len(), 1, "one sample packet: {sent:?}");
-        assert_eq!(sent[0].0[0], 50_000_000, "full tick since the unsubscribed tick");
+        assert_eq!(
+            sent[0].0[0], 50_000_000,
+            "full tick since the unsubscribed tick"
+        );
     });
 }

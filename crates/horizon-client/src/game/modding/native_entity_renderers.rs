@@ -335,7 +335,6 @@ impl Game<'_> {
     /// block it stands in), lit by `light` as the entity pass packs it: true when it drew, and the
     /// type's own drawing is left out. False, with nothing it drew kept, when it fails this frame
     /// and from then until the next resource load resolves it again.
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::game) fn mod_entity_renderer_geometry(
         &self,
         resolved: &Resolved<dyn EntityRenderer>,
@@ -367,7 +366,6 @@ impl Game<'_> {
     /// a refused or trapped wasm call (an `Err` from the proxy) all drop what it drew this frame,
     /// log once and set `failed`, after which it is asked no more until the next resource load
     /// resolves it again.
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::game) fn guarded_entity_draw(
         &self,
         failed: &AtomicBool,
@@ -472,9 +470,23 @@ impl Game<'_> {
             if culling.hides_entity() {
                 continue;
             }
+            self.mark_motion(out.len(), Self::MOTION_OBJECT | u64::from(row.id));
+            if !self.mod_entity_pre(camera, out, || {
+                super::native_thing_draw::Thing::new(
+                    row.id,
+                    catalog.key(row.type_slot),
+                    partial,
+                    super::entity_culling::at(row.previous),
+                    super::entity_culling::at(row.position),
+                )
+                .turned(Some(row.previous_rotation), row.rotation)
+                .aged(row.age as f32)
+                .culled(culling)
+            }) {
+                continue;
+            }
             let entity_start = out.len();
             self.mark_entity(entity_start, catalog.key(row.type_slot));
-            self.mark_motion(entity_start, Self::MOTION_OBJECT | u64::from(row.id));
             let block = [
                 at.x.floor() as i32,
                 at.y.floor() as i32,
@@ -523,6 +535,7 @@ impl Game<'_> {
                 self.finish_lit_entity(culling, row, out, entity_start);
                 self.lit_entity(entity_start..out.len());
             }
+            self.mod_entity_post(camera, out);
         }
         self.mark_motion(out.len(), 0);
     }

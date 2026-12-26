@@ -47,6 +47,17 @@ def normalize(path):
     return value
 
 
+def same_json(a, b):
+    """Compare decoded JSON without Python's bool/int/float coercion."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(same_json(value, b[key]) for key, value in a.items())
+    if isinstance(a, list):
+        return len(a) == len(b) and all(same_json(x, y) for x, y in zip(a, b))
+    return a == b
+
+
 def verify(folders):
     """`folders`: the two isolated runs' resources, then each batched run's."""
     raw = [hashes(folder) for folder in folders]
@@ -61,7 +72,7 @@ def verify(folders):
             differences.append(name)
         else:
             first, *rest = [normalize(folder / name) for folder in folders]
-            if any(value != first for value in rest):
+            if any(not same_json(value, first) for value in rest):
                 differences.append(name)
     manifests = []
     for folder, hashed in zip(folders, raw):
@@ -75,7 +86,7 @@ def verify(folders):
                 return {key: clean(item) for key, item in node.items()}
             return node
         manifests.append(clean(json.loads((folder / 'horizon-resources.json').read_text())))
-    if any(manifest != manifests[0] for manifest in manifests):
+    if any(not same_json(manifest, manifests[0]) for manifest in manifests):
         differences.append('horizon-resources.json')
     print(f'Normalized exporter noise: {noise}')
     if differences:

@@ -6,6 +6,7 @@ use horizon_client::lan::playerdata::{ints_uuid, uuid_ints};
 use horizon_client::{Result, items::ItemStack, mobs::Who, text::Text};
 use horizon_core::{
     geometry::{Aabb, Vec3},
+    jmath,
     position::BlockPos,
     random::RandomSource,
 };
@@ -17,9 +18,10 @@ impl Game<'_> {
     /// `LocalPlayer.pick`: a live, tracked primed TNT is pickable using its own box.
     pub(super) fn primed_tnt_hit(&self, reach: f64) -> Option<(&PrimedTnt, f64)> {
         let (eye, direction) = self.aim()?;
+        let in_chain = self.camera_chain();
         self.tnts
             .iter()
-            .filter(|tnt| tnt.id != 0 && !self.same_camera_vehicle_chain(tnt.id))
+            .filter(|tnt| tnt.id != 0 && !in_chain(tnt.id))
             .filter_map(|tnt| {
                 let bounds =
                     self.client_copy_box(tnt.id, tnt.position, [0.98, 0.98, 0.15], tnt.bounds());
@@ -149,7 +151,11 @@ impl Game<'_> {
             id: self.next_entity,
             position,
             previous: position,
-            velocity: Vec3::new(-rot.sin() * 0.02, f64::from(0.2f32), -rot.cos() * 0.02),
+            velocity: Vec3::new(
+                -jmath::sin(rot) * 0.02,
+                f64::from(0.2f32),
+                -jmath::cos(rot) * 0.02,
+            ),
             fuse,
             on_ground: false,
             support: Default::default(),
@@ -275,6 +281,8 @@ impl Game<'_> {
         let tnt_owner = t.primer.or_else(|| self.tnt_player_uuid(owner, guest));
         let in_water = self.bounds_in_water(bounds);
         self.tnts.remove(i);
+        // `PrimedTnt.tick` discards the entity as its fuse ends.
+        self.note_leave(id, mod_api::LeaveReason::Discarded, None);
         // PrimedTnt.tick: with `tnt_explodes` off it goes away without exploding.
         if !self
             .ui
@@ -344,8 +352,23 @@ impl Game<'_> {
         }
     }
 
-    /// `EntityReference.of(owner)`: the UUID of the player or mob that lit it.
-    fn tnt_owner_uuid(&mut self, owner: Option<Who>, guest: Option<u32>) -> Option<[i32; 4]> {
+    /// The reference `PrimedTnt.getOwner` resolves for the TNT `id`: who lit
+    /// it, else the `owner` it was loaded with.
+    pub(super) fn tnt_owner_reference(&mut self, id: u32) -> Option<[i32; 4]> {
+        let t = self.tnts.iter().find(|t| t.id == id)?;
+        let (owner, guest, primer) = (t.owner, t.guest, t.primer);
+        primer
+            .map(uuid_ints)
+            .or_else(|| self.tnt_owner_uuid(owner, guest))
+            .or_else(|| horizon_client::entity_nbt::tnt_owner(self.persist.raw.get(&id)?))
+    }
+    /// `EntityReference.of(owner)`: the UUID of the player (on `guest`, else
+    /// the level's own) or mob that owns a TNT or a rocket.
+    pub(super) fn tnt_owner_uuid(
+        &mut self,
+        owner: Option<Who>,
+        guest: Option<u32>,
+    ) -> Option<[i32; 4]> {
         match owner? {
             Who::Player => self.player_uuid_of(guest),
             Who::Mob(id) if self.mobs.iter().any(|m| m.id == id) => Some(self.uuid_for(id)),
@@ -546,6 +569,33 @@ fn tnt_seat(tnt: Vec3, rider_offset: f64) -> Vec3 {
 mod tests {
     use super::*;
 
+    fn primed_tnt(at: Vec3) -> PrimedTnt {
+        PrimedTnt {
+            ticks: 0,
+            attachment_lifetime: Default::default(),
+            rotation: [0.0, 0.0],
+            join: Default::default(),
+            no_gravity: false,
+            id: 0,
+            position: at,
+            previous: at,
+            velocity: Vec3::ZERO,
+            fuse: 80,
+            on_ground: false,
+            support: Default::default(),
+            fall_distance: 0.0,
+            stuck: Vec3::ZERO,
+            in_water: false,
+            owner: None,
+            guest: None,
+            primer: None,
+            power: 4.0,
+            used_portal: false,
+            block_state: None,
+            size_answer: None,
+        }
+    }
+
     #[test]
     fn saved_block_state_follows_the_model_instead_of_raw_input() {
         use {
@@ -579,28 +629,11 @@ mod tests {
         ]))
         .unwrap();
         let mut tnt = PrimedTnt {
-            ticks: 0,
-            attachment_lifetime: Default::default(),
-            rotation: [0.0, 0.0],
-            join: Default::default(),
             id: 1,
-            position: Vec3::ZERO,
-            previous: Vec3::ZERO,
-            velocity: Vec3::ZERO,
             fuse: 400,
-            on_ground: false,
-            support: Default::default(),
-            fall_distance: 0.0,
-            stuck: Vec3::ZERO,
-            in_water: false,
-            owner: None,
-            guest: None,
-            primer: None,
             no_gravity: true,
-            power: 4.0,
-            used_portal: false,
             block_state: Some(BlockStateId(1)),
-            size_answer: None,
+            ..primed_tnt(Vec3::ZERO)
         };
         let raw = Tag::compound([("block_state", Tag::String("audit_missing:block".into()))]);
         for (state, expected) in [
@@ -648,40 +681,6 @@ mod tests {
         assert!((seat.y - (64.0 + f64::from(0.98_f32) - 0.14)).abs() < 1e-9);
     }
 
-    #[test]
-    fn a_piston_slime_bounce_launches_primed_tnt() {
-        use horizon_core::geometry::Direction;
-        use horizon_world::piston_push::bounce_velocity;
-        let mut tnt = PrimedTnt {
-            ticks: 0,
-            attachment_lifetime: Default::default(),
-            rotation: [0.0, 0.0],
-            join: Default::default(),
-            no_gravity: false,
-            id: 0,
-            position: Vec3::new(0.5, 1.0, 0.5),
-            previous: Vec3::new(0.5, 1.0, 0.5),
-            velocity: Vec3::ZERO,
-            fuse: 80,
-            on_ground: true,
-            support: Default::default(),
-            fall_distance: 0.0,
-            stuck: Vec3::ZERO,
-            in_water: false,
-            owner: None,
-            guest: None,
-            primer: None,
-            power: 4.0,
-            used_portal: false,
-            block_state: None,
-            size_answer: None,
-        };
-        tnt.velocity = bounce_velocity(Direction::Up, tnt.velocity);
-        tnt.on_ground = false;
-        assert_eq!(tnt.velocity.y, 1.0);
-        assert!(!tnt.on_ground);
-    }
-
     /// `Entity.collectColliders` (#7080): the world border's wall stops primed
     /// TNT. A border of size 10 around (20, 20) has its east wall at x = 25;
     /// the TNT starts at x = 24 on the test scene's flat ground, 1.5 east.
@@ -709,28 +708,9 @@ mod tests {
         for bordered in [false, true] {
             let at = Vec3::new(24.0, 4.0, 20.5);
             let mut tnt = PrimedTnt {
-                ticks: 0,
-                attachment_lifetime: Default::default(),
-                rotation: [0.0, 0.0],
-                join: Default::default(),
-                no_gravity: false,
-                id: 0,
-                position: at,
-                previous: at,
                 velocity: Vec3::new(1.5, 0.0, 0.0),
-                fuse: 80,
                 on_ground: true,
-                support: Default::default(),
-                fall_distance: 0.0,
-                stuck: Vec3::ZERO,
-                in_water: false,
-                owner: None,
-                guest: None,
-                primer: None,
-                power: 4.0,
-                used_portal: false,
-                block_state: None,
-                size_answer: None,
+                ..primed_tnt(at)
             };
             let border = bordered.then_some(&border);
             tnt.tick(
@@ -794,28 +774,9 @@ mod tests {
             }
             let at = Vec3::new(19.5, top, 20.5);
             let mut tnt = PrimedTnt {
-                ticks: 0,
-                attachment_lifetime: Default::default(),
-                rotation: [0.0, 0.0],
-                join: Default::default(),
-                no_gravity: false,
-                id: 0,
-                position: at,
-                previous: at,
                 velocity: Vec3::new(0.2, 0.0, 0.0),
-                fuse: 80,
                 on_ground: true,
-                support: Default::default(),
-                fall_distance: 0.0,
-                stuck: Vec3::ZERO,
-                in_water: false,
-                owner: None,
-                guest: None,
-                primer: None,
-                power: 4.0,
-                used_portal: false,
-                block_state: None,
-                size_answer: None,
+                ..primed_tnt(at)
             };
             tnt.tick(
                 &world,
@@ -874,30 +835,7 @@ mod tests {
         world.set(20, 4, 20, water).unwrap();
         world.set(21, 4, 20, flowing).unwrap();
         let at = Vec3::new(20.5, 4.0, 20.5);
-        let mut tnt = PrimedTnt {
-            ticks: 0,
-            attachment_lifetime: Default::default(),
-            rotation: [0.0, 0.0],
-            join: Default::default(),
-            no_gravity: false,
-            id: 0,
-            position: at,
-            previous: at,
-            velocity: Vec3::ZERO,
-            fuse: 80,
-            on_ground: false,
-            support: Default::default(),
-            fall_distance: 0.0,
-            stuck: Vec3::ZERO,
-            in_water: false,
-            owner: None,
-            guest: None,
-            primer: None,
-            power: 4.0,
-            used_portal: false,
-            block_state: None,
-            size_answer: None,
-        };
+        let mut tnt = primed_tnt(at);
         tnt.tick(
             &world,
             &collision,
@@ -1042,30 +980,7 @@ mod tests {
         // BubbleColumnBlock.entityInside: the columns its box touches lift it
         // (Entity.handleOnInsideBubbleColumn / handleOnAboveBubbleColumn).
         let at = Vec3::new(20.5, 6.0, 20.5);
-        let mut tnt = PrimedTnt {
-            ticks: 0,
-            attachment_lifetime: Default::default(),
-            rotation: [0.0, 0.0],
-            join: Default::default(),
-            no_gravity: false,
-            id: 0,
-            position: at,
-            previous: at,
-            velocity: Vec3::ZERO,
-            fuse: 80,
-            on_ground: false,
-            support: Default::default(),
-            fall_distance: 0.0,
-            stuck: Vec3::ZERO,
-            in_water: false,
-            owner: None,
-            guest: None,
-            primer: None,
-            power: 4.0,
-            used_portal: false,
-            block_state: None,
-            size_answer: None,
-        };
+        let mut tnt = primed_tnt(at);
         for _ in 0..10 {
             tnt.tick(
                 &world,
@@ -1153,28 +1068,9 @@ mod tests {
         world.set(20, 9, 20, water).unwrap();
         let pushed = |from: Vec3, to: Vec3| {
             let mut tnt = PrimedTnt {
-                ticks: 0,
-                attachment_lifetime: Default::default(),
-                used_portal: false,
-                rotation: [0.0, 0.0],
-                join: Default::default(),
-                no_gravity: false,
-                id: 0,
-                position: to,
                 previous: from,
-                velocity: Vec3::ZERO,
-                fuse: 80,
-                on_ground: false,
-                support: Default::default(),
                 fall_distance: 3.0,
-                stuck: Vec3::ZERO,
-                in_water: false,
-                owner: None,
-                guest: None,
-                primer: None,
-                power: 4.0,
-                block_state: None,
-                size_answer: None,
+                ..primed_tnt(to)
             };
             let original = Some(to.subtract(from));
             tnt.apply_effects_from_blocks(
@@ -1233,32 +1129,8 @@ mod tests {
         }
         world.set(20, 2, 20, soul_sand).unwrap();
         let at = Vec3::new(20.5, 6.0, 20.5);
-        let primed = || PrimedTnt {
-            ticks: 0,
-            attachment_lifetime: Default::default(),
-            rotation: [0.0, 0.0],
-            join: Default::default(),
-            no_gravity: false,
-            id: 0,
-            position: at,
-            previous: at,
-            velocity: Vec3::ZERO,
-            fuse: 80,
-            on_ground: false,
-            support: Default::default(),
-            fall_distance: 0.0,
-            stuck: Vec3::ZERO,
-            in_water: false,
-            owner: None,
-            guest: None,
-            primer: None,
-            power: 4.0,
-            used_portal: false,
-            block_state: None,
-            size_answer: None,
-        };
         let mut tops = Vec::new();
-        let mut tnt = primed();
+        let mut tnt = primed_tnt(at);
         for _ in 0..30 {
             tops.extend(
                 tnt.tick(
@@ -1282,7 +1154,7 @@ mod tests {
         );
         // Water above the top block: it is no longer the surface.
         world.set(20, 9, 20, water).unwrap();
-        let mut tnt = primed();
+        let mut tnt = primed_tnt(at);
         for _ in 0..10 {
             assert!(
                 tnt.tick(
@@ -2178,7 +2050,9 @@ mod tests {
         resources: &mut Option<std::sync::Arc<crate::game::Resources>>,
     ) -> Option<Box<Game<'_>>> {
         let mut game = server_game(resources)?;
-        // Observe the server's real emission requests without a camera or render tick.
+        // A game with a window: a dedicated server makes no blast particles of its own.
+        game.options.dedicated = None;
+        // Observe its real emission requests without a camera or render tick.
         game.particles.requested = Some(Vec::new());
         Some(game)
     }

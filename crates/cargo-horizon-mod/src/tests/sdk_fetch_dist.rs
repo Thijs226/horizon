@@ -33,6 +33,49 @@ fn listing(base: &Path, tags: &[&str]) -> Releases {
     }
 }
 
+/// When `or_refreshed`'s refresh finds no list naming the pin (or fails), the stored trust
+/// stays, so the by-name signature path still fetches; a listed pin never refreshes (#25144).
+#[test]
+fn a_pin_the_stored_list_lacks_refreshes_the_list_first() {
+    let base = tempfile::tempdir().unwrap();
+    let stale = |tags: &[&str]| Trust {
+        keys: Vec::new(),
+        kept_keys: Vec::new(),
+        list: Some(listing(base.path(), tags)),
+        ..Trust::empty()
+    };
+    let newer = format!("sdk-{BUILD}");
+    let listed = stale(&[newer.as_str()]).or_refreshed(BUILD, || panic!("a listed pin refreshed"));
+    assert!(listed.list.unwrap().tag(&newer).is_some());
+    let refreshed = stale(&[]).or_refreshed(BUILD, || Ok(stale(&[newer.as_str()])));
+    assert!(refreshed.list.unwrap().tag(&newer).is_some());
+    let offline = stale(&[]).or_refreshed(BUILD, || Err("offline".into()));
+    assert!(offline.list.unwrap().tag(&newer).is_none());
+}
+
+/// A Dist base whose hosts serve no signed list naming the SDK: `fetch` under a trust that
+/// trusts the signer still fetches by name, as it did before the refresh existed (#25144).
+#[test]
+fn a_dist_fetch_without_a_list_still_fetches_by_name() {
+    let (base, key) = release(None);
+    let port = serve(vec![base.path().to_owned()]);
+    let records = tempfile::tempdir().unwrap();
+    let source = Base::Dist {
+        bases: vec![format!("http://127.0.0.1:{port}/0/{{tag}}/{{file}}")],
+        records: records.path().join("dist"),
+    };
+    let project = tempfile::tempdir().unwrap();
+    let pinned = fetch(
+        &source,
+        &trusting(key),
+        BUILD,
+        &project.path().join(DIR),
+        false,
+    )
+    .unwrap();
+    assert_eq!(pinned.build, BUILD);
+}
+
 /// CI publishes an SDK before its Nightly exists, so its `sdk.json` names no Nightly: the Nightly's
 /// tag still finds it by the commit it starts with.
 #[test]
@@ -1244,4 +1287,70 @@ fn a_missing_sdk_tag_refresh_preserves_signature_and_rollback_checks() {
     let err = fetch(&base, &trust, BUILD, &project.path().join("missing"), false).unwrap_err();
     assert!(err.contains("signature doesn't match"), "{err}");
     assert_eq!(hits.load(Ordering::SeqCst), 3);
+}
+
+/// Right after a release, the SDK's files are on the host before the list that names them: the SDK
+/// is refused until then, and the reason is the list, not tampering. An SDK signed by anyone else
+/// still counts as tampered with, and the refused list copy is named when that is what's wrong.
+#[test]
+fn a_signed_sdk_the_list_does_not_name_yet_is_refused_without_a_tampering_alarm() {
+    let chain = TestChain::new();
+    let forger = horizon_release_sign::SigningKey::generate().unwrap().0;
+    let anchor = chain.anchor();
+    let host = tempfile::tempdir().unwrap();
+    // The release key, which the roles don't name for new downloads.
+    let signer = release_in(host.path(), BUILD, None);
+    let port = serve(vec![host.path().to_owned()]);
+    let tag = format!("sdk-{BUILD}");
+    fs::create_dir_all(host.path().join("dist")).unwrap();
+    let publish_list = |seq, tags: &[&str], key| {
+        let list = chain.signed_releases(1, seq, host.path(), tags, &[], key);
+        fs::write(host.path().join("dist/releases.json"), list).unwrap();
+    };
+    let home = tempfile::tempdir().unwrap();
+    let base = Base::Dist {
+        bases: vec![format!("http://127.0.0.1:{port}/0/{{tag}}/{{file}}")],
+        records: home.path().join("dist"),
+    };
+    let project = tempfile::tempdir().unwrap();
+    let dir = project.path().join(DIR);
+    let attempt = |signers: Vec<PublicKey>| {
+        let mut trust = Trust::read_with(&base, anchor.clone(), true).unwrap();
+        trust.signers = signers;
+        fetch(&base, &trust, BUILD, &dir, true)
+    };
+
+    publish_list(1, &[], &chain.releases);
+    let error = attempt(vec![signer]).unwrap_err();
+    assert!(error.contains("is signed by Horizon, but"), "{error}");
+    assert!(error.contains("a few minutes after its files"), "{error}");
+    assert!(!error.contains("tampered"), "{error}");
+    assert!(!dir.exists());
+
+    let (_other, stranger) = release(None);
+    let error = attempt(vec![stranger]).unwrap_err();
+    assert!(error.contains("may have been tampered with"), "{error}");
+    assert!(!dir.exists());
+
+    // Horizon's own signed sums, served with another `sdk.json` than the one they list.
+    let index = host.path().join(&tag).join(sdk::INDEX);
+    let genuine = fs::read_to_string(&index).unwrap();
+    fs::write(&index, genuine.replacen("\"ab\"", "\"cd\"", 1)).unwrap();
+    let error = attempt(vec![signer]).unwrap_err();
+    assert!(error.contains("may have been tampered with"), "{error}");
+    assert!(!error.contains("is signed by Horizon"), "{error}");
+    assert!(!dir.exists());
+    fs::write(&index, genuine).unwrap();
+
+    publish_list(2, &[&tag], &forger);
+    let error = attempt(vec![signer]).unwrap_err();
+    assert!(
+        error.contains("One download of the list failed: "),
+        "{error}"
+    );
+    assert!(!dir.exists());
+
+    publish_list(2, &[&tag], &chain.releases);
+    attempt(vec![signer]).unwrap();
+    assert!(dir.join("api/deps/a.rmeta").is_file());
 }

@@ -105,7 +105,12 @@ fn compiled_guest_capability_registration_order_and_proxy_metadata() {
         .unwrap();
         let mut host = mod_api::testing::FakeHost::new();
         host.registries
-            .resolve_items(fixture::ITEMS.map(|id| mod_api::Identifier::parse(id).unwrap()))
+            .resolve_items(
+                fixture::ITEMS
+                    .into_iter()
+                    .chain(["minecraft:paper"])
+                    .map(|id| mod_api::Identifier::parse(id).unwrap()),
+            )
             .unwrap();
         for index in 0..4 {
             host.level
@@ -173,6 +178,24 @@ fn compiled_guest_capability_registration_order_and_proxy_metadata() {
         // These host-side reads and the guest's imported reads must see the same publication.
         let names = mod_api::block_capability_names(&host);
         assert!(names.iter().any(|name| name == fixture::BLOCK.name));
+        for name in [
+            "horizon:items",
+            "horizon:fluids",
+            "horizon:energy",
+            "horizon:energy_long",
+            "horizon:storage",
+        ] {
+            assert!(
+                mod_api::block_capability_proxyable_names(&host)
+                    .iter()
+                    .any(|entry| entry == name)
+            );
+            assert!(mod_api::block_capability_proxyable(&host, name));
+        }
+        assert!(!mod_api::block_capability_proxyable(
+            &host,
+            "horizon:kinetic"
+        ));
         assert!(!mod_api::block_capability_proxyable(
             &host,
             fixture::BLOCK.name

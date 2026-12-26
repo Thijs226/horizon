@@ -3,6 +3,7 @@
 pub mod contact;
 mod decode;
 mod snapshot;
+mod state_table;
 use crate::Result;
 use horizon_world::level::removal::BreakExperience;
 use horizon_world::{
@@ -11,6 +12,7 @@ use horizon_world::{
     registry::{BlockRegistry, BlockStateId},
 };
 use serde_json::Value;
+pub use state_table::{StateTable, StateTableBuilder};
 use std::{collections::HashMap, path::Path, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +83,9 @@ pub struct StateFacts {
     pub random_offset: bool,
     /// Whether the outline, not just the model, follows BlockState.getOffset.
     pub outline_offset: bool,
+    /// `BlockState.shouldSpawnTerrainParticles`: false only for the blocks
+    /// `Blocks` builds with `noTerrainParticles` (the barrier, the structure void).
+    pub spawn_terrain_particles: bool,
     /// `BlockState.isSolid()` (legacy solidity; fluid surfaces read it).
     pub legacy_solid: bool,
     /// `isFaceSturdy(.., SupportType.FULL)` by Direction ordinal.
@@ -290,8 +295,16 @@ impl GameplayStateSource for GameplayProjection {
     }
 }
 
+// Test only: the records the source loader makes, one per state as they were
+// before they were deduplicated, when a test asks for them.
+#[cfg(test)]
+thread_local! {
+    static FLAT: std::cell::RefCell<Option<Vec<StateFacts>>> = const { std::cell::RefCell::new(None) };
+}
+
 pub struct BlockFacts {
-    pub states: Vec<StateFacts>,
+    /// Per registry state, deduplicated: see [`StateTable`].
+    pub states: StateTable,
     /// Each state's [`contact`] bits by id, worked out from `states` on first use
     /// ([`Self::contacts`]): build it as `Default::default()`.
     pub contacts: std::sync::OnceLock<contact::Table>,
@@ -493,7 +506,7 @@ impl BlockFacts {
             name
         };
         let mut shapes = decode::Shapes::default();
-        let mut states = Vec::with_capacity(entries.len());
+        let mut states = StateTableBuilder::with_capacity(entries.len());
         // Consecutive states are usually variants of one block, so the name,
         // item, pick item, sounds and class chain repeat verbatim, as do the
         // raw outline shapes. Reuse the previous state's interned values when
@@ -654,7 +667,7 @@ impl BlockFacts {
                 names
             };
             let [break_sound, step, place, hit, fall] = sound_names;
-            states.push(StateFacts {
+            let facts = StateFacts {
                 map_color,
                 outline,
                 outline_edges,
@@ -697,15 +710,23 @@ impl BlockFacts {
                 waterlogged: is_waterlogged(state),
                 random_offset: entry.offset,
                 outline_offset: entry.outline_offset.unwrap_or(entry.offset),
+                spawn_terrain_particles: entry.spawn_terrain_particles.unwrap_or(true),
                 legacy_solid: behaviour_states[index][1].as_u64().unwrap_or(0) & 1 != 0,
                 sturdy_full: (behaviour_states[index][0].as_u64().unwrap_or(0) & 63) as u8,
                 classes: state_classes,
+            };
+            #[cfg(test)]
+            FLAT.with(|flat| {
+                if let Some(flat) = flat.borrow_mut().as_mut() {
+                    flat.push(facts.clone());
+                }
             });
+            states.push(facts);
         }
         let extra = callback(entries)?;
         Ok((
             Self {
-                states,
+                states: states.finish(),
                 contacts: Default::default(),
                 air: registry
                     .default_state("minecraft:air")
@@ -805,7 +826,47 @@ fn is_waterlogged(state: &horizon_world::chunk::BlockState) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::map_color_rgba;
+    use super::{BlockFacts, FLAT, map_color_rgba};
+
+    /// The whole pack (`HORIZON_TEST_RESOURCES`: a prepared resource root):
+    /// every state of the deduplicated table reads exactly the record the
+    /// loader made for it, from the sources and from the snapshot.
+    #[test]
+    #[ignore = "daily"]
+    fn the_deduplicated_table_reads_the_record_of_every_state_of_the_pack() {
+        let root = std::path::PathBuf::from(
+            std::env::var("HORIZON_TEST_RESOURCES").expect("HORIZON_TEST_RESOURCES"),
+        );
+        let (registry, _) =
+            horizon_world::level::data::load_registry_with_flags(&root).expect("registry");
+        let registry: &'static _ = Box::leak(Box::new(registry));
+        FLAT.with(|flat| *flat.borrow_mut() = Some(Vec::new()));
+        let facts = BlockFacts::load(&root, registry).expect("facts");
+        let flat = FLAT.with(|flat| flat.borrow_mut().take()).expect("flat");
+        assert_eq!(flat.len(), registry.len());
+        assert_eq!(facts.states.len(), flat.len());
+        for (i, old) in flat.iter().enumerate() {
+            assert_eq!(
+                format!("{:?}", facts.states[i]),
+                format!("{old:?}"),
+                "state {i}"
+            );
+            assert_eq!(
+                format!(
+                    "{:?}",
+                    facts.get(horizon_world::registry::BlockStateId(i as u32))
+                ),
+                format!("{old:?}")
+            );
+        }
+        assert!(
+            facts
+                .states
+                .iter()
+                .zip(&flat)
+                .all(|(a, b)| format!("{a:?}") == format!("{b:?}"))
+        );
+    }
 
     #[test]
     fn map_color_rgba_decodes_palette_and_shades() {

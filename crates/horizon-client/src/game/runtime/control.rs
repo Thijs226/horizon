@@ -661,7 +661,7 @@ impl Game<'_> {
             Screen::Social => self.social_type(text),
             Screen::BlockEditor => self.block_editor_type(text),
             Screen::DebugOptions => self.debug_options_type(text),
-            Screen::Options => self.ui.options.type_text(&self.gui.atlas, text),
+            Screen::Options => self.options_type_text(text),
             // The port, or the game rules' search and number boxes.
             Screen::WorldOptions => self.world_options_text(Some(text)),
             Screen::Inventory | Screen::Creative if self.mod_browser_typing() => {
@@ -893,7 +893,7 @@ impl Game<'_> {
                 .chain(super::pad::HELP)
                 .chain(super::input_trace::HELP)
                 .chain(super::repro::HELP)
-                .chain(super::studio::HELP)
+                .chain(super::replay::HELP)
                 .collect::<Vec<_>>() }))),
             "setblock" | "fill" | "particle" | "signedit" => self.render_command(&words, reply),
             "benchmark-fixture"
@@ -903,18 +903,6 @@ impl Game<'_> {
                 ) =>
             {
                 match words.get(1).copied() {
-                    Some("pack") => {
-                        use horizon_client::benchmark::{
-                            AUTOTUNE_PACK_BLOCK, autotune_pack_loaded,
-                        };
-                        let pack_loaded = self
-                            .pack
-                            .assets
-                            .registry
-                            .default_state(AUTOTUNE_PACK_BLOCK)
-                            .is_some_and(|state| autotune_pack_loaded(&self.pack.render, state));
-                        Ok(Some(json!({ "pack_loaded": pack_loaded })))
-                    }
                     Some("weather") => Ok(Some(
                         json!({ "rain_level": self.world.weather.rain_level.1 }),
                     )),
@@ -934,7 +922,7 @@ impl Game<'_> {
                         Ok(Some(json!({ "queued": made(self) - before })))
                     }
                     _ => {
-                        Err("benchmark-fixture pack|weather|particle campfire_signal_smoke".into())
+                        Err("benchmark-fixture weather|particle campfire_signal_smoke".into())
                     }
                 }
             }
@@ -1500,13 +1488,7 @@ impl Game<'_> {
                 while given < count {
                     let n = (count - given).min(max);
                     let rest = self
-                        .add_stack_to_inventory(ItemStack {
-                            stack_id: horizon_core::provenance::StackId::NONE,
-                            item: item.as_str().into(),
-                            count: n,
-                            damage: 0,
-                            extra: None,
-                        })
+                        .add_stack_to_inventory(ItemStack::new(item.as_str(), n))
                         .map_or(0, |r| r.count);
                     given += n - rest;
                     if rest > 0 {
@@ -1859,9 +1841,11 @@ impl Game<'_> {
                 let seed = words.get(2).map(|s| s.parse::<i64>()).transpose()?;
                 let creative = words.get(3) == Some(&"creative");
                 let refusal = self.title.as_ref().and_then(|t| t.open_refusal(folder));
+                // An earlier world's refusal is not this one's.
+                self.world_refused = None;
                 // The title shows the refusal too; the client hears it instead of `ok`.
                 self.open_world(folder, Some(folder), seed, creative, None)?;
-                match refusal {
+                match refusal.or_else(|| self.world_refused.take()) {
                     Some(why) => Err(why.into()),
                     None => ok(),
                 }
@@ -2043,7 +2027,6 @@ impl Game<'_> {
             Screen::DebugOptions => "debug-options",
             Screen::Mod => "mod",
             Screen::HudEditor => "hud-editor",
-            Screen::Studio => "studio",
             Screen::Overlay(_) => self.overlay_control_name().unwrap_or("overlay"),
         }
     }
@@ -2184,6 +2167,10 @@ impl Game<'_> {
             "levels": self.renderer.as_ref().map_or_else(Vec::new, |r| r.lod_levels()),
             "pending_observations": self.lod_observe.len(),
             "refined_samples": self.lod.as_ref().map_or(0, |lod| lod.refined_samples()),
+            "tile_samples_done": self.lod.as_ref().map_or(0, |lod| lod.counters().tile_samples),
+            "detail_chunks_done": self.lod.as_ref().map_or(0, |lod| lod.counters().detail_chunks),
+            "mesh_digest": self.lod.as_ref().and_then(|lod| lod.mesh_digest()),
+            "mesh_jobs_queued": self.lod.as_ref().map_or(0, |lod| lod.counters().mesh_jobs),
         });
         // The other players' cracks this client draws (LevelRenderer.destroyingBlocks).
         let destroying: Vec<_> = self
@@ -2296,7 +2283,7 @@ impl Game<'_> {
         status["projectiles"] = json!(self.projectiles_status());
         let mut fangs_vertices = Vec::new();
         {
-            let mut draw = self.fangs_geometry(glam::DVec3::ZERO, 0.5);
+            let mut draw = self.fangs_geometry(glam::DVec3::ZERO, 0.5, false);
             for fangs in &self.fangs.list {
                 draw(fangs, &mut fangs_vertices);
             }

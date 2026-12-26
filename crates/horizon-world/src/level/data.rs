@@ -14,6 +14,7 @@ use crate::{
 pub(crate) use cache::keyed as keyed_snapshots;
 use horizon_core::fast_hash::FxHashMap;
 use horizon_core::geometry::{Aabb, Direction, ShapeOp, Vec3, VoxelShape};
+use horizon_core::interned_table::{Interned, InternedBuilder, InternedTable};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
@@ -86,10 +87,40 @@ pub struct StateFacts {
     pub hardness: f32,
     /// Original properties reaction, retained when a reload removes an override.
     pub push: PushReaction,
-    pub(crate) resolved_push: super::piston_reactions::CachedReaction,
     pub instrument: u8,
     /// Index into `Behaviours::shapes`, or -1 for an uncached (dynamic) shape.
     pub shape: i32,
+}
+
+impl Interned for StateFacts {
+    type Key = (u32, u32, u32, u32, FluidState, [u8; 4], u32, i32);
+    fn key(&self) -> Self::Key {
+        // Every field is named, so a field added to the row is a compile error
+        // here until it is part of the key.
+        let Self {
+            flags,
+            sturdy,
+            weak,
+            strong,
+            fluid,
+            emission,
+            dampening,
+            hardness,
+            push,
+            instrument,
+            shape,
+        } = self;
+        (
+            *flags,
+            *sturdy,
+            *weak,
+            *strong,
+            *fluid,
+            [*emission, *dampening, *push as u8, *instrument],
+            hardness.to_bits(),
+            *shape,
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -242,6 +273,10 @@ pub struct BlockData {
     pub sounds: Arc<Sounds>,
     pub item: Arc<str>,
     pub dynamic_shape: bool,
+    /// `BlockBehaviour.Properties.noLootTable()` (26.3: `BlockBehaviour.drops`
+    /// is `Optional.empty()`): destroying or dropping the block asks for no
+    /// loot table and drops nothing.
+    pub no_loot: bool,
 }
 impl BlockData {
     pub fn is(&self, class: Class) -> bool {
@@ -250,6 +285,37 @@ impl BlockData {
     pub fn implements(&self, interface: Interface) -> bool {
         self.interfaces & interface.mask() != 0
     }
+}
+
+/// Vanilla 26.3 blocks built with `BlockBehaviour.Properties.noLootTable()`:
+/// their `BlockBehaviour.drops` is `Optional.empty()`, so `BlockBehaviour.getDrops`
+/// returns an empty list without consulting the loot-table registry.
+fn is_no_loot_block(name: &str) -> bool {
+    matches!(
+        name,
+        "minecraft:air"
+            | "minecraft:bedrock"
+            | "minecraft:water"
+            | "minecraft:lava"
+            | "minecraft:piston_head"
+            | "minecraft:moving_piston"
+            | "minecraft:end_portal"
+            | "minecraft:end_portal_frame"
+            | "minecraft:command_block"
+            | "minecraft:barrier"
+            | "minecraft:light"
+            | "minecraft:end_gateway"
+            | "minecraft:repeating_command_block"
+            | "minecraft:chain_command_block"
+            | "minecraft:structure_void"
+            | "minecraft:void_air"
+            | "minecraft:cave_air"
+            | "minecraft:bubble_column"
+            | "minecraft:structure_block"
+            | "minecraft:jigsaw"
+            | "minecraft:test_block"
+            | "minecraft:test_instance_block"
+    )
 }
 
 /// Item-to-block placement bindings (BlockItem and its subclasses).
@@ -304,6 +370,7 @@ named_blocks! {
     blue_ice = "blue_ice",
     ice = "ice",
     frosted_ice = "frosted_ice",
+    brittle_ice = "brittle_ice",
     snow = "snow",
     snow_block = "snow_block",
     powder_snow = "powder_snow",
@@ -988,7 +1055,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
         .collect();
 
     // Per-state facts.
-    let mut facts = Vec::with_capacity(table.state_count());
+    let mut facts = InternedBuilder::with_capacity(table.state_count());
     for (id, (exported, game)) in states_json.iter().zip(gameplay_states).enumerate() {
         let row = exported
             .as_array()
@@ -1015,7 +1082,6 @@ fn build_with_gameplay<G: GameplayStateSource>(
             _ => PushReaction::PushPull,
         };
         facts.push(StateFacts {
-            resolved_push: super::piston_reactions::CachedReaction::new(push),
             flags,
             sturdy: int(0) as u32,
             weak: int(5) as u32,
@@ -1197,6 +1263,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
                 json["item"].as_str().unwrap_or("minecraft:air"),
             ),
             dynamic_shape: json["dynamic_shape"].as_bool().unwrap_or(false),
+            no_loot: is_no_loot_block(name),
         });
     }
 
@@ -1259,13 +1326,16 @@ fn build_with_gameplay<G: GameplayStateSource>(
 
     let potted_by_content = potted_by_content(&blocks, &table);
     let liquid_blocks = FluidBlockBindings::new(registry)?;
+    let facts = facts.finish();
+    let resolved_push = facts
+        .iter()
+        .map(|fact| super::piston_reactions::CachedReaction::new(fact.push))
+        .collect();
     let mut dynamic = HashMap::new();
     for (id, fact) in facts.iter().enumerate() {
         if fact.shape < 0 {
             let state = BlockStateId(id as u32);
-            if let Some(support) =
-                crate::dynamic_support::DynamicSupport::from_state(registry.state(state).unwrap())?
-            {
+            if let Some(support) = crate::dynamic_support::DynamicSupport::of(registry, state)? {
                 dynamic.insert(state, support);
             }
         }
@@ -1278,6 +1348,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
         all_tags,
         hot_tags,
         facts,
+        resolved_push,
         shapes,
         shape_info,
         fluid_tags,
@@ -1424,97 +1495,4 @@ mod tests {
 }
 
 #[cfg(test)]
-mod fluid_tag_tests {
-    use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
-
-    #[test]
-    fn gameplay_fluid_tags_read_every_namespace_nested_paths_and_skip_malformed_files() {
-        let root = std::env::temp_dir().join(format!(
-            "horizon-gameplay-fluid-tags-{}-{}",
-            std::process::id(),
-            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("data/minecraft/tags/fluid/nested")).unwrap();
-        fs::create_dir_all(root.join("data/minecraft/tags/fluid/empty_subdir")).unwrap();
-        fs::create_dir_all(root.join("data/c/tags/fluid")).unwrap();
-        fs::create_dir_all(root.join("data/mymod/tags/fluid/deep")).unwrap();
-
-        fs::write(
-            root.join("data/minecraft/tags/fluid/water.json"),
-            r##"{"values":["#c:water","#minecraft:nested/extra"]}"##,
-        )
-        .unwrap();
-        fs::write(
-            root.join("data/minecraft/tags/fluid/nested/extra.json"),
-            r#"{"values":["minecraft:flowing_water"]}"#,
-        )
-        .unwrap();
-        fs::write(
-            root.join("data/c/tags/fluid/water.json"),
-            r##"{"values":["#mymod:deep/cool"]}"##,
-        )
-        .unwrap();
-        fs::write(
-            root.join("data/mymod/tags/fluid/deep/cool.json"),
-            r#"{"values":["minecraft:water","mymod:custom_fluid"]}"#,
-        )
-        .unwrap();
-        fs::write(
-            root.join("data/minecraft/tags/fluid/lava.json"),
-            r#"{"values":["minecraft:lava","minecraft:flowing_lava"]}"#,
-        )
-        .unwrap();
-        fs::write(
-            root.join("data/minecraft/tags/fluid/supports_lily_pad.json"),
-            r##"{"values":["#c:water"]}"##,
-        )
-        .unwrap();
-        fs::write(
-            root.join("data/minecraft/tags/fluid/broken.json"),
-            "{not valid json",
-        )
-        .unwrap();
-
-        let tags = load_fluid_tags(&root).unwrap();
-        let _ = fs::remove_dir_all(&root);
-
-        // Vanilla FluidKind bit positions: FlowingWater = 1, Water = 2, FlowingLava = 3, Lava = 4.
-        assert_eq!(tags.water, (1 << 1) | (1 << 2));
-        assert_eq!(tags.lava, (1 << 3) | (1 << 4));
-        assert_eq!(tags.supports_lily_pad, 1 << 2);
-        assert_eq!(tags.supports_frogspawn, 0);
-    }
-
-    #[test]
-    fn cache_source_paths_include_fluid_tags_from_all_namespaces_and_nested_folders() {
-        let root = std::env::temp_dir().join(format!(
-            "horizon-cache-fluid-paths-{}-{}",
-            std::process::id(),
-            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("data/minecraft/tags/fluid/nested")).unwrap();
-        fs::create_dir_all(root.join("data/c/tags/fluid")).unwrap();
-        fs::create_dir_all(root.join("data/mymod/tags/fluid/deep")).unwrap();
-        let vanilla = root.join("data/minecraft/tags/fluid/water.json");
-        let nested = root.join("data/minecraft/tags/fluid/nested/extra.json");
-        let convention = root.join("data/c/tags/fluid/water.json");
-        let mod_deep = root.join("data/mymod/tags/fluid/deep/cool.json");
-        for path in [&vanilla, &nested, &convention, &mod_deep] {
-            fs::write(path, "{}").unwrap();
-        }
-        let paths = super::cache::source_paths(&root).unwrap();
-        let _ = fs::remove_dir_all(&root);
-        for expected in [&vanilla, &nested, &convention, &mod_deep] {
-            assert!(paths.contains(expected), "missing {}", expected.display());
-        }
-        assert!(
-            !paths.contains(&root.join("data/minecraft/tags/fluid/nested")),
-            "directories must not be hashed as source files"
-        );
-    }
-}
+mod fluid_tag_tests;

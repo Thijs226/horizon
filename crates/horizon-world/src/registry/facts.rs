@@ -14,6 +14,8 @@ use std::{cell::RefCell, collections::BTreeMap, fmt};
 pub(super) struct Facts {
     pub states: Vec<Row>,
     pub defaults: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub templates: BTreeMap<String, String>,
 }
 
 /// One `states` row: `[name, air, fluid, description, state, ...]`, keeping
@@ -100,7 +102,12 @@ impl<'de> Deserialize<'de> for Properties {
                 while let Some((Shared(k), Shared(v))) = map.next_entry()? {
                     pairs.push((k, v));
                 }
-                Ok(Properties(BlockProperties::from_shared(pairs)))
+                Ok(Properties(STRINGS.with(
+                    |s| match s.borrow_mut().as_mut() {
+                        Some(strings) => BlockProperties::from_shared_list(pairs, strings),
+                        None => BlockProperties::from_shared(pairs),
+                    },
+                )))
             }
         }
         deserializer.deserialize_map(PropertiesVisitor)

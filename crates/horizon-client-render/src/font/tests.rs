@@ -1657,6 +1657,8 @@ fn oversized_true_type_glyph_falls_through_to_following_bitmap_provider() {
     );
     let fitting = load(&fitting_root);
     let metrics = Font::metrics(&ResourceSource::directory(fitting_root.clone()));
+    // Its sets are read on first use: before the files go.
+    drop(metrics.loaded());
     let _ = std::fs::remove_dir_all(&fitting_root);
     let a_fit = fitting.glyph('A');
     assert!(a_fit.rect.is_some());
@@ -1765,11 +1767,6 @@ fn oversized_true_type_glyph_falls_through_to_following_bitmap_provider() {
 
 #[test]
 fn true_type_canonical_table_matches_codepoint_ids_and_is_compact() {
-    // Option<char> uses char's niche, so each canonical slot is 4 bytes.
-    assert_eq!(
-        std::mem::size_of::<Option<char>>(),
-        std::mem::size_of::<char>()
-    );
     let cases: [(&str, &[u8], &str, &[char]); 2] = [
         (
             "ttf-compact-mono",

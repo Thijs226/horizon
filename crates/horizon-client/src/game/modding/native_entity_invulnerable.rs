@@ -172,7 +172,7 @@ impl Game<'_> {
             t @ (Target::Player | Target::Guest(_)) => {
                 Some(self.native_player_body(t)?.health.hurt.hurt_time)
             }
-            Target::Dragon(id) => Some(self.dragon.as_ref().filter(|d| d.id == id)?.hurt_time),
+            Target::Dragon(id) => Some(self.dragon.get(id)?.hurt_time),
             Target::Stand(id) => Some(self.armor_stands.iter().find(|s| s.id == id)?.hurt_time),
             _ => None,
         }
@@ -197,15 +197,10 @@ impl Game<'_> {
                     true
                 })
             }
-            Some(Target::Dragon(id)) => {
-                self.dragon
-                    .as_mut()
-                    .filter(|d| d.id == id)
-                    .is_some_and(|d| {
-                        d.hurt_time = ticks;
-                        true
-                    })
-            }
+            Some(Target::Dragon(id)) => self.dragon.get_mut(id).is_some_and(|d| {
+                d.hurt_time = ticks;
+                true
+            }),
             Some(Target::Stand(id)) => match self.armor_stands.iter_mut().find(|s| s.id == id) {
                 Some(s) => {
                     s.hurt_time = ticks;
@@ -804,9 +799,10 @@ mod tests {
             assert_eq!(game.entity_hurt_time(stand), Some(5));
 
             let mut dragon = super::super::dragon::Dragon::new(Vec3::ZERO, 0.0, 0);
-            dragon.id = 15;
+            // Its parts take the eight ids after its own.
+            dragon.id = 400;
             game.dragon.replace(dragon);
-            let dragon = game.entity(15).unwrap();
+            let dragon = game.entity(400).unwrap();
             assert!(game.entity_set_hurt_time(dragon, 9));
             assert_eq!(game.entity_hurt_time(dragon), Some(9));
             assert_eq!(game.dragon.as_ref().unwrap().hurt_time, 9);
@@ -1243,10 +1239,7 @@ mod tests {
             game.player.as_mut().unwrap().invulnerable = true;
             let view = game.player_view().unwrap();
             assert!(view.invulnerable, "the ability-inclusive view");
-            assert!(
-                !view.entity_invulnerable,
-                "no permanent flag and no window"
-            );
+            assert!(!view.entity_invulnerable, "no permanent flag and no window");
             game.player.as_mut().unwrap().invulnerable = false;
         });
     }

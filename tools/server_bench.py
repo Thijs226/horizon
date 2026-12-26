@@ -43,7 +43,8 @@ Two more Java servers, both dev-only downloads into .local/server-bench/jars (ne
 Both run with the same heap as vanilla (`--heap`).
 
 A copy of a real world: `--world DIR` gives every run a fresh copy of the world folder DIR (it holds `level.dat`;
-the copy is deleted after the run, and the original is never touched). The copy's server settings are the
+the copy is deleted after the run, and the original is never touched). Links in the copied tree must resolve
+inside that copy; dangling or cyclic links are refused too. The copy's server settings are the
 benchmark's own: offline mode, bound to 127.0.0.1 (unless `--bots-via` is on), automatic backups off, no Discord
 webhook or other secret (only the world folder is copied, never the server's settings). `--clone-players` gives
 `Bot0..BotN-1` the saved data of the world's N most recently active players (tools/world_players.py), so the bots
@@ -54,7 +55,9 @@ the other in the opposite order every second round; the report gives each region
 the reasons regions came home (`region_windows`).
 
 Three more load shapes for the chunk senders (`--churn`, `--slow`, `--hop`, below) run beside the main bots; with
-`HORIZON_CHUNK_STATS=10` Horizon logs how its chunk caches did (`chunk_cache` in each run), and
+`HORIZON_CHUNK_STATS=10` Horizon logs its chunk cache counters periodically. Runs record the last
+available sample before measurement (`chunk_cache_before`) and at report time, after disconnects
+and any linger (`chunk_cache`), not exact measurement-boundary snapshots.
 `HORIZON_CHUNK_CACHE=...` changes their policy (src/lan/chunk_cache.rs).
 
 `--profile[=ARGS]` has Horizon record its measure window with `horizon-report ARGS` and attaches the run's record with `horizon-perf attach` (docs/hosting.md).
@@ -589,6 +592,20 @@ def tick_query(server):
     return result
 
 
+def tick_report(ticks, regions_on):
+    mspt = {k: round(statistics.fmean(t[k] for t in ticks), 2) if ticks else None
+            for k in ('average', 'p50', 'p95', 'p99')}
+    report = {'mspt': mspt, 'mspt_worst_p99': max((t['p99'] for t in ticks), default=None)}
+    if regions_on:
+        report['mspt_scope'] = 'global_server_thread'
+        report['tps_unavailable_reason'] = 'Region TPS is unavailable because tick query samples only the global server thread.'
+    else:
+        # /tick query reports times, so estimate 20 TPS while the average fits in 50 ms.
+        average = statistics.fmean(t['average'] for t in ticks) if ticks else None
+        report['tps'] = round(min(20.0, 1000 / max(average, 1e-9)), 2) if average is not None else None
+    return report
+
+
 # The server's own profile of region ticking (one line every 200 ticks), and what a problem looks like in its log.
 REGION_WINDOW = re.compile(r'regions: region ticks .*?split ticks (\d+) \(.*?; landed for: ?(.*)$')
 # The regions' own ticks in a window, on their threads (each region on its own schedule).
@@ -732,17 +749,37 @@ def harden_toml(text, bots_via=False):
 def copy_world(source, target):
     """A copy of the world folder `source` at `target` (copy-on-write where the file system has it), without its
     session lock. Returns the seconds it took."""
-    source = Path(source)
+    # The folder itself: `cp -a` copies a link as a link, and the run would then write to the original.
+    source = Path(source).resolve()
     if not (source / 'level.dat').is_file():
         raise RuntimeError(f'{source} is not a world folder (no level.dat)')
     started = time.time()
     if os.name == 'nt':
         shutil.copytree(source, target, symlinks=True)
     else:
+        # macOS's own cp by its path: a GNU one earlier in PATH has another option for the clone.
+        clone = ['/bin/cp', '-ca'] if sys.platform == 'darwin' else ['cp', '-a', '--reflink=auto']
         try:
-            subprocess.run(['cp', '-a', '--reflink=auto', str(source), str(target)], check=True)
+            subprocess.run([*clone, str(source), str(target)], check=True)
         except FileNotFoundError:
             shutil.copytree(source, target, symlinks=True)
+    # The copy operations preserve nested links. Validate in the *copied* tree: even a link to
+    # an absolute path inside the original world would otherwise let the benchmark write there.
+    # Do not descend into directory symlinks; validate each entry before walking its children.
+    root = target.resolve(strict=True)
+
+    def walk_error(error):
+        raise error
+
+    for folder, dirs, files in os.walk(root, followlinks=False, onerror=walk_error):
+        for name in dirs + files:
+            path = Path(folder) / name
+            try:
+                resolved = path.resolve(strict=True)
+            except (OSError, RuntimeError) as error:
+                raise RuntimeError(f'world copy has an unresolvable path {path.relative_to(root)}') from error
+            if not resolved.is_relative_to(root):
+                raise RuntimeError(f'world copy has a path outside the copy: {path.relative_to(root)}')
     (target / 'session.lock').unlink(missing_ok=True)
     return round(time.time() - started, 1)
 
@@ -1074,11 +1111,21 @@ def start_sidecars(server, args, port, bot_lines, stop):
     return threads, procs
 
 
+def horizon_server_env(regions_on, region_profile):
+    env = lab.game_env(HORIZON_TRACE_MOVEMENT=1, HORIZON_REGIONS=int(regions_on))
+    if regions_on:
+        # The benchmark's region mode must agree with the mode the game uses.
+        env.update(HORIZON_PARALLEL_TICK='1', HORIZON_REGION_THREADS='1')
+    if region_profile:
+        env['HORIZON_REGION_PROFILE'] = '1'
+    return env
+
+
 def run_once(kind, bots, behaviour, args, out, regions=None):
     """One run. `regions` is None for a server without the setting (or when --regions is plain on or off), else
     True or False, the side of a `--regions alternate` pair."""
     label = kind if regions is None else f'{kind}-regions-{"on" if regions else "off"}'
-    args.regions_on = args.regions == 'on' if regions is None else regions
+    args.regions_on = kind == 'horizon' and (args.regions == 'on' if regions is None else regions)
     name = f'{label}-{behaviour}-{bots}'
     directory = out / name
     shutil.rmtree(directory, ignore_errors=True)
@@ -1118,9 +1165,7 @@ def run_once(kind, bots, behaviour, args, out, regions=None):
     if args.nice:
         command = ['nice', '-n', str(args.nice), *command]
     started = time.time()
-    env = lab.game_env(HORIZON_TRACE_MOVEMENT=1) if kind == 'horizon' else None
-    if env is not None and args.region_profile:
-        env['HORIZON_REGION_PROFILE'] = '1'
+    env = horizon_server_env(args.regions_on, args.region_profile) if kind == 'horizon' else None
     server = Server(command, directory, out / f'{name}.log', env=env)
     try:
         server.wait_for(PUMPKIN_READY if kind == 'pumpkin' else DONE, 600)
@@ -1186,7 +1231,7 @@ def run_once(kind, bots, behaviour, args, out, regions=None):
         args.bots_hopping = bots
         sidecars = start_sidecars(server, args, port, bot_lines, stop_sidecars) if kind == 'horizon' else ([], [])
         profiling = start_profile(server, kind, args)
-        # Horizon's chunk caches' counters as the measured window starts (the server logs them every few seconds).
+        # Last periodic cache sample before measurement; not an exact boundary snapshot.
         cache_before = chunk_cache_stats(server.since(0)) if kind == 'horizon' else None
         measure_start = time.time()
         measure_lines = server.count()
@@ -1319,10 +1364,7 @@ def run_once(kind, bots, behaviour, args, out, regions=None):
         for b in per_bot:
             by_behaviour.setdefault(b['behaviour'], []).append(b)
         result.update({
-            'mspt': {k: mean([t[k] for t in ticks]) for k in ('average', 'p50', 'p95', 'p99')},
-            'mspt_worst_p99': max((t['p99'] for t in ticks), default=None),
-            # /tick query reports times, not the rate: 20 while the average fits in 50 ms.
-            'tps': round(min(20.0, 1000 / max(statistics.fmean([t['average'] for t in ticks]), 1e-9)), 2) if ticks else None,
+            **tick_report(ticks, args.regions_on),
             'rss_mb': {'mean': mean([r / 1e6 for r in rss]), 'max': round(max(rss) / 1e6, 1) if rss else None},
             # Total CPU time over total elapsed time, so samples spanning a
             # pending save (or a tick query) weigh by their span, not equally.
@@ -1363,6 +1405,7 @@ def run_once(kind, bots, behaviour, args, out, regions=None):
             'bots_bytes_in': summary.get('bytes_in'),
             'bots_bytes_out': summary.get('bytes_out'),
             'chunk_cache_before': cache_before,
+            # Last periodic sample at report time, possibly from teardown or linger.
             'chunk_cache': chunk_cache_stats(server.since(0)) if kind == 'horizon' else None,
             # From the bot's first packet to its spawn position, in ms.
             'join_ms': summary.get('join_time'),
@@ -1629,6 +1672,8 @@ def parse_args(argv=None):
         parser.error('--spread is the side of the square in blocks, 0 (off) or more')
     if args.linger < 0:
         parser.error('--linger is seconds to measure after the bots leave, 0 (off) or more')
+    if args.clone_players and not args.world:
+        parser.error('--clone-players needs --world')
     return args
 
 
@@ -1638,8 +1683,6 @@ def main():
     out = lab.LOCAL / 'server-bench'
     out.mkdir(parents=True, exist_ok=True)
     runs = []
-    if args.clone_players and not args.world:
-        parser.error('--clone-players needs --world')
     for round_ in range(args.repeat):
         for behaviour in args.behaviour.split(','):
             for bots in [int(b) for b in args.bots.split(',')]:
@@ -1680,6 +1723,8 @@ def main():
               f'{r["mspt"]["p95"]!s:>6} {r["mspt"]["p99"]!s:>6} {r["rss_mb"]["mean"]!s:>7} {r["cpu_percent"]!s:>6} '
               f'{r["chunks_per_second"]!s:>8} {per_bot!s:>6} {r["resent"]!s:>6} {r["pulled_back"]!s:>6} '
               f'{r["bots_joined"]!s:>6} {(r.get("join_ms") or {}).get("p50_ms")!s:>7}')
+    if reason := next((r['tps_unavailable_reason'] for r in runs if 'tps_unavailable_reason' in r), None):
+        print(f'\n{reason} MSPT, P95 and P99 for regions-on runs describe that thread.')
     measured = [r for r in runs if (r.get('memory') or {}).get('columns')]
     if measured:
         print('\nColumns as the window ended (the game\'s census, MiB): total, blocks, light, biomes, sections, '

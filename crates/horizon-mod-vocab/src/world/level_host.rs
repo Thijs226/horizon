@@ -47,6 +47,11 @@ pub trait LevelHost {
     fn block_entity_data(&self, _entity: crate::BlockEntityRef) -> Option<crate::Compound> {
         None
     }
+    /// Read the block entity at `pos` as saved data without identity metadata.
+    /// None when no block entity is there, the position is unloaded, or this view cannot read one.
+    fn block_entity_data_at(&self, _pos: [i32; 3]) -> Option<crate::Compound> {
+        None
+    }
 
     /// Read an owned block state through the level's engine read.
     /// Out-of-height or unloaded engine reads retain vanilla's air as `Some(air)`.
@@ -155,8 +160,11 @@ pub trait LevelHost {
     /// without constructing a handler, inspecting slots, opening loot, or loading chunks.
     /// `None` for `side` is an unsided query, not a search through faces.
     /// Returns `Some(true)` when a provider offers an item handler, `Some(false)` when the
-    /// position is resident with no provider, and `None` when the view cannot resolve the
+    /// position is resident and none does, and `None` when the view cannot resolve the
     /// position (unloaded chunk, outside world bounds, or unavailable residency context).
+    /// A mod's provider counts only if it was registered with `block_capability_offer` or
+    /// `block_entity_capability_offer`. One registered without `_offer` needs the server host,
+    /// so this doesn't ask it: `Some(false)` can be a block whose items `LevelRef::capability` finds.
     fn has_item_capability(&self, _pos: [i32; 3], _side: Option<Direction>) -> Option<bool> {
         None
     }

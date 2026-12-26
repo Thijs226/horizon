@@ -974,97 +974,33 @@ struct BoxTest {
     phase2: [wgpu::ComputePipeline; 3],
 }
 
+/// GPU culling's compute stages write their workgroup memory before they read it. Vulkan leaves
+/// the zeroing WGSL asks for to the driver, and AMD's compiler for GCN 5 does it in every
+/// wave of a workgroup with no barrier after it: among 256 lanes, four waves there, a late
+/// wave can erase what an earlier one stored. The scan then counts wrong, and
+/// draws can come from slots no section filled this frame (#27799).
+const WORKGROUP_WRITTEN_FIRST: wgpu::PipelineCompilationOptions<'static> =
+    wgpu::PipelineCompilationOptions {
+        constants: &[],
+        zero_initialize_workgroup_memory: false,
+    };
+
 fn with_subgroups(source: &str, subgroups: bool) -> String {
     if !subgroups {
         return source.to_owned();
     }
-    const SUBGROUP_SCAN: &str = r#"fn wg_reduce_sum(vals: vec4<u32>, lane: u32, sg_lane: u32, sg_size: u32) -> vec4<u32> {
-    let sg_id = lane / sg_size;
-    let num_sg = (256u + sg_size - 1u) / sg_size;
-    let sg_sum = subgroupAdd(vals);
-    if sg_lane == 0u {
-        partial[sg_id] = sg_sum;
-    }
-    workgroupBarrier();
-    if sg_id == 0u {
-        var acc = vec4<u32>(0u);
-        for (var base = 0u; base < num_sg; base += sg_size) {
-            let idx = base + sg_lane;
-            let v = select(vec4<u32>(0u), partial[idx], idx < num_sg);
-            acc += subgroupAdd(v);
-        }
-        if sg_lane == 0u {
-            partial[0] = acc;
-        }
-    }
-    workgroupBarrier();
-    let res = partial[0];
-    workgroupBarrier();
-    return res;
-}
-
-fn wg_exclusive_scan(vals: vec4<u32>, lane: u32, sg_lane: u32, sg_size: u32) -> ScanOut {
-    let sg_id = lane / sg_size;
-    let num_sg = (256u + sg_size - 1u) / sg_size;
-    let excl_sub = subgroupExclusiveAdd(vals);
-    let sg_sum = subgroupAdd(vals);
-    if sg_lane == 0u {
-        partial[sg_id] = sg_sum;
-    }
-    workgroupBarrier();
-    if sg_id == 0u {
-        var acc = vec4<u32>(0u);
-        for (var base = 0u; base < num_sg; base += sg_size) {
-            let idx = base + sg_lane;
-            let v = select(vec4<u32>(0u), partial[idx], idx < num_sg);
-            let excl_v = subgroupExclusiveAdd(v);
-            if idx < num_sg {
-                partial[idx] = acc + excl_v;
-            }
-            acc += subgroupAdd(v);
-        }
-        if sg_lane == 0u {
-            partial[255] = acc;
-        }
-    }
-    workgroupBarrier();
-    let excl = partial[sg_id] + excl_sub;
-    let total = partial[255];
-    workgroupBarrier();
-    return ScanOut(excl, total);
-}"#;
-    let start = source
-        .find("// SUBGROUP_SCAN_START")
-        .expect("SUBGROUP_SCAN_START marker");
-    let end = source
-        .find("// SUBGROUP_SCAN_END")
-        .expect("SUBGROUP_SCAN_END marker")
-        + "// SUBGROUP_SCAN_END".len();
-    let mut out = String::with_capacity(source.len() + 256);
-    out.push_str(&source[..start]);
-    out.push_str(SUBGROUP_SCAN);
-    out.push_str(&source[end..]);
-    out
-        .replace(
-            "fn scan(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {\n    scan_page(group.x, lane, 0u, 0u, 1u);\n}",
-            "fn scan(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32, @builtin(subgroup_invocation_id) sg_lane: u32, @builtin(subgroup_size) sg_size: u32) {\n    scan_page(group.x, lane, 0u, sg_lane, sg_size);\n}",
-        )
-        .replace(
-            "fn scan2(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {\n    scan_page(group.x, lane, 1u, 0u, 1u);\n}",
-            "fn scan2(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32, @builtin(subgroup_invocation_id) sg_lane: u32, @builtin(subgroup_size) sg_size: u32) {\n    scan_page(group.x, lane, 1u, sg_lane, sg_size);\n}",
-        )
-        .replace(
-            "fn tally_add(quads: u32, hidden_one: u32, hidden_quads: u32, sg_lane: u32) {\n    if quads > 0u {\n        atomicAdd(&tally[0], quads);\n    }\n    if hidden_one > 0u {\n        atomicAdd(&tally[1], hidden_one);\n    }\n    if hidden_quads > 0u {\n        atomicAdd(&tally[2], hidden_quads);\n    }\n}",
-            "fn tally_add(quads: u32, hidden_one: u32, hidden_quads: u32, sg_lane: u32) {\n    let sq = subgroupAdd(quads);\n    let sh = subgroupAdd(hidden_one);\n    let shq = subgroupAdd(hidden_quads);\n    if sg_lane == 0u {\n        if sq > 0u { atomicAdd(&tally[0], sq); }\n        if sh > 0u { atomicAdd(&tally[1], sh); }\n        if shq > 0u { atomicAdd(&tally[2], shq); }\n    }\n}",
-        )
-        .replace(
-            "fn count2(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {",
-            "fn count2(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32, @builtin(subgroup_invocation_id) sg_lane: u32) {",
-        )
-        .replace(
-            "tally_add(quads, hidden_one, hidden_quads, 0u);",
-            "tally_add(quads, hidden_one, hidden_quads, sg_lane);",
-        )
+    // The scan needs prefixes in local invocation order. WGSL does not require
+    // subgroup lanes to be contiguous or in that order. Only reduce the unordered
+    // statistics here, with the first active lane contributing each subgroup.
+    source.replace(
+        "add_counts(quads, hidden_one, hidden_quads);",
+        r#"let sq = subgroupAdd(quads);
+    let sh = subgroupAdd(hidden_one);
+    let shq = subgroupAdd(hidden_quads);
+    if subgroupExclusiveAdd(1u) == 0u {
+        add_counts(sq, sh, shq);
+    }"#,
+    )
 }
 
 impl BoxTest {
@@ -1075,6 +1011,8 @@ impl BoxTest {
         device: &wgpu::Device,
         occlusion: OcclusionTest<'_>,
         compute: &wgpu::BindGroupLayout,
+        source: &str,
+        occlusion_source: &str,
     ) -> Option<Self> {
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
@@ -1110,11 +1048,7 @@ impl BoxTest {
                     ],
                 });
                 let source = with_subgroups(
-                    &[
-                        include_str!("gpu_culling.wgsl"),
-                        include_str!("gpu_occlusion.wgsl"),
-                    ]
-                    .concat(),
+                    &[source, occlusion_source].concat(),
                     device.features().contains(wgpu::Features::SUBGROUP),
                 );
                 let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1155,12 +1089,7 @@ impl BoxTest {
                         entry(12, S::VERTEX, storage(true)),
                     ],
                 });
-                let base_source = [
-                    include_str!("gpu_culling.wgsl"),
-                    include_str!("gpu_occlusion.wgsl"),
-                    EARLY_FS_BOX,
-                ]
-                .concat();
+                let base_source = [source, occlusion_source, EARLY_FS_BOX].concat();
                 let box_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("GPU culling occlusion test boxes"),
                     source: wgpu::ShaderSource::Wgsl(base_source.as_str().into()),
@@ -1224,7 +1153,7 @@ impl BoxTest {
                 layout: Some(&compute_layout),
                 module: &module,
                 entry_point: Some(entry),
-                compilation_options: Default::default(),
+                compilation_options: WORKGROUP_WRITTEN_FIRST,
                 cache: None,
             })
         });
@@ -1349,6 +1278,20 @@ impl GpuCulling {
     }
 
     fn create(device: &wgpu::Device, test: Option<OcclusionTest<'_>>) -> Option<Self> {
+        Self::create_with_shaders(
+            device,
+            test,
+            include_str!("gpu_culling.wgsl"),
+            include_str!("gpu_occlusion.wgsl"),
+        )
+    }
+
+    fn create_with_shaders(
+        device: &wgpu::Device,
+        test: Option<OcclusionTest<'_>>,
+        source: &str,
+        occlusion_source: &str,
+    ) -> Option<Self> {
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
         let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -1378,10 +1321,6 @@ impl GpuCulling {
                 storage(8, true),
             ],
         });
-        let source = with_subgroups(
-            include_str!("gpu_culling.wgsl"),
-            device.features().contains(wgpu::Features::SUBGROUP),
-        );
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("GPU culling"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -1397,7 +1336,7 @@ impl GpuCulling {
                 layout: Some(&pipeline_layout),
                 module: &module,
                 entry_point: Some(entry),
-                compilation_options: Default::default(),
+                compilation_options: WORKGROUP_WRITTEN_FIRST,
                 cache: None,
             })
         });
@@ -1408,7 +1347,9 @@ impl GpuCulling {
             log::warn!("Horizon renderer: GPU culling unavailable ({e})");
             return None;
         }
-        let test = test.and_then(|occlusion| BoxTest::new(device, occlusion, &layout));
+        let test = test.and_then(|occlusion| {
+            BoxTest::new(device, occlusion, &layout, source, occlusion_source)
+        });
         use wgpu::BufferUsages as U;
         let readbacks = (0..READBACKS)
             .map(|_| {
@@ -2344,9 +2285,13 @@ mod tests {
             crate::gfx::test_gpu::skip_or_fail("adapter lacks depth textureLoad");
             return;
         }
-        let Some((device, queue)) =
-            crate::gfx::test_gpu::request_device(&adapter, &Default::default())
-        else {
+        let Some((device, queue)) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                required_features: adapter.features() & wgpu::Features::SUBGROUP,
+                ..Default::default()
+            },
+        ) else {
             return;
         };
         if !super::super::cull::compute_hiz_supported(&adapter, &device)
@@ -2364,7 +2309,7 @@ mod tests {
         let hiz_layout = cull
             .hiz_read_layout()
             .expect("Compute cull must expose hiz_read_layout");
-        let mut gpu = GpuCulling::new_hiz(&device, hiz_layout)
+        let mut gpu = permuted_scan(&device, Some(OcclusionTest::Hiz(hiz_layout)))
             .expect("GpuCulling::new_hiz must succeed on qualifying adapter");
         assert!(gpu.uses_hiz());
 
@@ -2383,7 +2328,6 @@ mod tests {
         });
         let wall_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("gpu hiz test wall"),
-            bind_group_layouts: &[],
             ..Default::default()
         });
         let wall_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -2433,16 +2377,23 @@ mod tests {
         // Three sections all in frustum and neither near nor big:
         // - (2, 0, -5): right half behind wall (max_z ~ 0.00060 < 0.001) -> occluded
         // - (1, 0, -3): right half in front of wall (max_z ~ 0.00142 > 0.001) -> visible
-        // - (-3, 0, -5): left half over sky (0.0) -> visible
+        // - (-2, 0, -3): left half over sky (0.0) -> visible
         let occluded_id = gpu
             .records
             .insert(Record::new((2, 0, -5), 0, 0, 16, section_box));
         let front_id = gpu
             .records
             .insert(Record::new((1, 0, -3), 0, 256, 16, section_box));
+        // Put both visible draws on page 0 in band 0, across the 64-ID
+        // block boundary so scan2 must preserve their order.
+        for _ in 2..64 {
+            gpu.records
+                .insert(Record::new((0, 0, 5), 0, 0, 16, section_box));
+        }
         let sky_id = gpu
             .records
-            .insert(Record::new((-3, 0, -5), 0, 512, 16, section_box));
+            .insert(Record::new((-2, 0, -3), 0, 512, 16, section_box));
+        gpu.records.remove_all(2..64);
 
         let mut uploads = Uploads::new(&device);
         let queue_wrap = Queue::new(queue, false);
@@ -2465,7 +2416,6 @@ mod tests {
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("gpu hiz wall"),
-                color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth,
                     depth_ops: Some(wgpu::Operations {
@@ -2531,9 +2481,7 @@ mod tests {
                 emitted.push((d[4], d[3]));
             }
         }
-        emitted.sort_unstable();
-        let mut expected = [(front_id, 256), (sky_id, 512)];
-        expected.sort_unstable();
+        let expected = [(front_id, 256), (sky_id, 512)];
         assert_eq!(
             emitted.as_slice(),
             expected.as_slice(),
@@ -3400,8 +3348,9 @@ mod tests {
     fn device(adapter: &wgpu::Adapter, name: &str) -> Option<(wgpu::Device, wgpu::Queue)> {
         let needed =
             wgpu::Features::MULTI_DRAW_INDIRECT_COUNT | wgpu::Features::INDIRECT_FIRST_INSTANCE;
-        let timing = adapter.features()
-            & (wgpu::Features::TIMESTAMP_QUERY
+        let optional = adapter.features()
+            & (wgpu::Features::SUBGROUP
+                | wgpu::Features::TIMESTAMP_QUERY
                 | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES
                 | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
                 | wgpu::Features::SHADER_EARLY_DEPTH_TEST);
@@ -3412,7 +3361,7 @@ mod tests {
         }
         eprintln!("GPU culling on {} ({name})", adapter.get_info().name);
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: needed | timing,
+            required_features: needed | optional,
             ..Default::default()
         }))
         .ok()
@@ -3481,6 +3430,21 @@ mod tests {
         on_each_device(draws_match);
     }
 
+    fn permuted_scan(device: &wgpu::Device, test: Option<OcclusionTest<'_>>) -> Option<GpuCulling> {
+        // Model a GPU with adjacent local invocation IDs exchanged within
+        // each subgroup. All 256 blocks still participate, in a different
+        // order from the hardware lanes. The draw order must stay the same.
+        let swap = |source: &str| {
+            source.replace("scan_page(group.x, lane,", "scan_page(group.x, lane ^ 1u,")
+        };
+        GpuCulling::create_with_shaders(
+            device,
+            test,
+            &swap(include_str!("gpu_culling.wgsl")),
+            &swap(include_str!("gpu_occlusion.wgsl")),
+        )
+    }
+
     fn draws_match(device: &wgpu::Device, queue: &Queue) {
         let mut rng = Rng(0x2545_F491_4F6C_DD1D);
         // The flags have their own sequence: the cases are otherwise as before.
@@ -3488,7 +3452,7 @@ mod tests {
         // So have the sections' buckets and whether a frame has an eye.
         let mut shapes = Rng(0x3C6E_F372_FE94_F82B);
         let (min_y, height) = (-64, 24);
-        let mut gpu = GpuCulling::new(device, None).expect("the pass");
+        let mut gpu = permuted_scan(device, None).expect("the pass");
         let mut uploads = Uploads::new(device);
         let mut held: BTreeMap<u32, (Placed, Sides)> = BTreeMap::new();
         // Fading sections the frustum and the graph keep, left to the CPU.
@@ -3970,6 +3934,7 @@ mod tests {
                     let after = gpu.submitted().map(|g| Box::new(g) as AfterSubmit);
                     let sent = after.is_some();
                     let job = Job {
+                        head: Vec::new(),
                         encoder,
                         surface: None,
                         after,
@@ -4208,7 +4173,6 @@ struct Quad {
             before = kept;
             gpu.dispatch(&mut encoder, None);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,

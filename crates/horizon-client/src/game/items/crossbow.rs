@@ -392,11 +392,13 @@ impl Game<'_> {
             let ammo_use = if self.creative {
                 0
             } else {
-                self.process_ammo_use(stack, &ammo.stack.item)
+                self.process_ammo_use(stack, &ammo.stack)
             };
             let ammo_count = i32::try_from(ammo.stack.count).unwrap_or(i32::MAX);
             let first_empty = ammo_use < 0 || ammo_use > ammo_count;
-            if !self.creative && let Some(i) = ammo.slot {
+            if !self.creative
+                && let Some(i) = ammo.slot
+            {
                 let cell = self.stack_in_mut(i);
                 if let Some(s) = cell.as_mut() {
                     if ammo_use > 0 && !first_empty {
@@ -514,12 +516,19 @@ impl Game<'_> {
                 });
             }
             if !rocket {
-                // AbstractArrow's constructor evaluates piercing for this arrow.
+                // AbstractArrow's constructor evaluates piercing for this arrow,
+                // with one of the loaded stack as the ammo (`ArrowItem.createArrow`).
+                let one = Self::one_of(ammo);
+                let ctx = EffectContext {
+                    tool: Some(&one),
+                    items: Some(world_items!(self)),
+                    ..Default::default()
+                };
                 let pierce = enchantments
                     .modify_value(
                         Some(&weapon),
                         "minecraft:projectile_piercing",
-                        &EffectContext::default(),
+                        &ctx,
                         &mut self.world.random,
                         0.0,
                     )
@@ -1127,6 +1136,37 @@ mod tests {
         );
     }
 
+    /// `AbstractArrow`'s constructor hands one of the loaded stack to the crossbow's
+    /// `projectile_piercing` requirements.
+    #[test]
+    #[ignore = "daily"]
+    fn a_crossbows_piercing_requirement_sees_the_loaded_arrow() {
+        let named = serde_json::json!({"minecraft:projectile_piercing": [{
+            "effect": {"type": "minecraft:add", "value": 4},
+            "requirements": {"type": "minecraft:match_tool", "predicate": {
+                "items": "minecraft:arrow", "count": 1, "components": {"minecraft:custom_name": "Keep"}}},
+        }]});
+        with_ammo_enchantments(&[("named", &named)], |game| {
+            for (name, count, pierce) in [("Keep", 1, 4), ("Keep", 2, 4), ("Other", 1, 0)] {
+                let arrow = serde_json::json!({
+                    "id": ARROW, "count": count, "components": {"minecraft:custom_name": name}});
+                let mut crossbow = ItemStack::new(CROSSBOW, 1);
+                crossbow.enchant("ammo_test:named", 1);
+                crossbow.data_mut().charged =
+                    vec![horizon_client::item_data::stack_from_hover(&arrow).unwrap()];
+                *game.held_mut() = Some(crossbow);
+                let before = game.creatures.projectiles.len();
+                game.shoot_crossbow();
+                let arrow = game.creatures.projectiles[before..].first().unwrap();
+                assert_eq!(
+                    arrow.arrow.as_ref().unwrap().pierce,
+                    pierce,
+                    "{name} {count}"
+                );
+            }
+        });
+    }
+
     /// `ProjectileWeaponItem.useAmmo`'s `split(amount)` at load: an
     /// `ammo_use` of 2 uses two arrows and the loaded stack carries both;
     /// a negative `ammo_use`'s split copy is discarded (only the
@@ -1163,10 +1203,7 @@ mod tests {
             let (charged, left) = load(game, &[("ammo_test:two", 1)], 4);
             assert_eq!(left, Some(2), "two arrows are used to load");
             assert_eq!(charged.len(), 1, "one stack is loaded");
-            assert_eq!(
-                charged[0].count, 2,
-                "split(2) is the charged stack"
-            );
+            assert_eq!(charged[0].count, 2, "split(2) is the charged stack");
             assert!(
                 charged[0]
                     .data()
@@ -1178,11 +1215,7 @@ mod tests {
                 &[("ammo_test:negative", 1), ("minecraft:multishot", 1)],
                 3,
             );
-            assert_eq!(
-                left,
-                Some(5),
-                "shrink(-2) grows the stack from 3 to 5"
-            );
+            assert_eq!(left, Some(5), "shrink(-2) grows the stack from 3 to 5");
             assert_eq!(
                 charged.len(),
                 2,

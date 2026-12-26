@@ -77,13 +77,13 @@ pub(super) struct Pads {
     pub(super) edges: Edges,
     activity: gamepad::Activity,
     context: Option<Context>,
-    blocked_sticks: [bool; 2],
+    blocked_sticks: [StickBlock; 2],
     /// Releases use the action that received the press, even after a rebind.
-    actions: [Vec<&'static str>; 16],
+    actions: [Vec<&'static str>; Button::ALL.len()],
     /// The game tick each button went down in, and releases held back until
     /// a tick has passed: vanilla samples keys once per tick, so a click
     /// shorter than that (a quick stick click for sprint) would be lost.
-    pressed_at: [Option<u64>; 16],
+    pressed_at: [Option<u64>; Button::ALL.len()],
     late_releases: Vec<Button>,
     /// The merged state of the last poll.
     pub(super) state: PadState,
@@ -166,6 +166,7 @@ struct StickSample {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Context {
     screen: u64,
+    inventory: bool,
     focus_navigation: bool,
     focused: bool,
     osk: bool,
@@ -182,7 +183,9 @@ mod parity_tests;
 mod radial_play;
 #[cfg(test)]
 mod source_tests;
+mod stick_block;
 pub(super) use hardware::{PadId, PadRouter};
+use stick_block::StickBlock;
 
 /// How many of the radial menu's last actions `pad status` lists.
 const RADIAL_RUNS_KEPT: usize = 16;
@@ -294,14 +297,8 @@ mod hardware {
         }
         pub(in crate::game) fn lend_output(&mut self, _: &mut Pads, _: PadId) {}
         pub(in crate::game) fn reclaim_output(&mut self, _: &mut Pads) {}
-        pub(in crate::game) fn play_rumbles(
-            &mut self,
-            _: &mut Pads,
-            _: Option<PadId>,
-            _: bool,
-            _: bool,
-        ) {
-        }
+        pub(in crate::game) fn play_rumbles(&mut self, _: &mut Pads, _: Option<PadId>, _: bool) {}
+        pub(in crate::game) fn play_light(&mut self, _: &mut Pads, _: Option<PadId>) {}
         pub(in crate::game) fn report_status(&self, _: &mut Pads, _: Option<PadId>) {}
         pub(in crate::game) fn uuid(&self, _: PadId) -> [u8; 16] {
             [0; 16]
@@ -315,6 +312,7 @@ mod hardware {
         pub(in crate::game) fn seen(&self, _: PadId) -> horizon_client::gamepad::Seen {
             Default::default()
         }
+        pub(in crate::game) fn close_output(&mut self) {}
         pub(in crate::game) fn name(&self, _: PadId) -> String {
             String::new()
         }
@@ -369,9 +367,8 @@ impl Pads {
         if self.feed_source != source {
             self.feed_source = source;
             self.seen = gamepad::Seen::broken();
-            self.menu.armed = None;
+            self.menu.drop_held();
             self.radial.cancel();
-            self.menu.stop_craft();
         }
         self.feed = Some(state);
     }
@@ -397,9 +394,8 @@ impl Pads {
     }
     /// A replay ended: let go of everything it held.
     pub(super) fn clear_injected(&mut self) {
-        self.menu.armed = None;
+        self.menu.drop_held();
         self.radial.cancel();
-        self.menu.stop_craft();
         self.injected = PadState::default();
     }
 
@@ -438,11 +434,15 @@ impl Game<'_> {
     }
 
     fn pad_context(&self) -> Context {
+        let screen = self.key_screen();
         Context {
-            screen: self.key_screen(),
+            screen,
+            inventory: matches!(self.screen, Screen::Inventory | Screen::Creative),
             focus_navigation: self.pad_navigation_mode(),
             focused: self.focused,
-            osk: self.pad_keyboard_captures(),
+            // A server close can leave the old screen's keyboard up until pad_menu_frame.
+            // Its cleanup must not cancel the inventory handoff again on the next poll.
+            osk: self.pad_keyboard_captures() && self.pad.menu.osk_screen == screen,
             dialog: self.dialog_open() || self.code_of_conduct.is_some(),
             enabled: self.settings.controller.enabled,
         }
@@ -451,12 +451,11 @@ impl Game<'_> {
     /// Once per loop iteration: read the pads and act on button changes.
     pub(super) fn poll_pads(&mut self, event_loop: &dyn EventLoopCtl) {
         self.pad.virtual_input = self.pad.injected != PadState::default();
+        // Before anything below lets go of the old pad's buttons as its own releases.
+        self.pad_source_lost(event_loop);
         let context = self.pad_context();
         if let Some(old) = self.pad.context.filter(|old| *old != context) {
-            if old.screen != context.screen {
-                self.pad_remember_focus(old.screen);
-            }
-            self.pad_cancel_inputs(event_loop);
+            self.pad_change_context(event_loop, old, context);
         }
         self.pad.context = Some(context);
         // A registered input source drives in the pad modules' place: they read no pad and act on
@@ -498,6 +497,8 @@ impl Game<'_> {
                 PadState::default()
             }
         };
+        // The read found another pad, or none.
+        self.pad_source_lost(event_loop);
         // A Nintendo pad going by its letters is read that way: its own, or the one
         // splitscreen's router feeds this player.
         let hardware = if self.pad.by_letter(&self.settings.controller) {
@@ -550,10 +551,8 @@ impl Game<'_> {
         .into_iter()
         .enumerate()
         {
-            if !self.pad_stick_held(i, *stick, deadzone) {
-                self.pad.blocked_sticks[i] = false;
-            }
-            if self.pad.blocked_sticks[i] || !self.pad_focused() {
+            let held = self.pad_stick_held(i, *stick, deadzone);
+            if self.pad.blocked_sticks[i].blocks(*stick, held) || !self.pad_focused() {
                 *stick = [0.0; 2];
                 self.pad.peaks[i] = [0.0; 2];
             }
@@ -601,10 +600,7 @@ impl Game<'_> {
             }
             let context = self.pad_context();
             if let Some(old) = self.pad.context.filter(|old| *old != context) {
-                if old.screen != context.screen {
-                    self.pad_remember_focus(old.screen);
-                }
-                self.pad_cancel_inputs(event_loop);
+                self.pad_change_context(event_loop, old, context);
                 self.pad.context = Some(context);
                 break;
             }
@@ -640,6 +636,29 @@ impl Game<'_> {
         hook_active && axes != [0.0; 2]
     }
 
+    fn pad_change_context(&mut self, event_loop: &dyn EventLoopCtl, old: Context, new: Context) {
+        if old.screen != new.screen {
+            self.pad_remember_focus(old.screen);
+        }
+        // A quick open and close can carry the same hold across both changes.
+        let left = match self.pad.blocked_sticks[0] {
+            StickBlock::Screen(axes) => axes,
+            _ => self.pad.state.left,
+        };
+        // Walking and inventory pointing share the left stick. Keep the old
+        // tilt suppressed, but let a new direction drive the new screen.
+        let handoff = old.inventory != new.inventory
+            && old.focused == new.focused
+            && old.enabled
+            && new.enabled
+            && !self.pad_radial_captures()
+            && self.pad_stick_held(0, left, self.settings.controller.move_deadzone);
+        self.pad_cancel_inputs(event_loop);
+        if handoff {
+            self.pad.blocked_sticks[0] = StickBlock::Screen(left);
+        }
+    }
+
     /// End held actions and captures before another context receives input.
     fn pad_cancel_inputs(&mut self, event_loop: &dyn EventLoopCtl) {
         // Before the releases below: a cancelled press must not click, a cancelled trigger
@@ -662,7 +681,9 @@ impl Game<'_> {
             ),
         ];
         for (blocked, held) in self.pad.blocked_sticks.iter_mut().zip(held_sticks) {
-            *blocked |= held;
+            if held || matches!(blocked, StickBlock::Screen(_)) {
+                *blocked = StickBlock::UntilNeutral;
+            }
         }
         self.pad.state.left = [0.0; 2];
         self.pad.state.right = [0.0; 2];
@@ -683,13 +704,19 @@ impl Game<'_> {
     }
 
     pub(super) fn pad_yield_input(&mut self, event_loop: &dyn EventLoopCtl) {
+        self.pad_keyboard_yields();
         if self.pad.in_use {
             self.pad.in_use = false;
             self.pad_cancel_inputs(event_loop);
         }
     }
 
-    fn pad_button_logged(&mut self, event_loop: &dyn EventLoopCtl, button: Button, down: bool) {
+    pub(super) fn pad_button_logged(
+        &mut self,
+        event_loop: &dyn EventLoopCtl,
+        button: Button,
+        down: bool,
+    ) {
         if let Err(e) = self.pad_button(event_loop, button, down) {
             log::warn!("Horizon: controller {}: {e}", button.name());
         }
@@ -744,8 +771,7 @@ impl Game<'_> {
             if down {
                 return Ok(());
             }
-        } else if button == Button::Start
-            && self.settings.controller.actions_of(button).is_empty()
+        } else if button == Button::Start && self.settings.controller.actions_of(button).is_empty()
         {
             // Start is the menu key only while nothing is bound to it: a player
             // who remaps it to an action gets that action during play.
@@ -1003,7 +1029,11 @@ impl Game<'_> {
         // steady: the tick gets their heading, whose keys are exactly those.
         let held = stick.map(|_| keys);
         if external_server {
-            return (gamepad::heading(keys), false, held.filter(|k| *k != [false; 4]));
+            return (
+                gamepad::heading(keys),
+                false,
+                held.filter(|k| *k != [false; 4]),
+            );
         }
         (stick, false, held)
     }
@@ -1113,6 +1143,14 @@ impl Game<'_> {
         self.pad_vibrate(rumble, pulse);
     }
 
+    /// The pad this player played with is gone (disconnected): nothing drives until another is
+    /// touched, and its on-screen keyboard closes, the text typed so far kept. It opens again
+    /// once a pad is back (`pad_auto_keyboard`). Splitscreen's router says so for its players.
+    pub(in crate::game) fn pad_lost(&mut self) {
+        self.pad.in_use = false;
+        self.pad_keyboard_yields();
+    }
+
     /// `horizon-ctl pad ...`.
     /// A controller came or went with no splitscreen router: say so on this view, in its one
     /// notice. Nothing here decides what the controller drives; a player who turned controllers
@@ -1120,7 +1158,7 @@ impl Game<'_> {
     fn pad_connection_notice(&mut self, change: Connection) {
         // The pad that was playing is gone: nothing is driving until another is touched.
         if matches!(change, Connection::Disconnected { active: true }) {
-            self.pad.in_use = false;
+            self.pad_lost();
         }
         if !self.settings.controller.enabled {
             return;
@@ -1226,9 +1264,8 @@ impl Game<'_> {
                 Ok(json!({ "ok": true }))
             }
             "release" => {
-                self.pad.menu.armed = None;
+                self.pad.menu.drop_held();
                 self.pad.radial.cancel();
-                self.direct_craft_stop();
                 self.pad.injected = PadState::default();
                 self.pad.taps.clear();
                 Ok(json!({ "ok": true }))

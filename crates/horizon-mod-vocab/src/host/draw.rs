@@ -99,6 +99,18 @@ pub trait DrawContext {
     fn triangles(&mut self, triangles: &[[GuiVertex; 3]]) {
         unimplemented!("DrawContext::triangles")
     }
+    /// Textured triangles using sprite `name` (a GUI sprite id such as `container/slot`,
+    /// `minecraft:container/slot`, or `mymod:panel`, as well as dynamic textures and registered
+    /// atlas sprites). Each corner carries a GUI-pixel position, a UV in the sprite's own pixels,
+    /// and a straight-alpha ARGB tint (`0xAARRGGBB`). Either winding draws, under the current
+    /// translation and clip ([`push_clip`](Self::push_clip)). Returns `false` and draws nothing
+    /// if `triangles` is empty, the sprite is unknown, any corner or UV is non-finite before or
+    /// after translation, or (for GUI atlas sprites) any UV falls outside the sprite's pixel
+    /// bounds (`0..=width`, `0..=height`). Standalone dynamic textures keep their configured
+    /// sampler addressing mode.
+    fn sprite_triangles(&mut self, name: &str, triangles: &[[GuiTexturedVertex; 3]]) -> bool {
+        unimplemented!("DrawContext::sprite_triangles")
+    }
     /// Part `src` (`[x, y, w, h]` in the sprite's own pixels) of sprite
     /// `name` (a GUI sprite id such as `container/slot`, `minecraft:container/slot`,
     /// or `mymod:panel`, as well as dynamic textures and registered atlas sprites),
@@ -107,6 +119,24 @@ pub trait DrawContext {
     /// False when there is no such sprite.
     fn sprite(&mut self, name: &str, src: [f32; 4], dst: [f32; 4], tint: Option<u32>) -> bool {
         unimplemented!("DrawContext::sprite")
+    }
+    /// A quad of corners `corners` in order round it in GUI pixels, showing sprite `name`
+    /// (same names as [`sprite`](Self::sprite): GUI sprites such as `container/slot` or
+    /// `mymod:panel`, dynamic textures and registered atlas sprites), with `uv` the texture
+    /// coordinates of each corner in sprite units (0 to 1 is the sprite once), every texel
+    /// multiplied by `tint` (`0xAARRGGBB`) when there is one. For an atlas sprite every UV must
+    /// stay in `0..=1`; a live dynamic texture samples UVs with its own sampler (repeat by
+    /// default). Follows the current translation and clip ([`push_clip`](Self::push_clip)) as
+    /// `triangles` does. False, with nothing drawn, when there is no such sprite, a corner, UV or
+    /// translation is not finite, or an atlas sprite's UV is outside `0..=1`.
+    fn sprite_quad(
+        &mut self,
+        name: &str,
+        corners: [[f32; 2]; 4],
+        uv: [[f32; 2]; 4],
+        tint: Option<u32>,
+    ) -> bool {
+        unimplemented!("DrawContext::sprite_quad")
     }
     /// Item `item`'s icon (`mymod:machine`) with its top left at `at`,
     /// `size` GUI pixels square (16 in a slot); false for an unknown item.
@@ -303,6 +333,21 @@ pub trait DrawContext {
     fn blur_behind(&mut self) {
         unimplemented!("DrawContext::blur_behind")
     }
+    /// Frosted glass: blurs, inside `rect` (`[x, y, w, h]` in GUI pixels) with its corners rounded
+    /// by `corner_radius`, what this frame drew before the call, the world included. What is drawn
+    /// after stays sharp, so draw the panel's tint and text next. In HUD overlays and screens alike,
+    /// and each call costs a few passes over its own pixels, so a frame blurs four regions at most,
+    /// over all mods and including ones off the screen: further calls draw nothing and return false.
+    /// `strength` is the blur's reach in framebuffer pixels, as `menuBackgroundBlurriness` counts
+    /// it, up to 64; `None` takes the player's own setting. It follows the current translation and
+    /// clip ([`push_clip`](Self::push_clip)). Returns whether the request was accepted; rendering can still be
+    /// skipped if resources are unavailable. False for a number that is not
+    /// finite, coordinates above 1e15 GUI pixels in magnitude, a rectangle without area, a strength under 1 (`None` with the player's blur off),
+    /// or once the frame's four regions are taken.
+    /// API @API:screen_transparent_background@.
+    fn blur_region(&mut self, rect: [f32; 4], corner_radius: f32, strength: Option<f32>) -> bool {
+        unimplemented!("DrawContext::blur_region")
+    }
     /// Repeats sprite `sprite` across `rect` (`[x, y, w, h]` in GUI pixels) with each tile
     /// sized `size` GUI pixels square, tinted by `argb`. False when the sprite is not in the HUD atlas.
     /// API @API:screen_transparent_background@.
@@ -376,6 +421,37 @@ pub trait DrawContext {
     /// label. `argb` multiplies its colours (`0xFFFFFFFF` leaves them unchanged). Returns `false`
     /// when the surface cannot draw the glyph or the position is not finite.
     fn input_glyph(&mut self, glyph: &InputGlyph, at: [f32; 2], argb: u32) -> bool {
+        false
+    }
+    /// Registers `rect` (`[x, y, w, h]` in GUI pixels) as a controller focus target of `kind` for
+    /// this frame, as the game's own sliders, list rows and tabs register theirs. It draws nothing:
+    /// draw the control yourself. Register what takes input each frame you draw it, from a screen's
+    /// drawing hook (`screen_render_post`); a frame that registers nothing leaves nothing to focus.
+    ///
+    /// A target with the same rectangle as a button drawn this frame
+    /// ([`widget_button`](Self::widget_button)) gives that button the explicit kind. Call
+    /// this after drawing the button to make it a slider, row or tab. A target whose middle the open
+    /// clip ([`push_clip`](Self::push_clip)) cuts away is not registered, so a scrolled list's
+    /// hidden rows stay out of reach until it scrolls them in. A slider's `track` follows the
+    /// translation as `rect` does. True when the target was registered. False, with nothing
+    /// registered, for a rectangle that is not finite or has no area, a slider whose value or
+    /// track is not finite or whose track has no width, a target clipped away, or a kind this game
+    /// doesn't know. A full frame (1,024 targets) also returns false.
+    /// A slider's value is clamped to 0..=1.
+    fn focus_target(&mut self, rect: [f32; 4], kind: FocusKind) -> bool {
+        false
+    }
+    /// Registers `rect` (`[x, y, w, h]` in GUI pixels) as a list drawn this frame, scrolled
+    /// `amount` GUI pixels of `max`, as the game's own lists register theirs: a D-pad step past the
+    /// last row it shows scrolls it on (send the scroll to your list through
+    /// `screen_mouse_scrolled_pre`, as the mouse wheel's) and the focus goes on to the row it
+    /// brings in. Route the right stick's wheel events to the intended list in your
+    /// scroll handler. Register visible rows with [`focus_target`](Self::focus_target).
+    /// It draws nothing. True when the list was registered. False, with nothing registered, for a
+    /// rectangle that is not finite or has no area, an amount or maximum that is not finite, or a
+    /// list with nothing to scroll (`max` 0 or less). A list with its center outside
+    /// the clip or beyond the frame's 1,024 lists returns false too. `amount` is clamped to 0..=`max`.
+    fn scroll_area(&mut self, rect: [f32; 4], amount: f32, max: f32) -> bool {
         false
     }
 
@@ -955,5 +1031,17 @@ pub trait WorldDrawContext {
     ) -> Result<(), InstanceError> {
         let _ = (model, instances);
         unimplemented!("WorldDrawContext::draw_model_instances")
+    }
+    /// Supply a per-frame shader-pack uniform declared by a registered [`RenderPipeline`]'s
+    /// [`PackBinding`]. True when a kept pipeline declares `name` with the type of `value`, whether
+    /// or not a shader pack is active; false, changing nothing, for another name or type.
+    fn set_pack_uniform(&mut self, name: &str, value: PackUniformValue) -> bool {
+        let _ = (name, value);
+        false
+    }
+    /// Report how the active shader pack (if any) is handling `pipeline` in this view.
+    fn pack_override_state(&self, pipeline: RenderPipelineRef) -> PackOverrideState {
+        let _ = pipeline;
+        PackOverrideState::Inactive
     }
 }

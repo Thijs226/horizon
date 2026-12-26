@@ -4,6 +4,7 @@
 use super::{
     Game,
     commands::{Target, execute::Source},
+    editor_overlay::EditorOverlay,
 };
 use horizon_client::{
     containers::BlockEntity,
@@ -17,6 +18,9 @@ use winit::{
     event::{ElementState, KeyEvent},
     keyboard::{KeyCode, PhysicalKey},
 };
+
+/// The most a sign line holds, in UTF-16 units: the sign update packet's limit.
+const LINE_LIMIT: usize = 384;
 
 pub(super) struct SignEditor {
     pub pos: (i32, i32, i32),
@@ -32,7 +36,7 @@ pub(super) struct SignEditor {
 fn sign_box() -> EditBox {
     let mut edit = EditBox::new(0.0, 0.0, 90.0, 9.0);
     edit.bordered = false;
-    edit.max_length = 384;
+    edit.max_length = LINE_LIMIT;
     edit.focused = true;
     edit
 }
@@ -813,6 +817,42 @@ impl Game<'_> {
                 self.sign_change(|edit| edit.insert_text(typed));
             }
         }
+    }
+    /// `ClientHost::set_sign_editor_lines`: each line is emptied and then typed
+    /// a character at a time, so `AbstractSignEditScreen`'s character filter and
+    /// line width decide what stays. False unless the sign editor is the one
+    /// the player's keys reach, or with a line no packet could carry.
+    pub(in crate::game) fn set_sign_editor_lines(&mut self, lines: [String; 4]) -> bool {
+        if self.player.is_none()
+            || self.active_editor_overlay() != Some(EditorOverlay::Sign)
+            || self.loading_overlay_preview_active()
+            || self.edited_sign().is_none()
+            || lines
+                .iter()
+                .any(|text| text.encode_utf16().count() > LINE_LIMIT)
+        {
+            return false;
+        }
+        let Some(focused) = self.sign_edit.as_ref().map(|edit| edit.line) else {
+            return false;
+        };
+        for (line, text) in lines.iter().enumerate() {
+            if let Some(edit) = self.sign_edit.as_mut() {
+                edit.line = line;
+                edit.edit.set_value("");
+            }
+            self.sign_write();
+            for c in text.chars() {
+                let mut utf8 = [0; 4];
+                let typed = c.encode_utf8(&mut utf8);
+                self.sign_change(|edit| edit.insert_text(typed));
+            }
+        }
+        if let Some(edit) = self.sign_edit.as_mut() {
+            edit.line = focused;
+        }
+        self.sign_load();
+        true
     }
     /// Up or down a line: the box writes the line it leaves and loads the next.
     fn sign_move_line(&mut self, by: usize) {

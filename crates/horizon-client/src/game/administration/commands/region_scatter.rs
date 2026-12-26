@@ -43,6 +43,10 @@ pub(in crate::game) struct RemoteSource {
     pub name: Option<String>,
     /// The connection of the player in the sender's hub: the operators' copy of the feedback skips them.
     pub conn: Option<u32>,
+    /// The UUID of the player who typed it, with `name`: a forwarded `/msg`
+    /// is asked of `whisper_recipient` in the region that holds its target,
+    /// which may not hold the sender. None for the server.
+    pub uuid: Option<u128>,
     pub permission: u8,
     pub pos: [f64; 3],
     pub rot: [f32; 2],
@@ -183,6 +187,7 @@ fn runs_at(id: &str, ctx: &Context) -> Runs {
         {
             Runs::Here
         }
+        id if id.starts_with("test.") => Runs::Here,
         _ => Runs::Server,
     }
 }
@@ -233,6 +238,7 @@ fn send_to_player(
     uuid: u128,
     part: &Arc<Part>,
     tx: &Sender<Outcome>,
+    abandoned: Option<&std::sync::atomic::AtomicBool>,
 ) {
     let (part, answer, gone) = (Arc::clone(part), tx.clone(), tx.clone());
     tasks.entity(
@@ -241,6 +247,7 @@ fn send_to_player(
         Some(Box::new(move |_| {
             let _ = gone.send(Outcome::default());
         })),
+        abandoned,
     );
 }
 
@@ -828,6 +835,7 @@ impl Game<'_> {
     /// this game: the region that owns the blocks it reads (`block`, `blocks`, `biome`, `loaded`, `data block`),
     /// or the server thread's game for a stopwatch. A score or storage is read here, from the region's copy of the
     /// global tick's (global_scores.rs). An area two games share is refused.
+    #[inline(never)]
     pub(in crate::game) fn test_home(&self, c: &Context) -> R<Option<RegionId>> {
         if !self.other_games()
             || !self.may_send_on()
@@ -906,6 +914,14 @@ impl Game<'_> {
                     .is_some()
                     .then(|| self.source_display_name().plain()),
                 conn: self.lan_acting,
+                uuid: self.lan_acting.and_then(|conn| {
+                    self.lan_acting_uuid.or_else(|| {
+                        self.lan
+                            .as_ref()
+                            .and_then(|host| host.hub.guest(conn))
+                            .map(|guest| guest.uuid)
+                    })
+                }),
                 permission: self.ui.registries.permission,
                 pos: source.pos,
                 rot: source.rot,
@@ -957,21 +973,26 @@ impl Game<'_> {
             },
         });
         let (tx, rx) = std::sync::mpsc::channel();
+        let abandoned = self.regions.abandoned.as_deref();
         let owed = match plan {
             Plan::Entity(uuid) => {
-                send_to_player(&tasks, uuid, &part, &tx);
+                send_to_player(&tasks, uuid, &part, &tx, abandoned);
                 1
             }
             Plan::Players(uuids) => {
                 for &uuid in &uuids {
-                    send_to_player(&tasks, uuid, &part, &tx);
+                    send_to_player(&tasks, uuid, &part, &tx, abandoned);
                 }
                 uuids.len()
             }
             Plan::All | Plan::Games(_) => {
                 for &id in &ids {
                     let (part, answer) = (Arc::clone(&part), tx.clone());
-                    tasks.region(id, move |region| region.run_scatter_part(&part, answer));
+                    tasks.region(
+                        id,
+                        move |region| region.run_scatter_part(&part, answer),
+                        abandoned,
+                    );
                 }
                 ids.len()
             }
@@ -1249,9 +1270,13 @@ impl Game<'_> {
         let (tx, rx) = std::sync::mpsc::channel();
         for &id in &ids {
             let (tx, picks, src) = (tx.clone(), picks.clone(), src.clone());
-            tasks.region(id, move |g| {
-                let _ = tx.send(g.candidates(&picks, &src));
-            });
+            tasks.region(
+                id,
+                move |g| {
+                    let _ = tx.send(g.candidates(&picks, &src));
+                },
+                self.regions.abandoned.as_deref(),
+            );
         }
         let (answer, told) = std::sync::mpsc::channel();
         self.regions.picks.push(PendingPick {

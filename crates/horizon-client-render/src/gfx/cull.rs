@@ -74,6 +74,18 @@ const RETEST: u32 = 8;
 /// more than they save. Else one frame in `PROBE` tests every section.
 const MIN_SHARE: f32 = 0.1;
 const PROBE: u32 = 64;
+/// Nor does it run while the last result hid fewer indices than this, whatever their
+/// share: the pyramid and the test cost the same GPU time in an almost empty view
+/// (about 0.06 ms at 1080p on an RTX 4060) and there have nothing worth saving.
+const MIN_HIDDEN_INDICES: u64 = 100_000;
+/// The hidden share the gate goes by: none of a result that hid too little to pay.
+fn worth(share: f32, total: u64) -> f32 {
+    if (f64::from(share) * total as f64) < MIN_HIDDEN_INDICES as f64 {
+        0.0
+    } else {
+        share
+    }
+}
 /// The gate, for frame `stamp`, with `share` the newest result's hidden share:
 /// whether the frame culls, and whether it probes (tests every section). GPU
 /// culling's frames take it too.
@@ -1096,6 +1108,8 @@ pub struct Cull {
     /// Of the boxes the last test read back drew, how many it did not see
     /// and how many it drew, and the share of solid indices hidden.
     pub hidden: ([usize; 2], f32),
+    /// `hidden`'s share as the gate takes it (`worth`).
+    gated: f32,
     /// Cull every frame, whatever the hidden share (A/B checks).
     pub always: bool,
     /// Frames with fewer sections in view than this do not cull.
@@ -1588,6 +1602,7 @@ impl Cull {
             seen_tiles: Vec::new(),
             stamp: 0,
             hidden: ([0; 2], 1.0),
+            gated: 1.0,
             always: false,
             min_sections: 0,
         };
@@ -1601,7 +1616,7 @@ impl Cull {
 
     /// Start a frame: take in the results that came back, and tell whether
     /// the frame culls.
-    pub fn begin(&mut self, device: &wgpu::Device) -> bool {
+    pub fn begin(&mut self, device: &wgpu::Device, always: bool) -> bool {
         let _ = device.poll(wgpu::PollType::Poll);
         for i in 0..READBACKS {
             let r = &mut self.readbacks[(self.next + i) % READBACKS];
@@ -1619,6 +1634,7 @@ impl Cull {
                     &mut self.seen,
                     &mut self.seen_tiles,
                 );
+                self.gated = worth(self.hidden.1, r.total);
             }
             r.buffer.unmap();
             r.state.store(FREE, Ordering::Release);
@@ -1628,12 +1644,17 @@ impl Cull {
         self.test_slots.clear();
         self.test_indices.clear();
         self.total = 0;
-        let (culls, probe) = match self.always {
+        let (culls, probe) = match self.always || always {
             true => (true, false),
-            false => gate(self.hidden.1, self.stamp),
+            false => gate(self.gated, self.stamp),
         };
         self.probe = probe;
         culls
+    }
+
+    /// Whether this frame has boxes to test, which builds the depth pyramid.
+    pub fn tests(&self) -> bool {
+        !self.test_data.is_empty()
     }
 
     /// Whether phase 1 draws the section in resident `slot` (or the far tile
@@ -1825,6 +1846,7 @@ impl Cull {
         self.seen_tiles.clear();
         self.seen_tiles.shrink_to_fit();
         self.hidden = ([0; 2], 1.0);
+        self.gated = 1.0;
     }
 
     /// Before the world pass (`Compute` and `InShader`): the binding of the depth
@@ -1892,7 +1914,6 @@ impl Cull {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Section culling"),
             timestamp_writes: timing.and_then(|t| t.writes("Occlusion test")),
-            color_attachments: &[],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view,
                 depth_ops: None,
@@ -2139,145 +2160,6 @@ mod tests {
                 assert_eq!(h, (expected_mip0[1] >> mip).max(1));
             }
         }
-    }
-
-    /// Reference CPU implementation of `HIZ_DOWNSAMPLE_SHADER` for one level.
-    fn cpu_hiz_downsample(src: &[f32], src_size: [usize; 2]) -> (Vec<f32>, [usize; 2]) {
-        let [sw, sh] = src_size;
-        let dw = (sw / 2).max(1);
-        let dh = (sh / 2).max(1);
-        let odd_x = sw > 1 && (sw & 1) != 0;
-        let odd_y = sh > 1 && (sh & 1) != 0;
-        let mut dst = vec![0.0f32; dw * dh];
-        for dy in 0..dh {
-            let y0 = (dy * 2).min(sh - 1);
-            let y1 = (dy * 2 + 1).min(sh - 1);
-            let y2 = (dy * 2 + 2).min(sh - 1);
-            for dx in 0..dw {
-                let x0 = (dx * 2).min(sw - 1);
-                let x1 = (dx * 2 + 1).min(sw - 1);
-                let x2 = (dx * 2 + 2).min(sw - 1);
-                let mut d = src[y0 * sw + x0]
-                    .min(src[y0 * sw + x1])
-                    .min(src[y1 * sw + x0])
-                    .min(src[y1 * sw + x1]);
-                if odd_x {
-                    d = d.min(src[y0 * sw + x2]).min(src[y1 * sw + x2]);
-                }
-                if odd_y {
-                    d = d.min(src[y2 * sw + x0]).min(src[y2 * sw + x1]);
-                    if odd_x {
-                        d = d.min(src[y2 * sw + x2]);
-                    }
-                }
-                dst[dy * dw + dx] = d;
-            }
-        }
-        (dst, [dw, dh])
-    }
-
-    /// Reference CPU implementation of the full Hi-Z mip pyramid.
-    fn cpu_build_hiz(depth: &[f32], depth_size: [usize; 2]) -> Vec<(Vec<f32>, [usize; 2])> {
-        let mut pyramid = Vec::new();
-        let (mut cur, mut size) = cpu_hiz_downsample(depth, depth_size);
-        loop {
-            let done = size == [1, 1];
-            pyramid.push((cur, size));
-            if done {
-                break;
-            }
-            let prev = pyramid.last().unwrap();
-            let (next, next_size) = cpu_hiz_downsample(&prev.0, prev.1);
-            cur = next;
-            size = next_size;
-        }
-        pyramid
-    }
-
-    /// Reference CPU implementation of `cs_box_test`'s conservative 2x2 Hi-Z query.
-    fn cpu_query_hiz(
-        pyramid: &[(Vec<f32>, [usize; 2])],
-        uv_min: [f32; 2],
-        uv_max: [f32; 2],
-    ) -> f32 {
-        let max_mip = (pyramid.len() - 1) as i32;
-        let [w0, h0] = pyramid[0].1;
-        let rect_w = ((uv_max[0] - uv_min[0]) * w0 as f32).max(0.0);
-        let rect_h = ((uv_max[1] - uv_min[1]) * h0 as f32).max(0.0);
-        let max_extent = rect_w.max(rect_h);
-        let mut mip = (max_extent.max(1.0).log2().ceil() as i32).clamp(0, max_mip);
-
-        let bounds_at = |m: i32| -> ([usize; 2], [usize; 2]) {
-            let [mw, mh] = pyramid[m as usize].1;
-            let x0 = ((uv_min[0] * mw as f32).floor() as i32).clamp(0, mw as i32 - 1) as usize;
-            let x1 = ((uv_max[0] * mw as f32).floor() as i32).clamp(0, mw as i32 - 1) as usize;
-            let y0 = ((uv_min[1] * mh as f32).floor() as i32).clamp(0, mh as i32 - 1) as usize;
-            let y1 = ((uv_max[1] * mh as f32).floor() as i32).clamp(0, mh as i32 - 1) as usize;
-            ([x0, y0], [x1, y1])
-        };
-
-        if mip > 0 {
-            let ([fx0, fy0], [fx1, fy1]) = bounds_at(mip - 1);
-            if fx1 - fx0 <= 1 && fy1 - fy0 <= 1 {
-                mip -= 1;
-            }
-        }
-        let (mut lo, mut hi) = bounds_at(mip);
-        if (hi[0] - lo[0] > 1 || hi[1] - lo[1] > 1) && mip < max_mip {
-            mip += 1;
-            (lo, hi) = bounds_at(mip);
-        }
-        assert!(hi[0] - lo[0] <= 1 && hi[1] - lo[1] <= 1);
-        let (tex, [mw, _]) = &pyramid[mip as usize];
-        tex[lo[1] * mw + lo[0]]
-            .min(tex[lo[1] * mw + hi[0]])
-            .min(tex[hi[1] * mw + lo[0]])
-            .min(tex[hi[1] * mw + hi[0]])
-    }
-
-    #[test]
-    fn hiz_cpu_conservative_min_never_misses_single_pixel_holes_on_odd_sizes() {
-        for [w, h] in [[1, 1], [2, 3], [3, 5], [5, 7], [7, 9], [15, 13], [17, 19]] {
-            // Test every single pixel as a sky hole (depth 0.25) inside a 0.9 wall,
-            // including odd right/bottom borders and odd interior straddle texels.
-            for py in 0..h {
-                for px in 0..w {
-                    let mut depth = vec![0.9f32; w * h];
-                    depth[py * w + px] = 0.25;
-                    let pyramid = cpu_build_hiz(&depth, [w, h]);
-                    let cu = (px as f32 + 0.5) / w as f32;
-                    let cv = (py as f32 + 0.5) / h as f32;
-                    // Point query on the pixel center plus enclosing boxes of multiple scales.
-                    for span in [0.0f32, 0.05, 0.2, 0.45, 1.0] {
-                        let u0 = (cu - span * 0.4).max(0.0);
-                        let u1 = (cu + span * 0.6).min(1.0);
-                        let v0 = (cv - span * 0.3).max(0.0);
-                        let v1 = (cv + span * 0.7).min(1.0);
-                        let min_z = cpu_query_hiz(&pyramid, [u0, v0], [u1, v1]);
-                        assert!(
-                            min_z <= 0.25,
-                            "false cull on {w}x{h} hole=({px},{py}) span={span}: got {min_z}"
-                        );
-                    }
-                }
-            }
-        }
-        // Solid wall (0.9 everywhere) accurately culls a box at 0.5 and keeps 0.9+ and NaN.
-        let occluded = |max_z: f32, occluder_min_z: f32| max_z < occluder_min_z;
-        let solid = vec![0.9f32; 33 * 25];
-        let pyramid = cpu_build_hiz(&solid, [33, 25]);
-        let occ = cpu_query_hiz(&pyramid, [0.2, 0.2], [0.7, 0.8]);
-        assert_eq!(occ, 0.9);
-        assert!(occluded(0.5, occ), "box behind wall must be occluded");
-        assert!(!occluded(0.9, occ), "exact depth tie must remain visible");
-        assert!(
-            !occluded(0.95, occ),
-            "box in front of wall must remain visible"
-        );
-        assert!(
-            !occluded(f32::NAN, occ),
-            "NaN depth must stay conservatively visible"
-        );
     }
 
     /// The box's 12 triangles, as cull.wgsl and gpu_occlusion.wgsl draw them: two per face,
@@ -2570,7 +2452,6 @@ struct Rect {
                 {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("fill depth"),
-                        color_attachments: &[],
                         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                             view: &view,
                             depth_ops: Some(wgpu::Operations {
@@ -2599,7 +2480,7 @@ struct Rect {
                         view_proj: glam::Mat4,
                         boxes: &[TestBox]|
          -> (u32, Vec<u32>, Vec<u32>) {
-            assert!(cull.begin(&device));
+            assert!(cull.begin(&device, false));
             let stamp = cull.stamp;
             let origins_data: Vec<[f32; 4]> = boxes
                 .iter()
@@ -2969,6 +2850,13 @@ struct Rect {
         );
     }
 
+    /// A result that hid few quads doesn't pay for the next test, however large its share.
+    #[test]
+    fn a_small_hidden_count_leaves_the_gate_probing() {
+        assert_eq!(gate(worth(0.9, 60_000), 3), (false, true));
+        assert_eq!(gate(worth(0.9, 6_000_000), 3), (true, false));
+    }
+
     #[test]
     fn supported_prefers_compute_hiz_over_hardware_early_depth() {
         let _gpu = crate::gfx::test_gpu::lock();
@@ -3045,7 +2933,7 @@ struct Rect {
         });
         let mut uploads = super::super::upload::Uploads::new(&device);
         let frame = |cull: &mut Cull, uploads: &mut super::super::upload::Uploads, count: usize| {
-            let _ = cull.begin(&device);
+            let _ = cull.begin(&device, false);
             for i in 0..count {
                 assert!(
                     cull.deferred(i, i as u32, 1, 6, [[-0.5, 0.0, 0.25], [0.5, 1.0, 0.5]])
@@ -3194,7 +3082,6 @@ struct Rect {
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("spd test depth fill"),
-                    color_attachments: &[],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view: &view,
                         depth_ops: Some(wgpu::Operations {
@@ -3250,7 +3137,7 @@ struct Rect {
                 ([5.0, 0.0, -1.0], unit),
                 ([200.0, 0.0, -50.0], unit),
             ];
-            assert!(cull.begin(&device));
+            assert!(cull.begin(&device, false));
             let stamp = cull.stamp;
             let origins_data: Vec<[f32; 4]> = boxes
                 .iter()

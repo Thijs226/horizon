@@ -45,6 +45,23 @@ impl Game<'_> {
                     r.painting_variants = painting_variants;
                 }
             }
+            if tags
+                .registries
+                .iter()
+                .any(|r| r.registry == "minecraft:enchantment")
+                && let Some(r) = self.remote.as_ref()
+            {
+                match self.synced_enchantments(&r.registries) {
+                    Ok(enchantments) => {
+                        if let Some(r) = self.remote.as_mut() {
+                            r.enchantments = enchantments;
+                        }
+                    }
+                    Err(why) => {
+                        log::warn!("enchantment registry tags update failed: {why}");
+                    }
+                }
+            }
             self.set_server_items(items);
         }
         self.refresh_server_stonecutting();
@@ -85,6 +102,40 @@ impl Game<'_> {
             let members = |ids: &[i32]| ids.iter().filter_map(|&id| names.name(key, id)).collect();
             let tags = tags.iter().map(|(tag, ids)| (tag.clone(), members(ids)));
             items.set_tags(registry, tags.collect());
+        }
+        items.entity_type_tags_available = r.registries.tags.contains_key("minecraft:entity_type");
+        items.block_entity_type_tags_available = r
+            .registries
+            .tags
+            .contains_key("minecraft:block_entity_type");
+        for (key, target, order) in [
+            (
+                "minecraft:entity_type",
+                &mut items.entity_type_tags,
+                &mut items.entity_type_tag_order,
+            ),
+            (
+                "minecraft:block_entity_type",
+                &mut items.block_entity_type_tags,
+                &mut items.block_entity_type_tag_order,
+            ),
+        ] {
+            let Some(tags) = r.registries.tags.get(key) else {
+                continue;
+            };
+            let mut ordered = std::collections::HashMap::new();
+            for (tag, ids) in tags {
+                let members: Vec<String> =
+                    ids.iter().filter_map(|&id| names.name(key, id)).collect();
+                ordered.insert(tag.clone(), members);
+            }
+            *target = Arc::new(
+                ordered
+                    .iter()
+                    .map(|(tag, members)| (tag.clone(), members.iter().cloned().collect()))
+                    .collect(),
+            );
+            *order = ordered;
         }
         if let Some(entries) = r.registries.registries.get("minecraft:damage_type") {
             let ids = entries.iter().map(|(name, _)| name.clone()).collect();
@@ -154,6 +205,8 @@ mod tests {
         dirt_in_block_tag: Option<bool>,
         stick_in_item_tag: Option<bool>,
         lava_in_fluid_tag: Option<bool>,
+        entity_type_tags: Option<Vec<String>>,
+        block_entity_type_tags: Option<Vec<String>>,
     }
 
     struct Probe(Arc<Mutex<Vec<Seen>>>);
@@ -168,6 +221,13 @@ mod tests {
             let key = |tag| tags.key(&Identifier::parse(tag).unwrap()).unwrap();
             let stick = host.item_key(&Identifier::parse("minecraft:stick").unwrap());
             let items = tags.items(key("test:items"));
+            let listed = |keys: Option<Vec<mod_api::TagKey>>| {
+                keys.map(|keys| {
+                    keys.into_iter()
+                        .map(|key| tags.name(key).unwrap().to_string())
+                        .collect()
+                })
+            };
             self.0.lock().unwrap().push(Seen {
                 cause: event.cause,
                 items: items.map(|keys| keys.into_iter().map(|key| key.id(host)).collect()),
@@ -176,6 +236,8 @@ mod tests {
                 dirt_in_block_tag: host.block_in_tag(block_key("minecraft:dirt"), "test:blocks"),
                 stick_in_item_tag: tags.is_in_tag(stick.unwrap(), key("test:items")),
                 lava_in_fluid_tag: host.fluid_in_tag("minecraft:lava", "test:fluids"),
+                entity_type_tags: listed(tags.entity_type_tags("minecraft:zombie")),
+                block_entity_type_tags: listed(tags.block_entity_type_tags("minecraft:furnace")),
             });
         }
     }
@@ -249,12 +311,38 @@ mod tests {
                         ),
                         ("minecraft:item", "test:items", &["minecraft:stick"]),
                         ("minecraft:fluid", "test:fluids", &["minecraft:lava"]),
+                        (
+                            "minecraft:entity_type",
+                            "test:undead",
+                            &["minecraft:zombie"],
+                        ),
+                        (
+                            "minecraft:block_entity_type",
+                            "test:machines",
+                            &["minecraft:furnace"],
+                        ),
                     ],
                 ));
                 assert!(seen.lock().unwrap().is_empty());
                 assert!(game.native_tag_items().is_none());
 
                 game.handle_packet(login()).unwrap();
+                // The parser answers only in a world, which the client is in once it has a player.
+                game.player = Some(
+                    crate::game::PlayerMotion::new(
+                        game.motion,
+                        horizon_core::geometry::Vec3::new(0.5, 64.0, 0.5),
+                    )
+                    .unwrap(),
+                );
+                let coolant = game
+                    .recipe_fluid_ingredient(r##""#test:fluids""##)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    coolant.fluids(),
+                    [mod_api::__private::fluid_key("minecraft:lava").unwrap()]
+                );
                 let received = TagsUpdateCause::ClientPacketReceived {
                     integrated_server: false,
                 };
@@ -268,6 +356,8 @@ mod tests {
                         dirt_in_block_tag: Some(true),
                         stick_in_item_tag: Some(true),
                         lava_in_fluid_tag: Some(true),
+                        entity_type_tags: names(&["test:undead"]),
+                        block_entity_type_tags: names(&["test:machines"]),
                     }]
                 );
 
@@ -292,8 +382,190 @@ mod tests {
                         dirt_in_block_tag: Some(true),
                         stick_in_item_tag: Some(false),
                         lava_in_fluid_tag: Some(true),
+                        entity_type_tags: names(&["test:undead"]),
+                        block_entity_type_tags: names(&["test:machines"]),
                     }
                 );
+            });
+        });
+    }
+
+    /// The integrated owner uses the mod tag view even though its gameplay
+    /// item table is still the prepared one. A received item registry,
+    /// including an empty one, replaces the previous membership before the notice.
+    #[test]
+    #[ignore = "daily"]
+    fn integrated_enchantment_support_reads_the_received_item_tags() {
+        use mod_api::__private::{ModPhase, PhaseOwner, current_phase};
+        use mod_api::{ClientHost, ClientTickPreEvent};
+
+        type Notice = (TagsUpdateCause, Option<Vec<String>>);
+        type Facts = (bool, bool);
+        struct EnchantmentProbe {
+            notices: Arc<Mutex<Vec<Notice>>>,
+            facts: Arc<Mutex<Vec<Facts>>>,
+        }
+        #[mod_api::__subscriptions]
+        impl Hooks for EnchantmentProbe {
+            fn tags_updated(&self, host: HostSide<'_>, event: &mut TagsUpdatedEvent) {
+                let HostSide::Client(host) = host else {
+                    return;
+                };
+                assert_eq!(current_phase(), ModPhase::Reloading);
+                let host: &dyn mod_api::Host = &*host;
+                let tags = host.tags();
+                let key = tags
+                    .key(&Identifier::parse("minecraft:enchantable/sharp_weapon").unwrap())
+                    .unwrap();
+                let members = tags
+                    .items(key)
+                    .map(|keys| keys.into_iter().map(|key| key.id(host)).collect());
+                self.notices.lock().unwrap().push((event.cause, members));
+            }
+            fn client_tick_pre(&self, host: &mut dyn ClientHost, _: &mut ClientTickPreEvent) {
+                assert_eq!(current_phase(), ModPhase::World);
+                let sword = host
+                    .item_key(&Identifier::parse("minecraft:diamond_sword").unwrap())
+                    .unwrap();
+                let stick = host
+                    .item_key(&Identifier::parse("minecraft:stick").unwrap())
+                    .unwrap();
+                self.facts.lock().unwrap().push((
+                    host.enchantment_supports("minecraft:sharpness", sword),
+                    host.enchantment_supports("minecraft:sharpness", stick),
+                ));
+            }
+        }
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        let facts = Arc::new(Mutex::new(Vec::new()));
+        let mods = vec![ModEntry::new(
+            "enchantment_tag_probe",
+            Box::new(EnchantmentProbe {
+                notices: notices.clone(),
+                facts: facts.clone(),
+            }),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            with_client_game(|game| {
+                let (pipe, _server) = horizon_protocol::connection::Pipe::pair();
+                game.connect_local(pipe, "EnchantmentTagTest").unwrap();
+                game.handle_packet(login()).unwrap();
+                // Model the owner window's attachment to its server, without
+                // starting a second game; the real packet handler installs tags.
+                let window = crate::game::integrated::serve_in_place(game);
+                game.serving = None;
+                game.integrated = Some(window);
+                let builtin = game.remote.as_ref().unwrap().builtin.clone();
+                notices.lock().unwrap().clear();
+                // The fixture stops short of opening the world. Model the
+                // active client phase that an actual tick uses, while each
+                // tags_updated notice still enters its own Reloading scope.
+                let _world = PhaseOwner::scope(ModPhase::World);
+                game.mod_phase = PhaseOwner::new(ModPhase::World);
+                game.native_client_tick_pre();
+
+                for (i, tags) in [
+                    update(
+                        &builtin,
+                        &[("minecraft:block", "test:blocks", &["minecraft:stone"])],
+                    ),
+                    update(
+                        &builtin,
+                        &[(
+                            "minecraft:item",
+                            "minecraft:enchantable/sharp_weapon",
+                            &["minecraft:stick"],
+                        )],
+                    ),
+                    update(
+                        &builtin,
+                        &[("minecraft:item", "minecraft:enchantable/sharp_weapon", &[])],
+                    ),
+                    UpdateTags {
+                        registries: vec![RegistryTags {
+                            registry: "minecraft:item".into(),
+                            tags: Vec::new(),
+                        }],
+                    },
+                    update(
+                        &builtin,
+                        &[("minecraft:block", "test:blocks", &["minecraft:dirt"])],
+                    ),
+                    update(
+                        &builtin,
+                        &[("minecraft:item", "test:other", &["minecraft:stick"])],
+                    ),
+                    update(
+                        &builtin,
+                        &[(
+                            "minecraft:item",
+                            "minecraft:enchantable/sharp_weapon",
+                            &["minecraft:diamond_sword"],
+                        )],
+                    ),
+                    update(
+                        &builtin,
+                        &[(
+                            "minecraft:item",
+                            "minecraft:enchantable/sharp_weapon",
+                            &["minecraft:stick"],
+                        )],
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    game.handle_packet(C::UpdateTags(tags)).unwrap();
+                    assert_eq!(current_phase(), ModPhase::World);
+                    assert_eq!(notices.lock().unwrap().len(), i + 1);
+                    assert_eq!(game.remote.as_ref().unwrap().has_item_tags, i != 0);
+                    game.native_client_tick_pre();
+                }
+                let cause = TagsUpdateCause::ClientPacketReceived {
+                    integrated_server: true,
+                };
+                assert_eq!(
+                    *notices.lock().unwrap(),
+                    [
+                        (cause, names(&[])),
+                        (cause, names(&["minecraft:stick"])),
+                        (cause, names(&[])),
+                        (cause, names(&[])),
+                        (cause, names(&[])),
+                        (cause, names(&[])),
+                        (cause, names(&["minecraft:diamond_sword"])),
+                        (cause, names(&["minecraft:stick"])),
+                    ],
+                );
+                // Enchantment support is a ClientSetup read, unavailable in
+                // Reloading. Assert the real next tick's active-world query.
+                assert_eq!(
+                    *facts.lock().unwrap(),
+                    [
+                        (true, false), // prepared baseline, before any packet
+                        (true, false), // block-only packet, no item registry
+                        (false, true),
+                        (false, false),
+                        (false, false),
+                        (false, false),
+                        (false, false),
+                        (true, false),
+                        (false, true),
+                    ],
+                    "active integrated enchantment support after tag packets",
+                );
+                // This narrow mod query must not install a different gameplay table.
+                assert!(game.server_items.is_none());
+                let _ = game.integrated.take();
+                let _ = game.remote.take();
+                let sword = mod_api::__private::item_key("minecraft:diamond_sword").unwrap();
+                let stick = mod_api::__private::item_key("minecraft:stick").unwrap();
+                assert!(game.enchantment_supports("minecraft:sharpness", sword));
+                assert!(!game.enchantment_supports("minecraft:sharpness", stick));
+                game.native_client_tick_pre();
+                assert_eq!(facts.lock().unwrap().len(), 10);
+                assert_eq!(facts.lock().unwrap().last(), Some(&(true, false)));
             });
         });
     }

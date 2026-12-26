@@ -181,10 +181,10 @@ fn claim_the_ground_over(
     let Some(anticheat) = hub.anticheat.as_deref() else {
         return 0.0;
     };
-    hub.guests[0].anticheat.vl(
+    hub.guests[0].anticheat.vl_at(
         &anticheat.config,
         horizon_anticheat::Check::Ground,
-        hub.ticks,
+        anticheat.now_ms(hub.ticks),
     )
 }
 
@@ -213,7 +213,8 @@ fn a_ground_claim_without_a_position_is_judged_while_the_server_has_the_player_f
     // The same claim again at the same spot, with a turn of the head or without: dropped, but
     // flagged only once.
     let claims = vec![on_the_ground(), turned(30.0), on_the_ground(), turned(60.0)];
-    assert_eq!(claim_the_ground(&mut hub, claims), 1.0, "flagged once");
+    let level = claim_the_ground(&mut hub, claims);
+    assert!(level > 0.9 && level <= 1.0, "flagged once: {level}");
     let g = &hub.guests[0];
     assert_eq!(g.position, [0.0, 63.5, 0.0]);
     assert!(!g.on_ground, "the claims were dropped");
@@ -762,4 +763,26 @@ fn without_the_anticheat_a_floating_claim_is_told_as_vanilla_does() {
     next_tick(&mut hub, 1);
     claim_the_ground(&mut hub, vec![on_the_ground()]);
     assert!(corrected(&rx).is_empty(), "not again within 200 ticks");
+}
+
+#[test]
+fn a_ground_claim_of_a_guest_a_mod_holds_up_stands() {
+    // Carried down by something only a mod knows, claiming the ground on the way.
+    for held in [false, true] {
+        let mut hub = standing(false, vec![to(63.5, 0)]);
+        hub.set_anticheat(quiet());
+        claim_the_ground(&mut hub, Vec::new());
+        next_tick(&mut hub, 1);
+        if held {
+            assert!(hub.hold_up(hub.guests[0].conn));
+        }
+        let level = claim_the_ground(&mut hub, vec![to(63.0, 1)]);
+        assert_eq!(hub.guests[0].on_ground, held);
+        assert_eq!(level == 0.0, held, "{level}");
+        // The mod let go: the ground it vouched for doesn't excuse a later claim at that height.
+        next_tick(&mut hub, 2);
+        let before = claim_the_ground(&mut hub, Vec::new());
+        let after = claim_the_ground(&mut hub, vec![moved_to(0.1, 63.0, 1)]);
+        assert!(after > before, "held {held}: {before} {after}");
+    }
 }

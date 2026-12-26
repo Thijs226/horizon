@@ -7,6 +7,7 @@ use horizon_client::{
     hud::HudBatch,
     lang,
     options_ui::{Event, Page},
+    screen_narrator::InputType,
     window::{FrameContext, InactivityFpsLimit, framerate_limit},
 };
 use serde_json::{Value, json};
@@ -373,6 +374,8 @@ impl Game<'_> {
             .renderer
             .as_ref()
             .map_or(Default::default(), |r| r.output());
+        self.ui.options.nav_focus = self.pad_focus_rect();
+        self.ui.options.mouse_input = self.narration.input_type() == InputType::Mouse;
         self.ui
             .options
             .draw_background(&self.settings, output, batch, &self.gui.atlas);
@@ -508,14 +511,29 @@ impl Game<'_> {
         self.ui.options = ui;
         self.handle_option_events(events)
     }
-    /// Ctrl+A/C/V/X in the options' search boxes; false when none has focus.
+    /// Text the window's input method, a pad's keyboard or `horizon-ctl` types into the
+    /// options; a mod's text field keeps it at once.
+    pub(super) fn options_type_text(&mut self, text: &str) {
+        self.ui.options.type_text(&self.gui.atlas, text);
+        self.keep_typed_setting();
+    }
+    fn keep_typed_setting(&mut self) {
+        let events = self.ui.options.take_typed(&mut self.settings);
+        if let Err(error) = self.handle_option_events(events) {
+            log::warn!("keeping a typed setting failed: {error:#}");
+        }
+    }
+    /// Ctrl+A/C/V/X in the options' text boxes; false when none has focus.
     pub(super) fn options_shortcut(
         &mut self,
         shortcut: horizon_client::clipboard::EditShortcut,
     ) -> bool {
-        self.ui
+        let handled = self
+            .ui
             .options
-            .shortcut(&self.gui.atlas, shortcut, &mut self.clipboard)
+            .shortcut(&self.gui.atlas, shortcut, &mut self.clipboard);
+        self.keep_typed_setting();
+        handled
     }
     pub(super) fn options_scroll(&mut self, amount: f32) -> Result<()> {
         let cursor = self.cursor.input();
@@ -730,17 +748,6 @@ impl Game<'_> {
                     self.confirm_trusted_link(ACCESSIBILITY_HELP_LINK, Screen::Options)
                 }
                 Event::Narrator => self.narrator_status_changed(),
-                Event::OpenStudioReplay(path) => {
-                    let path = path.to_string_lossy().to_string();
-                    if let Err(e) = self.open_studio_replay(&path) {
-                        log::warn!("Horizon Studio: could not open {path}: {e}");
-                    }
-                }
-                Event::OpenStudioFolder => {
-                    let dir = std::path::PathBuf::from("recordings");
-                    let _ = std::fs::create_dir_all(&dir);
-                    super::packs::open_folder(&dir);
-                }
             }
         }
         Ok(())

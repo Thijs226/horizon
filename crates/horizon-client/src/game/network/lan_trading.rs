@@ -657,7 +657,11 @@ impl Game<'_> {
         // `retained_inputs`, a held cursor restored below. Only what remains
         // in the slots and on the cursor drops.
         let dead = self.lan.as_mut().and_then(|host| {
-            let gi = host.hub.guests.iter().position(|g| g.conn == conn && g.dead)?;
+            let gi = host
+                .hub
+                .guests
+                .iter()
+                .position(|g| g.conn == conn && g.dead)?;
             let gm = host
                 .play
                 .get_mut(&conn)?
@@ -1266,7 +1270,8 @@ mod tests {
         with_game(|game| {
             let (villager, rx, first) = open_trade(game, 1);
 
-            // MerchantOffers packets (id 53) the guest was sent since last asked.
+            // MerchantOffers packets the guest was sent since last asked.
+            let offers = u8::try_from(horizon_protocol::ids::play::clientbound::MERCHANT_OFFERS);
             let sent_offers = || {
                 let mut n = 0;
                 while let Ok(out) = rx.try_recv() {
@@ -1275,7 +1280,10 @@ mod tests {
                         horizon_client::lan::Out::Packets(bodies) => bodies,
                         _ => Vec::new(),
                     };
-                    n += bodies.iter().filter(|b| b.first() == Some(&53)).count();
+                    n += bodies
+                        .iter()
+                        .filter(|b| b.first() == offers.as_ref().ok())
+                        .count();
                 }
                 n
             };
@@ -1306,12 +1314,9 @@ mod tests {
                     .unwrap()
             );
             assert_eq!(sent_offers(), 3);
-            // The mob still has the old offers; the screen has the new ones.
-            assert_eq!(
-                game.mobs[0].extra.trade.as_ref().unwrap().offers,
-                vec![first]
-            );
+            // The mob and the open screen have the one list of offers, as in vanilla.
             let live = vec![changed.clone(), second.clone()];
+            assert_eq!(game.mobs[0].extra.trade.as_ref().unwrap().offers, live);
             assert_eq!(villager.offers(game), Some(live.try_into_api().unwrap()));
             assert_eq!(villager.xp(game), Some(40));
             assert_eq!(villager.level(game), Some(3));
@@ -1562,10 +1567,14 @@ mod tests {
                 count: wheat.count,
                 actor: Actor::Server,
                 source: MintSource::Command,
-                at: Location::PlayerSlot { player: 12, slot: 0 },
+                at: Location::PlayerSlot {
+                    player: 12,
+                    slot: 0,
+                },
             });
             assert!(
-                sink.query_as(0, &Query::Quarantine(wheat.stack_id), 1, Actor::Server).lines[0]
+                sink.query_as(0, &Query::Quarantine(wheat.stack_id), 1, Actor::Server)
+                    .lines[0]
                     .ends_with("held.")
             );
             let wheat_id = wheat.stack_id.raw();

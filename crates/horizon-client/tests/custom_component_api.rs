@@ -100,6 +100,13 @@ fn registration_limits_and_defaults_are_bound_to_the_connection() {
     )
     .unwrap();
     let known = known_components(&base).unwrap();
+    let tab = scratch.join("good/data/good/horizon/creative_tab/all.json");
+    fs::create_dir_all(tab.parent().unwrap()).unwrap();
+    fs::write(
+        tab,
+        r#"{"title":"All","icon":"minecraft:stone","items":["minecraft:stone","minecraft:stone"]}"#,
+    )
+    .unwrap();
     let good = make(
         "good",
         r#"{"sample:a":{"value":5},"!minecraft:repairable":{}}"#,
@@ -139,8 +146,13 @@ fn registration_limits_and_defaults_are_bound_to_the_connection() {
     let blockstates = base.join("assets/minecraft/blockstates");
     fs::create_dir_all(&blockstates).unwrap();
     fs::write(blockstates.join("stone.json"), "{}").unwrap();
+    // A creative tab's stacks take a mod's own types, with the same value limits.
+    let stacks = &mut accepted[0].content.creative_tabs[0].items;
+    stacks[0].components = Some(Tag::compound([("sample:a", Tag::Int(5))]));
+    let negative_zero = Tag::Double((-0.0_f64).to_bits());
+    stacks[1].components = Some(Tag::compound([("sample:a", negative_zero)]));
     let out = scratch.join("out");
-    build(
+    let warnings = build(
         &base,
         Path::new(""),
         &accepted,
@@ -152,6 +164,11 @@ fn registration_limits_and_defaults_are_bound_to_the_connection() {
         ),
     )
     .unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("good:all: items[1] minecraft:stone left out: component sample:a"),
+        "{warnings:?}"
+    );
     let items: serde_json::Value =
         serde_json::from_slice(&fs::read(out.join("items.json")).unwrap()).unwrap();
     assert_eq!(

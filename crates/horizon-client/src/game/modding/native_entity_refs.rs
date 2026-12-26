@@ -640,7 +640,10 @@ impl Game<'_> {
         }
         let state = self.world.block(pos[0], pos[1], pos[2]);
         let at = horizon_core::position::BlockPos::new(pos[0], pos[1], pos[2]);
-        Some(self.with_level(|_, level, _| level.block_drops_of(at, state, tool, entity)))
+        let mut drops =
+            self.with_level(|_, level, _| level.block_drops_of(at, state, tool, entity));
+        self.search_drop_maps(&mut drops, Some(pos.map(|v| f64::from(v) + 0.5)), false);
+        Some(drops)
     }
     /// One roll of the world's loot table `table` (`LootTable.getRandomItems`) with `origin` as
     /// ORIGIN, `tool` as TOOL and `entity` as THIS_ENTITY when given: the context
@@ -667,7 +670,7 @@ impl Game<'_> {
             self.native_entity_target(entity)?;
         }
         let place = self.loot_place_at(origin, None);
-        horizon_world::loot::with_native_loot_place(place, || {
+        let mut drops = horizon_world::loot::with_native_loot_place(place, || {
             let this_entity = entity.is_some();
             match world_items!(self).loot_sequence(table) {
                 Some(sequence) => {
@@ -681,7 +684,9 @@ impl Game<'_> {
                     &mut self.world.random,
                 ),
             }
-        })
+        })?;
+        self.search_drop_maps(&mut drops, Some(origin), false);
+        Some(drops)
     }
     /// Set a block through Level.setBlock. Typed errors distinguish stale/unavailable
     /// levels; Ok(false) preserves vanilla's position/no-change refusal.
@@ -913,6 +918,7 @@ impl Game<'_> {
             let changed = b.destroy_block(level, ticks, at, drop);
             (changed, level.drop_into.take().unwrap_or_default())
         });
+        self.search_drop_maps(&mut drops, Some(pos.map(|v| f64::from(v) + 0.5)), false);
         let _ = self.process_level_events();
         if changed && collect && self.provenance_on() {
             use horizon_core::provenance::{Actor, MintSource};
@@ -954,6 +960,7 @@ impl Game<'_> {
             let changed = b.destroy_block_with_entity(level, ticks, at, drop, breaker.is_some());
             (changed, level.drop_into.take().unwrap_or_default())
         });
+        self.search_drop_maps(&mut drops, Some(pos.map(|v| f64::from(v) + 0.5)), false);
         // The primary `block_destroy` event is posted when the queued level events
         // process, with this breaker as its source; the neighbour events the break
         // cascades post sourceless from inside the update, as in vanilla.
@@ -1423,17 +1430,11 @@ impl Game<'_> {
                 .iter()
                 .find(|a| a.id == id)
                 .map(|a| a.health > 0.0),
-            Target::Dragon(id) => self
-                .dragon
-                .as_ref()
-                .filter(|d| d.id == id)
-                .map(|d| d.alive()),
+            Target::Dragon(id) => self.dragon.get(id).map(|d| d.alive()),
             // A part is an entity for as long as its parent is, and the walk
             // never finds it, so the fallback below would call a dead
             // dragon's parts alive.
-            Target::DragonPart(id) => self
-                .resident_dragon_part(id)
-                .map(|(d, _)| d.alive()),
+            Target::DragonPart(id) => self.resident_dragon_part(id).map(|(d, _)| d.alive()),
             _ => match self.native_walk_entity(entity.id()) {
                 Some(h) => Some(super::entity::with_entity!(self, h, e => e.is_alive())),
                 None => Some(true),
@@ -1819,11 +1820,29 @@ pub(super) mod tests {
         }
     }
 
-    /// Bind the fixture body's canonical identity before configuring its acting context.
+    /// The chunks a join around the origin waits for: the 7x7 around its spawn
+    /// (`PrepareSpawnTask`), wherever in the chunks beside the origin that is.
+    pub(in crate::game) fn load_join_area(game: &mut super::Game<'_>) {
+        for x in -4..=4 {
+            for z in -4..=4 {
+                if !game.world.chunks.contains_key(&(x, z)) {
+                    let chunk = horizon_client::chunk::Chunk::empty(x, z);
+                    game.world.chunks.insert((x, z), std::sync::Arc::new(chunk));
+                }
+            }
+        }
+    }
+
+    /// Bind the fixture body's canonical identity, giving a fixture without a player a body,
+    /// before configuring its acting context.
     pub(in crate::game) fn bind_local_player(game: &mut super::Game<'_>, id: u32, uuid: u128) {
         game.next_entity = game.next_entity.max(id);
-        game.player.as_mut().expect("fixture player body").entity_id =
-            i32::try_from(id).expect("fixture entity ID fits the protocol");
+        let motion = game.motion;
+        let body = game.player.get_or_insert_with(|| {
+            horizon_client::motion::PlayerMotion::new(motion, horizon_core::geometry::Vec3::ZERO)
+                .unwrap()
+        });
+        body.entity_id = i32::try_from(id).expect("fixture entity ID fits the protocol");
         game.level.player_uuid = Some(horizon_client::lan::playerdata::uuid_ints(uuid));
         game.bind_local_player_residency();
         game.lan_acting_entity = Some(id);
@@ -2154,6 +2173,7 @@ pub(super) mod tests {
             assert!(!survives(game, "minecraft:stone"));
             // A client's copy of the level does not ask the part.
             game.options.dedicated = None;
+            game.options.execution_role = crate::game::execution_role::ExecutionRole::Client;
             assert!(!survives(game, "minecraft:glass"));
             assert!(survives(game, "minecraft:grass_block"));
         });
@@ -2269,8 +2289,16 @@ pub(super) mod tests {
             // needs a pickaxe (furnace 3.5, cobblestone 2.0).
             for (state, progress, what) in [
                 (lit("true"), 1.0_f32, "lit furnace: the part's answer"),
-                (lit("false"), 1.0 / 3.5 / 100.0, "unlit furnace: unanswered, vanilla's"),
-                (registry.default_state("minecraft:stone").unwrap(), 0.0, "stone: negative is 0"),
+                (
+                    lit("false"),
+                    1.0 / 3.5 / 100.0,
+                    "unlit furnace: unanswered, vanilla's",
+                ),
+                (
+                    registry.default_state("minecraft:stone").unwrap(),
+                    0.0,
+                    "stone: negative is 0",
+                ),
                 // Dirt by hand: 1 / 0.5 / 30 vanilla, halved by the part.
                 (
                     registry.default_state("minecraft:dirt").unwrap(),
@@ -2302,7 +2330,11 @@ pub(super) mod tests {
                 inside: false,
                 pos,
                 face: [0, 1, 0],
-                point: [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 1.0, f64::from(pos[2]) + 0.5],
+                point: [
+                    f64::from(pos[0]) + 0.5,
+                    f64::from(pos[1]) + 1.0,
+                    f64::from(pos[2]) + 0.5,
+                ],
             };
             game.left = true;
             let bedrock = registry.default_state("minecraft:bedrock").unwrap();
@@ -2448,6 +2480,7 @@ pub(super) mod tests {
 
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
+            game.install_live_features();
             game.world
                 .chunks
                 .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
@@ -2601,7 +2634,10 @@ pub(super) mod tests {
             assert_ne!(game.world.block(0, 64, 0), wheat, "the crop grew");
             assert!(!game.level_bone_meal(level, [5, 64, 5]), "stone");
             assert!(!game.level_bone_meal_flower(level, [5, 64, 5]), "stone");
-            assert!(!game.level_bone_meal_flower(level, [100_000, 64, 0]), "unloaded");
+            assert!(
+                !game.level_bone_meal_flower(level, [100_000, 64, 0]),
+                "unloaded"
+            );
             assert!(!game.level_bone_meal(level, [100_000, 64, 0]), "unloaded");
 
             let current = usize::from(game.world.chunks[&(0, 0)].biome(0, 64, 0));
@@ -2959,7 +2995,7 @@ pub(super) mod tests {
     fn neighbor_changed_writes_blocks_immediately_and_bounds_recursion() {
         use mod_api::{
             BlockKey, BlockPart, BlockUpdateFlags, Hooks, LevelWriteHost, ModEntry, Mods,
-            NeighborChangedEvent, Registrar, RegistrationContext,
+            NeighborChangedV2Event, Registrar, RegistrationContext,
         };
         use std::sync::{
             Arc,
@@ -2971,10 +3007,10 @@ pub(super) mod tests {
         }
         #[mod_api::horizon_part]
         impl BlockPart for ImmediateToggle {
-            fn neighbor_changed(
+            fn neighbor_changed_v2(
                 &self,
                 level: &mut dyn LevelWriteHost,
-                event: &mut NeighborChangedEvent,
+                event: &mut NeighborChangedV2Event,
             ) {
                 let pos = [event.pos.x, event.pos.y, event.pos.z];
                 if level.has_neighbor_signal(pos)
@@ -2998,10 +3034,10 @@ pub(super) mod tests {
         }
         #[mod_api::horizon_part]
         impl BlockPart for PingPong {
-            fn neighbor_changed(
+            fn neighbor_changed_v2(
                 &self,
                 level: &mut dyn LevelWriteHost,
-                event: &mut NeighborChangedEvent,
+                event: &mut NeighborChangedV2Event,
             ) {
                 self.calls.fetch_add(1, Ordering::Relaxed);
                 let target = if event.state.block() == self.other {
@@ -3094,7 +3130,9 @@ pub(super) mod tests {
                 // 1. Immediate same-tick block write: powering glass toggles the lamp at
                 //    `lamp_pos` synchronously inside `neighbor_changed`, with no scheduled tick.
                 game.world.set(6, 64, 4, glass).unwrap();
-                game.world.set(lamp_pos[0], lamp_pos[1], lamp_pos[2], unlit_lamp).unwrap();
+                game.world
+                    .set(lamp_pos[0], lamp_pos[1], lamp_pos[2], unlit_lamp)
+                    .unwrap();
                 assert!(game.native_set_block(&dimension, [6, 64, 5], redstone, 3));
                 assert_eq!(
                     game.world.block(lamp_pos[0], lamp_pos[1], lamp_pos[2]),
@@ -3822,6 +3860,7 @@ pub(super) mod tests {
                         tick_count: 0,
                         invulnerable: false,
                         invulnerable_time: 0,
+                        no_gravity: false,
                         impulse: Default::default(),
                         spawn_extra_particles_on_fall: false,
                     });
@@ -4064,6 +4103,8 @@ pub(super) mod tests {
             let joined = |game: &mut super::super::Game<'_>, force| {
                 let host = game.lan.as_mut().unwrap();
                 host.hub.config.default_game_mode = 0;
+                // `IntegratedServer.getForcedGameType` forces no mode on an unpublished world.
+                host.hub.config.integrated = false;
                 host.hub.config.force_game_mode = force;
                 host.hub
                     .update_guest(13, |g| {
@@ -5443,13 +5484,8 @@ pub(super) mod tests {
             game.level_block_shape(level, state, [0, 64, 0], kind)
                 .unwrap()
         };
-        game.inventory[game.selected] = Some(horizon_client::items::ItemStack {
-            stack_id: horizon_core::provenance::StackId::NONE,
-            item: "minecraft:light".into(),
-            count: 1,
-            damage: 0,
-            extra: None,
-        });
+        game.inventory[game.selected] =
+            Some(horizon_client::items::ItemStack::new("minecraft:light", 1));
         assert!(shape(&mut game, "minecraft:light", BlockShapeKind::Outline).is_empty());
         assert_eq!(
             game.outline_boxes([0, 64, 0]),
@@ -5582,7 +5618,6 @@ pub(super) mod tests {
             .default_state("minecraft:air")
             .unwrap();
         // Exercise the generated typed boundary, not only the native engine-input helpers.
-        use crate::game::api_values::TryIntoApi;
         let api_stone: mod_api::BlockState = stone.try_into_api().unwrap();
         let invalid: mod_api::BlockState =
             mod_api::BlockStateRecord::new(api_stone.block(), u16::MAX).into();
@@ -5766,13 +5801,10 @@ pub(super) mod tests {
             else {
                 panic!("chest block entity missing")
             };
-            items[0] = Some(horizon_client::items::ItemStack {
-                stack_id: horizon_core::provenance::StackId::NONE,
-                item: "minecraft:diamond".into(),
-                count: 3,
-                damage: 0,
-                extra: None,
-            });
+            items[0] = Some(horizon_client::items::ItemStack::new(
+                "minecraft:diamond",
+                3,
+            ));
         };
         assert_eq!(
             game.level_set_block(level, [0, 64, 0], chest, flags),
@@ -6633,12 +6665,8 @@ pub(super) mod tests {
         use horizon_client::entities::ArmorStand;
         use horizon_core::geometry::Vec3;
         with_game(|game| {
-            let mut boat = crate::game::boats::Boat::new(
-                21,
-                "oak".into(),
-                Vec3::new(0.5, 64.0, 0.5),
-                0.0,
-            );
+            let mut boat =
+                crate::game::boats::Boat::new(21, "oak".into(), Vec3::new(0.5, 64.0, 0.5), 0.0);
             boat.pitch = 30.0;
             boat.previous_pitch = 10.0;
             game.boats.push(boat);
@@ -6661,9 +6689,8 @@ pub(super) mod tests {
         use horizon_client::motion::PlayerMotion;
         use horizon_core::geometry::Vec3;
         with_game(|game| {
-            game.player = Some(
-                PlayerMotion::new(game.motion, Vec3::new(102.0, 64.0, 50.0)).unwrap(),
-            );
+            game.player =
+                Some(PlayerMotion::new(game.motion, Vec3::new(102.0, 64.0, 50.0)).unwrap());
             game.previous_position = Vec3::new(0.0, 64.0, 0.0);
             game.rope_rot_old = (11.0, 12.0);
             // Not `bind_local_player`: registering the LocalPlayer residency
@@ -6769,7 +6796,7 @@ pub(in crate::game) fn face_sturdy_in(
         use horizon_client::collisions::SceneCollisions;
         use horizon_world::{block_support::SupportType, dynamic_support::DynamicSupport};
         let binding = collision;
-        let dynamic = DynamicSupport::from_state(binding.registry().state(state)?).ok()??;
+        let dynamic = DynamicSupport::of(binding.registry(), state).ok()??;
         let mut scene = SceneCollisions {
             world,
             binding,

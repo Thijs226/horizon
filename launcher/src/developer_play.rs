@@ -64,10 +64,7 @@ pub(crate) fn command(
         }
         cmd.envs(env);
         // Still play, offline, and say why.
-        found.notice = match offline {
-            Some(e) => Some(format!("Playing offline: {e}")),
-            None => account::take_unsaved(),
-        };
+        found.notice = offline.map(|e| format!("Playing offline: {e}"));
     } else {
         horizon_launcher::developer_offline::require_capability(&tag)?;
         horizon_launcher::developer_offline::mark(&mut cmd);
@@ -113,10 +110,7 @@ pub(crate) fn command(
     let launch = instance.launch.clone();
     // A pack's carried mods are read whole for its profile.
     let profile = move |cmd: &mut std::process::Command| {
-        match &pack {
-            Some(work) => horizon_launcher::modpacks::apply_profile(cmd, work)?,
-            None => instances::apply(cmd, &instance)?,
-        }
+        instances::apply(cmd, &instance)?;
         cmd.args(after);
         cmd.envs(vars.iter().map(|(k, v)| (k, v)));
         Ok(())

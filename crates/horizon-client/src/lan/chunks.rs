@@ -9,6 +9,7 @@ use crate::{
     section_mask::SectionMask,
 };
 use horizon_core::nbt::{Compound, Tag};
+use horizon_core::paletted::PalettedContainer;
 use horizon_protocol::{
     buf::{BitSet, Codec, List, Writer, check_network_nbt, set_bit},
     chunk::{BLOCKS, BlockEntityInfo, ChunkData, Heightmaps, LightData, Paletted, Strategy},
@@ -34,80 +35,22 @@ const ENTITY: u8 = 4;
 /// clients get of it; none sends no tag.
 pub type ModUpdateTag = fn([i32; 3], mod_api::LevelRef, &ModBlockEntity) -> Option<Compound>;
 
-/// The vanilla block entity type of a block (BlockEntityType.validBlocks).
-pub fn block_entity_type(name: &str) -> Option<&'static str> {
-    if crate::block_entity_types::factory_valid(name) == Some(false) {
-        return None;
-    }
-    let n = crate::block_entity_types::factory_block(name).strip_prefix("minecraft:")?;
-    Some(match n {
-        "chest" => "minecraft:chest",
-        "trapped_chest" => "minecraft:trapped_chest",
-        "ender_chest" => "minecraft:ender_chest",
-        "barrel" => "minecraft:barrel",
-        "furnace" => "minecraft:furnace",
-        "blast_furnace" => "minecraft:blast_furnace",
-        "smoker" => "minecraft:smoker",
-        "hopper" => "minecraft:hopper",
-        "dispenser" => "minecraft:dispenser",
-        "dropper" => "minecraft:dropper",
-        "brewing_stand" => "minecraft:brewing_stand",
-        "beacon" => "minecraft:beacon",
-        "bell" => "minecraft:bell",
-        "campfire" | "soul_campfire" => "minecraft:campfire",
-        "enchanting_table" => "minecraft:enchanting_table",
-        "jukebox" => "minecraft:jukebox",
-        "lectern" => "minecraft:lectern",
-        "spawner" => "minecraft:mob_spawner",
-        "comparator" => "minecraft:comparator",
-        "daylight_detector" => "minecraft:daylight_detector",
-        "conduit" => "minecraft:conduit",
-        "decorated_pot" => "minecraft:decorated_pot",
-        "moving_piston" => "minecraft:piston",
-        "structure_block" => "minecraft:structure_block",
-        "jigsaw" => "minecraft:jigsaw",
-        "command_block" | "chain_command_block" | "repeating_command_block" => {
-            "minecraft:command_block"
-        }
-        "end_portal" => "minecraft:end_portal",
-        "end_gateway" => "minecraft:end_gateway",
-        "sculk_sensor" => "minecraft:sculk_sensor",
-        "calibrated_sculk_sensor" => "minecraft:calibrated_sculk_sensor",
-        "sculk_catalyst" => "minecraft:sculk_catalyst",
-        "sculk_shrieker" => "minecraft:sculk_shrieker",
-        "crafter" => "minecraft:crafter",
-        "potent_sulfur" => "minecraft:potent_sulfur",
-        "chiseled_bookshelf" => "minecraft:chiseled_bookshelf",
-        "trial_spawner" => "minecraft:trial_spawner",
-        "vault" => "minecraft:vault",
-        "beehive" | "bee_nest" => "minecraft:beehive",
-        "suspicious_sand" | "suspicious_gravel" => "minecraft:brushable_block",
-        "creaking_heart" => "minecraft:creaking_heart",
-        "test_block" => "minecraft:test_block",
-        "test_instance_block" => "minecraft:test_instance_block",
-        n if n.ends_with("shulker_box") => "minecraft:shulker_box",
-        n if n.ends_with("_wall_hanging_sign") || n.ends_with("_hanging_sign") => {
-            "minecraft:hanging_sign"
-        }
-        n if n.ends_with("_sign") => "minecraft:sign",
-        n if n.ends_with("_banner") => "minecraft:banner",
-        n if n.ends_with("_head") || n.ends_with("_skull") => "minecraft:skull",
-        n if n.ends_with("_shelf") => "minecraft:shelf",
-        n if n.ends_with("copper_golem_statue") => "minecraft:copper_golem_statue",
-        _ => return None,
-    })
-}
+/// The vanilla block entity type of a block (BlockEntityType.validBlocks): the
+/// container table's, which every reader of a block's entity type shares.
+pub use crate::containers::block_entity_type;
 
 /// Per-state facts and registry ids for encoding chunks.
 pub struct ChunkEncoder {
     /// What encoding a section needs, shared with the warm-up threads.
     coder: Arc<SectionCoder>,
+    /// These state tables never change after construction. Detached encoders share
+    /// them with the server while keeping separate wire and heightmap caches.
     /// Block entity type id per state (-1 for none).
-    entity_types: Vec<i32>,
+    entity_types: Arc<[i32]>,
     /// Vanilla chest types, separate from other containers stored as `BlockEntity::Chest`.
     chest_types: [i32; 3],
     /// A native state's declared type, sent only for a matching instance.
-    mod_entities: Vec<Option<Arc<str>>>,
+    mod_entities: Arc<[Option<Arc<str>>]>,
     /// The mods' update tags (`native_block_entity_update_tag`).
     pub mod_update_tag: Option<ModUpdateTag>,
     /// The level handle passed to `mod_update_tag` (`LevelRef`).
@@ -116,7 +59,9 @@ pub struct ChunkEncoder {
     /// update tag holds `next_mob_spawns_at`.
     pub trial_active: Vec<u32>,
     /// The block registry id of each state's block, for BlockEvent.
-    pub block_ids: Vec<i32>,
+    pub block_ids: Arc<[i32]>,
+    /// State definitions for checking debug stick selections on inventory stacks.
+    pub blocks: Option<&'static horizon_world::registry::BlockRegistry>,
     /// The save's tables, for the heightmaps.
     pub tables: Option<Arc<crate::save::SaveTables>>,
     /// Sections already looked at, by address (see `Encoded`).
@@ -616,7 +561,112 @@ fn network_palette(list: &[u32], raw: &[u16]) -> (Vec<i32>, Vec<u32>, Vec<i16>) 
     (palette, ids, uses)
 }
 
+/// One past the highest id of a section's packed words, when the words first meet
+/// their ids in the order 0, 1, 2 and so on: renumbering them in first-seen order
+/// then changes nothing. `None` otherwise.
+fn stored_order(words: &[u64], bits: u8) -> Option<usize> {
+    let per = 64 / usize::from(bits);
+    let mask = (1u64 << bits) - 1;
+    let mut next = 0u64;
+    let mut last = None;
+    for (at, &word) in words.iter().enumerate() {
+        // A word equal to the one before it holds no new id (most of a section's do).
+        if last == Some(word) {
+            continue;
+        }
+        last = Some(word);
+        let mut left = word;
+        for _ in 0..per.min(BLOCKS - at * per) {
+            let id = left & mask;
+            if id > next {
+                return None;
+            }
+            next += u64::from(id == next);
+            left >>= bits;
+        }
+    }
+    Some(next as usize)
+}
+
+/// The words as `from_palette` packs them: nothing but entries, the rest zero.
+fn packed_data(words: &[u64], bits: u8) -> Vec<i64> {
+    let per = 64 / usize::from(bits);
+    let entries = |n: usize| u64::MAX >> (64 - n * usize::from(bits));
+    let full = entries(per);
+    let mut data: Vec<i64> = words.iter().map(|&w| (w & full) as i64).collect();
+    if let Some(last) = data.last_mut() {
+        *last &= entries(BLOCKS - (words.len() - 1) * per) as i64;
+    }
+    data
+}
+
+/// The first `used` entries as the network palette, when no two are one value.
+fn distinct_palette(list: &[u32], used: usize, network: impl Fn(u32) -> i32) -> Option<Vec<i32>> {
+    let mut palette: Vec<i32> = Vec::with_capacity(used);
+    for &v in list.get(..used)? {
+        let v = network(v);
+        if palette.contains(&v) {
+            return None;
+        }
+        palette.push(v);
+    }
+    Some(palette)
+}
+
 impl SectionCoder {
+    /// The block states, their non-empty and fluid counts, straight from the stored
+    /// words of a 4 bit section: its ids are already the ones sent. `None` for any
+    /// section where they are not, or that holds a block entity.
+    fn stored_blocks(&self, blocks: &PalettedContainer) -> Option<(Paletted, i16, i16)> {
+        let list = blocks.palette().filter(|_| blocks.bits() == 4)?;
+        let words = blocks.words_cow();
+        let used = stored_order(&words, 4).filter(|&used| used > 1)?;
+        let palette = distinct_palette(list, used, |v| v as i32)?;
+        let (mut solid, mut wet) = ([0u8; 16], [0u8; 16]);
+        for (i, &v) in list[..used].iter().enumerate() {
+            let f = self.flags.get(v as usize).copied().unwrap_or(0);
+            if f & ENTITY != 0 {
+                return None;
+            }
+            solid[i] = f & NON_AIR;
+            wet[i] = u8::from(f & NON_AIR != 0 && f & FLUID != 0);
+        }
+        let count = |mask| horizon_simd::pack::count_u4_mask(&words, mask) as i16;
+        let (non_empty, fluids) = (count(&solid), count(&wet));
+        let states = Paletted {
+            bits: 4,
+            palette,
+            data: packed_data(&words, 4),
+        };
+        Some((states, non_empty, fluids))
+    }
+
+    /// The biome container straight from a per-block section's stored words, when
+    /// they are what [`Self::biomes`] would pack.
+    fn stored_biomes(
+        &self,
+        biomes: &PalettedContainer,
+        net: impl Fn(u32) -> i32,
+    ) -> Option<Paletted> {
+        if biomes.strategy().entries() != BLOCKS {
+            return None;
+        }
+        let list = biomes.palette()?;
+        let bits = biomes.bits();
+        if !(1..=8).contains(&bits) {
+            return None;
+        }
+        let words = biomes.words_cow();
+        // As many ids as need exactly this width.
+        let used = stored_order(&words, bits)
+            .filter(|&used| used > 1 && horizon_core::paletted::ceil_log2(used) == bits)?;
+        Some(Paletted {
+            bits,
+            palette: distinct_palette(list, used, net)?,
+            data: packed_data(&words, bits),
+        })
+    }
+
     /// LevelChunkSection.write, and its block entity blocks.
     fn wire(&self, section: &Section) -> (Arc<[u8]>, Entities) {
         let (encoded, entities) = self.section(section);
@@ -641,7 +691,7 @@ impl SectionCoder {
         let global_bits = crate::chunk::block_strategy().global_bits;
         // One block everywhere (all air, mostly): what from_values would give.
         let uniform = section.blocks.uniform();
-        let mut raw = [0u16; BLOCKS];
+        let mut raw: [u16; BLOCKS];
         let states = if let Some(v) = uniform {
             if count(v, BLOCKS as i16) {
                 entities = (0..BLOCKS as u16).map(|i| (i, v)).collect();
@@ -651,7 +701,14 @@ impl SectionCoder {
                 palette: vec![v as i32],
                 data: Vec::new(),
             }
-        } else if let Some(list) = section.blocks.unpack_ids(&mut raw) {
+        } else if let Some((states, solid, wet)) = self.stored_blocks(&section.blocks) {
+            (non_empty, fluids) = (solid, wet);
+            states
+        } else if let Some(list) = {
+            // Only a section with more than one block needs the ids' buffer (most are one block of air).
+            raw = [0u16; BLOCKS];
+            section.blocks.unpack_ids(&mut raw)
+        } {
             // The stored palette's ids, renumbered in first-seen order: the
             // palette from_values would find in the values, without them.
             let (palette, ids, uses) = network_palette(list, &raw);
@@ -709,9 +766,42 @@ impl SectionCoder {
                 data: Vec::new(),
             };
         }
+        if let Some(stored) = self.stored_biomes(&section.biomes, net) {
+            return stored;
+        }
+        // The stored palette's ids, renumbered in first-seen order as the blocks are, without
+        // reading and re-palettising a value per block.
+        let mut stored = [0u16; BLOCKS];
+        let list = if section.biomes.strategy().entries() == BLOCKS {
+            section.biomes.unpack_ids(&mut stored)
+        } else {
+            // A quart-resolution section: each block reads its 4x4x4 cell (`biome_at_block`).
+            let mut cells = [0u16; 64];
+            let list = section.biomes.unpack_ids(&mut cells);
+            if list.is_some() {
+                for (j, id) in stored.iter_mut().enumerate() {
+                    *id = cells[(j >> 6 & 48) | (j >> 4 & 12) | (j >> 2 & 3)];
+                }
+            }
+            list
+        };
+        let Some(list) = list else {
+            return self.biomes_from_values(section);
+        };
+        let network: Vec<u32> = list.iter().map(|&v| net(v) as u32).collect();
+        let (palette, ids, _) = network_palette(&network, &stored);
+        Paletted::from_palette(palette, &ids, Strategy::BlockBiomes, self.biome_bits)
+    }
+
+    /// [`Self::biomes`] value by value: what the stored palette's ids must give.
+    fn biomes_from_values(&self, section: &Section) -> Paletted {
         let mut values = [0i32; BLOCKS];
         for (j, v) in values.iter_mut().enumerate() {
-            *v = net(section.biome_at_block(j));
+            *v = self
+                .biome_ids
+                .get(usize::from(section.biome_at_block(j) as u16))
+                .copied()
+                .unwrap_or(self.biome_fallback);
         }
         Paletted::from_values(&values, Strategy::BlockBiomes, self.biome_bits)
     }
@@ -1069,6 +1159,16 @@ impl Prepared {
         self.write_with_tag_slot().0
     }
 
+    /// [`Self::write`], in shared storage when several clients are sent it.
+    fn write_body(&self, shared: bool) -> super::Body {
+        let body = self.write();
+        if shared {
+            super::Body::shared(body)
+        } else {
+            super::Body::Owned(body)
+        }
+    }
+
     fn write_with_tag_slot(&self) -> (Vec<u8>, usize) {
         let lights = light_sections(&self.sections, self.around, SectionLight::of);
         let buffer: usize = self.wires.iter().map(|w| w.len()).sum();
@@ -1102,23 +1202,28 @@ impl Prepared {
 /// Bodies to finish, each taken by whichever thread is free first. A body
 /// another thread is still writing is waited for (`OnceLock::get_or_init`).
 struct Bodies {
-    columns: Vec<Prepared>,
+    /// Each column, and whether its body goes in shared storage.
+    columns: Vec<(Prepared, bool)>,
+    /// Columns that may not be sent: whoever sends one compresses it.
+    later: crate::fast_hash::FxHashSet<usize>,
     next: AtomicUsize,
-    done: Vec<OnceLock<std::sync::Mutex<Vec<u8>>>>,
+    done: Vec<OnceLock<std::sync::Mutex<super::Body>>>,
 }
 impl Bodies {
     /// Take work until none is left.
     fn run(&self) {
         loop {
             let i = self.next.fetch_add(1, Ordering::Relaxed);
-            let Some(column) = self.columns.get(i) else {
+            let Some((column, shared)) = self.columns.get(i) else {
                 return;
             };
             self.done[i].get_or_init(|| {
-                let body = column.write();
+                let body = column.write_body(*shared);
                 // Compression is the other big cost of a column: do it here, on every core,
                 // not on each connection's writer thread.
-                super::conn::precompress(&body);
+                if !self.later.contains(&i) {
+                    super::conn::precompress(&body);
+                }
                 std::sync::Mutex::new(body)
             });
         }
@@ -1322,21 +1427,22 @@ impl ChunkEncoder {
                     .map_or(0, |i| i as i32),
                 biome_bits: ceil_log2(biome_registry.len()),
             }),
-            entity_types,
+            entity_types: entity_types.into(),
             chest_types: [
                 "minecraft:chest",
                 "minecraft:trapped_chest",
                 "minecraft:ender_chest",
             ]
             .map(|name| types.and_then(|ids| ids.id(name)).unwrap_or(-1)),
-            mod_entities,
+            mod_entities: mod_entities.into(),
             mod_update_tag: None,
             mod_level: mod_api::LevelRef::new(
                 mod_api::WorldEpoch::new(0),
                 mod_api::DimensionKey::OVERWORLD,
             ),
             trial_active: Vec::new(),
-            block_ids,
+            block_ids: block_ids.into(),
+            blocks: None,
             tables: None,
             cache: Default::default(),
             heights: Default::default(),
@@ -1798,7 +1904,7 @@ impl ChunkEncoder {
     /// The non-air sections of the column and its neighbours, as bits. A
     /// neighbour still a proto chunk counts too, as vanilla's light storage
     /// counts a neighbour at INITIALIZE_LIGHT (#4294).
-    fn around(
+    pub(super) fn around(
         &self,
         chunk: &Chunk,
         world: &crate::world::World,
@@ -1821,6 +1927,25 @@ impl ChunkEncoder {
             }
         }
         around
+    }
+
+    /// The section, cell and state of each block of the column that may have a block entity.
+    pub(super) fn entity_candidates(&self, chunk: &Chunk) -> Vec<(u16, u16, u32)> {
+        chunk
+            .sections
+            .iter()
+            .enumerate()
+            .skip(self.sections.start)
+            .take(self.sections.len())
+            .flat_map(|(i, s)| {
+                let (_, entities) = self.section_wire(s);
+                let section = i as u16;
+                entities
+                    .iter()
+                    .map(|&(cell, state)| (section, cell, state))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
     }
 
     /// The chunk column with its light and block entities, as the body
@@ -1957,6 +2082,7 @@ impl ChunkEncoder {
             mod_level: self.mod_level,
             trial_active: self.trial_active.clone(),
             block_ids: self.block_ids.clone(),
+            blocks: self.blocks,
             tables: self.tables.clone(),
             cache: Default::default(),
             heights: Default::default(),
@@ -2139,9 +2265,31 @@ impl ChunkEncoder {
         world: &crate::world::World,
         protos: &dyn Fn(i32, i32) -> Option<SectionMask>,
     ) -> Vec<Vec<u8>> {
-        let columns: Vec<Prepared> = chunks
+        self.bodies_sending(chunks, world, protos, |_| false, Default::default())
+            .into_iter()
+            .map(super::Body::into_vec)
+            .collect()
+    }
+
+    /// [`Self::bodies_with`], those of the columns `shared` picks in shared storage: that is a
+    /// copy of the whole body, so it is made where the body is written. The columns at `later`
+    /// stay uncompressed: each goes to one client that may hold it already and be sent a
+    /// reference instead.
+    pub(super) fn bodies_sending(
+        &self,
+        chunks: &[&Chunk],
+        world: &crate::world::World,
+        protos: &dyn Fn(i32, i32) -> Option<SectionMask>,
+        shared: impl Fn(usize) -> bool,
+        later: crate::fast_hash::FxHashSet<usize>,
+    ) -> Vec<super::Body> {
+        let columns: Vec<(Prepared, bool)> = chunks
             .iter()
-            .map(|c| self.prepare(c, &world.block_entities, self.around(c, world, protos)))
+            .enumerate()
+            .map(|(j, c)| {
+                let around = self.around(c, world, protos);
+                (self.prepare(c, &world.block_entities, around), shared(j))
+            })
             .collect();
         let pool = if columns.len() >= BODIES_MIN {
             warm_pool()
@@ -2149,11 +2297,12 @@ impl ChunkEncoder {
             None
         };
         let Some(pool) = pool else {
-            return columns.iter().map(Prepared::write).collect();
+            return columns.iter().map(|(c, s)| c.write_body(*s)).collect();
         };
         let job = Arc::new(Bodies {
             done: columns.iter().map(|_| OnceLock::new()).collect(),
             columns,
+            later,
             next: AtomicUsize::new(0),
         });
         pool.post(Job::Bodies(job.clone()));
@@ -2162,9 +2311,9 @@ impl ChunkEncoder {
         job.columns
             .iter()
             .zip(&job.done)
-            .map(|(c, done)| {
-                let body = done.get_or_init(|| std::sync::Mutex::new(c.write()));
-                std::mem::take(&mut *body.lock().unwrap())
+            .map(|((c, shared), done)| {
+                let body = done.get_or_init(|| std::sync::Mutex::new(c.write_body(*shared)));
+                std::mem::replace(&mut *body.lock().unwrap(), Vec::new().into())
             })
             .collect()
     }
@@ -2267,7 +2416,7 @@ impl ChunkEncoder {
         (wires, entity_infos)
     }
 
-    fn chunk_entity_info<E: std::hash::BuildHasher>(
+    pub(super) fn chunk_entity_info<E: std::hash::BuildHasher>(
         &self,
         chunk: &Chunk,
         block_entities: &HashMap<(i32, i32, i32), BlockEntity, E>,
@@ -2296,7 +2445,7 @@ impl ChunkEncoder {
         })
     }
 
-    fn order_chunk_entities(chunk: &Chunk, entity_infos: &mut Vec<BlockEntityInfo>) {
+    pub(super) fn order_chunk_entities(chunk: &Chunk, entity_infos: &mut Vec<BlockEntityInfo>) {
         // A loaded chunk's block entities enter its maps in the save's order
         // (ChunkAccess.pendingBlockEntities, then LevelChunk.blockEntities):
         // keys that share a bucket keep that order. Others follow in scan order.
@@ -2388,9 +2537,9 @@ fn java_hash_order<T>(items: &mut Vec<T>, pos: impl Fn(&T) -> (i32, i32, i32)) {
             }
         }
     }
-    let iteration: Vec<usize> = table.iter().rev().flatten().copied().collect();
+    let indices = table.into_iter().rev().flatten();
     let mut slots: Vec<Option<T>> = items.drain(..).map(Some).collect();
-    items.extend(iteration.into_iter().filter_map(|i| slots[i].take()));
+    items.extend(indices.filter_map(|i| slots[i].take()));
 }
 
 /// The update tag of a block entity (getUpdateTag) for what the client shows.
@@ -2670,7 +2819,7 @@ mod light_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chunk::{BLOCK_BIOME_STRATEGY, MIN_Y, SECTIONS};
+    use crate::chunk::{BIOME_STRATEGY, BLOCK_BIOME_STRATEGY, MIN_Y, SECTIONS};
     use horizon_core::nbt::JavaString;
     use horizon_protocol::packets::play;
 
@@ -3200,6 +3349,163 @@ mod tests {
                 data: Vec::new()
             }
         );
+    }
+
+    #[test]
+    fn stored_biome_ids_give_the_network_palette_a_value_per_block_would() {
+        let names: Vec<String> = ["plains", "desert", "forest", "taiga", "swamp", "beach"]
+            .iter()
+            .map(|n| format!("minecraft:{n}"))
+            .collect();
+        let encoder = ChunkEncoder::new(
+            [(Arc::<str>::from("minecraft:air"), false)],
+            &Builtin::default(),
+            &names,
+            &names,
+        );
+        // Quart and per-block sections of two to six biomes, one of them a stored index past the table.
+        for (strategy, entries) in [(BLOCK_BIOME_STRATEGY, BLOCKS), (BIOME_STRATEGY, 64)] {
+            for kinds in 2..=7u32 {
+                let mut section = Section {
+                    biomes: horizon_core::paletted::PalettedContainer::new(strategy, 0),
+                    ..Section::default()
+                };
+                for i in 0..entries {
+                    section.biomes.set(i, ((i * 7 + i / 5) as u32) % kinds);
+                }
+                assert_eq!(
+                    encoder.coder.biomes(&section),
+                    encoder.coder.biomes_from_values(&section),
+                    "{entries} entries, {kinds} kinds"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sections_sent_from_their_stored_words_match_a_value_per_block() {
+        let names: Vec<String> = ["plains", "desert", "forest", "taiga", "swamp", "beach"]
+            .iter()
+            .map(|n| format!("minecraft:{n}"))
+            .collect();
+        let builtin = Builtin::parse(
+            r#"{"minecraft:block_entity_type": {"entries": {
+                "minecraft:sign": {"protocol_id": 7}}}}"#,
+        )
+        .unwrap();
+        // Air, a block entity's block, then plain blocks, every seventh a fluid.
+        let states: Vec<(Arc<str>, bool)> = ["minecraft:air".into(), "minecraft:oak_sign".into()]
+            .into_iter()
+            .chain((2..600).map(|i| format!("minecraft:s{i}")))
+            .enumerate()
+            .map(|(i, n): (usize, String)| (n.into(), i % 7 == 3))
+            .collect();
+        let encoder = ChunkEncoder::new(states.iter().cloned(), &builtin, &names, &names);
+        let global = crate::chunk::block_strategy().global_bits;
+        let (mut blocks_sent_stored, mut biomes_sent_stored) = (0, 0);
+        let mut check = |section: &Section, case: &str| {
+            blocks_sent_stored +=
+                usize::from(encoder.coder.stored_blocks(&section.blocks).is_some());
+            let net = |v: u32| v as i32;
+            biomes_sent_stored +=
+                usize::from(encoder.coder.stored_biomes(&section.biomes, net).is_some());
+            let values: Vec<i32> = (0..BLOCKS).map(|i| section.blocks.get(i) as i32).collect();
+            let solid = values.iter().filter(|&&v| v != 0).count();
+            let wet = values.iter().filter(|&&v| states[v as usize].1).count();
+            let (sent, entities) = encoder.coder.section(section);
+            assert_eq!(
+                sent.states,
+                Paletted::from_values(&values, Strategy::Blocks, global),
+                "{case}"
+            );
+            assert_eq!(
+                (sent.non_empty, sent.fluids),
+                (solid as i16, wet as i16),
+                "{case}"
+            );
+            assert_eq!(
+                entities.len(),
+                values.iter().filter(|&&v| v == 1).count(),
+                "{case}"
+            );
+            assert_eq!(
+                sent.biomes,
+                encoder.coder.biomes_from_values(section),
+                "{case}"
+            );
+        };
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        // One value, every list width and the global palette: in runs whose ids are
+        // first met in order, then with the first met last and the other way round.
+        for kinds in [1u32, 2, 3, 9, 16, 17, 33, 65, 129, 256, 400] {
+            let values: Vec<u32> = (0..BLOCKS)
+                .map(|i| {
+                    let run = (i as u32 / 8) % kinds;
+                    let any = next(u64::from(kinds)) as u32;
+                    // Stored ids follow the order of these writes.
+                    if i < kinds as usize * 8 { run } else { any }
+                })
+                .map(|v| if v == 0 { 0 } else { v + 1 })
+                .collect();
+            for order in ["in order", "reversed", "rewritten"] {
+                let mut section = Section::default();
+                for i in 0..BLOCKS {
+                    let at = if order == "reversed" {
+                        BLOCKS - 1 - i
+                    } else {
+                        i
+                    };
+                    section.blocks.set(at, values[at]);
+                }
+                if order == "rewritten" {
+                    // Entries no block uses any more: the first id, then a last one.
+                    let gone = values[0];
+                    for i in (0..BLOCKS).filter(|&i| values[i] == gone) {
+                        section.blocks.set(i, 599);
+                    }
+                    section.blocks.set(BLOCKS - 1, 598);
+                    section.blocks.set(BLOCKS - 1, 599);
+                }
+                check(&section, &format!("{kinds} kinds, {order}"));
+            }
+        }
+        // A block entity's block among plain ones.
+        let mut section = Section::default();
+        section.blocks.set(0, 2);
+        section.blocks.set(70, 1);
+        check(&section, "block entity");
+        // Biomes of every width, in order, reversed, with a stale entry and two
+        // stored indices past the table (both sent as plains).
+        for kinds in [1u32, 2, 3, 5, 6, 8] {
+            for order in ["in order", "reversed", "stale"] {
+                let mut section = Section {
+                    biomes: PalettedContainer::new(BLOCK_BIOME_STRATEGY, 0),
+                    ..Section::default()
+                };
+                for i in 0..BLOCKS {
+                    let at = if order == "reversed" {
+                        BLOCKS - 1 - i
+                    } else {
+                        i
+                    };
+                    section.biomes.set(at, (at as u32 / 5) % kinds);
+                }
+                if order == "stale" {
+                    section.biomes.set(BLOCKS - 1, 40);
+                    section.biomes.set(BLOCKS - 1, 0);
+                }
+                check(&section, &format!("{kinds} biomes, {order}"));
+            }
+        }
+        // Both ways were taken: straight from the stored words, and not.
+        assert!(blocks_sent_stored >= 5, "{blocks_sent_stored}");
+        assert!(biomes_sent_stored >= 5, "{biomes_sent_stored}");
     }
 
     #[test]

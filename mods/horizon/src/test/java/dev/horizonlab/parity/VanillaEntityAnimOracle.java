@@ -3,7 +3,6 @@ package dev.horizonlab.parity;
 import com.google.gson.*;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
@@ -12,7 +11,6 @@ import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.mojang.math.Axis;
 import net.minecraft.SharedConstants;
-import net.minecraft.client.model.EntityModel;
 import net.minecraft.client.model.geom.LayerDefinitions;
 import net.minecraft.client.model.geom.ModelLayerLocation;
 import net.minecraft.client.model.geom.ModelPart;
@@ -394,8 +392,13 @@ public final class VanillaEntityAnimOracle {
                     result.add("walk", gson.toJsonTree(new float[]{walk.position(partial), walk.speed(partial)}));
                 }
                 hooks(state, kase);
-                if (state instanceof net.minecraft.client.renderer.entity.state.ArmedEntityRenderState armed && armed.swingAnimation > 0)
-                    armed.currentSwing = new net.minecraft.world.entity.LivingEntity.SwingDescription(net.minecraft.world.InteractionHand.MAIN_HAND, net.minecraft.world.item.component.SwingAnimation.DEFAULT, 6);
+                if (state instanceof net.minecraft.client.renderer.entity.state.ArmedEntityRenderState armed && armed.swingAnimation > 0) {
+                    var swing = net.minecraft.world.item.component.SwingAnimation.DEFAULT;
+                    if (kase.has("@swingType"))
+                        swing = new net.minecraft.world.item.component.SwingAnimation(
+                            net.minecraft.world.item.SwingAnimationType.values()[kase.get("@swingType").getAsInt()], swing.duration());
+                    armed.currentSwing = new net.minecraft.world.entity.LivingEntity.SwingDescription(net.minecraft.world.InteractionHand.MAIN_HAND, swing, 6);
+                }
                 model.setupAnim(state);
                 if (kase.has("@partScale")) {
                     var override = kase.getAsJsonArray("@partScale");

@@ -1,4 +1,5 @@
 use super::*;
+use crate::game::commands::terrain_cmds::loot_location_block;
 use horizon_client::items::BlockLootRoll;
 
 impl GameLevel<'_> {
@@ -26,6 +27,14 @@ impl GameLevel<'_> {
         roll: BlockLootRoll<'_>,
     ) -> Vec<ItemStack> {
         let (items, registry, seed) = (self.items, self.registry, self.seed);
+        let chunks = &self.world.chunks;
+        let location = |condition: &serde_json::Value| {
+            loot_location_block(condition, [pos.x, pos.y, pos.z], chunks, registry, items)
+        };
+        let roll = BlockLootRoll {
+            location: Some(&location),
+            ..roll
+        };
         if !self.native_authoritative
             || !mod_api::__private::listened(mod_api::HookId::EnchantedBlockLoot)
         {

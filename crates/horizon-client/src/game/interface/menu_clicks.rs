@@ -405,7 +405,7 @@ impl Game<'_> {
                     9 => Kind::Dispenser,
                     27 if self.container.is_some_and(|(x, y, z)| {
                         let id = self.world.block(x, y, z);
-                        storage::is_shulker_box(&self.res.facts().get(id).name)
+                        storage::is_shulker_box(self.res.behaviours(), id)
                     }) =>
                     {
                         Kind::Shulker
@@ -601,6 +601,14 @@ impl Game<'_> {
             None => game_of.iter().position(|x| *x == Some(g)),
         };
         menu.brewed_potion_hook = !mod_api::__private::mods().is_empty();
+        menu.mod_result_hook = self.remote.is_none()
+            && matches!(kind, Kind::Mod(_))
+            && self.container.is_some()
+            && menu.registry_id().is_some()
+            && mod_api::__private::listened(mod_api::HookId::MenuSlotTake);
+        menu.prepare_result_hook = kind == Kind::Smithing
+            && self.remote.is_none()
+            && mod_api::__private::listened(mod_api::HookId::PrepareSmithingResult);
         let total = menu.slot_count();
         let before: Vec<Option<ItemStack>> = game_of
             .iter()
@@ -788,12 +796,10 @@ impl Game<'_> {
         let crafted = std::mem::take(&mut menu.crafted);
         let brewed = std::mem::take(&mut menu.brewed);
         let brewed_potion_takes = std::mem::take(&mut menu.brewed_potion_takes);
+        let mod_result_takes = menu.take_mod_result_notices();
         let equipped = std::mem::take(&mut menu.equipped);
         let item_crafted = std::mem::take(&mut menu.item_crafted);
         for (_, stack, _) in &item_crafted {
-            if !predicting {
-                self.award_stat("crafted", &stack.item, stack.count as i32);
-            }
             self.tutorial_get_item(Some(stack));
         }
         for (i, stack) in after.into_iter().enumerate() {
@@ -806,6 +812,23 @@ impl Game<'_> {
             self.offhand = menu.player_item(40).cloned();
         }
         if !predicting {
+            // The result slot and the player's inventory are already written.
+            // A listener can now refill the machine without being overwritten.
+            if !mod_result_takes.is_empty()
+                && let (Some(menu_id), Some((x, y, z))) = (menu.registry_id(), self.container)
+            {
+                let uuid = self.native_acting_id();
+                for (slot, taken, left) in &mod_result_takes {
+                    self.native_menu_slot_take(
+                        uuid,
+                        menu_id,
+                        Some([x, y, z]),
+                        *slot,
+                        taken,
+                        left.as_ref(),
+                    );
+                }
+            }
             if !brewed_potion_takes.is_empty() {
                 let (player, entity_id) = (self.native_acting_id(), self.own_entity_id());
                 for stack in &brewed_potion_takes {

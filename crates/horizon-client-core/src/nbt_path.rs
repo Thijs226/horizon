@@ -369,7 +369,9 @@ impl NbtPath {
         if let Some(e) = error {
             return Err(e);
         }
-        if !found {
+        // getOrCreateParents rejects missing parents, but getOrCreate can
+        // return an empty selection at the final node (zero changes).
+        if !found && from + 1 < self.nodes.len() {
             return Err(self.not_found(from));
         }
         Ok(())

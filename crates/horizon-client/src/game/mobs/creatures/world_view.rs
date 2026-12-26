@@ -47,7 +47,7 @@ impl Game<'_> {
             player_selection: None,
             others,
             live_mobs: None,
-            dragon: self.dragon_target(),
+            dragons: self.dragon_targets(),
             armor_stands: &self.stand_targets,
             leash_boats: &self.leash_boats,
             others_grid: None,
@@ -57,6 +57,7 @@ impl Game<'_> {
             village: None,
             species_slots: None,
             others_solid: None,
+            solid_entities: &self.solid_general_entities,
             daylight: self.dim != Dim::Nether && self.sky_darken() < 4,
             // day.json: false from tick 12542, true from 23460 (a step track).
             monsters_burn: self.dimension_type().has_timeline("minecraft:day")
@@ -143,6 +144,9 @@ impl Game<'_> {
                 None
             },
             border: Some(self.border.geometry()),
+            compact_tickets: (!self.streaming.compact_forced.is_empty()
+                && self.is_dedicated_server())
+            .then_some(&self.streaming.compact_forced),
             // The first player in the level: a server has no player of its own.
             difficulty: self.local_difficulty(
                 self.level_players_iter()

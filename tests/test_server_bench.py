@@ -9,10 +9,12 @@ import tempfile
 import tomllib
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
-from tools.server_bench import drain, engine_memory, parse_args, spread, spread_points, worker_utilization
+from tests.symlinks import symlink_or_skip
+from tools.server_bench import drain, engine_memory, horizon_server_env, parse_args, spread, spread_points, worker_utilization
 from tools.server_bench import (DONE, PERF, PUMPKIN_READY, RUN_RECORD, TICK_AVERAGE, TICK_PERCENTILES, finish_profile,
-                                pumpkin_config, report_line, start_profile, stopped_lines, work)
+                                pumpkin_config, report_line, start_profile, stopped_lines, tick_report, work)
 
 
 def run(server, bots, sent, new, waited=0.0, behaviour="mixed"):
@@ -71,6 +73,34 @@ class ServerBenchLogTests(unittest.TestCase):
     def test_pumpkin_is_up_once_it_listens(self):
         line = "16:39:19  INFO Server is now running. Connect using port: Java Edition: 127.0.0.1:39811"
         self.assertTrue(re.search(PUMPKIN_READY, line))
+
+
+class ServerBenchTickReportTests(unittest.TestCase):
+    def test_regions_on_overrides_inherited_switches_that_disable_regions(self):
+        switches = ('HORIZON_REGIONS', 'HORIZON_PARALLEL_TICK', 'HORIZON_REGION_THREADS')
+        with patch.dict('os.environ', dict.fromkeys(switches, '0')):
+            env = horizon_server_env(regions_on=True, region_profile=False)
+        self.assertEqual([env[key] for key in switches], ['1', '1', '1'])
+
+    def test_regions_off_disables_regions_and_preserves_parallel_tick(self):
+        with patch.dict('os.environ', {'HORIZON_REGIONS': 'true', 'HORIZON_PARALLEL_TICK': 'auto'}):
+            env = horizon_server_env(regions_on=False, region_profile=False)
+        self.assertEqual(env['HORIZON_REGIONS'], '0')
+        self.assertEqual(env['HORIZON_PARALLEL_TICK'], 'auto')
+
+    def test_fast_global_ticks_do_not_supply_region_tps(self):
+        ticks = [{'average': 0.4, 'p50': 0.3, 'p95': 0.8, 'p99': 1.0}]
+        report = tick_report(ticks, regions_on=True)
+        self.assertNotIn('tps', report)
+        self.assertIn('global server thread', report['tps_unavailable_reason'])
+        self.assertEqual(report['mspt_scope'], 'global_server_thread')
+        self.assertEqual(report['mspt']['average'], 0.4)
+
+    def test_single_threaded_report_still_estimates_tps(self):
+        ticks = [{'average': 100.0, 'p50': 90.0, 'p95': 150.0, 'p99': 200.0}]
+        report = tick_report(ticks, regions_on=False)
+        self.assertEqual(report['tps'], 10.0)
+        self.assertNotIn('tps_unavailable_reason', report)
 
 
 # A configuration in the shape Pumpkin writes (made up here: the keys this tool sets).
@@ -513,6 +543,14 @@ class ServerBenchWorldTests(unittest.TestCase):
         # Bots on another machine need the server to listen beyond this one.
         self.assertEqual(tomllib.loads(harden_toml(text, bots_via=True))['server']['bind'], '')
 
+    def test_cloning_players_requires_a_source_world(self):
+        with self.assertRaises(SystemExit) as error:
+            parse_args(['--clone-players'])
+        self.assertEqual(error.exception.code, 2)
+        args = parse_args(['--clone-players', '--world', 'source'])
+        self.assertTrue(args.clone_players)
+        self.assertEqual(args.world, Path('source'))
+
     def test_a_world_is_copied_whole_and_without_its_lock(self):
         from tools.server_bench import copy_world
         with tempfile.TemporaryDirectory() as tmp:
@@ -530,6 +568,66 @@ class ServerBenchWorldTests(unittest.TestCase):
             self.assertEqual((source / 'level.dat').read_bytes(), b'level')
             with self.assertRaises(RuntimeError):
                 copy_world(Path(tmp) / 'region', Path(tmp) / 'elsewhere')
+
+    def test_a_linked_world_is_copied_and_the_original_left_alone(self):
+        from tools.server_bench import copy_world
+        with tempfile.TemporaryDirectory() as tmp:
+            world, link, target = (Path(tmp) / name for name in ('world', 'link', 'target'))
+            world.mkdir()
+            for name in ('level.dat', 'session.lock'):
+                (world / name).write_bytes(b'original')
+            symlink_or_skip(link, world, target_is_directory=True)
+            copy_world(link, target)
+            (target / 'level.dat').write_bytes(b'changed by the run')
+            self.assertEqual({f.name: f.read_bytes() for f in world.iterdir()},
+                             {'level.dat': b'original', 'session.lock': b'original'})
+
+    def test_a_world_copy_rejects_escaping_or_unresolvable_nested_links(self):
+        from tools.server_bench import copy_world
+        for case in ("external directory", "absolute internal directory", "external file", "dangling", "cycle"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                source = folder / 'source'
+                source.mkdir()
+                (source / 'level.dat').write_bytes(b'level')
+                (source / 'session.lock').write_bytes(b'lock')
+                external = folder / 'external'
+                external.mkdir()
+                (external / 'record.dat').write_bytes(b'original')
+                internal = source / 'data'
+                internal.mkdir()
+                (internal / 'record.dat').write_bytes(b'local')
+                link = source / 'players'
+                if case == "external directory":
+                    symlink_or_skip(link, external, target_is_directory=True)
+                elif case == "absolute internal directory":
+                    symlink_or_skip(link, internal, target_is_directory=True)
+                elif case == "external file":
+                    symlink_or_skip(link, external / 'record.dat')
+                elif case == "dangling":
+                    symlink_or_skip(link, Path('missing'))
+                else:
+                    symlink_or_skip(link, Path('players'))
+                with self.assertRaisesRegex(RuntimeError, r'world copy.*players'):
+                    copy_world(source, folder / 'copy')
+                self.assertEqual((external / 'record.dat').read_bytes(), b'original')
+                self.assertEqual((internal / 'record.dat').read_bytes(), b'local')
+                self.assertEqual((source / 'session.lock').read_bytes(), b'lock')
+                self.assertTrue(link.is_symlink())
+
+    def test_a_relative_internal_link_stays_inside_the_world_copy(self):
+        from tools.server_bench import copy_world
+        with tempfile.TemporaryDirectory() as tmp:
+            source, target = Path(tmp) / 'source', Path(tmp) / 'copy'
+            (source / 'data').mkdir(parents=True)
+            (source / 'level.dat').write_bytes(b'level')
+            (source / 'data' / 'record.dat').write_bytes(b'original')
+            symlink_or_skip(source / 'players', Path('data'), target_is_directory=True)
+            copy_world(source, target)
+            self.assertEqual((target / 'players').resolve(), (target / 'data').resolve())
+            (target / 'players' / 'record.dat').write_bytes(b'changed')
+            self.assertEqual((source / 'data' / 'record.dat').read_bytes(), b'original')
+            self.assertEqual((target / 'data' / 'record.dat').read_bytes(), b'changed')
 
     def test_regions_alternate_in_the_opposite_order_every_second_round(self):
         from tools.server_bench import sides

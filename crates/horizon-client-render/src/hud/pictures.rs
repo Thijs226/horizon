@@ -199,7 +199,6 @@ impl HudBatch {
 
     /// Draw a standalone texture resource (`assets/<namespace>/<path>`) with `innerBlit` UVs.
     /// Absent or undecodable textures draw vanilla's 16x16 missing texture in place.
-    #[allow(clippy::too_many_arguments)]
     pub fn standalone_texture(
         &mut self,
         atlas: &HudAtlas,
@@ -250,7 +249,6 @@ impl HudBatch {
     /// `GuiGraphicsExtractor.blit`: the source rectangle and target size are independent.
     /// The native path uses atlas UVs. A pack's `GUI_TEXTURED` program instead receives
     /// `BlitRenderState`'s one quad with the original texture alone bound as `Sampler0`.
-    #[allow(clippy::too_many_arguments)]
     pub fn pack_blit(
         &mut self,
         atlas: &HudAtlas,
@@ -412,49 +410,52 @@ impl HudRenderer {
         if needed.is_empty() {
             return;
         }
-        let sampler = store.sampler(device);
-        let make_group = |view: &wgpu::TextureView, label: &'static str| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout: &self.layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.uniform.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&self.atlas_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::Sampler(&sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::Sampler(&sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: wgpu::BindingResource::TextureView(&self.atlas_view),
-                    },
-                ],
-            })
-        };
+        let default_sampler = store.sampler(device);
+        let make_group =
+            |view: &wgpu::TextureView, sampler: &wgpu::Sampler, label: &'static str| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(label),
+                    layout: &self.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.uniform.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(&self.atlas_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::Sampler(&default_sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::Sampler(&default_sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: wgpu::BindingResource::TextureView(&self.atlas_view),
+                        },
+                    ],
+                })
+            };
         for handle in needed {
-            let (view, rev) = store.view_and_revision(device, uploads, encoder, handle);
+            let (view, sampler, rev) =
+                store.view_sampler_and_revision(device, uploads, encoder, handle);
             if rev == 0 {
                 self.dynamic_groups.remove(&handle);
                 if self.dynamic_missing_group.is_none() {
-                    self.dynamic_missing_group = Some(make_group(&view, "HUD dynamic missing"));
+                    self.dynamic_missing_group =
+                        Some(make_group(&view, &sampler, "HUD dynamic missing"));
                 }
                 continue;
             }
@@ -463,8 +464,10 @@ impl HudRenderer {
                 .get(&handle)
                 .is_some_and(|(r, _)| *r == rev);
             if !cached {
-                self.dynamic_groups
-                    .insert(handle, (rev, make_group(&view, "HUD dynamic texture")));
+                self.dynamic_groups.insert(
+                    handle,
+                    (rev, make_group(&view, &sampler, "HUD dynamic texture")),
+                );
             }
         }
     }

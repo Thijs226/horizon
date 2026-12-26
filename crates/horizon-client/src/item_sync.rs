@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub(crate) mod attribute_modifiers;
+pub(crate) mod codec;
 pub(crate) mod kinetic;
 use horizon_core::use_animation::UseAnimation;
 use horizon_world::consumable::Consumable;
@@ -21,25 +22,43 @@ pub type ItemConsumable = Consumable<String, ConsumeEffect>;
 /// components by the synced registries' (enchantments, trims).
 /// Unknown ids, air, and non-positive counts normalise to the empty stack.
 pub fn from_network(s: &Stack, builtin: &Builtin, synced: &Dynamic) -> ItemStack {
+    decode_stack(s, builtin, synced, None).unwrap_or_else(|| ItemStack::new("minecraft:air", 0))
+}
+
+/// A creative edit must fail as a whole if a described component fails validation.
+#[derive(Clone, Copy)]
+pub(crate) struct Creative<'a> {
+    pub blocks: Option<&'a horizon_world::registry::BlockRegistry>,
+}
+
+pub(crate) fn creative_stack(
+    s: &Stack,
+    builtin: &Builtin,
+    synced: &Dynamic,
+    blocks: Option<&horizon_world::registry::BlockRegistry>,
+) -> Option<ItemStack> {
+    decode_stack(s, builtin, synced, Some(Creative { blocks }))
+}
+
+fn decode_stack(
+    s: &Stack,
+    builtin: &Builtin,
+    synced: &Dynamic,
+    creative: Option<Creative<'_>>,
+) -> Option<ItemStack> {
     let Some(name) = resolve_item_name(builtin, s.item).filter(|&name| name != "minecraft:air")
     else {
-        return ItemStack::new("minecraft:air", 0);
+        return Some(ItemStack::new("minecraft:air", 0));
     };
     if s.count <= 0 {
-        return ItemStack::new("minecraft:air", 0);
+        return Some(ItemStack::new("minecraft:air", 0));
     }
-    let mut out = ItemStack {
-        stack_id: horizon_core::provenance::StackId::NONE,
-        item: Arc::from(name),
-        count: s.count as u32,
-        damage: 0,
-        extra: None,
-    };
-    let components = components_tag(s, builtin, synced);
-    let (damage, data) = crate::item_data::decode_components(components.as_ref());
+    let mut out = ItemStack::new(name, s.count as u32);
+    let components = components_tag(s, builtin, synced, creative)?;
+    let (damage, data) = crate::item_data::decode_components(Some(&components));
     out.damage = damage;
     if let Some(data) = data {
-        *out.data_mut() = std::sync::Arc::unwrap_or_clone(data);
+        *out.data_mut() = Arc::unwrap_or_clone(data);
     }
     out.tidy();
     // What it decoded to, to send the server's own patch back if that holds.
@@ -47,7 +66,7 @@ pub fn from_network(s: &Stack, builtin: &Builtin, synced: &Dynamic) -> ItemStack
         let decoded = out.clone();
         out.data_mut().wire = crate::item_data::Wire::new(decoded, patch.clone());
     }
-    out
+    Some(out)
 }
 
 /// `LivingEntity.canGlideUsing`: `stack`, worn in equipment slot `slot`
@@ -104,7 +123,7 @@ fn glider_and_slot(
     let Some((added, removed)) = data
         .wire
         .patch()
-        .and_then(|p| horizon_protocol::item::WirePatch::decode(p).ok())
+        .and_then(|p| decode_patch_of(p, &[component::GLIDER, component::EQUIPPABLE]))
     else {
         return (glider, slot);
     };
@@ -140,7 +159,7 @@ pub fn patched_use(stack: &ItemStack) -> (Option<i32>, bool) {
     let Some((added, _)) = stack
         .data()
         .and_then(|d| d.wire.patch())
-        .and_then(|p| horizon_protocol::item::WirePatch::decode(p).ok())
+        .and_then(|p| decode_patch_of(p, &[component::CONSUMABLE, component::BLOCKS_ATTACKS]))
     else {
         return (None, false);
     };
@@ -227,6 +246,16 @@ pub struct Equippable {
     pub swappable: bool,
 }
 
+/// A server's component patch decoded, when it sets or removes one of `kinds`. Drawing asks
+/// these of every worn and held stack every frame, and a whole decode parses and allocates
+/// every component the patch has.
+fn decode_patch_of(patch: &[u8], kinds: &[i32]) -> Option<(Vec<(i32, Component)>, Vec<i32>)> {
+    use horizon_protocol::item::WirePatch;
+    WirePatch::mentions(patch, kinds)
+        .then(|| WirePatch::decode(patch).ok())
+        .flatten()
+}
+
 /// `stack.get(DataComponents.EQUIPPABLE)`: the item's own, replaced or removed
 /// by the saved components (a command's, a save's), then by the server's patch.
 pub fn equippable(stack: &ItemStack, items: &crate::items::Items) -> Option<Equippable> {
@@ -254,7 +283,7 @@ pub fn equippable(stack: &ItemStack, items: &crate::items::Items) -> Option<Equi
     let Some((added, removed)) = data
         .wire
         .patch()
-        .and_then(|p| horizon_protocol::item::WirePatch::decode(p).ok())
+        .and_then(|p| decode_patch_of(p, &[component::EQUIPPABLE]))
     else {
         return out;
     };
@@ -286,7 +315,7 @@ pub fn equippable_allows(
     let Some((added, _)) = stack
         .data()
         .and_then(|data| data.wire.patch())
-        .and_then(|p| horizon_protocol::item::WirePatch::decode(p).ok())
+        .and_then(|p| decode_patch_of(p, &[component::EQUIPPABLE]))
     else {
         return allows;
     };
@@ -384,7 +413,7 @@ pub fn consumable(stack: &ItemStack, items: &crate::items::Items) -> Option<Item
     let Some((added, removed)) = data
         .wire
         .patch()
-        .and_then(|p| horizon_protocol::item::WirePatch::decode(p).ok())
+        .and_then(|p| decode_patch_of(p, &[component::CONSUMABLE]))
     else {
         return out;
     };
@@ -612,6 +641,11 @@ fn equipment_slot_name(id: i32) -> Option<&'static str> {
     })
 }
 
+/// `EquipmentSlot.STREAM_CODEC`'s id of a serialized name.
+pub(crate) fn equipment_slot_id(name: &str) -> Option<i32> {
+    (0..8).find(|id| equipment_slot_name(*id) == Some(name))
+}
+
 /// `DyeColor.byId`: an unknown id is white (`OutOfBoundsStrategy.ZERO`).
 fn dye_name(id: i32) -> &'static str {
     usize::try_from(id)
@@ -625,7 +659,12 @@ fn resolve_item_name(builtin: &Builtin, id: i32) -> Option<&str> {
 }
 
 /// The item's patched components as vanilla's `components` compound.
-fn components_tag(s: &Stack, builtin: &Builtin, synced: &Dynamic) -> Option<Tag> {
+fn components_tag(
+    s: &Stack,
+    builtin: &Builtin,
+    synced: &Dynamic,
+    creative: Option<Creative<'_>>,
+) -> Option<Tag> {
     let name = |id: i32| {
         builtin
             .get("minecraft:data_component_type")
@@ -645,18 +684,13 @@ fn components_tag(s: &Stack, builtin: &Builtin, synced: &Dynamic) -> Option<Tag>
         let value = match c {
             // `ItemContainerContents`: a shulker box's items, for its tooltip.
             Component::Raw(bytes) if *kind == component::CONTAINER => {
-                let Some(slots) = container_tag(bytes, builtin, synced) else {
+                let Some(slots) = container_tag(bytes, builtin, synced, creative) else {
+                    if creative.is_some() {
+                        return None;
+                    }
                     continue;
                 };
                 slots
-            }
-            // `TypedEntityData`: a block item's block entity, which the op
-            // warning and a spawner's tooltip read.
-            Component::Raw(bytes) if *kind == component::BLOCK_ENTITY_DATA => {
-                let Some(data) = block_entity_data_tag(bytes, builtin) else {
-                    continue;
-                };
-                data
             }
             // `SignText`: a copied sign's text, which this client's own placement
             // puts on the sign it predicts (#8102).
@@ -777,8 +811,19 @@ fn components_tag(s: &Stack, builtin: &Builtin, synced: &Dynamic) -> Option<Tag>
                 };
                 tag
             }
-            // Read past, not decoded: the item keeps its prototype's value.
-            Component::Raw(_) => continue,
+            Component::Raw(bytes) => {
+                let Some(shape) = codec::shape(key) else {
+                    continue;
+                };
+                let Some(value) = described_tag(shape, bytes, builtin, synced, creative) else {
+                    if creative.is_some() {
+                        return None;
+                    }
+                    // Read past, not decoded: the item keeps its prototype's value.
+                    continue;
+                };
+                value
+            }
             // Trim materials and patterns are synced registries, as enchantments are.
             Component::Trim { material, pattern } => {
                 let (Some(material), Some(pattern)) = (
@@ -851,13 +896,44 @@ fn components_tag(s: &Stack, builtin: &Builtin, synced: &Dynamic) -> Option<Tag>
                         .collect(),
                 ),
             )]),
-            Component::WrittenBook(b) => Tag::compound([
-                ("title", Tag::String(b.title.as_str().into())),
-                ("author", Tag::String(b.author.as_str().into())),
-                ("generation", Tag::Int(b.generation)),
-                ("pages", Tag::List(b.pages.clone())),
-                ("resolved", Tag::Byte(i8::from(b.resolved))),
-            ]),
+            Component::WrittenBook(b)
+                if creative.is_some()
+                    && (!(0..=3).contains(&b.generation)
+                        || b.title.encode_utf16().count() > 32
+                        || b.title_filtered
+                            .as_ref()
+                            .is_some_and(|t| t.encode_utf16().count() > 32)) =>
+            {
+                return None;
+            }
+            Component::WrittenBook(b) => {
+                let filterable = |raw: Tag, filtered: Option<Tag>| {
+                    Tag::compound(
+                        [("raw", raw)]
+                            .into_iter()
+                            .chain(filtered.map(|f| ("filtered", f))),
+                    )
+                };
+                let title = filterable(
+                    Tag::String(b.title.as_str().into()),
+                    b.title_filtered.as_deref().map(|f| Tag::String(f.into())),
+                );
+                let pages = b
+                    .pages
+                    .iter()
+                    .enumerate()
+                    .map(|(i, page)| {
+                        filterable(page.clone(), b.pages_filtered.get(i).cloned().flatten())
+                    })
+                    .collect();
+                Tag::compound([
+                    ("title", title),
+                    ("author", Tag::String(b.author.as_str().into())),
+                    ("generation", Tag::Int(b.generation)),
+                    ("pages", Tag::List(pages)),
+                    ("resolved", Tag::Byte(i8::from(b.resolved))),
+                ])
+            }
             Component::Fireworks { flight, explosions } => Tag::compound([
                 ("flight_duration", Tag::Byte(*flight as i8)),
                 (
@@ -902,6 +978,7 @@ fn components_tag(s: &Stack, builtin: &Builtin, synced: &Dynamic) -> Option<Tag>
                 ("hitbox_margin", Tag::Float(v[4].to_bits())),
                 ("mob_factor", Tag::Float(v[5].to_bits())),
             ]),
+            Component::Profile(p) if creative.is_some() && !valid_profile(p) => return None,
             Component::Profile(p) => profile_tag(p),
             // SuspiciousStewEffects' NBT: each effect by name and its duration.
             Component::StewEffects(list) => Tag::List(
@@ -936,12 +1013,17 @@ fn components_tag(s: &Stack, builtin: &Builtin, synced: &Dynamic) -> Option<Tag>
                 )
             }
             // ItemStackTemplate.CODEC: id, count and components.
-            Component::Stacks(stacks) => Tag::List(
-                stacks
-                    .iter()
-                    .filter_map(|t| template_tag(t, builtin, synced))
-                    .collect(),
-            ),
+            Component::Stacks(stacks) => {
+                let mut items = Vec::new();
+                for stack in stacks {
+                    if let Some(item) = template_tag(stack, builtin, synced, creative) {
+                        items.push(item);
+                    } else if creative.is_some() {
+                        return None;
+                    }
+                }
+                Tag::List(items)
+            }
             Component::CustomModelData {
                 floats,
                 flags,
@@ -995,38 +1077,24 @@ fn components_tag(s: &Stack, builtin: &Builtin, synced: &Dynamic) -> Option<Tag>
     let mut out = Tag::compound(entries);
     if let Tag::Compound(map) = &mut out {
         for id in &s.removed {
-            // A removed `attribute_modifiers` grants nothing, not its item type's.
-            if matches!(
-                *id,
-                component::MAX_STACK_SIZE
-                    | component::KINETIC_WEAPON
-                    | component::ATTRIBUTE_MODIFIERS
-            ) && let Some(name) = name(*id)
+            // Keep prototype overrides such as !brewing_fuel on creative return.
+            if let Some(key) = name(*id)
+                && (codec::shape(key).is_some()
+                    || matches!(
+                        *id,
+                        component::MAX_STACK_SIZE
+                            | component::KINETIC_WEAPON
+                            | component::ATTRIBUTE_MODIFIERS
+                            | component::DEATH_PROTECTION
+                            | component::BUNDLE_CONTENTS
+                            | component::TOOLTIP_STYLE
+                            | component::EQUIPPABLE
+                            | component::TOOL
+                            | component::CONSUMABLE
+                    ))
             {
                 map.insert(
-                    format!("!{name}").as_str().into(),
-                    Tag::Compound(Default::default()),
-                );
-            }
-            // A removal the item's own prototype would otherwise provide:
-            // `totem_of_undying[!death_protection]` must not keep protecting,
-            // `bundle[!bundle_contents]` must not act as a bundle, a removed
-            // `tooltip_style` must not fall back to the item's default, and
-            // `golden_sword[!minecraft:tool]` must not pose an aggressive
-            // piglin as holding a melee weapon. A disc without
-            // `jukebox_playable` must not show its default song.
-            if matches!(
-                *id,
-                component::DEATH_PROTECTION
-                    | component::BUNDLE_CONTENTS
-                    | component::JUKEBOX_PLAYABLE
-                    | component::TOOLTIP_STYLE
-                    | component::EQUIPPABLE
-                    | component::TOOL
-            ) && let Some(name) = name(*id)
-            {
-                map.insert(
-                    format!("!{name}").as_str().into(),
+                    format!("!{key}").as_str().into(),
                     Tag::Compound(Default::default()),
                 );
             }
@@ -1043,33 +1111,70 @@ fn components_tag(s: &Stack, builtin: &Builtin, synced: &Dynamic) -> Option<Tag>
     Some(out)
 }
 
-/// An `ItemStackTemplate` as its NBT codec writes it: id, count and components.
-fn template_tag(t: &Stack, builtin: &Builtin, synced: &Dynamic) -> Option<Tag> {
-    let name = resolve_item_name(builtin, t.item).filter(|&name| name != "minecraft:air")?;
-    if t.count <= 0 {
-        return None;
-    }
-    let mut entries = vec![
-        ("id", Tag::String(name.into())),
-        ("count", Tag::Int(t.count)),
-    ];
-    if let Some(c) = components_tag(t, builtin, synced) {
-        entries.push(("components", c));
-    }
-    Some(Tag::compound(entries))
+/// A component `codec` describes, from its wire bytes.
+fn described_tag(
+    shape: codec::Shape,
+    bytes: &[u8],
+    builtin: &Builtin,
+    synced: &Dynamic,
+    creative: Option<Creative<'_>>,
+) -> Option<Tag> {
+    let name = |registry: &str, id: i32| {
+        builtin
+            .get(registry)
+            .and_then(|r| r.name(id))
+            .or_else(|| synced.name(registry, id))
+            .map(str::to_owned)
+    };
+    // As `ItemStackTemplate.CODEC` saves it: a count of one and no components are left out.
+    let template = |r: &mut Reader| {
+        let mut saved = template_tag(&Template::read(r).ok()?, builtin, synced, creative)?;
+        if let Tag::Compound(map) = &mut saved {
+            if saved_count_is_one(map) {
+                map.remove(&"count".into());
+            }
+            if matches!(map.get(&"components".into()), Some(Tag::Compound(c)) if c.is_empty()) {
+                map.remove(&"components".into());
+            }
+        }
+        Some(saved)
+    };
+    shape.decode(
+        bytes,
+        &codec::Decode {
+            name: &name,
+            template: &template,
+            creative,
+            id: &|registry, key| {
+                builtin
+                    .get(registry)
+                    .and_then(|r| r.id(key))
+                    .or_else(|| synced.id(registry, key))
+            },
+        },
+    )
 }
 
-/// `TypedEntityData.streamCodec` of a block entity: its type's registry id,
-/// then its data without the id, which the saved component keeps.
-fn block_entity_data_tag(bytes: &[u8], builtin: &Builtin) -> Option<Tag> {
-    let mut r = Reader::new(bytes);
-    let id = r.varint().ok()?;
-    let kind = builtin.get("minecraft:block_entity_type")?.name(id)?;
-    let Tag::Compound(mut data) = r.nbt().ok()? else {
+fn saved_count_is_one(template: &horizon_core::nbt::Compound) -> bool {
+    matches!(template.get(&"count".into()), Some(Tag::Int(1)))
+}
+
+/// An `ItemStackTemplate` as its NBT codec writes it: id, count and components.
+fn template_tag(
+    t: &Stack,
+    builtin: &Builtin,
+    synced: &Dynamic,
+    creative: Option<Creative<'_>>,
+) -> Option<Tag> {
+    let name = resolve_item_name(builtin, t.item).filter(|&name| name != "minecraft:air")?;
+    if !horizon_items::item_data::TEMPLATE_COUNTS.contains(&i64::from(t.count)) {
         return None;
-    };
-    data.insert("id".into(), Tag::String(kind.into()));
-    Some(Tag::Compound(data))
+    }
+    Some(Tag::compound([
+        ("id", Tag::String(name.into())),
+        ("count", Tag::Int(t.count)),
+        ("components", components_tag(t, builtin, synced, creative)?),
+    ]))
 }
 
 /// `Bees.STREAM_CODEC` as `Bees.CODEC` saves it: each `Occupant`'s
@@ -1534,10 +1639,11 @@ fn holder_set_tag(r: &mut Reader, registry: &str, builtin: &Builtin) -> Option<T
 fn equippable_tag(bytes: &[u8], builtin: &Builtin) -> Option<Tag> {
     let mut r = Reader::new(bytes);
     let slot = equipment_slot_name(r.varint().ok()?)?;
-    let mut fields = vec![
-        ("slot", Tag::String(slot.into())),
-        ("equip_sound", sound_tag(&mut r, builtin)?),
-    ];
+    let mut fields = vec![("slot", Tag::String(slot.into()))];
+    // Both sounds are optional since 26.4: `Equippable.CODEC` leaves an absent one out.
+    if r.bool().ok()? {
+        fields.push(("equip_sound", sound_tag(&mut r, builtin)?));
+    }
     for key in ["asset_id", "camera_overlay"] {
         if r.bool().ok()? {
             fields.push((key, Tag::String(r.string(32767).ok()?.as_str().into())));
@@ -1558,8 +1664,10 @@ fn equippable_tag(bytes: &[u8], builtin: &Builtin) -> Option<Tag> {
     ] {
         fields.push((key, Tag::Byte(i8::from(r.bool().ok()?))));
     }
-    fields.push(("shearing_sound", sound_tag(&mut r, builtin)?));
-    Some(Tag::compound(fields))
+    if r.bool().ok()? {
+        fields.push(("shearing_sound", sound_tag(&mut r, builtin)?));
+    }
+    (r.remaining() == 0).then(|| Tag::compound(fields))
 }
 
 /// `SoundEvent.STREAM_CODEC` as `SoundEvent.CODEC` saves it: the event's name,
@@ -1585,17 +1693,24 @@ fn sound_tag(r: &mut Reader, builtin: &Builtin) -> Option<Tag> {
 
 /// `ItemContainerContents.STREAM_CODEC`, one optional template per slot, as
 /// the saved `container` lists the slots that hold one.
-fn container_tag(bytes: &[u8], builtin: &Builtin, synced: &Dynamic) -> Option<Tag> {
+fn container_tag(
+    bytes: &[u8],
+    builtin: &Builtin,
+    synced: &Dynamic,
+    creative: Option<Creative<'_>>,
+) -> Option<Tag> {
     let mut r = Reader::new(bytes);
     let mut slots = Vec::new();
     for slot in 0..r.count(256).ok()? {
         if r.bool().ok()? {
             let stack = Template::read(&mut r).ok()?;
-            if let Some(item) = template_tag(&stack, builtin, synced) {
+            if let Some(item) = template_tag(&stack, builtin, synced, creative) {
                 slots.push(Tag::compound([
                     ("slot", Tag::Int(slot as i32)),
                     ("item", item),
                 ]));
+            } else if creative.is_some() {
+                return None;
             }
         }
     }
@@ -1625,39 +1740,41 @@ fn fireworks_tag(e: &horizon_protocol::item::FireworkExplosion) -> Tag {
     ])
 }
 
+/// `ExtraCodecs.PLAYER_NAME` and `PlayerSkin.Patch` on a partial or full profile.
+pub(crate) fn valid_profile(p: &Profile) -> bool {
+    p.name
+        .as_deref()
+        .is_none_or(|name| name.len() <= 16 && name.bytes().all(|b| b.is_ascii_graphic()))
+        && [&p.skin.body, &p.skin.cape, &p.skin.elytra]
+            .into_iter()
+            .flatten()
+            .all(|texture| {
+                horizon_client_core::identifier::parse_identifier(texture)
+                    .is_some_and(|id| id.len() <= 32767)
+            })
+}
+
 /// A `minecraft:profile` component as the item data JSON the model reads.
 fn profile_tag(p: &Profile) -> Tag {
-    let properties = p
-        .properties
-        .iter()
-        .map(|(name, value, signature)| {
-            let mut entries: Vec<(&'static str, Tag)> = vec![
-                ("name", Tag::String(name.as_str().into())),
-                ("value", Tag::String(value.as_str().into())),
-            ];
-            if let Some(signature) = signature {
-                entries.push(("signature", Tag::String(signature.as_str().into())));
-            }
-            Tag::compound(entries)
-        })
-        .collect::<Vec<_>>();
-    let mut entries: Vec<(&'static str, Tag)> = Vec::new();
-    if let Some(name) = &p.name {
-        entries.push(("name", Tag::String(name.as_str().into())));
-    }
-    if let Some(id) = p.id {
-        entries.push((
-            "id",
-            Tag::IntArray(vec![
-                (id >> 96) as i32,
-                (id >> 64) as i32,
-                (id >> 32) as i32,
-                id as i32,
-            ]),
-        ));
-    }
-    entries.push(("properties", Tag::List(properties)));
-    Tag::compound(entries)
+    crate::entity_nbt::profile_nbt(&horizon_protocol::entity_data::Profile {
+        name: p.name.clone(),
+        uuid: p.id,
+        properties: p
+            .properties
+            .iter()
+            .map(
+                |(name, value, signature)| horizon_protocol::packets::login::Property {
+                    name: name.clone(),
+                    value: value.clone(),
+                    signature: signature.clone(),
+                },
+            )
+            .collect(),
+        body: p.skin.body.clone(),
+        cape: p.skin.cape.clone(),
+        elytra: p.skin.elytra.clone(),
+        slim: p.skin.slim,
+    })
 }
 
 #[cfg(test)]
@@ -2299,6 +2416,22 @@ mod tests {
         assert!(emerald.test(&ItemStack::new("minecraft:emerald", 2)));
     }
 
+    fn item_registries(items: &[&str], components: Vec<String>) -> Builtin {
+        Builtin {
+            registries: [
+                (
+                    "minecraft:item".into(),
+                    Ids::from_names(items.iter().map(|s| s.to_string()).collect()),
+                ),
+                (
+                    "minecraft:data_component_type".into(),
+                    Ids::from_names(components),
+                ),
+            ]
+            .into(),
+        }
+    }
+
     /// An `attack_range` patch keeps vanilla's field names across the wire: the
     /// creative reach is `min_creative_reach`/`max_creative_reach`, not an
     /// invented momentum, so predicates and `/data` read what the server sent.
@@ -2309,17 +2442,7 @@ mod tests {
         let mut components = vec![String::new(); component::ATTACK_RANGE as usize + 1];
         components[component::ATTACK_RANGE as usize] = "minecraft:attack_range".into();
         let items = ["minecraft:air", "minecraft:diamond_spear"];
-        let names = |names: &[&str]| Ids::from_names(names.iter().map(|s| s.to_string()).collect());
-        let builtin = Builtin {
-            registries: [
-                ("minecraft:item".to_owned(), names(&items)),
-                (
-                    "minecraft:data_component_type".to_owned(),
-                    Ids::from_names(components),
-                ),
-            ]
-            .into(),
-        };
+        let builtin = item_registries(&items, components);
         let mut wire = Stack::new(1, 1);
         wire.added.push((
             component::ATTACK_RANGE,
@@ -2432,19 +2555,7 @@ mod tests {
         let mut components = vec![String::new(); 60];
         components[component::BUNDLE_CONTENTS as usize] = "minecraft:bundle_contents".into();
         let items = ["minecraft:air", "minecraft:bundle", "minecraft:stone"];
-        let builtin = Builtin {
-            registries: [
-                (
-                    "minecraft:item".to_owned(),
-                    Ids::from_names(items.iter().map(|s| s.to_string()).collect()),
-                ),
-                (
-                    "minecraft:data_component_type".to_owned(),
-                    Ids::from_names(components),
-                ),
-            ]
-            .into(),
-        };
+        let builtin = item_registries(&items, components);
         let dynamic = Dynamic {
             registries: Default::default(),
             ..Default::default()
@@ -2474,19 +2585,7 @@ mod tests {
         components[component::ITEM_MODEL as usize] = "minecraft:item_model".into();
         components[component::CUSTOM_MODEL_DATA as usize] = "minecraft:custom_model_data".into();
         let items = ["minecraft:air", "minecraft:stick"];
-        let builtin = Builtin {
-            registries: [
-                (
-                    "minecraft:item".to_owned(),
-                    Ids::from_names(items.iter().map(|s| s.to_string()).collect()),
-                ),
-                (
-                    "minecraft:data_component_type".to_owned(),
-                    Ids::from_names(components),
-                ),
-            ]
-            .into(),
-        };
+        let builtin = item_registries(&items, components);
         let given = crate::item_data::command_components(
             "[item_model='minecraft:emerald',custom_model_data={floats:[0.5f],flags:[1b],\
              strings:['gold'],colors:[16711680,[0.0f,1.0f,0.0f]]}]",
@@ -2692,19 +2791,7 @@ mod tests {
         let mut components = vec![String::new(); component::UNBREAKABLE as usize + 1];
         components[component::DAMAGE as usize] = "minecraft:damage".into();
         components[component::UNBREAKABLE as usize] = "minecraft:unbreakable".into();
-        let builtin = Builtin {
-            registries: [
-                (
-                    "minecraft:item".into(),
-                    Ids::from_names(vec!["minecraft:air".into(), "minecraft:diamond_hoe".into()]),
-                ),
-                (
-                    "minecraft:data_component_type".into(),
-                    Ids::from_names(components),
-                ),
-            ]
-            .into(),
-        };
+        let builtin = item_registries(&["minecraft:air", "minecraft:diamond_hoe"], components);
         for unbreakable in [false, true] {
             let mut hoe = ItemStack::new("minecraft:diamond_hoe", 1);
             hoe.damage = 58;
@@ -3027,19 +3114,7 @@ mod tests {
         components[component::OMINOUS_BOTTLE_AMPLIFIER as usize] =
             "minecraft:ominous_bottle_amplifier".into();
         let items = ["minecraft:air", "minecraft:ominous_bottle"];
-        let builtin = Builtin {
-            registries: [
-                (
-                    "minecraft:item".to_owned(),
-                    Ids::from_names(items.iter().map(|s| s.to_string()).collect()),
-                ),
-                (
-                    "minecraft:data_component_type".to_owned(),
-                    Ids::from_names(components),
-                ),
-            ]
-            .into(),
-        };
+        let builtin = item_registries(&items, components);
         let dynamic = Dynamic {
             registries: Default::default(),
             ..Default::default()
@@ -3089,22 +3164,7 @@ mod tests {
         let mut names = vec![String::new(); component::TRIM as usize + 1];
         names[component::TRIM as usize] = "minecraft:trim".into();
         names[component::CUSTOM_DATA as usize] = "minecraft:custom_data".into();
-        let builtin = Builtin {
-            registries: [
-                (
-                    "minecraft:item".into(),
-                    Ids::from_names(vec![
-                        "minecraft:air".into(),
-                        "minecraft:diamond_chestplate".into(),
-                    ]),
-                ),
-                (
-                    "minecraft:data_component_type".into(),
-                    Ids::from_names(names),
-                ),
-            ]
-            .into(),
-        };
+        let builtin = item_registries(&["minecraft:air", "minecraft:diamond_chestplate"], names);
         let mut back = from_network(&decoded, &builtin, &Dynamic::default());
         back.data_mut().wire = Default::default();
         assert_eq!(back, modeled);
@@ -3285,19 +3345,7 @@ mod tests {
             components[id as usize] = name.to_owned();
         }
         let items = ["minecraft:air", "minecraft:white_banner"];
-        let builtin = Builtin {
-            registries: [
-                (
-                    "minecraft:item".to_owned(),
-                    Ids::from_names(items.iter().map(|s| s.to_string()).collect()),
-                ),
-                (
-                    "minecraft:data_component_type".to_owned(),
-                    Ids::from_names(components),
-                ),
-            ]
-            .into(),
-        };
+        let builtin = item_registries(&items, components);
         let layers = crate::item_data::OMINOUS_LAYERS;
         let dynamic = Dynamic {
             registries: [(
@@ -3347,19 +3395,7 @@ mod tests {
         let mut components = vec![String::new(); 111];
         components[110] = "minecraft:painting/variant".into();
         let items = ["minecraft:air", "minecraft:painting"];
-        let builtin = Builtin {
-            registries: [
-                (
-                    "minecraft:item".to_owned(),
-                    Ids::from_names(items.iter().map(|s| s.to_string()).collect()),
-                ),
-                (
-                    "minecraft:data_component_type".to_owned(),
-                    Ids::from_names(components),
-                ),
-            ]
-            .into(),
-        };
+        let builtin = item_registries(&items, components);
         let variants = ["minecraft:alban", "minecraft:kebab"];
         let dynamic = Dynamic {
             registries: [(
@@ -3500,19 +3536,7 @@ mod tests {
         components[119] = "minecraft:sign_text_front".into();
         components[120] = "minecraft:sign_text_back".into();
         let items = ["minecraft:air", "minecraft:oak_sign"];
-        let builtin = Builtin {
-            registries: [
-                (
-                    "minecraft:item".to_owned(),
-                    Ids::from_names(items.iter().map(|s| s.to_string()).collect()),
-                ),
-                (
-                    "minecraft:data_component_type".to_owned(),
-                    Ids::from_names(components),
-                ),
-            ]
-            .into(),
-        };
+        let builtin = item_registries(&items, components);
         let dynamic = Dynamic::default();
         let line = |s: &str| Tag::String(s.into());
         let text = |lines: [&str; 4], color: &str, glowing: i8| {
@@ -3554,19 +3578,7 @@ mod tests {
         let mut components = vec![String::new(); component::CUSTOM_MODEL_DATA as usize + 1];
         components[component::CUSTOM_DATA as usize] = "minecraft:custom_data".into();
         components[component::CUSTOM_MODEL_DATA as usize] = "minecraft:custom_model_data".into();
-        let builtin = Builtin {
-            registries: [
-                (
-                    "minecraft:item".into(),
-                    Ids::from_names(vec!["minecraft:air".into(), "minecraft:stick".into()]),
-                ),
-                (
-                    "minecraft:data_component_type".into(),
-                    Ids::from_names(components),
-                ),
-            ]
-            .into(),
-        };
+        let builtin = item_registries(&["minecraft:air", "minecraft:stick"], components);
         let dynamic = Dynamic::default();
         let mut item = ItemStack::new("minecraft:stick", 1);
         item.data_mut().set_other(
@@ -3609,22 +3621,9 @@ mod tests {
     fn rarity_survives_lan_sync_and_enchantment_upgrade() {
         use horizon_protocol::buf::{Reader, Writer};
         use horizon_protocol::item::Slot;
-        use horizon_protocol::registry::Ids;
         let mut components = vec![String::new(); component::RARITY as usize + 1];
         components[component::RARITY as usize] = "minecraft:rarity".into();
-        let builtin = Builtin {
-            registries: [
-                (
-                    "minecraft:item".into(),
-                    Ids::from_names(vec!["minecraft:air".into(), "minecraft:stick".into()]),
-                ),
-                (
-                    "minecraft:data_component_type".into(),
-                    Ids::from_names(components),
-                ),
-            ]
-            .into(),
-        };
+        let builtin = item_registries(&["minecraft:air", "minecraft:stick"], components);
         let dynamic = Dynamic::default();
         let mut item = ItemStack::new("minecraft:stick", 1);
         item.data_mut()
@@ -3662,19 +3661,7 @@ mod tests {
         let mut components = vec![String::new(); 2];
         components[component::CUSTOM_DATA as usize] = "minecraft:custom_data".into();
         components[component::MAX_STACK_SIZE as usize] = "minecraft:max_stack_size".into();
-        let builtin = Builtin {
-            registries: [
-                (
-                    "minecraft:item".into(),
-                    Ids::from_names(vec!["minecraft:air".into(), "minecraft:cobblestone".into()]),
-                ),
-                (
-                    "minecraft:data_component_type".into(),
-                    Ids::from_names(components),
-                ),
-            ]
-            .into(),
-        };
+        let builtin = item_registries(&["minecraft:air", "minecraft:cobblestone"], components);
         let dynamic = Dynamic::default();
         let marker = Tag::compound([("marker", Tag::Byte(1))]);
         let mut item = ItemStack::new("minecraft:cobblestone", 20);
@@ -3732,22 +3719,10 @@ mod tests {
         use crate::item_tooltip::{jukebox_line, name_line, tooltip_display};
         use horizon_protocol::item::Slot;
 
-        let builtin = Builtin {
-            registries: [
-                (
-                    "minecraft:item".into(),
-                    Ids::from_names(vec![
-                        "minecraft:air".into(),
-                        "minecraft:music_disc_13".into(),
-                    ]),
-                ),
-                (
-                    "minecraft:data_component_type".into(),
-                    Ids::from_names(component::NAMES.iter().map(|s| s.to_string()).collect()),
-                ),
-            ]
-            .into(),
-        };
+        let builtin = item_registries(
+            &["minecraft:air", "minecraft:music_disc_13"],
+            component::NAMES.iter().map(|s| s.to_string()).collect(),
+        );
         let disc = crate::items::ItemInfo {
             jukebox_song: Some("minecraft:13".into()),
             ..Default::default()
@@ -3781,22 +3756,7 @@ mod tests {
     fn a_network_tool_removal_reaches_the_decoded_stack() {
         let mut components = vec![String::new(); component::TOOL as usize + 1];
         components[component::TOOL as usize] = "minecraft:tool".into();
-        let builtin = Builtin {
-            registries: [
-                (
-                    "minecraft:item".into(),
-                    Ids::from_names(vec![
-                        "minecraft:air".into(),
-                        "minecraft:golden_sword".into(),
-                    ]),
-                ),
-                (
-                    "minecraft:data_component_type".into(),
-                    Ids::from_names(components),
-                ),
-            ]
-            .into(),
-        };
+        let builtin = item_registries(&["minecraft:air", "minecraft:golden_sword"], components);
         let dynamic = Dynamic::default();
         let mut wire = Stack::new(1, 1);
         wire.removed.push(component::TOOL);
@@ -3807,6 +3767,48 @@ mod tests {
                 .is_some_and(|d| d.other("!minecraft:tool").is_some()),
             "{back:?}"
         );
+    }
+
+    /// A server's `food` and `use_cooldown` are the stack's own, and taking them away leaves
+    /// none, not the item's: who may eat it and its cooldown group follow what was sent.
+    #[test]
+    fn a_servers_food_and_use_cooldown_reach_the_decoded_stack() {
+        use crate::cooldowns::{self, UseCooldown};
+        use horizon_protocol::item::Slot;
+        let mut components = vec![String::new(); component::USE_COOLDOWN as usize + 1];
+        components[component::FOOD as usize] = "minecraft:food".into();
+        components[component::USE_COOLDOWN as usize] = "minecraft:use_cooldown".into();
+        let builtin = item_registries(&["minecraft:air", "minecraft:apple"], components);
+        let received = |bytes: &[u8]| {
+            let mut r = Reader::new(bytes);
+            let wire = Slot::read(&mut r).unwrap().unwrap();
+            assert_eq!(r.remaining(), 0);
+            from_network(&wire, &builtin, &Dynamic::default())
+        };
+        let (food_id, cooldown_id) = (component::FOOD as u8, component::USE_COOLDOWN as u8);
+
+        // One apple, two components added, none removed.
+        let mut bytes = vec![1, 1, 2, 0];
+        // FoodProperties: nutrition 3, saturation 0.5, canAlwaysEat.
+        bytes.extend([food_id, 3, 0x3F, 0, 0, 0, 1]);
+        // UseCooldown: 2 seconds, and a group without a namespace.
+        bytes.extend([cooldown_id, 0x40, 0, 0, 0, 1, 4]);
+        bytes.extend(b"dash");
+        let own = received(&bytes);
+        assert_eq!(food(&own, None), Some((3, 0.5)));
+        assert!(can_always_eat(&own, false));
+        let cooldown = cooldowns::component(&own, None).unwrap();
+        assert_eq!(cooldown.ticks(), 40);
+        assert_eq!(cooldown.group.as_deref(), Some("minecraft:dash"));
+
+        let taken = received(&[1, 1, 0, 2, food_id, cooldown_id]);
+        assert_eq!(food(&taken, Some((4, 2.4))), None);
+        assert!(!can_always_eat(&taken, true));
+        let items_own = UseCooldown {
+            seconds: 1.0,
+            group: None,
+        };
+        assert_eq!(cooldowns::component(&taken, Some(&items_own)), None);
     }
 
     #[test]
@@ -3994,22 +3996,7 @@ mod tests {
         let mut components = vec![String::new(); component::WRITABLE_BOOK_CONTENT as usize + 1];
         components[component::WRITABLE_BOOK_CONTENT as usize] =
             "minecraft:writable_book_content".into();
-        let builtin = Builtin {
-            registries: [
-                (
-                    "minecraft:item".into(),
-                    Ids::from_names(vec![
-                        "minecraft:air".into(),
-                        "minecraft:writable_book".into(),
-                    ]),
-                ),
-                (
-                    "minecraft:data_component_type".into(),
-                    Ids::from_names(components),
-                ),
-            ]
-            .into(),
-        };
+        let builtin = item_registries(&["minecraft:air", "minecraft:writable_book"], components);
         let mut wire = Stack::new(1, 1);
         wire.added.push((
             component::WRITABLE_BOOK_CONTENT,

@@ -1,8 +1,9 @@
 # Screens, the inventory key and the sign editor
 
-A client mod can close the screen a player has open, open the player's inventory, and read which sign
-the sign editor is on. The two writes take the same paths as the keys the player uses, so the server
-sees only the packets of a normal client.
+A client mod can close the screen a player has open, open the player's inventory, read which sign
+the sign editor is on and fill in its lines. Closing and opening take the same paths as the keys the
+player uses, and filled lines go out with the editor's ordinary close, so the server sees only the
+packets of a normal client.
 
 ```rust
 // Escape: close whatever is open.
@@ -18,6 +19,11 @@ if host.open_inventory() {
 // Which sign the editor is on, if any.
 if let Some(sign) = host.sign_editor() {
     let _ = (sign.pos, sign.front);
+}
+
+// Fill it in. The player sees the text and can go on editing it.
+if host.set_sign_editor_lines(["Shop", "Diamonds", "", "5 each"].map(str::to_owned)) {
+    // the four lines are in the editor, to be sent when it closes
 }
 ```
 
@@ -39,6 +45,16 @@ with its own inventory (a tamed mount or a chest boat), it sends the open-invent
 the sign's block position and whether its front side is being edited. It returns `None` with no sign
 editor open, or outside a world. A close of the sign editor always sends the sign update, however it
 closes; there is no close that skips it, because the vanilla client never omits that packet.
+
+`ClientHost::set_sign_editor_lines(lines)` replaces all four lines of the open editor, top to bottom,
+under the limits of typing them. Each line is emptied and then typed a character at a time: a
+character a sign does not take (a control character or `§`) is skipped, and so is one that would make
+the line wider than the sign allows (90 pixels, 60 on a hanging sign), while a later, narrower one may
+still fit. Read `editor_overlay` to see what stayed. The line with the cursor stays the same, with the
+cursor at its end and nothing selected. The call sends nothing and does not fire
+`screen_char_typed_pre`. It returns `false`, changing nothing, with no sign editor open, with
+something over it (a modal prompt, a book, a loading screen or its preview), or with a line longer
+than 384 UTF-16 units, the most the server takes.
 
 ## Adding buttons to vanilla and title screens
 
@@ -133,6 +149,73 @@ The action hook follows the ready title and in-world screens; the startup loader
 and the on-screen keyboard keep their own input. Controller repeats and scroll speed use the
 player's settings.
 
+### Sliders, list rows, tabs and scrolling lists
+
+A control you draw yourself joins the controller's focus as the game's own do with
+`DrawContext::focus_target(rect, kind)`, and a list that scrolls with
+`DrawContext::scroll_area(rect, amount, max)`. Neither draws anything. Call them every frame you
+draw the control, from `screen_render_post`:
+
+```rust,ignore
+fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
+    if host.mod_screen() != Some(ID) {
+        return;
+    }
+    let draw = &mut *event.draw;
+    // A slider drawn on a button: the button first, then the target that makes it a slider.
+    if draw.widget_button(self.volume_rect, &self.volume_label, true, false).is_err() {
+        return;
+    }
+    let [x, _, w, _] = self.volume_rect;
+    draw.focus_target(
+        self.volume_rect,
+        FocusKind::Slider { value: self.volume, track: [x + 4.0, w - 8.0] },
+    );
+    // Tabs.
+    for (i, rect) in self.tab_rects.iter().enumerate() {
+        draw.focus_target(*rect, FocusKind::Tab { selected: i == self.tab });
+    }
+    // A list in a clip: rows scrolled out of the clip aren't registered.
+    if draw.push_clip(self.list_rect).is_err() {
+        return;
+    }
+    for (i, rect) in self.row_rects(self.scroll).enumerate() {
+        self.draw_row(draw, i, rect);
+        draw.focus_target(rect, FocusKind::Row);
+    }
+    let _ = draw.pop_clip();
+    draw.scroll_area(self.list_rect, self.scroll, self.max_scroll);
+}
+```
+
+With these registered, the controller needs nothing else from the mod: its clicks, wheel and
+drags still arrive through the screen's mouse hooks.
+
+- **`FocusKind::Slider { value, track }`**: `value` is where the handle is drawn, 0 to 1, and
+  `track` is `[x, width]`, where a click sets 0 and the width a click spans to 1. A takes hold of
+  the slider instead of clicking its middle. While held, left and right click the track a pixel
+  further each step (vanilla's arrow-key step), so your press handler moves the handle. A second A
+  lets go.
+- **`FocusKind::Row`**: A clicks the row. Tab takes a run of rows as one stop, as in the game's
+  lists.
+- **`FocusKind::Tab { selected }`**: the bumpers click the next or previous tab from the
+  `selected` one.
+- **`scroll_area`**: `amount` of `max` GUI pixels scrolled. A D-pad step past the last row the
+  list shows scrolls it on, through `screen_mouse_scrolled_pre` as the mouse wheel does, and the
+  focus moves on to the row that comes into view. Your wheel handler still decides which list
+  receives a right-stick scroll.
+
+Draw a button with `widget_button`, then register a target with the same rectangle to give it
+the explicit kind. A target whose middle is
+outside the open clip (`push_clip`) isn't registered. Rectangles and a slider's `track` follow the
+translation (`translate`). Both calls return `true` when they registered. They return `false`, and
+register nothing, for a rectangle that isn't finite or has no area, a slider whose numbers aren't
+finite or whose track has no width, a list with nothing to scroll (`max` 0 or less), or a target
+or list clipped away. Each frame accepts up to 1,024 targets and 1,024 lists. A slider's `value` is clamped to 0..=1 and `amount` to 0..=`max`. `FocusKind` is
+`#[non_exhaustive]`. A `DrawContext` written before these calls (a test double) keeps building:
+the defaults register nothing and return `false`. A wasm mod that calls them needs an engine that
+has them.
+
 ## The mouse cursor over a mod's controls
 
 The game shows a pointing hand over its buttons and an I-beam over its text fields. A mod that draws its own
@@ -189,6 +272,33 @@ when a mod reads `cursor()` instead. The call returns `true` when the pointer is
 focused): the grab is then asked for again when the window gets the focus back. Any change of screen ends the
 grab; Escape or `mod_screen_close` back to the world grabs the pointer for the world as before, and a screen
 that replaces the mod's gets a free pointer.
+
+## Moving the pointer
+
+A screen that puts the pointer on what it edits, as Create's value settings board does
+(`ValueSettingsScreen.setCursor`, which calls `GLFW.glfwSetCursorPos`), moves it with
+`ClientHost::set_pointer(at)`, in GUI pixels, from any hook while a screen is open:
+
+```rust,ignore
+// screen_init_post or screen_mouse_scrolled_pre: the pointer onto the row being edited.
+host.set_pointer([row_x + 8.0, row_y + 4.0]);
+```
+
+- `cursor()` reads the new position at once. The move itself follows the hook, before the next
+  input event or frame, as GLFW's cursor callback follows the call: until then `screen.mouse` is
+  where the pointer was, then the next screen mouse events, a drag if a button is held, and
+  `screen_render_post`'s `screen.mouse` are at `at`. A controller driving the menu keeps it: the
+  move is not the mouse taking over.
+- The window's pointer goes to `at` times the GUI scale (`Window.getGuiScale`), in window pixels,
+  where Create's `setCursor` puts it. As with GLFW, it moves only while the window has the focus. An
+  agent's run (`--offscreen`, or a window no one has clicked) moves the game's pointer and leaves the
+  person's where it is. `horizon-ctl input-log --origin game` lists each move with the window pixel it
+  went to.
+- It returns `false` and moves nothing when no screen is open, when the world or a mod's screen
+  holds the pointer (`mod_screen_grab_pointer`), for a splitscreen player without the mouse, and for
+  a coordinate that is not finite. Going back to the world before the move is made cancels it (the
+  world grabs the pointer); a screen that replaced the screen gets it, as vanilla's free pointer
+  stays where it is from screen to screen.
 
 ## Grabbing and releasing the pointer in the world
 

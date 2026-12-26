@@ -49,6 +49,45 @@ fn a_versions_staging_folder_keeps_its_whole_name() {
     );
 }
 
+/// A folder just copied is renamed once a scanner lets go of a file in it.
+#[cfg(windows)]
+#[test]
+fn a_folder_with_a_file_held_for_a_moment_is_still_renamed() {
+    let dir = scratch("busy-rename");
+    let (from, to) = (dir.join("26.3.copying"), dir.join("26.3"));
+    fs::create_dir_all(&from).unwrap();
+    fs::write(from.join("file"), b"game").unwrap();
+    let held = fs::File::open(from.join("file")).unwrap();
+    let refused = fs::rename(&from, &to).unwrap_err();
+    assert_eq!(refused.raw_os_error(), Some(5), "{refused}");
+    let scanner = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        drop(held);
+    });
+    runtime_setup::rename_folder(&from, &to).unwrap();
+    scanner.join().unwrap();
+    assert_eq!(fs::read(to.join("file")).unwrap(), b"game");
+    assert!(!from.exists());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Only a refusal is tried again, and it is the error once the waits are spent.
+#[cfg(windows)]
+#[test]
+fn a_busy_rename_gives_up_after_its_waits() {
+    let run = |code: i32| {
+        let mut tries = 0;
+        let result = runtime_setup::retry_busy(&[0, 0], || {
+            tries += 1;
+            Err(std::io::Error::from_raw_os_error(code))
+        });
+        (result.unwrap_err().raw_os_error(), tries)
+    };
+    assert_eq!(run(5), (Some(5), 3));
+    assert_eq!(run(32), (Some(32), 3));
+    assert_eq!(run(2), (Some(2), 1), "a missing folder is not waited for");
+}
+
 #[test]
 fn free_port_wraps_and_finds_65535() {
     // Deterministic: availability is asked of the predicate, never of real sockets.
@@ -719,6 +758,105 @@ fn write_research_lock(dir: &Path, mc_version: &str) {
 }
 
 #[test]
+fn older_managed_runtime_is_ready_and_can_describe_its_start_command() {
+    let root = scratch("older-managed-start");
+    let rt = root.join("runtime");
+    let release = rt.join("current");
+    let server = root.join("server");
+    let game_version = "26.3";
+    let prepared = release.join(".local/horizon-client").join(game_version);
+    // Set up the installed layout without needing OS permissions to create the two directory
+    // links. The real setup/link lifecycle is covered by the setup tests below.
+    let files = game_files(&rt, game_version);
+    for folder in [&prepared, &files, &server] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    fs::write(server.join("server.toml"), "").unwrap();
+    fs::write(release.join(PROGRAM), "supervisor").unwrap();
+    fs::write(
+        release.join(format!("horizon-engine{}", std::env::consts::EXE_SUFFIX)),
+        "engine",
+    )
+    .unwrap();
+    for folder in [&prepared, &files] {
+        fs::write(
+            folder.join("horizon-resources.json"),
+            r#"{"fixture":"older"}"#,
+        )
+        .unwrap();
+    }
+    write_research_lock(&release, game_version);
+
+    assert!(game_files_ready_in(&rt));
+    let (_, engine) = managed_engine_command(&rt, &server).unwrap();
+    let resource_path = Path::new(engine.get_args().nth(1).unwrap());
+    assert_eq!(
+        fs::read_to_string(resource_path.join("horizon-resources.json")).unwrap(),
+        r#"{"fixture":"older"}"#
+    );
+    assert_eq!(
+        fs::canonicalize(resource_path).unwrap(),
+        fs::canonicalize(prepared).unwrap()
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_preflight_refuses_a_runtime_switch_instead_of_wrong_version_prepare() {
+    let root = scratch("runtime-switch-during-preflight");
+    let rt = root.join("runtime");
+    let old = rt.join("releases/old");
+    let new = rt.join("releases/new");
+    let server = root.join("server");
+    fs::create_dir_all(&server).unwrap();
+    fs::write(server.join("server.toml"), "").unwrap();
+    for (release, version) in [(&old, "26.3"), (&new, "26.4.1")] {
+        let files = release.join(".local/horizon-client").join(version);
+        fs::create_dir_all(&files).unwrap();
+        fs::write(release.join(PROGRAM), "supervisor").unwrap();
+        fs::write(release.join("horizon-engine"), "engine").unwrap();
+        fs::write(files.join("horizon-resources.json"), version).unwrap();
+        write_research_lock(release, version);
+    }
+    let current = rt.join("current");
+    point(&current, &old).unwrap();
+    let (release, engine) = managed_engine_command(&rt, &server).unwrap();
+    let resources = Path::new(engine.get_args().nth(1).unwrap());
+    assert_eq!(
+        fs::read_to_string(resources.join("horizon-resources.json")).unwrap(),
+        "26.3"
+    );
+
+    // The updater switches after the launcher has selected the release but before the
+    // supervisor's command description searches current. The old version is not in the
+    // newly selected release, so without the guard this is a misleading Prepare problem.
+    let problem = with_current_release(&rt, |selected| {
+        point(&current, &new).unwrap();
+        let stale = describe_managed_engine(selected, &server);
+        assert!(matches!(&stale, Err(problem) if problem.fix == Some(Fix::Prepare)));
+        stale
+    })
+    .unwrap_err();
+    assert_eq!(problem.fix, None);
+    assert_eq!(
+        problem.message,
+        "The server runtime changed while preparing to start. Try again."
+    );
+    assert_eq!(check_current_release(&rt, &release), Err(problem));
+
+    // A retry starts from the new runtime's lock and its prepared files, never the old one.
+    let (selected, engine) = managed_engine_command(&rt, &server).unwrap();
+    assert_eq!(selected, fs::canonicalize(&new).unwrap());
+    let resources = Path::new(engine.get_args().nth(1).unwrap());
+    assert_eq!(
+        fs::read_to_string(resources.join("horizon-resources.json")).unwrap(),
+        "26.4.1"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn native_build_hosting_copies_base_resources_and_stays_ready_after_base_removal() {
     let root = scratch("native-base-resources");
     let versions = root.join("versions");
@@ -908,4 +1046,55 @@ fn hosting_refuses_to_refresh_a_runtime_set_up_for_another_minecraft_version() {
 fn a_server_command_refuses_the_game_home() {
     let refused = command(&crate::backend::game_home(), &["status"]).unwrap_err();
     assert!(refused.contains("Horizon"), "{refused}");
+}
+
+#[test]
+fn a_server_has_started_when_it_did_not_run_before_or_runs_with_a_new_engine() {
+    let status = |phase: &str, uptime, crashes| Status {
+        phase: phase.into(),
+        uptime,
+        crashes,
+        ..Status::default()
+    };
+    let now = status("running", Some(20), 1);
+    assert!(now.started_since(None));
+    // `horizon-server restart` shows "restarting" and never "stopped".
+    for phase in ["stopped", "starting", "restarting"] {
+        assert!(now.started_since(Some(&status(phase, None, 1))), "{phase}");
+    }
+    // Running at both looks: a younger engine, or one that crashed and came back.
+    assert!(now.started_since(Some(&status("running", Some(500), 1))));
+    assert!(now.started_since(Some(&status("running", Some(5), 0))));
+    assert!(!now.started_since(Some(&status("running", Some(15), 1))));
+    // Not running now: no start.
+    assert!(!status("restarting", None, 1).started_since(None));
+}
+
+#[test]
+fn a_running_servers_port_is_the_one_it_was_started_with() {
+    let dir = std::env::temp_dir().join(format!("horizon-started-port-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let port_of = |text: &str| {
+        fs::write(dir.join("server.properties"), text).unwrap();
+        started_port(&dir)
+    };
+    let text = "#Minecraft server properties\nquery.port=25565\nserver-ip=\nserver-port=25570\n";
+    assert_eq!(port_of(text), Some(25570));
+    // Started again on another port: the router must not keep the old one open.
+    let up = |uptime| Status {
+        uptime,
+        ..Status::default()
+    };
+    let held = Duration::from_secs(60);
+    assert!(may_listen_on(&dir, 25570, &up(Some(5)), held));
+    assert!(!may_listen_on(&dir, 25565, &up(Some(5)), held));
+    // Not started again since: only the file was edited.
+    assert!(may_listen_on(&dir, 25565, &up(Some(90)), held));
+    // Behind `[proxy]` the game listens on a port of its own, for this computer only.
+    assert_eq!(port_of("server-ip=127.0.0.1\nserver-port=40123\n"), None);
+    assert_eq!(port_of("server-port=\n"), None);
+    fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(started_port(&dir), None);
+    // Not known: no reason to take the port away.
+    assert!(may_listen_on(&dir, 25565, &up(Some(5)), held));
 }

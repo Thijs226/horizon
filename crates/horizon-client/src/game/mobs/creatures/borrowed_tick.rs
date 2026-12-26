@@ -3,7 +3,7 @@ use super::*;
 /// Route each player event to the player selected when it was emitted.
 /// Untagged events go to the tick's guest binding, or to the player a goal
 /// switched to (`MobEvent::SeePlayer`) from that marker on.
-fn route_player_events(
+pub(super) fn route_player_events(
     events: &mut Vec<MobEvent>,
     from: usize,
     mut seen_guest: Option<u32>,
@@ -230,17 +230,21 @@ impl Game<'_> {
             // position write was captured, stop after this mob, restore the
             // list, and tell its writes while the live row is readable.
             let mut section_yield = false;
-            {
+            // Kept fresh every tick: other phases read them through `mob_world_base`.
+            self.leash_boats.clear();
+            self.leash_boats
+                .extend(self.boats.iter().map(super::super::boat_leads::boat_state));
+            self.stand_targets = self.armor_stand_targets();
+            self.solid_general_entities = self.collidable_general_entities();
+            // Every mob of the pass has ticked (or none was ever there): the loan
+            // below would be built for no mob, so an empty level skips it.
+            if cursor < original_len {
                 let ticking = self.entity_ticking_area();
                 let listed = self.entity_tick_list_area();
                 let players = self.level_players();
                 let nearest = super::super::natural_spawning::NearestPlayers::new(&players);
                 // All but the snapshot is the same for every mob of the tick, so
                 // build it once: the player view and the teams scan every UUID.
-                self.leash_boats.clear();
-                self.leash_boats
-                    .extend(self.boats.iter().map(super::super::boat_leads::boat_state));
-                self.stand_targets = self.armor_stand_targets();
                 let mut base = self.mob_world_base(&[]);
                 // Install the shared observer only on the per-mob view below; keeping the
                 // reusable base empty lets its reference fields remain copyable between rows.
@@ -477,7 +481,7 @@ impl Game<'_> {
                     let mut pinned = resuming && resume_pinned;
                     let seen_guest = if resuming {
                         resume_guest
-                    } else if guests.is_empty() {
+                    } else if guests.is_empty() && bindings.is_empty() {
                         None
                     } else {
                         let bound = bindings.get(&m.id).copied();
@@ -605,6 +609,34 @@ impl Game<'_> {
                         retry_rider = Some(m.id);
                         break;
                     }
+                    // In the tick list but past the simulation distance: `ServerLevel.tick`
+                    // runs `checkDespawn`, then `inEntityTickingRange` skips the tick (#20587).
+                    // It reads no local difficulty, only whether the world is peaceful.
+                    if !resuming && !ticking(bx, bz) {
+                        // The next ticking mob samples its chunk again, as after
+                        // any change of chunk.
+                        cached_difficulty = None;
+                        let peaceful = self.world.health_rules.difficulty
+                            == horizon_world::food::Difficulty::Peaceful;
+                        if horizon_client::mobs::ai::despawn_check(
+                            m,
+                            &base,
+                            nearest_player,
+                            peaceful,
+                        ) {
+                            keep[slot] = true;
+                        } else {
+                            keep[slot] = false;
+                            died.remove(&m.id);
+                            player_credit.remove(&m.id);
+                            village.mark(slot, &snapshot[slot], &snapshot[slot]);
+                            snapshot[slot].alive = false;
+                            snapshot[slot].removed = true;
+                        }
+                        m.despawn = mod_api::Despawn::default();
+                        cursor += 1;
+                        continue;
+                    }
                     // getCurrentDifficultyAt(blockPosition()): the mob's own chunk,
                     // not the local player's (a server thread has no player).
                     let chunk_key = (bx >> 4, bz >> 4);
@@ -637,32 +669,8 @@ impl Game<'_> {
                             difficulty
                         }
                     };
-                    // In the tick list but past the simulation distance: `ServerLevel.tick`
-                    // runs `checkDespawn`, then `inEntityTickingRange` skips the tick (#20587).
-                    if !resuming && !ticking(bx, bz) {
-                        let w = MobWorld {
-                            others: snapshot.as_slice(),
-                            difficulty,
-                            nearest_player,
-                            ..base.clone()
-                        };
-                        if horizon_client::mobs::ai::despawn_check(m, &w) {
-                            keep[slot] = true;
-                        } else {
-                            keep[slot] = false;
-                            died.remove(&m.id);
-                            village.mark(slot, &snapshot[slot], &snapshot[slot]);
-                            snapshot[slot].alive = false;
-                            snapshot[slot].removed = true;
-                        }
-                        m.despawn = mod_api::Despawn::default();
-                        cursor += 1;
-                        continue;
-                    }
                     horizon_client::mobs::apply_mob_pushes(m, &mut pushes);
-                    if !resuming
-                        && let Some((id, _)) = mobs[i].last_hurt_mob
-                    {
+                    if !resuming && let Some((id, _)) = mobs[i].last_hurt_mob {
                         // LivingEntity.baseTick: lastHurtMob is a live object,
                         // not the selected opponent or the last damage source.
                         // Check the live mob list rather than the tick-start
@@ -707,6 +715,9 @@ impl Game<'_> {
                             .map(|stand_in| std::mem::replace(&mut guests[k].1, stand_in)),
                         (Some(_), None) => None,
                     };
+                    if let (Some(conn), Some(view)) = (seen_guest, &active_player) {
+                        m.ai.guest_identity = Some((conn, view.uuid));
+                    }
                     let active_identity = match seen_guest {
                         None => base.player_identity,
                         Some(conn) => self.guest_identity(conn),
@@ -744,6 +755,7 @@ impl Game<'_> {
                         player_selection: tick_selection,
                         teams: std::sync::Arc::clone(&base.teams),
                         section_writer: None,
+                        dragons: base.dragons.clone(),
                         ..base
                     };
                     w.section_writer = live_section_observer.clone();
@@ -1063,11 +1075,20 @@ impl Game<'_> {
             retained_through = cursor;
             if compact {
                 mobs.retain(|m| {
-                    index
+                    let kept = index
                         .get(&m.id)
                         .and_then(|&slot| keep.get(slot as usize))
                         .copied()
-                        .unwrap_or(true)
+                        .unwrap_or(true);
+                    if !kept {
+                        let reason = if m.alive() {
+                            mod_api::LeaveReason::Discarded
+                        } else {
+                            mod_api::LeaveReason::Killed
+                        };
+                        self.note_leave(m.id, reason, None);
+                    }
+                    kept
                 });
             }
             let stable_slots = !compact && self.mobs.is_empty();
@@ -1213,6 +1234,23 @@ impl Game<'_> {
         }
         laps.lap("creature_loop");
         if dispatch_panic.is_none() {
+            // A mob dropped from the list leaves the level: `KILLED` when it
+            // died, else `DISCARDED` as `Entity.discard`.
+            for mob in &mobs {
+                let kept = index
+                    .get(&mob.id)
+                    .and_then(|&slot| keep.get(slot as usize))
+                    .copied()
+                    .unwrap_or(true);
+                if !kept {
+                    let reason = if mob.alive() {
+                        mod_api::LeaveReason::Discarded
+                    } else {
+                        mod_api::LeaveReason::Killed
+                    };
+                    self.note_leave(mob.id, reason, None);
+                }
+            }
             if !self.persist.off_level.is_empty() {
                 let mounted: std::collections::HashSet<_> = mobs
                     .iter()
@@ -1373,6 +1411,38 @@ mod off_level_tests {
         });
     }
 
+    /// A level that empties and fills again: the pass skips its setup for no mobs, and
+    /// the mob that arrives after it ticks as every other.
+    #[test]
+    #[ignore = "daily"]
+    fn level_emptied_and_refilled_ticks_the_new_mob() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            let pig = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+            let spawn = |id| {
+                let mut m = Mob::new(id, pig.clone(), Vec3::new(1.0, 80.0, 0.5), 0.0);
+                m.no_ai = true;
+                m.age = 19;
+                m
+            };
+            game.mobs.push(spawn(81));
+            game.tick_creature_entities().unwrap();
+            assert_eq!(game.mob_object(81).unwrap().age, 20);
+            game.mobs.retain(|m| m.id != 81);
+            for _ in 0..3 {
+                game.tick_creature_entities().unwrap();
+            }
+            assert!(game.mobs.is_empty());
+            game.mobs.push(spawn(82));
+            game.tick_creature_entities().unwrap();
+            assert_eq!(game.mob_object(82).unwrap().age, 20);
+        });
+    }
+
     #[test]
     #[ignore = "daily"]
     fn resident_descendant_does_not_tick_until_detached() {
@@ -1465,33 +1535,58 @@ mod hoglin_routing_tests {
 }
 
 #[cfg(test)]
-mod alert_routing_tests {
+#[path = "alert_routing_tests.rs"]
+mod alert_routing_tests;
+
+#[cfg(test)]
+mod weapon_guest_routing_tests {
     use super::*;
 
-    /// Player 12 hit zombified piglin 9001 and player 13 hit 9002 before one tick. 9001's
-    /// tick alerts 9002, and 9002's alerts 9003. The batch is delivered after the tick, so
-    /// 9001's alert has rebound 9002 to player 12 by the time 9002's alert is applied; vanilla
-    /// hands each alerted mob `getLastHurtByMob()` as it alerts, so 9003 still goes for 13.
+    /// A guest-targeted blow's `MaceHurtEnemyIfHit` and `PostPiercingAttack`
+    /// run in that guest's turn, after the guest blow read the weapon (the
+    /// post-piercing wear must not break a nearly spent Lunge spear first);
+    /// mob-targeted ones stay in the normal batch.
     #[test]
-    fn two_attackers_in_one_tick_each_alert_carries_its_own() {
-        let mut events = Vec::new();
-        for (source, seen, alerted) in [(9001, Some(12), 9002), (9002, Some(13), 9003)] {
-            let from = events.len();
-            events.push(MobEvent::SetTarget {
-                mob: alerted,
+    fn mace_and_post_piercing_follow_the_guests_blow() {
+        let smash = |target: Who| MobEvent::MaceHurtEnemyIfHit {
+            attacker: 9000,
+            target,
+            fall: 2.0,
+            impact: [0.0, 64.0, 0.0],
+            fall_velocity_y: -0.5,
+            prev_impulse: None,
+            prev_grace: 0,
+        };
+        let mut events = vec![
+            smash(Who::Player),
+            MobEvent::PostPiercingAttack {
+                attacker: 9000,
+                player_target: true,
+            },
+            smash(Who::Mob(7)),
+            MobEvent::PostPiercingAttack {
+                attacker: 9000,
+                player_target: false,
+            },
+        ];
+        let mut guests = Vec::new();
+        route_player_events(&mut events, 0, Some(12), &[], &mut guests, 9000);
+        assert_eq!(guests.len(), 2, "the guest-targeted pair routes out");
+        assert!(matches!(
+            guests[0].2,
+            MobEvent::MaceHurtEnemyIfHit {
                 target: Who::Player,
-                player: None,
-            });
-            route_player_events(&mut events, from, seen, &[], &mut Vec::new(), source);
-        }
-        let carried: Vec<(u32, Option<u32>)> = events
-            .iter()
-            .map(|e| match e {
-                MobEvent::SetTarget { mob, player, .. } => (*mob, *player),
-                other => panic!("an alert stays an alert: {other:?}"),
-            })
-            .collect();
-        assert_eq!(carried, [(9002, Some(12)), (9003, Some(13))]);
+                ..
+            }
+        ));
+        assert!(matches!(
+            guests[1].2,
+            MobEvent::PostPiercingAttack {
+                player_target: true,
+                ..
+            }
+        ));
+        assert_eq!(events.len(), 2, "the mob-targeted pair stays put");
     }
 }
 

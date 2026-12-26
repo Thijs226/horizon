@@ -83,8 +83,16 @@ impl Game<'_> {
         let Some(item) = mod_api::__private::item_key_id(item) else {
             return false;
         };
-        self.item_enchantments()
-            .is_supported_item(self.items(), id, item)
+        // The owner window keeps the prepared gameplay item table, but its mod
+        // tag view has the integrated server's current item tags. An installed
+        // empty item registry is authoritative too.
+        let items = self
+            .remote
+            .as_ref()
+            .filter(|r| self.integrated.is_some() && r.has_item_tags)
+            .and_then(|r| r.tags.as_ref())
+            .unwrap_or_else(|| self.items());
+        self.item_enchantments().is_supported_item(items, id, item)
     }
 }
 
@@ -155,6 +163,38 @@ mod tests {
                     assert_eq!(server.text_string(&renamed_name).unwrap(), "Blade");
                 },
             );
+        });
+    }
+
+    /// A server host exposes the vanilla enchantment facts.
+    #[test]
+    #[ignore = "daily"]
+    fn server_enchantment_facts_match_vanilla() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            let server: &dyn ServerHost = game;
+            let all = server.enchantments();
+            let sharpness = all
+                .iter()
+                .find(|e| e.id == "minecraft:sharpness")
+                .expect("minecraft:sharpness is registered");
+            assert_eq!(
+                (
+                    sharpness.max_level,
+                    sharpness.weight,
+                    sharpness.anvil_cost,
+                    sharpness.curse,
+                ),
+                (5, 10, 1, false)
+            );
+            assert_eq!(
+                server.enchantment_min_cost("minecraft:sharpness", 1),
+                Some(1)
+            );
+            assert_eq!(server.enchantment_min_cost("missing:unknown", 1), None);
+            let sword = mod_api::__private::item_key("minecraft:diamond_sword").unwrap();
+            let stick = mod_api::__private::item_key("minecraft:stick").unwrap();
+            assert!(server.enchantment_supports("minecraft:sharpness", sword));
+            assert!(!server.enchantment_supports("minecraft:sharpness", stick));
         });
     }
 }

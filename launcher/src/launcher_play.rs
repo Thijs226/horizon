@@ -338,8 +338,6 @@ impl Launcher {
                         plate(&t)
                             .bg(t.surface)
                             .rounded(px(16.))
-                            .border_1()
-                            .border_color(t.rule)
                             .shadow_lg()
                     }
                     .w(px(520.))
@@ -421,7 +419,7 @@ impl Launcher {
         };
         self.installed = installed;
         if self.settings_save_error.is_none() {
-            self.settings.selection_from(&Settings::load());
+            self.use_saved_selection(&Settings::load());
         }
         self.settings.keep_installed_selection(&self.installed);
         backend::forget_prepared();
@@ -484,6 +482,7 @@ impl Launcher {
         if self.pending_build_import.is_some() || self.play_blocked_by_migration() {
             return;
         }
+        self.reconcile_accounts();
         let Some((tag, instance)) = self
             .selected()
             .cloned()
@@ -548,6 +547,7 @@ impl Launcher {
         if self.pending_build_import.is_some() {
             return;
         }
+        self.reconcile_accounts();
         self.deferred_play_after_build = None;
         let id = self
             .selected_instance()
@@ -997,6 +997,17 @@ impl Launcher {
             .request(&self.accounts.accounts, resources, &self.tx);
     }
 
+    /// Reads accounts changed by another process (selection, name or skin) before an explicit
+    /// action, so the window shows the player Play will use. Status-only results leave the file
+    /// unread on the UI thread.
+    pub(crate) fn reconcile_accounts(&mut self) {
+        let saved = Accounts::load();
+        if saved != self.accounts {
+            self.accounts = saved;
+            self.load_profile_heads();
+        }
+    }
+
     pub(crate) fn begin_auth_job(&mut self, uuid: &str) -> Option<u64> {
         if self.auth_busy.contains_key(uuid) {
             return None;
@@ -1008,39 +1019,123 @@ impl Launcher {
         Some(self.auth_next)
     }
 
+    /// Asks the keychain whether an account here owns the game. It can block (D-Bus), so not on
+    /// this thread.
+    pub(crate) fn read_owner(&self) {
+        let tx = self.tx.clone();
+        let accounts = self.accounts.clone();
+        std::thread::spawn(move || {
+            let store = account::store();
+            let _ = tx.send(Msg::Keychain(account::no_keychain(&accounts.accounts)));
+            let _ = tx.send(Msg::Owner(accounts.has_owner(store)));
+        });
+    }
+
+    /// The keychain answered after the launcher had given up on it (a wallet unlocked later than
+    /// [`account::KEYCHAIN_WAIT`]): the sign-ins it couldn't read are read again, without a restart.
+    /// Once a run, so a keychain that asks for every read can't keep the player in a loop.
+    pub(crate) fn read_after_late_keychain(&mut self) {
+        if self.late_keychain_read || account::late_answers() == 0 || !self.auth_busy.is_empty() {
+            return;
+        }
+        self.late_keychain_read = true;
+        self.read_owner();
+        self.load_auth_statuses(true);
+    }
+
     /// Only workers read the keychain or contact authentication services. Cached public status
     /// keeps drawing independent of keychain prompts, network timeouts and refresh operations.
     /// `renew_due`: renew a token with less than [`account::RENEW_AHEAD`] left, ahead of Play.
     pub(crate) fn load_auth_statuses(&mut self, renew_due: bool) {
         self.auth_checked = Some(Instant::now());
+        let mut jobs = Vec::new();
         for account in self.accounts.accounts.clone() {
             let Some(generation) = self.begin_auth_job(&account.uuid) else {
                 continue;
             };
-            let tx = self.tx.clone();
-            std::thread::spawn(move || {
-                let progress = |phase| {
-                    let _ = tx.send(Msg::AccountProgress(
-                        account.uuid.clone(),
-                        generation,
-                        phase,
-                    ));
-                };
-                progress(account::session::Phase::Keychain);
-                let store = account::store();
-                let mut status =
-                    account::session::status_with_progress(store, &account.uuid, &progress);
-                if renew_due && account::session::renew_ahead(&status, account::session::now_secs())
-                {
-                    if let Ok(renewed) =
-                        account::session::refresh_with_progress(&account.uuid, &progress)
-                    {
-                        status = renewed;
-                    }
-                }
-                let _ = tx.send(Msg::AccountStatus(account.uuid, generation, status));
-            });
+            jobs.push((account, generation));
         }
+        if jobs.is_empty() {
+            return;
+        }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let store = account::store();
+            let uuids: Vec<String> = jobs.iter().map(|(a, _)| a.uuid.clone()).collect();
+            let generations: HashMap<String, u64> = jobs
+                .iter()
+                .map(|(a, generation)| (a.uuid.clone(), *generation))
+                .collect();
+            for (account, generation) in &jobs {
+                let _ = tx.send(Msg::AccountProgress(
+                    account.uuid.clone(),
+                    *generation,
+                    account::session::Phase::Keychain,
+                ));
+            }
+            let statuses =
+                account::session::statuses_with_progress(store, &uuids, &|uuid, phase| {
+                    if let Some(&generation) = generations.get(uuid) {
+                        let _ = tx.send(Msg::AccountProgress(uuid.to_string(), generation, phase));
+                    }
+                });
+            let now = account::session::now_secs();
+            for ((account, generation), status) in jobs.into_iter().zip(statuses) {
+                if renew_due && account::session::renew_ahead(&status, now) {
+                    let renewal_tx = tx.clone();
+                    let uuid = account.uuid.clone();
+                    let progress_uuid = account.uuid.clone();
+                    let fallback_uuid = account.uuid.clone();
+                    let fallback = account::session::Refreshed {
+                        status: status.clone(),
+                        profile_changed: false,
+                    };
+                    let spawned = std::thread::Builder::new()
+                        .name("account-renewal".into())
+                        .spawn(move || {
+                            let progress = |phase| {
+                                let _ = renewal_tx.send(Msg::AccountProgress(
+                                    progress_uuid.clone(),
+                                    generation,
+                                    phase,
+                                ));
+                            };
+                            let refreshed = match account::session::refresh_with_progress_tracked(
+                                &uuid, &progress,
+                            ) {
+                                Ok(refreshed) => refreshed,
+                                Err(_) => account::session::Refreshed {
+                                    status,
+                                    profile_changed: false,
+                                },
+                            };
+                            let _ = renewal_tx
+                                .send(account_status_message(uuid, generation, refreshed, false));
+                        });
+                    // A failed spawn still completes the reservation for the accounts
+                    // after it, as the old per-account threads did: without this send the
+                    // account and every later one stay `auth_busy` for the run.
+                    if spawned.is_err() {
+                        let _ = tx.send(account_status_message(
+                            fallback_uuid,
+                            generation,
+                            fallback,
+                            false,
+                        ));
+                    }
+                } else {
+                    let _ = tx.send(account_status_message(
+                        account.uuid,
+                        generation,
+                        account::session::Refreshed {
+                            status,
+                            profile_changed: false,
+                        },
+                        false,
+                    ));
+                }
+            }
+        });
     }
 
     /// Asks the services again whether `uuid` owns the game, after a Play that started on its kept
@@ -1061,9 +1156,15 @@ impl Launcher {
             let progress = |phase| {
                 let _ = tx.send(Msg::AccountProgress(uuid.clone(), generation, phase));
             };
-            let status = account::session::recheck_with_progress(&uuid, &progress)
-                .unwrap_or_else(|_| account::session::status(account::store(), &uuid));
-            let _ = tx.send(Msg::AccountStatus(uuid, generation, status));
+            let message = match account::session::recheck_with_progress_tracked(&uuid, &progress) {
+                Ok(refreshed) => account_status_message(uuid.clone(), generation, refreshed, false),
+                Err(_) => Msg::AccountStatus(
+                    uuid.clone(),
+                    generation,
+                    account::session::status(account::store(), &uuid),
+                ),
+            };
+            let _ = tx.send(message);
         });
     }
 
@@ -1107,8 +1208,12 @@ impl Launcher {
                 let _ = tx.send(Msg::AccountProgress(uuid.clone(), generation, phase));
             };
             progress(account::session::Phase::Keychain);
-            if let Ok(status) = account::session::refresh_with_progress(&uuid, &progress) {
-                let _ = tx.send(Msg::AccountStatus(uuid, generation, status));
+            if let Ok(refreshed) = account::session::refresh_with_progress_tracked(&uuid, &progress)
+            {
+                // An explicit Refresh reconciles the window's profile with disk even when this
+                // run saved nothing: another process may have saved a new name or skin since
+                // the window loaded.
+                let _ = tx.send(account_status_message(uuid, generation, refreshed, true));
             } else {
                 // It may have been removed through the CLI while this window was open.
                 let _ = tx.send(Msg::AccountRemoved(
@@ -1145,12 +1250,35 @@ impl Launcher {
         self.sign_in_state = Some(SignInState::Starting);
     }
 
+    /// Whether the sign-in failed because this launcher's files were replaced while it runs: its
+    /// button restarts the launcher instead of trying again.
+    pub(crate) fn sign_in_needs_restart(&self) -> bool {
+        matches!(&self.sign_in_state, Some(SignInState::Done(Err(e))) if account::needs_launcher_restart(e))
+    }
+
+    /// Restarts for [`Self::sign_in_needs_restart`], as Update does: a running game and the
+    /// servers started here go on. Why it couldn't is said by [`Self::sign_in_error`], and the
+    /// button stays.
+    pub(crate) fn restart_for_sign_in(&mut self, cx: &mut App) {
+        self.sign_in_restart_failed = None;
+        self.apply_launcher_update(cx);
+    }
+
+    /// The failed sign-in's `error` as the player reads it.
+    pub(crate) fn sign_in_error(&self, error: &str) -> String {
+        match &self.sign_in_restart_failed {
+            Some(why) => format!("{}\n{why}", tr(error)),
+            None => tr(error).to_string(),
+        }
+    }
+
     pub(crate) fn cancel_sign_in(&mut self) {
         if let Some(old) = self.sign_in.take() {
             old.cancel();
         }
         self.sign_in_state = None;
         self.sign_in_target = None;
+        self.sign_in_restart_failed = None;
     }
 
     pub(crate) fn choose_folder(&mut self, cx: &mut Context<Self>) {
@@ -1177,6 +1305,22 @@ impl Launcher {
 
 /// How often the window looks whether a token is due for its renewal ahead of Play.
 const RENEW_CHECK_EVERY: Duration = Duration::from_secs(5 * 60);
+
+/// The message for a finished account job: routine status jobs reload accounts.json only when
+/// the job saved a changed profile, while an explicit Refresh also reconciles a profile another
+/// process saved since the window loaded.
+fn account_status_message(
+    uuid: String,
+    generation: u64,
+    refreshed: account::session::Refreshed,
+    explicit_refresh: bool,
+) -> Msg {
+    if explicit_refresh || refreshed.profile_changed {
+        Msg::AccountRefreshed(uuid, generation, refreshed.status)
+    } else {
+        Msg::AccountStatus(uuid, generation, refreshed.status)
+    }
+}
 
 /// Whether the message loop, which runs every 80 ms, found the wall clock this far ahead of its
 /// last run: the computer slept (the monotonic clock stands still meanwhile on Linux and macOS).
@@ -1250,9 +1394,36 @@ fn take_queued_play(
 #[cfg(test)]
 mod tests {
     use super::{
-        clear_install_error_for, enqueue_install, take_next_install, take_queued_play,
-        InstallSource, QueuedInstall, QueuedPlay, Release, VecDeque,
+        account_status_message, clear_install_error_for, enqueue_install, take_next_install,
+        take_queued_play, InstallSource, QueuedInstall, QueuedPlay, Release, VecDeque,
     };
+    use crate::account::session::{Refreshed, State, Status};
+    use crate::backend::Msg;
+
+    #[test]
+    fn explicit_refresh_reconciles_a_profile_even_when_nothing_was_saved() {
+        let status = Status {
+            state: State::Ready,
+            expires_at: None,
+            message: "Ready for online play".into(),
+        };
+        let refreshed = |profile_changed| Refreshed {
+            status: status.clone(),
+            profile_changed,
+        };
+        assert!(matches!(
+            account_status_message("u".into(), 7, refreshed(false), true),
+            Msg::AccountRefreshed(uuid, 7, _) if uuid == "u"
+        ));
+        assert!(matches!(
+            account_status_message("u".into(), 7, refreshed(false), false),
+            Msg::AccountStatus(uuid, 7, _) if uuid == "u"
+        ));
+        assert!(matches!(
+            account_status_message("u".into(), 7, refreshed(true), false),
+            Msg::AccountRefreshed(uuid, 7, _) if uuid == "u"
+        ));
+    }
 
     fn queued() -> Option<(String, String)> {
         Some(("nightly-2026-11-19".into(), "instance-1".into()))
@@ -1266,6 +1437,7 @@ mod tests {
             date: String::new(),
             time: String::new(),
             asset: Some(("fixture".into(), 1)),
+            withdrawn: false,
             prerelease: false,
             nightly: None,
             minecraft: None,

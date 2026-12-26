@@ -619,10 +619,13 @@ def analyze_wall(results_dir, profile):
     for r in runs:
         try:
             measurements = read_measurements(r["_stdout"], r["_stderr"], profile)
-        except ValueError as exc:
-            oracle_ok = False
+        except (OSError, ValueError) as exc:
             notes.append(str(exc))
             measurements = []
+        if not measurements:
+            oracle_ok = False
+            notes.append(f"no wall measurements parsed for arm={r['arm']} seq={r['seq']} (bench {profile}); "
+                         "refusing to pass an unmeasured repeat")
         arm_measured[r["arm"]] = arm_measured.get(r["arm"], 0) + len(measurements)
         for m in measurements:
             phases.setdefault(m["phase"], {}).setdefault(r["arm"], []).append(m)
@@ -855,7 +858,7 @@ def main(argv=None):
             print("analyze-only: no *.meta.json / callgrind-*.meta.json in results dir", file=sys.stderr)
             return 2
         callgrind = analyze_callgrind(results_dir)
-        if callgrind and set(callgrind) != {"base", "branch"}:
+        if (cg_metas or callgrind) and set(callgrind) != {"base", "branch"}:
             notes.append("callgrind JSON missing for an arm")
             rc = 1
         print_report(wall_summary, callgrind, notes)

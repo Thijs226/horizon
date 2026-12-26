@@ -80,24 +80,34 @@ impl Game<'_> {
         horizon_client::block_entity_item::spawn_egg_type_with(stack, info)
     }
 
-    /// Recursively drops `Passengers` whose entity type is disallowed in Peaceful,
+    /// `TypedEntityData.getType` of a boat or minecart item, against the item prototype.
+    pub(in crate::game) fn vehicle_item_type(
+        &self,
+        stack: &horizon_client::items::ItemStack,
+    ) -> Option<String> {
+        let info = world_items!(self).get(&stack.item);
+        horizon_client::block_entity_item::vehicle_item_type(stack, info)
+    }
+
+    /// Recursively drops the riders whose entity type is disallowed in Peaceful,
     /// along with their subtrees, matching vanilla's checked `loadEntityRecursive`.
     pub(super) fn prune_peaceful_passengers(&self, tag: &mut horizon_core::nbt::Tag) {
         use horizon_core::nbt::Tag;
-        let Tag::Compound(c) = tag else { return };
-        let Some(Tag::List(passengers)) = c.get_mut(&"Passengers".into()) else {
-            return;
-        };
-        passengers.retain_mut(|passenger| {
-            let allowed = match passenger.get("id") {
-                Some(Tag::String(id)) => self.entity_allowed_in_peaceful(&id.to_string_lossy()),
-                _ => true,
+        for key in horizon_client::entity_nbt::rider_keys(tag) {
+            let Some(Tag::List(passengers)) = tag.get_mut(key) else {
+                continue;
             };
-            if allowed {
-                self.prune_peaceful_passengers(passenger);
-            }
-            allowed
-        });
+            passengers.retain_mut(|passenger| {
+                let allowed = match passenger.get("id") {
+                    Some(Tag::String(id)) => self.entity_allowed_in_peaceful(&id.to_string_lossy()),
+                    _ => true,
+                };
+                if allowed {
+                    self.prune_peaceful_passengers(passenger);
+                }
+                allowed
+            });
+        }
     }
 }
 

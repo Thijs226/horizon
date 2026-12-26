@@ -2,8 +2,12 @@
 //! progress (`PlayerAdvancements`) and the predicates criteria test
 //! (`EntityPredicate`, `ItemPredicate`, `LocationPredicate`, the loot
 //! conditions advancements use).
+mod player_triggers;
 mod state_ranges;
+pub use player_triggers::{bred_animals, changed_dimension, recipe_unlocked, used_on_block};
 
+use horizon_command::args::slot_range_ids;
+pub use horizon_core::identifier::full;
 use horizon_world::lazy_json::LazyJson;
 use serde_json::Value;
 use std::{
@@ -11,6 +15,8 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
 };
+
+mod item_predicates;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Frame {
@@ -292,7 +298,9 @@ impl Tree {
         self.looking_at_triggers = (self.list.iter().flat_map(|a| &a.criteria))
             .filter(|c| {
                 let json = c.conditions.json();
-                json.contains("\"looking_at\"") || reference.iter().any(|r| json.contains(r))
+                json.contains("\"looking_at\"")
+                    || reference.iter().any(|r| json.contains(r))
+                    || names_player_predicate(&c.conditions)
             })
             .map(|c| c.trigger.clone())
             .collect();
@@ -314,7 +322,7 @@ impl Tree {
         self.nbt_triggers = (self.list.iter().flat_map(|a| &a.criteria))
             .filter(|c| {
                 let json = c.conditions.json();
-                keys.iter().any(|k| json.contains(k))
+                keys.iter().any(|k| json.contains(k)) || names_player_predicate(&c.conditions)
             })
             .map(|c| c.trigger.clone())
             .collect();
@@ -366,7 +374,7 @@ impl Tree {
         self.slots_triggers = (self.list.iter().flat_map(|a| &a.criteria))
             .filter(|c| {
                 let json = c.conditions.json();
-                keys.iter().any(|k| json.contains(k))
+                keys.iter().any(|k| json.contains(k)) || names_player_predicate(&c.conditions)
             })
             .map(|c| c.trigger.clone())
             .collect();
@@ -388,7 +396,9 @@ impl Tree {
         let mut out: HashMap<String, FactsAsked> = HashMap::new();
         for c in self.list.iter().flat_map(|a| &a.criteria) {
             let json = c.conditions.json();
-            let asked = if reference.iter().any(|r| json.contains(r)) {
+            let asked = if reference.iter().any(|r| json.contains(r))
+                || names_player_predicate(&c.conditions)
+            {
                 FactsAsked::ALL
             } else if json.contains("type_specific/player") {
                 FactsAsked {
@@ -771,6 +781,10 @@ pub trait World {
     fn dimension(&self) -> &str;
     /// Effective rain/thunder booleans, including the level's dimension rules.
     fn weather(&self) -> (bool, bool);
+    /// `ClockManager.getTotalTicks` of a clock; `None` in a context without clocks.
+    fn clock_time(&self, _clock: &str) -> Option<i64> {
+        None
+    }
     fn biome(&self, pos: [i32; 3]) -> String;
     /// Evaluate `f` with the biome id at `pos` without forcing a `String` allocation.
     fn check_biome(&self, pos: [i32; 3], f: &mut dyn FnMut(&str) -> bool) -> bool {
@@ -787,13 +801,27 @@ pub trait World {
     fn block_property_values(&self, _block: &str, _property: &str) -> Option<Vec<String>> {
         None
     }
+    /// The fluid at `pos`, `minecraft:empty` where it is dry. `None` where the
+    /// level is not loaded.
     fn fluid(&self, pos: [i32; 3]) -> Option<String>;
+    /// `FluidState`'s properties at `pos`.
+    fn fluid_properties(&self, _pos: [i32; 3]) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
     fn can_see_sky(&self, pos: [i32; 3]) -> bool;
     fn light(&self, pos: [i32; 3]) -> i32;
     fn smokey(&self, pos: [i32; 3]) -> bool;
     fn in_tag(&self, registry: &str, tag: &str, id: &str) -> bool;
+    /// The component defaults of an item type, for the stacks inside a container.
+    fn item_prototype(&self, _item: &str) -> Option<horizon_core::nbt::Tag> {
+        None
+    }
     /// The block entity's `saveWithFullMetadata` at `pos`, `None` without one.
     fn block_entity_nbt(&self, _pos: [i32; 3]) -> Option<horizon_core::nbt::Tag> {
+        None
+    }
+    /// `Registries.CONTEXT_INT_PROVIDER`; `None` in a context without one.
+    fn int_providers(&self) -> Option<&std::collections::HashMap<String, Value>> {
         None
     }
     /// Read-only contents of a loaded named predicate, when this context
@@ -821,15 +849,113 @@ pub struct ItemView {
     /// Typed snapshot for supported mob equipment views. `None` leaves this
     /// family unprojected and unsupported; an empty compound is actual absence.
     pub custom_data: Option<horizon_core::nbt::Tag>,
-    /// The stack's component patch as saved (`components_tag`); prototype
-    /// defaults are not in it.
+    /// The stack's component patch as saved (`components_tag`), removals
+    /// included as `!id` entries; prototype defaults are not in it.
     pub components: Option<horizon_core::nbt::Tag>,
+    /// The item type's component defaults (its prototype), when a builder
+    /// projected them: exact tests fall back to it for a component the
+    /// patch neither sets nor removes (#25607).
+    pub prototype: Option<horizon_core::nbt::Tag>,
+}
+impl ItemView {
+    /// `s` with its item type's component defaults.
+    pub fn of(s: &crate::items::ItemStack, prototype: Option<horizon_core::nbt::Tag>) -> Self {
+        let levels = |have: &[(Arc<str>, u32)]| -> Vec<(String, u32)> {
+            have.iter()
+                .map(|(id, level)| (id.to_string(), *level))
+                .collect()
+        };
+        Self {
+            id: s.item.to_string(),
+            count: s.count,
+            damage: s.damage,
+            enchantments: levels(s.enchantments()),
+            stored_enchantments: levels(s.stored_enchantments()),
+            potion: s.potion().map(str::to_owned),
+            custom_name: s.custom_name().is_some(),
+            custom_data: Some(horizon_core::nbt::Tag::Compound(
+                s.custom_data().cloned().unwrap_or_default(),
+            )),
+            components: crate::item_data::components_tag(s.damage, s.data()),
+            prototype,
+        }
+    }
+    /// `DataComponentGetter.get`: a component the patch sets reads from the patch
+    /// (explicit values keep their live form, unlike the saved encoder), a removed
+    /// one (`!id`) reads as absent, and only a component the patch never mentions
+    /// falls back to the prototype (#25607).
+    fn component(&self, id: &str) -> Option<&horizon_core::nbt::Tag> {
+        let patch = self.components.as_ref();
+        patch.and_then(|c| c.get(id)).or_else(|| {
+            if patch.is_some_and(|c| c.get(&format!("!{id}")).is_some()) {
+                None
+            } else {
+                self.prototype.as_ref().and_then(|c| c.get(id))
+            }
+        })
+    }
+}
+/// A component value as a stack holds it once a `set_components` patch read it.
+/// Re-encoding drops an entry at its zero value (`repair_cost: 0`), which then
+/// stays as written, the decoded component vanilla holds.
+fn decoded_component(id: &str, want: &horizon_core::nbt::Tag) -> horizon_core::nbt::Tag {
+    let patch = horizon_core::nbt::Tag::Compound([(id.into(), want.clone())].into());
+    let (damage, data) = crate::item_data::decode_components(Some(&patch));
+    let mut decoded = crate::item_data::components_tag(damage, data.as_deref())
+        .as_ref()
+        .and_then(|c| c.get(id))
+        .cloned()
+        .unwrap_or_else(|| want.clone());
+    // PotionContents.CODEC accepts a bare potion or a record. Only the holder
+    // uses the default namespace, never the record's literal custom name.
+    if id == "minecraft:potion_contents"
+        && let Some(horizon_core::nbt::Tag::String(potion)) = decoded.get_mut("potion")
+    {
+        *potion = full(&potion.to_string_lossy()).as_ref().into();
+    }
+    decoded
+}
+/// Whether a wanted component equals the stack's. A prototype keeps the numbers
+/// and defaults its data file wrote, so both sides are read before comparing.
+fn same_component(id: &str, want: &horizon_core::nbt::Tag, have: &horizon_core::nbt::Tag) -> bool {
+    let want = decoded_component(id, want);
+    component_tag_eq(Some(&want), Some(have))
+        || component_tag_eq(Some(&want), Some(&decoded_component(id, have)))
 }
 /// Query snapshot of supported known movement, in blocks/tick, and actual fall distance.
 #[derive(Clone, Copy, Debug)]
 pub struct MovementView {
     pub per_tick: [f64; 3],
     pub fall_distance: f64,
+}
+
+/// `Input` (`ServerPlayer.getLastClientInput`), for `InputPredicate`.
+/// `shift` is what the `sneak` field asks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputView {
+    pub forward: bool,
+    pub backward: bool,
+    pub left: bool,
+    pub right: bool,
+    pub jump: bool,
+    pub shift: bool,
+    pub sprint: bool,
+}
+
+impl InputView {
+    /// `Input.STREAM_CODEC`'s flags: forward 1, backward 2, left 4, right 8,
+    /// jump 16, shift 32, sprint 64.
+    pub fn from_flags(flags: u8) -> Self {
+        Self {
+            forward: flags & 1 != 0,
+            backward: flags & 2 != 0,
+            left: flags & 4 != 0,
+            right: flags & 8 != 0,
+            jump: flags & 16 != 0,
+            shift: flags & 32 != 0,
+            sprint: flags & 64 != 0,
+        }
+    }
 }
 
 /// A `MobEffectInstance` as `MobEffectsPredicate.MobEffectInstancePredicate`
@@ -898,9 +1024,9 @@ pub struct EntityView {
     pub effects: Vec<EffectView>,
     /// Player: game mode name.
     pub gamemode: Option<String>,
-    /// Player: the sneak input is held (`Input.shift`, what `input.sneak`
-    /// asks; not the sneaking pose).
-    pub input_sneak: bool,
+    /// Player: its held inputs (`Input`, the last client input packet);
+    /// `Input.EMPTY` until one arrives.
+    pub input: InputView,
     /// Player: its level, statistics, advancements and recipes, as far as
     /// they were filled.
     pub player_facts: PlayerFacts,
@@ -992,14 +1118,6 @@ fn range_f(v: &Value, x: f64) -> bool {
 pub fn range_i(v: &Value, x: i64) -> bool {
     range_f(v, x as f64)
 }
-/// `Identifier.parse`: an id written without a namespace is a `minecraft:` one.
-pub fn full(id: &str) -> std::borrow::Cow<'_, str> {
-    if id.contains(':') {
-        id.into()
-    } else {
-        format!("minecraft:{id}").into()
-    }
-}
 /// The entry of a map keyed by registry ids (`Identifier.parse` on the key),
 /// such as an item predicate's `components` or `predicates`.
 fn keyed<'a>(map: &'a Value, id: &str) -> Option<&'a Value> {
@@ -1067,6 +1185,40 @@ pub fn potions(v: &Value, potion: Option<&str>, w: &dyn World) -> bool {
         })
         && range_i(&c["size"], effects.len() as i64)
 }
+/// Exact component equality as vanilla's decoded-component `equals` sees it: the
+/// prototype side carries the loaded NBT numeric width (a `Short` max_damage, a
+/// `Byte` repair_cost) where the predicate side decoded an `Int`, and the values
+/// are the same component either way (#25607). Non-numeric tags compare exactly.
+fn component_tag_eq(
+    wanted: Option<&horizon_core::nbt::Tag>,
+    actual: Option<&horizon_core::nbt::Tag>,
+) -> bool {
+    use horizon_core::nbt::Tag;
+    fn number(tag: &Tag) -> Option<Result<i64, f64>> {
+        match tag {
+            Tag::Byte(v) => Some(Ok(i64::from(*v))),
+            Tag::Short(v) => Some(Ok(i64::from(*v))),
+            Tag::Int(v) => Some(Ok(i64::from(*v))),
+            Tag::Long(v) => Some(Ok(*v)),
+            Tag::Float(v) => Some(Err(f64::from(f32::from_bits(*v)))),
+            Tag::Double(v) => Some(Err(f64::from_bits(*v))),
+            _ => None,
+        }
+    }
+    match (wanted, actual) {
+        (None, None) => true,
+        (Some(w), Some(a)) => {
+            w == a
+                || match (number(w), number(a)) {
+                    (Some(Ok(w)), Some(Ok(a))) => w == a,
+                    (Some(Err(w)), Some(Err(a))) => w == a,
+                    (Some(Ok(w)), Some(Err(a))) | (Some(Err(a)), Some(Ok(w))) => w as f64 == a,
+                    _ => false,
+                }
+        }
+        _ => false,
+    }
+}
 /// `ItemPredicate`.
 pub fn item(v: &Value, it: &ItemView, w: &dyn World) -> bool {
     if v.is_null() {
@@ -1099,15 +1251,11 @@ pub fn item(v: &Value, it: &ItemView, w: &dyn World) -> bool {
         {
             continue;
         }
-        let patch = horizon_core::nbt::Tag::Compound(
-            [(id.as_ref().into(), crate::scoreboard::json_to_tag(want))].into(),
-        );
-        let (damage, data) = crate::item_data::decode_components(Some(&patch));
-        let expected = crate::item_data::components_tag(damage, data.as_deref());
-        // shortcut: the patch lacks prototype defaults, so an exact match on a
-        // default-only component fails; project the defaults if a pack needs it.
-        let actual = it.components.as_ref().and_then(|c| c.get(&id));
-        if expected.as_ref().and_then(|c| c.get(&id)) != actual {
+        let wanted = crate::scoreboard::json_to_tag(want);
+        if !it
+            .component(&id)
+            .is_some_and(|have| same_component(&id, &wanted, have))
+        {
             return false;
         }
     }
@@ -1131,11 +1279,10 @@ pub fn item(v: &Value, it: &ItemView, w: &dyn World) -> bool {
             }
         }
     }
-    if let Some(d) = keyed(preds, "minecraft:damage").and_then(Value::as_object) {
-        let damage = Value::Object(d.clone());
-        if !range_i(&damage["damage"], i64::from(it.damage)) {
-            return false;
-        }
+    if let Some(p) = keyed(preds, "minecraft:jukebox_playable")
+        && !jukebox_playable(p, it, w)
+    {
+        return false;
     }
     // `CustomDataPredicate.matches`: typed subset matching of a projected
     // stack snapshot. Unprojected consumers keep their unsupported behavior.
@@ -1155,7 +1302,33 @@ pub fn item(v: &Value, it: &ItemView, w: &dyn World) -> bool {
             return false;
         }
     }
-    true
+    // Every other predicate, as `ItemPredicateArgument` and the loot filters test it.
+    let tested_above = [
+        "minecraft:enchantments",
+        "minecraft:stored_enchantments",
+        "minecraft:jukebox_playable",
+        "minecraft:custom_data",
+    ];
+    preds
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(key, predicate)| (full(key), predicate))
+        .filter(|(id, _)| !tested_above.contains(&&**id))
+        .all(|(id, predicate)| item_predicates::matches(&id, predicate, it, w))
+}
+/// `JukeboxPlayablePredicate.matches`: the stack has the component (its own, or
+/// the item's default unless removed), and its song is one of `song`'s when that
+/// is given. An inline song has no registry key, so no `song` set holds it.
+fn jukebox_playable(v: &Value, it: &ItemView, w: &dyn World) -> bool {
+    use horizon_core::nbt::Tag;
+    let Some(component) = it.component("minecraft:jukebox_playable") else {
+        return false;
+    };
+    let songs = &v["song"];
+    songs.is_null()
+        || matches!(component, Tag::String(song)
+            if id_matches(songs, "jukebox_song", &full(&song.to_string_lossy()), w))
 }
 /// `LockCode.canUnlock`: a spectator opens any container; otherwise the
 /// player's main hand must match the lock's `ItemPredicate`. An empty hand
@@ -1179,22 +1352,9 @@ pub fn block(v: &Value, pos: [i32; 3], w: &dyn World) -> bool {
     if !id_matches(&v["blocks"], "block", &name, w) {
         return false;
     }
-    if let Some(state) = v["state"].as_object() {
-        for (k, want) in state {
-            let have = props.get(k).cloned().unwrap_or_default();
-            let ok = match want {
-                Value::String(s) => have == *s,
-                Value::Bool(b) => have == b.to_string(),
-                Value::Number(n) => have == n.to_string(),
-                Value::Object(bounds) => w
-                    .block_property_values(&name, k)
-                    .is_some_and(|domain| state_ranges::matches(bounds, &have, &domain)),
-                _ => false,
-            };
-            if !ok {
-                return false;
-            }
-        }
+    let domain = |property: &str| w.block_property_values(&name, property);
+    if !state_properties(&v["state"], &props, &domain) {
+        return false;
     }
     // `matchesBlockEntity`: the block entity's data holds the pattern
     // (`NbtPredicate.matches`, `NbtUtils.compareNbt`); no block entity fails.
@@ -1207,6 +1367,41 @@ pub fn block(v: &Value, pos: [i32; 3], w: &dyn World) -> bool {
         }
     }
     true
+}
+/// `StatePropertiesPredicate.matches`: the state has each listed property, with
+/// the value, or one in the bounds, compared over the property's own values
+/// (`domain`). `ExactMatcher` reads a number as `Integer.parseInt`: `05` is 5.
+fn state_properties(
+    state: &Value,
+    props: &BTreeMap<String, String>,
+    domain: &dyn Fn(&str) -> Option<Vec<String>>,
+) -> bool {
+    state.as_object().into_iter().flatten().all(|(k, want)| {
+        let Some(have) = props.get(k) else {
+            return false;
+        };
+        let number = horizon_core::text::parse_java_integer;
+        match want {
+            Value::String(s) => {
+                have == s || number(have).is_some_and(|have| number(s) == Some(have))
+            }
+            Value::Bool(b) => *have == b.to_string(),
+            Value::Number(n) => *have == n.to_string(),
+            Value::Object(bounds) => {
+                domain(k).is_some_and(|domain| state_ranges::matches(bounds, have, &domain))
+            }
+            _ => false,
+        }
+    })
+}
+/// The values of a fluid state's property: water's and lava's `level` runs from
+/// 1 to 8, and `source` and a modded fluid's `falling` are booleans.
+fn fluid_property_values(property: &str) -> Option<Vec<String>> {
+    match property {
+        "level" => Some((1..=8).map(|level: u8| level.to_string()).collect()),
+        "source" | "falling" => Some(vec!["true".into(), "false".into()]),
+        _ => None,
+    }
 }
 /// `LocationPredicate`.
 pub fn location(v: &Value, p: [f64; 3], w: &dyn World) -> bool {
@@ -1257,11 +1452,19 @@ pub fn location(v: &Value, p: [f64; 3], w: &dyn World) -> bool {
     if !v["block"].is_null() && !block(&v["block"], pos, w) {
         return false;
     }
-    if !v["fluid"].is_null() {
+    // `FluidPredicate.matches`.
+    let fluid = &v["fluid"];
+    if !fluid.is_null() {
         let Some(f) = w.fluid(pos) else {
             return false;
         };
-        if !id_matches(&v["fluid"]["fluids"], "fluid", &f, w) {
+        if !id_matches(&fluid["fluids"], "fluid", &f, w)
+            || !state_properties(
+                &fluid["state"],
+                &w.fluid_properties(pos),
+                &fluid_property_values,
+            )
+        {
             return false;
         }
     }
@@ -1288,19 +1491,20 @@ fn components(expected: &Value, entity: &EntityView) -> bool {
         })
     })
 }
-/// `DistancePredicate.matches` between two points.
+/// `DistancePredicate.matches` between two points: the diffs are floats
+/// (`(float) (x0 - x1)`), and the horizontal/absolute sums of squares are
+/// float arithmetic read through `matchesSqr`'s squared bounds.
 pub fn distance(v: &Value, a: [f64; 3], b: [f64; 3]) -> bool {
-    let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-    range_f(&v["x"], d[0].abs())
-        && range_f(&v["y"], d[1].abs())
-        && range_f(&v["z"], d[2].abs())
-        && range_f(&v["horizontal"], (d[0] * d[0] + d[2] * d[2]).sqrt())
-        && range_f(
-            &v["absolute"],
-            (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt(),
-        )
+    let xd = (a[0] - b[0]) as f32;
+    let yd = (a[1] - b[1]) as f32;
+    let zd = (a[2] - b[2]) as f32;
+    movement_range(&v["x"], f64::from(xd.abs()), false)
+        && movement_range(&v["y"], f64::from(yd.abs()), false)
+        && movement_range(&v["z"], f64::from(zd.abs()), false)
+        && movement_range(&v["horizontal"], f64::from(xd * xd + zd * zd), true)
+        && movement_range(&v["absolute"], f64::from(xd * xd + yd * yd + zd * zd), true)
 }
-/// `MinMaxBounds.Doubles.matches` and `matchesSqr`, only for movement predicates.
+/// `MinMaxBounds.Doubles.matches` and `matchesSqr`, for the distance and movement predicates.
 fn movement_range(v: &Value, value: f64, squared: bool) -> bool {
     let (mut min, mut max) = match v {
         Value::Null => (None, None),
@@ -1568,14 +1772,24 @@ fn entity_tags(p: &Value, e: &EntityView) -> bool {
         && all_of.is_none_or(|list| list.iter().all(|tag| tags.contains(tag)))
 }
 /// `EntityPartialComponentsPredicate.matches`: the component predicates an
-/// entity can carry. Of the registered predicate types, only `custom_data` and
-/// `villager/variant` name components an entity has; the others name item
-/// components, which `Entity.get` answers null for, so they fail. A component
-/// type key (`DataComponentPredicate.AnyValue`) is not projected and fails
-/// rather than passing unconstrained.
+/// entity can carry. `Entity.get` supplies `CUSTOM_NAME` and `CUSTOM_DATA`
+/// (plus `VILLAGER_VARIANT` on villagers), so those are read; the remaining
+/// registered predicate types name item components, which `Entity.get`
+/// answers null for, so they fail, as does any other key.
 fn entity_components(v: &Value, e: &EntityView, w: &dyn World) -> bool {
     v.as_object().is_some_and(|map| {
         map.iter().all(|(key, want)| match &*full(key) {
+            // `custom_name` has no registered predicate type, so
+            // `DataComponentPredicate.Type.CODEC` resolves it through the
+            // data-component-type arm to an `AnyValueType` on `CUSTOM_NAME`.
+            // That type's codec is `MapCodec.unitCodec`: decoding calls
+            // `getMap` on the written value, so any map parses (its contents
+            // are dropped) and a non-map is a parse error. `AnyValue.matches`
+            // is then presence only (`get(CUSTOM_NAME) != null`), so a map
+            // value of any contents matches a named entity and a non-map
+            // never does. (The exact predicate in `components` above is a
+            // different codec and keeps value equality.)
+            "minecraft:custom_name" => want.as_object().is_some() && e.custom_name.is_some(),
             "minecraft:custom_data" => want.as_str().is_some_and(|s| {
                 e.custom_data.as_ref().is_some_and(|actual| {
                     horizon_core::nbt::parse_snbt(s).is_ok_and(|(pattern, _)| {
@@ -1608,52 +1822,6 @@ fn slots(v: &Value, e: &EntityView, w: &dyn World) -> bool {
             })
         })
     })
-}
-/// The numbered slots a `SlotRanges` name selects. These are the exact names
-/// its codec accepts (`container.N`, `container.*` and so on); any other
-/// name is no range and fails.
-fn slot_range_ids(name: &str) -> Option<Vec<i32>> {
-    let fixed = |ids: &[i32]| Some(ids.to_vec());
-    match name {
-        "contents" => fixed(&[0]),
-        "weapon" | "weapon.mainhand" => fixed(&[98]),
-        "weapon.offhand" => fixed(&[99]),
-        "weapon.*" => fixed(&[98, 99]),
-        "armor.head" => fixed(&[103]),
-        "armor.chest" => fixed(&[102]),
-        "armor.legs" => fixed(&[101]),
-        "armor.feet" => fixed(&[100]),
-        "armor.body" => fixed(&[105]),
-        "armor.*" => fixed(&[103, 102, 101, 100, 105]),
-        "saddle" => fixed(&[106]),
-        "horse.chest" | "player.cursor" => fixed(&[499]),
-        _ => {
-            for (prefix, start, len) in [
-                ("container.", 0, 54),
-                ("hotbar.", 0, 9),
-                ("inventory.", 9, 27),
-                ("enderchest.", 200, 27),
-                ("mob.inventory.", 300, 8),
-                ("horse.", 500, 15),
-                ("player.crafting.", 500, 4),
-            ] {
-                let Some(rest) = name.strip_prefix(prefix) else {
-                    continue;
-                };
-                if rest == "*" {
-                    return Some((start..start + len).collect());
-                }
-                let Ok(i) = rest.parse::<i32>() else {
-                    return None;
-                };
-                if i < 0 || i >= len || i.to_string() != rest {
-                    return None;
-                }
-                return Some(vec![start + i]);
-            }
-            None
-        }
-    }
 }
 /// The rest of `PlayerPredicate.matches` (expected from it): the experience
 /// level in the `level` bounds; the food (`FoodPredicate.matches`); each
@@ -1752,13 +1920,17 @@ fn player_facts(p: &Value, f: &PlayerFacts) -> bool {
     }
     true
 }
-/// `InputPredicate.matches`: the player's held inputs. The sneak input is
-/// what the game holds; the other inputs have no source here yet and count
-/// as unconstrained.
+/// `InputPredicate.matches`: each listed input equals the player's held
+/// one (`sneak` asking `Input.shift`); an unlisted one asks nothing.
 fn input(p: &Value, e: &EntityView) -> bool {
-    p["sneak"]
-        .as_bool()
-        .is_none_or(|want| want == e.input_sneak)
+    let asked = |key: &str, have: bool| p[key].as_bool().is_none_or(|want| want == have);
+    asked("forward", e.input.forward)
+        && asked("backward", e.input.backward)
+        && asked("left", e.input.left)
+        && asked("right", e.input.right)
+        && asked("jump", e.input.jump)
+        && asked("sneak", e.input.shift)
+        && asked("sprint", e.input.sprint)
 }
 /// `KilledByArrowTrigger.TriggerInstance.matches`: the weapon, each listed
 /// victim condition matched by a distinct victim, and the count of entity types.
@@ -1926,9 +2098,14 @@ pub fn item_entity(
         && item(&v["item"], stack, w)
 }
 
-/// `RecipeCraftedTrigger.TriggerInstance.matches`: each ingredient predicate
-/// takes a different one of the stacks used, in order.
-pub fn recipe_ingredients(v: &Value, used: &[ItemView], w: &dyn World) -> bool {
+/// `RecipeCraftedTrigger.TriggerInstance.matches`: the recipe is one of
+/// `recipes`, and the stacks used meet `ingredients`.
+pub fn recipe_crafted(conditions: &Value, recipe: &str, used: &[ItemView], w: &dyn World) -> bool {
+    id_matches(&conditions["recipes"], "recipe", recipe, w)
+        && recipe_ingredients(&conditions["ingredients"], used, w)
+}
+/// Each ingredient predicate takes a different one of the stacks used, in order.
+fn recipe_ingredients(v: &Value, used: &[ItemView], w: &dyn World) -> bool {
     let Some(preds) = v.as_array() else {
         return true;
     };
@@ -2050,6 +2227,12 @@ fn has_string_reference(v: &Value) -> bool {
     }
 }
 
+/// Whether a criterion's `player` names a predicate file by its bare id, which
+/// may then ask anything of the player. Read only when the text has the key.
+fn names_player_predicate(conditions: &LazyJson) -> bool {
+    conditions.json().contains("\"player\"") && has_string_reference(&conditions.read()["player"])
+}
+
 /// Every named predicate `v` reaches is loaded, and none reaches itself.
 pub fn references_valid(v: &Value, w: &dyn World) -> bool {
     if !has_string_reference(v) {
@@ -2071,6 +2254,11 @@ fn predicate_references(
     w: &dyn World,
     active: &mut BTreeSet<String>,
 ) -> Result<(), InvalidReference> {
+    // A chain past the shared limit is refused as a loop is; the evaluation that follows a
+    // passing check is then no deeper.
+    let Some(_level) = horizon_world::loot::nesting::enter() else {
+        return Err(InvalidReference::Cycle);
+    };
     match v {
         Value::String(id) => {
             let id = full(id).into_owned();
@@ -2159,6 +2347,7 @@ pub fn literal_random_chance(v: &Value, draw: &mut dyn FnMut() -> f32) -> Option
 }
 
 fn condition_leaf(v: &Value, ctx: &Entities, w: &dyn World) -> bool {
+    use horizon_world::loot::level_checks;
     match v {
         Value::Object(o) if o.contains_key("condition") || o.contains_key("type") => {
             let ty = o
@@ -2224,11 +2413,19 @@ fn condition_leaf(v: &Value, ctx: &Entities, w: &dyn World) -> bool {
                 }),
                 "minecraft:match_tool" => ctx.tool.is_some_and(|t| item(&v["predicate"], t, w)),
                 "minecraft:weather_check" => {
-                    // WeatherCheck.test: absent fields impose no constraint.
                     let (rain, thunder) = w.weather();
-                    v["raining"].as_bool().is_none_or(|r| r == rain)
-                        && v["thundering"].as_bool().is_none_or(|t| t == thunder)
+                    level_checks::weather_check(v, rain, thunder)
                 }
+                // Constant bounds, given inline or by name.
+                "minecraft:time_check" => level_checks::checked_clock(v)
+                    .and_then(|clock| w.clock_time(&clock))
+                    .is_some_and(|total| {
+                        let none = Default::default();
+                        let named = w.int_providers().unwrap_or(&none);
+                        level_checks::time_check(v, total, &mut |bound| {
+                            level_checks::constant_int(bound, named)
+                        })
+                    }),
                 _ => false,
             }
         }

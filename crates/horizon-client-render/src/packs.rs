@@ -10,6 +10,8 @@ use crate::resource_source::stays_inside;
 use crate::text::Style;
 use crate::text::Text;
 pub use horizon_client_core::pattern;
+#[cfg(windows)]
+use horizon_threads::junction;
 pub use import::{DropOutcome, import_dropped};
 pub use leaf_overrides::packs_override_leaves;
 use pattern::Pattern;
@@ -1061,12 +1063,6 @@ fn link(target: &Path, at: &Path) -> io::Result<()> {
         fs::hard_link(target, at).or_else(|_| fs::copy(target, at).map(|_| ()))
     }
 }
-/// A directory junction (`horizon_threads::junction`); the mirror falls back to copying the
-/// tree when it fails.
-#[cfg(windows)]
-fn junction(target: &Path, at: &Path) -> io::Result<()> {
-    horizon_threads::junction(target, at)
-}
 #[cfg(not(windows))]
 fn junction(_: &Path, _: &Path) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
@@ -1414,7 +1410,6 @@ fn build_overlay_uncached(
         .collect();
     /// A zip entry to write: its pack, its name in the zip and where it goes.
     type Extract<'a> = (&'a crate::resource_source::ResourceSource, &'a str, PathBuf);
-    #[allow(clippy::too_many_arguments)]
     fn mirror<'a>(
         rel: &str,
         vanilla: &Path,

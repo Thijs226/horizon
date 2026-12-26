@@ -16,6 +16,7 @@ use super::{
 use crate::{
     chunk::free_columns,
     fast_hash::FxHashMap,
+    ghost_blocks::DrawnRegion,
     mesher::{BlockLayerTable, MeshScratch, ModelData, Region, SectionMesh},
     section_mask::SectionMask,
     world::World,
@@ -154,7 +155,7 @@ struct Job {
     level: u64,
     section: Section,
     sequence: u64,
-    region: Arc<Region>,
+    region: Arc<DrawnRegion>,
     model_data: Arc<ModelData>,
     source: MeshSource,
 }
@@ -204,7 +205,7 @@ impl Source for Jobs {
         };
         let mesh = self.locals.with(worker, Default::default, |local| {
             job.source
-                .mesh(local, &job.region, &job.model_data, job.section.1)
+                .mesh(local, job.region.drawn(), &job.model_data, job.section.1)
         });
         self.done.lock().unwrap().push_back(Meshed {
             level: job.level,

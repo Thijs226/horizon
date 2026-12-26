@@ -1,6 +1,39 @@
 //! Registry contents and source state that commands validate and complete
 //! arguments against (what the server's registry access holds).
 use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// Large command tables are read by every resident region. A reload or a
+/// local edit detaches only the table being changed. Source state such as
+/// permission, sender and player names stays directly on each Registries.
+#[derive(Clone, Debug, Default)]
+pub struct RegistryMap<V>(Arc<BTreeMap<String, V>>);
+
+impl<V> From<Arc<BTreeMap<String, V>>> for RegistryMap<V> {
+    fn from(map: Arc<BTreeMap<String, V>>) -> Self {
+        Self(map)
+    }
+}
+
+impl<V> FromIterator<(String, V)> for RegistryMap<V> {
+    fn from_iter<I: IntoIterator<Item = (String, V)>>(iter: I) -> Self {
+        Self(Arc::new(iter.into_iter().collect()))
+    }
+}
+
+impl<V> std::ops::Deref for RegistryMap<V> {
+    type Target = BTreeMap<String, V>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<V: Clone> std::ops::DerefMut for RegistryMap<V> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
 
 /// Registry contents and source state used to validate and complete arguments.
 /// A selector token a mod registered: the word after `@` and the base selection it parses to,
@@ -38,7 +71,7 @@ pub struct Registries {
     pub items: Vec<String>,
     pub item_tags: Vec<String>,
     /// Block id -> (property, allowed values).
-    pub blocks: BTreeMap<String, Vec<(String, Vec<String>)>>,
+    pub blocks: RegistryMap<Vec<(String, Vec<String>)>>,
     pub block_tags: Vec<String>,
     /// Entity types that `summon` can create.
     pub summonable: Vec<String>,
@@ -100,19 +133,19 @@ pub struct Registries {
     pub target_point: Option<[String; 3]>,
     /// Every registry's element and tag ids (`minecraft:item` -> ...), as
     /// the server's registry access and reloadable registries hold them.
-    pub by_registry: BTreeMap<String, RegistryIds>,
+    pub by_registry: RegistryMap<RegistryIds>,
     /// The selector tokens mods registered (`@allies`), in registration order.
     pub selector_tokens: Vec<SelectorToken>,
     /// Blocks whose default state has a block entity.
     pub block_entities: std::collections::BTreeSet<String>,
     /// Block tag -> member blocks.
-    pub block_tag_members: BTreeMap<String, Vec<String>>,
+    pub block_tag_members: RegistryMap<Vec<String>>,
     /// Data component types with a codec (not transient).
     pub persistent_components: Vec<String>,
     /// Recipes `/recipe` can give (not special).
     pub learnable_recipes: Vec<String>,
     /// Advancement id -> criterion names.
-    pub advancement_criteria: BTreeMap<String, Vec<String>>,
+    pub advancement_criteria: RegistryMap<Vec<String>>,
     /// World clock -> time markers shown in commands.
     pub clock_time_markers: BTreeMap<String, Vec<String>>,
     /// Trigger objectives the source may use (`/trigger` suggestions).
@@ -179,6 +212,26 @@ impl CustomCompletionAction {
         }
     }
 }
+/// The completions a server can make the client keep, and their bytes together.
+const MOST_COMPLETIONS: usize = 16_384;
+const MOST_COMPLETION_BYTES: usize = 4 << 20;
+
+fn add_completions(set: &mut std::collections::BTreeSet<String>, entries: &[String]) {
+    // A full set takes nothing: no need to weigh it.
+    if set.len() >= MOST_COMPLETIONS || entries.is_empty() {
+        return;
+    }
+    let mut bytes: usize = set.iter().map(String::len).sum();
+    for entry in entries {
+        if set.len() >= MOST_COMPLETIONS {
+            break;
+        }
+        if bytes + entry.len() <= MOST_COMPLETION_BYTES && set.insert(entry.clone()) {
+            bytes += entry.len();
+        }
+    }
+}
+
 /// `ClientSuggestionProvider.modifyCustomCompletions`: the server adds,
 /// removes or replaces the extra chat completions.
 pub fn modify_custom_completions(
@@ -187,7 +240,7 @@ pub fn modify_custom_completions(
     entries: &[String],
 ) {
     match action {
-        CustomCompletionAction::Add => set.extend(entries.iter().cloned()),
+        CustomCompletionAction::Add => add_completions(set, entries),
         CustomCompletionAction::Remove => {
             for e in entries {
                 set.remove(e);
@@ -195,7 +248,7 @@ pub fn modify_custom_completions(
         }
         CustomCompletionAction::Set => {
             set.clear();
-            set.extend(entries.iter().cloned());
+            add_completions(set, entries);
         }
     }
 }
@@ -313,8 +366,15 @@ impl Registries {
             self.entity_types.sort();
             self.entity_types.dedup();
         }
-        for (name, ids) in &e.by_registry {
-            if RELOADED.contains(&name.as_str()) || self.by_registry.contains_key(name) {
+        for (name, ids) in e.by_registry.iter() {
+            if RELOADED.contains(&name.as_str()) {
+                continue;
+            }
+            if let Some(own) = self.by_registry.get_mut(name) {
+                // The world's damage types join before the export is read on its first open.
+                if own.tags.is_empty() {
+                    own.tags.clone_from(&ids.tags);
+                }
                 continue;
             }
             self.by_registry.insert(name.clone(), ids.clone());
@@ -410,6 +470,18 @@ impl Registries {
 mod tests {
     use super::{Registries, RegistryIds};
 
+    #[test]
+    fn a_server_cannot_add_completions_without_end() {
+        use super::{CustomCompletionAction as Action, modify_custom_completions};
+        let mut set = std::collections::BTreeSet::new();
+        let many: Vec<String> = (0..20_000).map(|i| i.to_string()).collect();
+        modify_custom_completions(&mut set, Action::Add, &many);
+        assert_eq!(set.len(), 16_384);
+        let long = vec!["x".repeat(3 << 20), "y".repeat(3 << 20)];
+        modify_custom_completions(&mut set, Action::Set, &long);
+        assert_eq!(set.len(), 1);
+    }
+
     /// A reloaded registry's ids are the game's live field's: an exported
     /// `by_registry` entry for recipes or advancements (vanilla-only lists)
     /// never shadows them, and neither does an entry left empty.
@@ -454,6 +526,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn editing_a_region_catalog_keeps_the_other_command_views_intact() {
+        let mut server = Registries::default();
+        server.set_enchantment_ids(vec!["minecraft:sharpness".into()]);
+        let mut region = server.clone();
+        region.set_enchantment_ids(vec!["example:local".into()]);
+        assert_eq!(server.ids("minecraft:enchantment"), ["minecraft:sharpness"]);
+        assert_eq!(region.ids("minecraft:enchantment"), ["example:local"]);
+    }
+
     /// A content mod's damage type joins vanilla's in the commands' ids, the
     /// export's tags stay, and a second world open lists each type once.
     #[test]
@@ -493,5 +575,13 @@ mod tests {
             reg.ids("minecraft:damage_type"),
             ["minecraft:fall", "minecraft:magic"]
         );
+        // A world's first open lists its types before the export is read.
+        let mut first = Registries {
+            damage_types: reg.damage_types.clone(),
+            ..Registries::default()
+        };
+        first.sync_damage_type_ids();
+        first.fill_from_exported(&export);
+        assert_eq!(first.tags("minecraft:damage_type"), ["minecraft:is_fall"]);
     }
 }

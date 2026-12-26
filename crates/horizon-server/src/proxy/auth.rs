@@ -4,6 +4,7 @@
 
 use super::wire::{Connection, KeyExchange, login, offline_uuid, translated_json};
 use std::{
+    net::IpAddr,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -28,6 +29,7 @@ pub struct Profile {
 /// Online mode's key pair, made once.
 pub struct Keys {
     key: KeyExchange,
+    legacy: std::sync::OnceLock<Option<(horizon_platform::protocol::rsa::RsaPrivateKey, Vec<u8>)>>,
     public_der: Vec<u8>,
 }
 
@@ -36,6 +38,7 @@ impl Keys {
         let key =
             KeyExchange::generate().map_err(|e| format!("Failed to generate key pair: {e}"))?;
         Ok(Self {
+            legacy: Default::default(),
             public_der: key.public_key_der().to_vec(),
             key,
         })
@@ -53,6 +56,7 @@ pub fn profile(
     c: &mut Connection,
     keys: Option<&Keys>,
     name: &str,
+    ip: Option<IpAddr>,
 ) -> Result<Result<Profile, String>, String> {
     let e = |e: super::wire::Error| e.to_string();
     let Some(keys) = keys else {
@@ -62,12 +66,26 @@ pub fn profile(
             properties: Vec::new(),
         }));
     };
-    let session = super::wire::login_server::key_exchange(c, &keys.key, &keys.public_der, name)
-        .map_err(|_| "Protocol error")?;
-    let digest = session.authentication_digest();
+    let (digest, session) = if let Some(version) =
+        c.older_client().filter(|v| !v.is_pinned_layout())
+    {
+        let pair = keys.legacy.get_or_init(|| {
+            let key = horizon_platform::protocol::rsa::RsaPrivateKey::generate(1024).ok()?;
+            let der = key.public_der();
+            Some((key, der))
+        });
+        (
+            super::wire::login_server::legacy_key_exchange(c, pair.as_ref(), version)?,
+            None,
+        )
+    } else {
+        let session = super::wire::login_server::key_exchange(c, &keys.key, &keys.public_der, name)
+            .map_err(|_| "Protocol error")?;
+        (session.authentication_digest(), Some(session))
+    };
     // Vanilla verifies the signature and runs `hasJoinedServer` before sending
     // `ApplyOptions`: a refused login goes out unencrypted.
-    let profile = match has_joined(name, &digest) {
+    let profile = match has_joined(name, &digest, ip) {
         Ok(Some(p)) => p,
         Ok(None) => {
             return Ok(Err(translated_json(
@@ -82,14 +100,28 @@ pub fn profile(
             )));
         }
     };
-    super::wire::login_server::apply_encryption(c, &session).map_err(e)?;
+    if let Some(session) = session {
+        super::wire::login_server::apply_encryption(c, &session).map_err(e)?;
+    }
     Ok(Ok(profile))
 }
 
+/// Shared, so logins reuse the session service's connections. It is replaced after a minute:
+/// something on the way may have dropped an idle one without saying.
 fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
+    static AGENT: Mutex<Option<(ureq::Agent, Instant)>> = Mutex::new(None);
+    let mut shared = AGENT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((agent, made)) = shared.as_ref()
+        && made.elapsed() < Duration::from_secs(60)
+    {
+        return agent.clone();
+    }
+    let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(15))
-        .build()
+        .max_idle_connections_per_host(8)
+        .build();
+    *shared = Some((agent.clone(), Instant::now()));
+    agent
 }
 
 fn discovery_url() -> String {
@@ -129,15 +161,26 @@ fn verify_endpoint(discovery: &str) -> Result<String, String> {
 }
 
 /// HasJoinedMinecraftServer: `Ok(None)` when the player did not join with this hash.
-fn has_joined(name: &str, hash: &str) -> Result<Option<Profile>, String> {
-    has_joined_via(&discovery_url(), name, hash)
+/// `ip` is the player's address when the server prevents proxy connections: the account service
+/// then answers only if the player authenticated from it.
+fn has_joined(name: &str, hash: &str, ip: Option<IpAddr>) -> Result<Option<Profile>, String> {
+    has_joined_via(&discovery_url(), name, hash, ip)
 }
 
-fn has_joined_via(discovery: &str, name: &str, hash: &str) -> Result<Option<Profile>, String> {
+fn has_joined_via(
+    discovery: &str,
+    name: &str,
+    hash: &str,
+    ip: Option<IpAddr>,
+) -> Result<Option<Profile>, String> {
     let url = verify_endpoint(discovery)?;
     let url = url.as_str();
     let separator = if url.contains('?') { '&' } else { '?' };
-    let query = format!("username={}&serverId={}", encode(name), encode(hash));
+    let mut query = format!("username={}&serverId={}", encode(name), encode(hash));
+    if let Some(ip) = ip {
+        query.push_str("&ip=");
+        query.push_str(&encode(&ip.to_canonical().to_string()));
+    }
     match agent().get(&format!("{url}{separator}{query}")).call() {
         Ok(response) => Ok(parse_joined(&response.into_string().unwrap_or_default())),
         Err(ureq::Error::Status(204 | 403 | 404, _)) => Ok(None),
@@ -210,6 +253,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let fetches = std::sync::Arc::new(AtomicUsize::new(0));
         let counted = fetches.clone();
+        let (seen, asked) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
@@ -222,6 +266,8 @@ mod tests {
                     );
                     ("200 OK", doc)
                 } else {
+                    seen.send(String::from_utf8_lossy(&request[..n]).into_owned())
+                        .unwrap();
                     ("204 No Content", String::new())
                 };
                 let _ = write!(
@@ -235,12 +281,16 @@ mod tests {
         for i in 0..5 {
             // The stub answers 204: the player did not join with this hash.
             assert!(
-                has_joined_via(&discovery, &format!("Player{i}"), "00")
+                has_joined_via(&discovery, &format!("Player{i}"), "00", None)
                     .unwrap()
                     .is_none()
             );
         }
         assert_eq!(fetches.load(Ordering::SeqCst), 1);
+        // The player's address is sent only when given (`prevent-proxy-connections`).
+        assert!(asked.try_iter().all(|request| !request.contains("ip=")));
+        has_joined_via(&discovery, "Alex", "00", "203.0.113.9".parse().ok()).unwrap();
+        assert!(asked.recv().unwrap().contains("&ip=203.0.113.9 "));
     }
 
     #[test]

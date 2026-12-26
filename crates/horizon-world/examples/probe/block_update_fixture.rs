@@ -243,7 +243,9 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|id| {
                 registry
                     .state(BlockStateId(id))
-                    .map_or(PreRemove::Nothing, |s| pre_remove(&s.name))
+                    .map_or(PreRemove::Nothing, |_| {
+                        pre_remove(&behaviours, BlockStateId(id))
+                    })
             })
             .collect(),
     );
@@ -404,7 +406,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
             for z in -3..=3 {
                 let chunk = ChunkPos::new(x, z);
                 if let Some(c) = ticks.blocks.chunk(chunk) {
-                    for t in c.queued() {
+                    for t in c.queued().iter() {
                         let block = horizon_world::level::BlockId(t.kind.0 as u16);
                         rows.push(format!(
                             "bt {} {} {} {}",
@@ -416,7 +418,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 if let Some(c) = ticks.fluids.chunk(chunk) {
-                    for t in c.queued() {
+                    for t in c.queued().iter() {
                         // 26.4's fluid registry: flowing levels tick as their fluid.
                         let name = ["empty", "water", "water", "lava", "lava"][t.kind.0 as usize];
                         rows.push(format!(
@@ -444,13 +446,18 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let _ = writeln!(result, "S {} {}", p(*pos), sound);
                 }
                 LevelEvent::DropResources { state, .. } => {
-                    let name = behaviours.table.name(*state);
-                    let short = name.strip_prefix("minecraft:").unwrap_or(name);
-                    // `Blocks.wallVariant` reuses the standing block's loot table.
-                    let short = short.replacen("_wall_", "_", 1);
-                    let short = short.strip_prefix("wall_").unwrap_or(&short);
-                    let short = short.replacen("wall_", "", 1);
-                    let _ = writeln!(result, "D minecraft:blocks/{short}");
+                    // `BlockBehaviour.getDrops` returns an empty list before
+                    // asking the loot-table registry when `drops` is empty
+                    // (`noLootTable()`): no `D` line matches vanilla.
+                    if !behaviours.data(*state).no_loot {
+                        let name = behaviours.table.name(*state);
+                        let short = name.strip_prefix("minecraft:").unwrap_or(name);
+                        // `Blocks.wallVariant` reuses the standing block's loot table.
+                        let short = short.replacen("_wall_", "_", 1);
+                        let short = short.strip_prefix("wall_").unwrap_or(&short);
+                        let short = short.replacen("wall_", "", 1);
+                        let _ = writeln!(result, "D minecraft:blocks/{short}");
+                    }
                 }
                 // Block updates place no templates.
                 LevelEvent::ContainerLootTable { .. } => {}

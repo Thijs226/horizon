@@ -82,6 +82,13 @@ def run(api, apply: bool, now: datetime) -> list[str]:
     for n in api.labelled():
         at = api.labelled_at(n)
         action = decide(at, api.comments_since(n, at) if at else [], now)
+        if action is None:
+            continue
+        if apply:
+            # Refresh the decision before mutating: the label may have been re-added or a person
+            # may have answered since the first read, even if the label is still present.
+            at = api.labelled_at(n)
+            action = decide(at, api.comments_since(n, at) if at else [], now)
         # The listing can be minutes old: someone may have taken the label off since.
         if action is None or not api.has_label(n):
             continue
