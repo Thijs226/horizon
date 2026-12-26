@@ -3121,6 +3121,7 @@ dependencies = [
  "serde",
  "serde_json",
  "unicode_names2",
+ "winapi-util",
 ]
 
 [[package]]

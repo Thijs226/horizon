@@ -44,7 +44,13 @@ fn write_with(
     let (beside, file, local) = match stage_local(target.parent().unwrap_or(Path::new("."))) {
         Ok((path, file)) => (path, file, true),
         // A writable file in a directory closed to new files still has to save.
-        Err(_) if old.is_some() => {
+        Err(e)
+            if old.is_some()
+                && matches!(
+                    e.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+                ) =>
+        {
             let (path, file) = stage(&std::env::temp_dir())?;
             (path, file, false)
         }
@@ -160,6 +166,10 @@ fn prepare_replacement(_old_file: &File, old: &Metadata, new_file: &File) -> io:
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     copy_access_acl(_old_file, new_file)?;
+    #[cfg(windows)]
+    if winapi_util::file::information(_old_file)?.number_of_links() > 1 {
+        return Ok(false);
+    }
     // Set the final mode after removing any inherited ACL and its group mask.
     new_file.set_permissions(old.permissions())?;
     Ok(true)
@@ -519,6 +529,24 @@ mod tests {
     }
 
     #[test]
+    fn a_full_disk_at_staging_leaves_the_original_intact() {
+        let dir = scratch("full-disk");
+        let path = dir.join("options.txt");
+        fs::write(&path, "original").unwrap();
+        let err = write_with(
+            &path,
+            "new",
+            |_| Err(ErrorKind::StorageFull.into()),
+            prepare_replacement,
+            |from, to| fs::rename(from, to),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::StorageFull);
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_long_file_name_leaves_room_for_the_stage() {
         let dir = scratch("long-name");
         let path = dir.join("x".repeat(255));
@@ -567,4 +595,17 @@ fn an_open_file_that_denies_replacement_still_saves() {
     assert_eq!(fs::read_to_string(&path).unwrap(), "new");
     drop(open);
     fs::remove_file(path).unwrap();
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn a_windows_hard_link_sees_the_saved_settings() {
+    let dir = std::env::temp_dir().join(format!("horizon-link-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let (path, other) = (dir.join("options.txt"), dir.join("shared.txt"));
+    fs::write(&path, "old").unwrap();
+    fs::hard_link(&path, &other).unwrap();
+    write(&path, "new").unwrap();
+    assert_eq!(fs::read_to_string(other).unwrap(), "new");
+    fs::remove_dir_all(dir).unwrap();
 }
