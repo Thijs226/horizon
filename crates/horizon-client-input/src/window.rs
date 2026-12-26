@@ -642,6 +642,29 @@ pub fn settle_created_fullscreen(window: &winit::window::Window, fullscreen: boo
     }
 }
 
+/// Whether losing focus minimizes the window: on Windows, winit's exclusive fullscreen marks the
+/// window always-on-top (`EXCLUSIVE_FULLSCREEN_OR_MASK`), so Alt+Tab gives the focus away while
+/// the game keeps covering the screen (rust-windowing/winit#4840). Vanilla's GLFW minimizes a
+/// fullscreen window on focus loss (`autoIconify` in `WM_KILLFOCUS`); minimizing the exclusive
+/// window gives the screen back and restores the game fullscreen when it is chosen again.
+/// Borderless fullscreen and the other systems already let the new window show.
+fn minimizes_on_focus_loss(exclusive: bool, windows: bool) -> bool {
+    exclusive && windows
+}
+
+/// On losing focus, minimizes an exclusive-fullscreen window where the system would leave it over
+/// the desktop ([`minimizes_on_focus_loss`]); elsewhere and in borderless fullscreen it leaves the
+/// window where the system put it.
+pub fn minimize_on_focus_lost(window: &winit::window::Window) {
+    let exclusive = matches!(
+        window.fullscreen(),
+        Some(winit::window::Fullscreen::Exclusive(_))
+    );
+    if minimizes_on_focus_loss(exclusive, cfg!(target_os = "windows")) {
+        window.set_minimized(true);
+    }
+}
+
 /// Whether exclusive fullscreen can be asked for: winit ignores `Fullscreen::Exclusive` on
 /// Wayland, so a Wayland window asks for borderless on its monitor instead (#22192).
 fn exclusive_fullscreen_askable(exclusive: bool, wayland: bool) -> bool {
@@ -974,6 +997,23 @@ mod tests {
         assert!(!exclusive_fullscreen_askable(true, true));
         assert!(!exclusive_fullscreen_askable(false, false));
         assert!(!exclusive_fullscreen_askable(false, true));
+    }
+
+    #[test]
+    fn only_exclusive_fullscreen_on_windows_minimizes_when_focus_is_lost() {
+        assert!(
+            minimizes_on_focus_loss(true, true),
+            "Windows exclusive fullscreen stays on top without it"
+        );
+        assert!(
+            !minimizes_on_focus_loss(false, true),
+            "borderless already lets the other window show"
+        );
+        assert!(
+            !minimizes_on_focus_loss(true, false),
+            "other systems switch away from exclusive fullscreen"
+        );
+        assert!(!minimizes_on_focus_loss(false, false));
     }
 
     #[test]

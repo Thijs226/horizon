@@ -720,6 +720,9 @@ impl ApplicationHandler for Split<'_> {
             // Players' pads count while any of the windows has focus.
             WindowEvent::Focused(focused) => {
                 self.surfaces[surface].focused = focused;
+                if !focused {
+                    horizon_client::window::minimize_on_focus_lost(&self.surfaces[surface].window);
+                }
                 let any = self.surfaces.iter().any(|s| s.focused);
                 for i in 0..self.players() {
                     if let Some((player, id)) = self.player(i) {

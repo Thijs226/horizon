@@ -726,6 +726,8 @@ impl ApplicationHandler for Game<'_> {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let focus_lost = matches!(&event, WindowEvent::Focused(false))
+            && self.window.as_ref().is_some_and(|w| w.id() == id);
         let key = if self.window.as_ref().is_some_and(|w| w.id() == id)
             && !self.scripted_run()
             && !self.unclaimed_window
@@ -741,6 +743,9 @@ impl ApplicationHandler for Game<'_> {
             None
         };
         self.handle_window_event(event_loop, id, event, input_trace::InputOrigin::User);
+        if focus_lost && let Some(window) = &self.window {
+            horizon_client::window::minimize_on_focus_lost(window);
+        }
         if let Some((event, modifiers)) = key
             && !self.loading_overlay_preview_active()
         {
