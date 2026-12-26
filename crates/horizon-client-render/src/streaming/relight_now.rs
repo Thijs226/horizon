@@ -37,6 +37,7 @@ impl Streaming {
     ) {
         // Before the snapshot goes: edits are logged only while a job has one.
         self.light_backlog_first(world, [(x, z)]);
+        let snapshot = self.light_snapshots.remove(&(x, z)).unwrap_or(snapshot);
         let raced = self
             .light_log
             .iter()
@@ -244,8 +245,11 @@ pub(super) mod tests {
         /// What an update does with `Done::Lit`.
         pub(in crate::streaming) fn land(&mut self, InFlight { key, light }: InFlight) {
             self.streaming.lighting.remove(&key);
-            assert!(self.streaming.light_snapshots.contains_key(&key));
-            let snapshot = self.streaming.light_snapshots.remove(&key).unwrap();
+            if self.world.dirty_light.contains(&key) {
+                self.discard(key);
+                return;
+            }
+            let snapshot = self.streaming.light_snapshots[&key];
             self.streaming
                 .apply_lit(&mut self.world, key.0, key.1, light, None, snapshot);
         }
@@ -266,6 +270,7 @@ pub(super) mod tests {
 
         /// Lights the columns still asked for, with no more edits in between.
         pub(in crate::streaming) fn settle(&mut self) {
+            self.streaming.relight_arrivals(&mut self.world);
             while let Some(key) = inner().find(|key| self.world.dirty_light.contains(key)) {
                 let job = self.hand_out(key);
                 self.land(job);

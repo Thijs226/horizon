@@ -3465,7 +3465,11 @@ impl Streaming {
                         continue;
                     }
                     self.lighting.remove(&(x, z));
-                    let snapshot = self.light_snapshots.remove(&(x, z)).unwrap_or(u64::MAX);
+                    let snapshot = self
+                        .light_snapshots
+                        .get(&(x, z))
+                        .copied()
+                        .unwrap_or(u64::MAX);
                     self.apply_lit(world, x, z, sections, sky_sources, snapshot);
                 }
                 Done::Meshed(x, sy, z, mesh, seq) => {
