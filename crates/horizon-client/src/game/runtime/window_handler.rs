@@ -727,6 +727,7 @@ impl ApplicationHandler for Game<'_> {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let focus_lost = matches!(&event, WindowEvent::Focused(false))
+            && !self.split_focus_broadcast
             && self.window.as_ref().is_some_and(|w| w.id() == id);
         let key = if self.window.as_ref().is_some_and(|w| w.id() == id)
             && !self.scripted_run()

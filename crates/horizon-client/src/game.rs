@@ -1396,6 +1396,9 @@ struct Game<'a> {
     keyboard_mouse: bool,
     /// Offscreen rendering into a visible splitscreen window still accepts native input.
     split_window: bool,
+    /// This `window_event` is a synthetic `Focused` broadcast from splitscreen, not a native
+    /// window event: the split handler minimizes the native window that actually lost focus.
+    split_focus_broadcast: bool,
     /// This view's corner in its shared window; cursor warps include the offset.
     view_at: [u32; 2],
     /// Splitscreen: what it draws over this player's view (its badge, questions, notices).
@@ -12193,6 +12196,7 @@ impl<'a> Game<'a> {
             mouse_grab_hook_active: false,
             keyboard_mouse: true,
             split_window: false,
+            split_focus_broadcast: false,
             view_at: [0, 0],
             split_hud: Default::default(),
             split_auth: None,
