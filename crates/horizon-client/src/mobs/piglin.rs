@@ -5569,6 +5569,7 @@ mod crossbow_tests {
             raid_at: false,
             custom_data: None,
             scores: Default::default(),
+            live: None,
         };
         let mut apple = piglin();
         hold_in_offhand(
