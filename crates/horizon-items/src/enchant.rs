@@ -1245,17 +1245,37 @@ impl Enchantments {
         mut value: f32,
     ) -> f32 {
         for (id, level) in stack.all_enchantments().iter() {
-            if let Some(e) = self.get(id) {
-                value = self.apply_filtered_value(
-                    &e.effects[component],
-                    *level,
-                    ctx,
-                    (entity_random, Some(level_random)),
-                    value,
-                );
-            }
+            value = self.modify_entity_value_with(
+                id,
+                *level,
+                component,
+                ctx,
+                level_random,
+                entity_random,
+                value,
+            );
         }
         value
+    }
+    /// [`Self::modify_entity_value`] of one enchantment at `level`.
+    pub fn modify_entity_value_with(
+        &self,
+        id: &str,
+        level: u32,
+        component: &str,
+        ctx: &EffectContext<'_>,
+        level_random: &mut horizon_core::random::LevelRandom,
+        entity_random: &mut horizon_core::random::EntityRandom,
+        value: f32,
+    ) -> f32 {
+        let Some(e) = self.get(id) else { return value };
+        self.apply_filtered_value(
+            &e.effects[component],
+            level,
+            ctx,
+            (entity_random, Some(level_random)),
+            value,
+        )
     }
 
     fn apply_filtered_value(

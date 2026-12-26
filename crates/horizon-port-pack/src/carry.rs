@@ -1205,6 +1205,16 @@ fn unreadable(name: &str, bytes: &mut Vec<u8>) -> Option<String> {
             "its criteria name {key}, an item component or predicate of the mod's Java"
         ));
     }
+    // The same for a trigger only the mod's Java registers: the unknown name fails the
+    // data load, and the world with it.
+    if let Some(("data", _, rest)) = split(name)
+        && rest.starts_with("advancement/")
+        && let Some(trigger) = mod_trigger(&value["criteria"])
+    {
+        return Some(format!(
+            "its criteria wait for {trigger}, a trigger of the mod's Java"
+        ));
+    }
     None
 }
 
@@ -1222,6 +1232,14 @@ fn mod_item_predicate(v: &Value) -> Option<String> {
         Value::Array(a) => a.iter().find_map(mod_item_predicate),
         _ => None,
     }
+}
+
+/// The first trigger outside `minecraft:` among an advancement's criteria.
+fn mod_trigger(criteria: &Value) -> Option<&str> {
+    let triggers = criteria.as_object()?.values();
+    triggers
+        .filter_map(|c| c["trigger"].as_str())
+        .find(|t| t.split_once(':').is_some_and(|(ns, _)| ns != "minecraft"))
 }
 
 /// A data file's JSON as the carry reads it ([`unreadable`]): without a
@@ -1458,14 +1476,15 @@ pub fn carry(
                     tags_used(&recipe, &mut convention);
                     let renamed = renamed_ids(&mut recipe);
                     // Kept, so its conditions passed (`recipe_off`): 26.3 has no use for them.
-                    if recipe["type"]
+                    let vanillas = recipe["type"]
                         .as_str()
-                        .is_some_and(|t| t.starts_with("minecraft:"))
-                    {
-                        recipe
-                            .as_object_mut()
-                            .map(|o| o.remove("neoforge:conditions"));
-                    }
+                        .is_some_and(|t| t.starts_with("minecraft:"));
+                    let answered = if vanillas {
+                        (recipe.as_object_mut())
+                            .is_some_and(|o| o.remove("neoforge:conditions").is_some())
+                    } else {
+                        drop_unanswered_conditions(&mut recipe)
+                    };
                     let old_result = result_before_1_20_5(&recipe);
                     let upgraded = !old_result && upgrade_recipe(&mut recipe);
                     if upgraded {
@@ -1474,7 +1493,7 @@ pub fn carry(
                         report.recipes_old_result += usize::from(old_result);
                         report.recipes_kept.push(file.to_owned());
                     }
-                    if upgraded || renamed {
+                    if upgraded || renamed || answered {
                         bytes = serde_json::to_vec_pretty(&recipe).unwrap_or(bytes);
                     }
                     // A custom type of the mod's own is a machine's, if its
@@ -2086,6 +2105,35 @@ pub fn carry(
         &serde_json::to_vec_pretty(&report).unwrap_or_default(),
     )?;
     Ok(report)
+}
+
+/// Drops the conditions of a kept recipe that only a mod's own code can answer (a config flag's):
+/// all of a kept recipe's passed (`recipe_off`), and Horizon refuses to start over a recipe with
+/// one it doesn't know. NeoForge's own stay. True when the recipe changed.
+fn drop_unanswered_conditions(recipe: &mut Value) -> bool {
+    fn known(condition: &Value) -> bool {
+        condition["type"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("neoforge:"))
+            && (condition["values"].as_array().into_iter().flatten())
+                .chain(condition.get("value").filter(|v| v.is_object()))
+                .all(known)
+    }
+    let Some(list) = recipe
+        .get_mut("neoforge:conditions")
+        .and_then(Value::as_array_mut)
+    else {
+        return false;
+    };
+    let before = list.len();
+    list.retain(known);
+    let (after, empty) = (list.len(), list.is_empty());
+    if empty {
+        recipe
+            .as_object_mut()
+            .map(|o| o.remove("neoforge:conditions"));
+    }
+    after != before
 }
 
 /// A recipe of the mod's whose `neoforge:conditions` fail, so NeoForge never loads it: with the
@@ -3271,6 +3319,32 @@ mod tests {
             unreadable("data/m/advancement/worn.json", &mut damaged),
             None
         );
+    }
+
+    /// An advancement with a trigger a mod registered in Java stays outside: one unknown
+    /// trigger stops the whole world from loading. Vanilla's triggers are carried, with or
+    /// without their namespace.
+    #[test]
+    fn advancements_with_a_mods_trigger_stay_outside() {
+        let mut ride = br#"{"criteria": {"a": {"trigger": "minecraft:impossible"},
+            "b": {"trigger": "m:ride_builtin"}}}"#
+            .to_vec();
+        let why = unreadable("data/m/advancement/ride.json", &mut ride).unwrap();
+        assert!(why.contains("m:ride_builtin"), "{why}");
+        for trigger in ["minecraft:tick", "tick"] {
+            let mut own =
+                format!(r#"{{"criteria": {{"a": {{"trigger": "{trigger}"}}}}}}"#).into_bytes();
+            assert_eq!(unreadable("data/m/advancement/own.json", &mut own), None);
+        }
+        // Only an advancement has triggers: the same words elsewhere are the mod's own business.
+        let text = br#"{"criteria": {"b": {"trigger": "m:ride_builtin"}}}"#;
+        for name in [
+            "data/m/quests/ride.json",
+            "data/m/quests/advancement/ride.json",
+            "assets/m/advancement/ride.json",
+        ] {
+            assert_eq!(unreadable(name, &mut text.to_vec()), None, "{name}");
+        }
     }
 
     /// A death message type or effects a mod added in Java become vanilla's
@@ -4868,6 +4942,89 @@ mod tests {
                 "data/gem/recipe/other.json"
             ]
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A machine's recipe behind a mod's own condition: what the oracle saw pass is dropped, NeoForge's own stays.
+    #[test]
+    fn conditions_only_a_mod_can_answer_are_dropped_from_kept_recipes() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-port-pack-own-conditions-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let jar = dir.join("gem-1.0.jar");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&jar).unwrap());
+        let own = json!({"type": "gem:flag", "flag": "on"});
+        let not_own = json!({"type": "neoforge:not", "value": {"type": "gem:flag", "flag": "off"}});
+        let any = json!({"type": "neoforge:or", "values": [own, {"type": "neoforge:false"}]});
+        let loaded = json!({"type": "neoforge:mod_loaded", "modid": "press"});
+        let present = json!({"type": "neoforge:not", "value": {"type": "neoforge:mod_loaded", "modid": "absent"}});
+        let recipe = |conditions: Value| {
+            json!({"type": "press:pressing", "ingredients": [{"item": "minecraft:stone"}],
+                "results": [{"id": "minecraft:gravel"}], "neoforge:conditions": conditions})
+            .to_string()
+        };
+        for (name, text) in [
+            (
+                "META-INF/neoforge.mods.toml",
+                "license = \"MIT\"\n[[mods]]\nmodId = \"gem\"\nversion = \"1.0\"\n".to_owned(),
+            ),
+            ("data/gem/recipe/own.json", recipe(json!([own]))),
+            (
+                "data/gem/recipe/mixed.json",
+                recipe(json!([own, loaded, not_own, any, present])),
+            ),
+            ("data/gem/recipe/plain.json", recipe(json!([loaded]))),
+            ("data/gem/recipe/off.json", recipe(json!([own]))),
+            (
+                "data/gem/recipe/old.json",
+                json!({"type": "minecraft:stonecutting", "ingredient": {"item": "minecraft:stone"},
+                    "result": {"item": "minecraft:gravel"}, "neoforge:conditions": [own]})
+                .to_string(),
+            ),
+        ] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        let info = crate::jar::read(&jar).unwrap();
+        let pack = Pack {
+            loaded: &|m| m == "gem" || m == "press",
+            mods: &|_| false,
+        };
+        let ran = json!({"type": "press:pressing"});
+        let facts: Facts = serde_json::from_value(json!({"blocks": {}, "items": {},
+            "recipes": {"gem:own": ran, "gem:mixed": ran, "gem:plain": ran, "gem:old": {"type": "minecraft:stonecutting"}}}))
+        .unwrap();
+        let out = dir.join("out");
+        let report = carry(
+            &jar,
+            &info,
+            &out,
+            Some(&facts),
+            &|_| true,
+            &pack,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let read = |name: &str| -> Value {
+            let file = out.join(format!("carry/data/gem/recipe/{name}.json"));
+            serde_json::from_slice(&fs::read(file).unwrap()).unwrap()
+        };
+        assert!(read("own").get("neoforge:conditions").is_none());
+        assert_eq!(read("own")["results"], json!([{"id": "minecraft:gravel"}]));
+        assert_eq!(
+            read("mixed")["neoforge:conditions"],
+            json!([loaded, present])
+        );
+        assert_eq!(read("plain")["neoforge:conditions"], json!([loaded]));
+        // One of vanilla's types that is otherwise carried as it was.
+        assert!(read("old").get("neoforge:conditions").is_none());
+        assert_eq!(read("old")["result"], json!({"item": "minecraft:gravel"}));
+        assert_eq!(report.recipes_off, ["data/gem/recipe/off.json"]);
         fs::remove_dir_all(&dir).unwrap();
     }
 

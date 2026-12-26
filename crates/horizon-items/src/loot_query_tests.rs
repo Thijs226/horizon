@@ -361,6 +361,7 @@ fn queried_ability_tags_use_prepared_item_sets() {
         location: None,
         keep_empty: false,
         dynamic: &[],
+        command: None,
     };
     assert!(context.condition(&guard, &mut LegacyRandom::new(9)));
     for invalid in [
@@ -618,6 +619,7 @@ fn pool_draws_base_rolls_before_bonus_rolls() {
         location: None,
         keep_empty: false,
         dynamic: &[],
+        command: None,
     };
     let mut saw_order_difference = false;
     for seed in 0..32_i64 {
@@ -687,6 +689,7 @@ fn luck_context<'a>(
         location: None,
         keep_empty: false,
         dynamic: &[],
+        command: None,
     }
 }
 
