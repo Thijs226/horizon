@@ -2448,6 +2448,7 @@ impl Game<'_> {
         &mut self,
         chunks: &mut [((i32, i32), Vec<Tag>)],
         extra_unheld: &HashSet<(i32, i32)>,
+        fallback: &HashMap<(i32, i32), horizon_client::fast_hash::FxHashSet<[i32; 4]>>,
     ) -> Option<HashMap<(i32, i32), Vec<horizon_core::provenance::Held>>> {
         let max =
             |stack: &horizon_client::items::ItemStack| stack.max_stack_size(world_items!(self));
@@ -2461,7 +2462,20 @@ impl Game<'_> {
             for tag in tags.iter_mut() {
                 view.saved_entity_tree(tag);
             }
-            out.insert(*key, view.finish());
+            let held = if let Some(skip) = fallback.get(key).filter(|skip| !skip.is_empty()) {
+                // Fallback copies stay on disk until the destination write succeeds. The live
+                // destination already counted those items, so publish the census without them.
+                let _ = view.finish();
+                let mut view = host.census_view(&max);
+                let mut counted = stored_tree::census_trees(tags, skip);
+                for tag in &mut counted {
+                    view.saved_entity_tree(tag);
+                }
+                view.finish()
+            } else {
+                view.finish()
+            };
+            out.insert(*key, held);
         }
         Some(out)
     }
@@ -2907,6 +2921,7 @@ impl Game<'_> {
         };
         self.end_save_index(indexed);
         let mut limbo_read_failures: Vec<(i32, i32)> = Vec::new();
+        let mut moves = Vec::new();
         if !merge_keys.is_empty() {
             // A held column unreadable at admission also has no loaded trees.
             // Merge its stored NBT at stop without spawning or assigning live ids.
@@ -2914,13 +2929,15 @@ impl Game<'_> {
             // A chunk whose record does not read keeps it
             // and is dropped from this batch; healthy chunks still save below before returning an
             // error for the unpersisted limbo chunks.
-            limbo_read_failures = stored_tree::merge(
+            let merged = stored_tree::merge(
                 &mut chunks,
                 &merge_keys,
                 &held_keys,
                 |(x, z)| self.save.try_load_entities(x, z),
                 |_| false,
             );
+            limbo_read_failures = merged.unread;
+            moves = merged.moves;
             written_ids.retain(|id, root_chunk| {
                 let failed = limbo_read_failures.contains(root_chunk);
                 if failed && held_keys.contains(root_chunk) {
@@ -2932,9 +2949,11 @@ impl Game<'_> {
             // unloaded merges are fatal to the terminal save.
             limbo_read_failures.retain(|key| !held_keys.contains(key));
         }
+        let fallback = stored_tree::fallback_uuids(&moves);
         if !merge_keys.is_empty()
             && let Some(census) = census.as_mut()
-            && let Some(mut merged) = self.collect_limbo_entity_provenance(&mut chunks, &merge_keys)
+            && let Some(mut merged) =
+                self.collect_limbo_entity_provenance(&mut chunks, &merge_keys, &fallback)
         {
             for (place, held) in census.iter_mut() {
                 if let horizon_core::provenance::Place::EntityChunk { cx, cz, .. } = *place
@@ -2943,6 +2962,9 @@ impl Game<'_> {
                     *held = merged;
                 }
             }
+        }
+        if !moves.is_empty() {
+            self.save.store_pending_entity_moves(&moves)?;
         }
         if regions_active {
             let audit = self.reconcile_entity_save(&inventory, &held_keys, &written_ids, terminal);
@@ -2981,6 +3003,27 @@ impl Game<'_> {
             self.save.save_entities_for_census(chunks, &keys, fence)?;
         } else {
             self.save.save_entities_fenced(chunks, wait, fence)?;
+        }
+        if !moves.is_empty() {
+            let mut cleaned = stored_tree::finish(&self.save, &moves, fence).inspect_err(|error| {
+                log::error!("failed to finish moved entity records at shutdown: {error}");
+            })?;
+            if !merge_keys.is_empty()
+                && let Some(census) = census.as_mut()
+                && let Some(mut merged) = self.collect_limbo_entity_provenance(
+                    &mut cleaned,
+                    &merge_keys,
+                    &HashMap::new(),
+                )
+            {
+                for (place, held) in census.iter_mut() {
+                    if let horizon_core::provenance::Place::EntityChunk { cx, cz, .. } = *place
+                        && let Some(merged) = merged.remove(&(cx, cz))
+                    {
+                        *held = merged;
+                    }
+                }
+            }
         }
         self.note_entities_stored(&keys);
         if let Some(census) = census {

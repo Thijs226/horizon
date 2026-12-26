@@ -21,6 +21,8 @@ pub mod block_entity_encode;
 mod block_entity_order;
 mod conversion;
 mod damaged_entities;
+mod pending_moves;
+pub use pending_moves::PendingMove;
 pub mod together;
 pub use conversion::{decode_rest_strict, decode_saved_full_strict};
 pub mod far_changes;
@@ -3960,6 +3962,10 @@ pub struct SaveDir {
     entity_edits: Arc<Mutex<together::Edits>>,
     /// Orders entity edits and whole records from registration through submission.
     together: Mutex<()>,
+    /// Set once leftover shutdown entity moves have been recovered, or once this process owns a journal.
+    pending_moves_ready: std::sync::atomic::AtomicBool,
+    /// Serializes recovery of [`pending_moves`].
+    pending_moves_lock: Mutex<()>,
     /// Gone once this folder is closed ([`Self::closed`]). Last: fields drop in order, after `Drop` has
     /// waited for the writer.
     open: Arc<()>,
@@ -4216,6 +4222,8 @@ impl SaveDir {
             entity_records: Default::default(),
             entity_edits: Default::default(),
             together: Default::default(),
+            pending_moves_ready: std::sync::atomic::AtomicBool::new(false),
+            pending_moves_lock: Default::default(),
             open: Default::default(),
         }
     }
@@ -5069,6 +5077,7 @@ impl SaveDir {
         status: Option<&mut crate::chunk::EntityRead>,
         mut read_record: impl FnMut() -> std::result::Result<Option<NamedTag>, ()>,
     ) -> Result<Vec<Tag>> {
+        self.recover_pending_entity_moves();
         let key = (x, z);
         // A pending record answers directly. Each retry needs another change
         // to this very chunk (registration or settlement, even before disk I/O).
@@ -5467,6 +5476,7 @@ impl SaveDir {
         wait: impl Into<writes::Wait<'a>>,
         fence: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
+        self.recover_pending_entity_moves();
         // A chunk with no entities and no record writes nothing:
         // most resident chunks carry no entities, and a delete of a record
         // that was never written changes nothing. One an edit on its way can

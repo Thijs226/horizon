@@ -3,12 +3,24 @@
 use super::{ChunkKey, Game, Tag, collect_tag_uuids, entity_nbt};
 use horizon_client::Result;
 use horizon_client::fast_hash::FxHashSet;
+use horizon_client::save::{PendingMove, SaveDir};
 use std::collections::{HashMap, HashSet};
 
 type Uuids = FxHashSet<[i32; 4]>;
 
-/// Merge stored trees into the selected columns. Match held columns against their
-/// own live trees and unloaded columns against the batch. Drop and return unreadable keys.
+/// What a limbo merge found: columns whose stored record did not read, and entities kept in an
+/// unloaded source until the chunk that now holds them is written.
+#[derive(Default)]
+pub(super) struct Merge {
+    pub unread: Vec<ChunkKey>,
+    pub moves: Vec<PendingMove>,
+}
+
+/// Merge stored trees into the selected columns. Held columns drop a stored tree whose UUID is
+/// already in that column's live trees. Unloaded columns keep a stored tree even when its UUID
+/// appears in another chunk of the batch: that other write can fail on its own, and the source
+/// is then the only disk copy. Those fallback copies are listed in [`Merge::moves`] and taken
+/// out only after the destination write succeeds.
 ///
 /// `skipped` says that a chunk will not be written although it is in `chunks`: whoever is only there stays in the
 /// record that has them, as does whoever this save doesn't know to be anywhere.
@@ -18,7 +30,7 @@ pub(super) fn merge(
     held: &HashSet<ChunkKey>,
     mut read: impl FnMut(ChunkKey) -> Result<Vec<Tag>>,
     skipped: impl Fn(ChunkKey) -> bool,
-) -> Vec<ChunkKey> {
+) -> Merge {
     let mut stored: HashMap<ChunkKey, Vec<Tag>> = HashMap::new();
     let mut unread = Vec::new();
     for &(key, _) in chunks.iter().filter(|(key, _)| merge_keys.contains(key)) {
@@ -38,37 +50,100 @@ pub(super) fn merge(
         }
     }
     chunks.retain(|(key, _)| !unread.contains(key));
+    let mut result = Merge {
+        unread,
+        ..Default::default()
+    };
     if stored.is_empty() {
-        return unread;
+        return result;
     }
-    let mut written = Uuids::default();
+    let mut written_at: HashMap<[i32; 4], ChunkKey> = HashMap::new();
     if stored.keys().any(|key| !held.contains(key)) {
         for (key, tags) in chunks.iter() {
             if skipped(*key) || (held.contains(key) && merge_keys.contains(key)) {
                 continue;
             }
             for tag in tags {
-                collect_tag_uuids(tag, &mut written);
+                let mut uuids = Uuids::default();
+                collect_tag_uuids(tag, &mut uuids);
+                for uuid in uuids {
+                    written_at.insert(uuid, *key);
+                }
             }
         }
     }
     for (key, tags) in chunks {
         if let Some(record) = stored.remove(key) {
-            // A write to another region file can fail independently.
-            let mut merged = if held.contains(key) {
-                let mut local = Uuids::default();
-                for tag in tags.iter() {
-                    collect_tag_uuids(tag, &mut local);
+            // A write to another region file can fail independently, so an unloaded source
+            // keeps every stored tree that is not already among this column's live trees.
+            let mut local = Uuids::default();
+            for tag in tags.iter() {
+                collect_tag_uuids(tag, &mut local);
+            }
+            let mut merged = without(record, &local);
+            if !held.contains(key) {
+                for tree in &merged {
+                    let mut uuids = Uuids::default();
+                    collect_tag_uuids(tree, &mut uuids);
+                    for uuid in uuids {
+                        if let Some(&to) = written_at.get(&uuid)
+                            && to != *key
+                        {
+                            result.moves.push(PendingMove {
+                                uuid,
+                                from: *key,
+                                to,
+                            });
+                        }
+                    }
                 }
-                without(record, &local)
-            } else {
-                without(record, &written)
-            };
+            }
             merged.append(tags);
             *tags = merged;
         }
     }
-    unread
+    result
+}
+
+/// Trees of a limbo column as the save census should count them: fallback copies stay on disk
+/// until the destination write succeeds, but the live destination already counts those items.
+pub(super) fn census_trees(tags: &[Tag], fallback: &Uuids) -> Vec<Tag> {
+    if fallback.is_empty() {
+        tags.to_vec()
+    } else {
+        without(tags.to_vec(), fallback)
+    }
+}
+
+/// After the destination records are durable, drop the fallback copies from their sources.
+pub(super) fn finish(
+    save: &SaveDir,
+    moves: &[PendingMove],
+    fence: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Vec<(ChunkKey, Vec<Tag>)>> {
+    save.flush_durable()?;
+    let mut by_source: HashMap<ChunkKey, Uuids> = HashMap::new();
+    for mv in moves {
+        by_source.entry(mv.from).or_default().insert(mv.uuid);
+    }
+    let mut cleaned = Vec::with_capacity(by_source.len());
+    for (key, moved) in by_source {
+        let record = save.try_load_entities(key.0, key.1)?;
+        cleaned.push((key, without(record, &moved)));
+    }
+    save.save_entities_fenced(cleaned.clone(), true, fence)?;
+    save.flush_durable()?;
+    save.clear_pending_entity_moves()?;
+    Ok(cleaned)
+}
+
+/// Fallback UUIDs of each source column, for the census.
+pub(super) fn fallback_uuids(moves: &[PendingMove]) -> HashMap<ChunkKey, Uuids> {
+    let mut out: HashMap<ChunkKey, Uuids> = HashMap::new();
+    for mv in moves {
+        out.entry(mv.from).or_default().insert(mv.uuid);
+    }
+    out
 }
 
 /// The `stored` entities that are none of `elsewhere`. Copies of one that is not stay as they are: a load takes the
@@ -256,7 +331,7 @@ mod tests {
         } else {
             (HashSet::from([A, B]), HashSet::new())
         };
-        merge(
+        let merged = merge(
             &mut chunks,
             &unheld,
             &held,
@@ -269,6 +344,12 @@ mod tests {
             |key| broken == Some(key),
         );
         disk.extend(chunks.into_iter().filter(|(key, _)| broken != Some(*key)));
+        let fallback = fallback_uuids(&merged.moves);
+        for (key, gone) in fallback {
+            if let Some(record) = disk.get(&key).cloned() {
+                disk.insert(key, without(record, &gone));
+            }
+        }
         disk
     }
 
@@ -284,8 +365,45 @@ mod tests {
             |key| Ok(if key == A { vec![cow.clone()] } else { vec![] }),
             |_| false,
         );
-        assert!(failed.is_empty());
+        assert!(failed.unread.is_empty());
         assert_eq!(chunks[0], (A, vec![cow, horse]));
+    }
+
+    /// An unrelated arrival must not drop a stored tree whose UUID is written in another chunk.
+    #[test]
+    fn merging_an_unrelated_tree_keeps_a_stored_tree_written_elsewhere() {
+        let item = entity(COW, vec![]);
+        let pig = entity(HORSE, vec![]);
+        let cow = entity(ZOMBIE, vec![]);
+        let mut chunks = vec![(A, vec![cow.clone()]), (B, vec![item.clone()])];
+        let merged = merge(
+            &mut chunks,
+            &HashSet::from([A]),
+            &HashSet::from([B]),
+            |key| {
+                Ok(if key == A {
+                    vec![item.clone(), pig.clone()]
+                } else {
+                    vec![]
+                })
+            },
+            |_| false,
+        );
+        assert!(merged.unread.is_empty());
+        assert_eq!(chunks[0], (A, vec![item.clone(), pig, cow]));
+        assert_eq!(
+            merged.moves,
+            [PendingMove {
+                uuid: [0, 0, 0, COW],
+                from: A,
+                to: B,
+            }]
+        );
+        let skip = fallback_uuids(&merged.moves);
+        assert_eq!(
+            census_trees(&chunks[0].1, skip.get(&A).unwrap()),
+            [entity(HORSE, vec![]), entity(ZOMBIE, vec![])]
+        );
     }
 
     /// The zombie on the horse in A; one of them is back in A at the stop, the other one in B.

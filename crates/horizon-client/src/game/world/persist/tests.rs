@@ -1311,10 +1311,194 @@ fn a_discarded_failure_after_a_limbo_merge_does_not_skip_the_save() {
         |(x, z)| save.try_load_entities(x, z),
         |_| false,
     );
-    assert!(failed.is_empty());
+    assert!(failed.unread.is_empty());
     discard_failed_read(&save, &save.root.join("entities/r.0.0.mca"));
     save.save_entities_fenced(batch, true, None).unwrap();
     assert_eq!(open().try_load_entities(0, 0).unwrap(), [raw, cow]);
+}
+
+fn item_tag(uuid: [i32; 4]) -> Tag {
+    Tag::compound([
+        ("id", Tag::String("minecraft:item".into())),
+        ("UUID", Tag::IntArray(uuid.to_vec())),
+        (
+            "Item",
+            Tag::compound([
+                ("id", Tag::String("minecraft:diamond".into())),
+                ("count", Tag::Int(1)),
+            ]),
+        ),
+    ])
+}
+
+fn cow_tag(uuid: [i32; 4]) -> Tag {
+    Tag::compound([
+        ("id", Tag::String("minecraft:cow".into())),
+        ("UUID", Tag::IntArray(uuid.to_vec())),
+    ])
+}
+
+fn uuids_in(tags: &[Tag]) -> Vec<[i32; 4]> {
+    let mut out = Vec::new();
+    for tag in tags {
+        let mut set = horizon_client::fast_hash::FxHashSet::default();
+        collect_tag_uuids(tag, &mut set);
+        out.extend(set);
+    }
+    out.sort();
+    out
+}
+
+/// Merging an unrelated cow into an unloaded chunk must keep a stored item whose UUID is
+/// written in another chunk of the same batch.
+#[test]
+fn merging_into_an_unloaded_chunk_keeps_unrelated_stored_trees() {
+    use horizon_client::save::{LevelShape, SaveDir};
+    let dir = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(dir.path().into(), LevelShape::OVERWORLD);
+    let source = (0, 0);
+    let destination = (32, 0);
+    let item = item_tag([1, 2, 3, 4]);
+    let pig = cow_tag([9, 9, 9, 9]);
+    let cow = cow_tag([5, 6, 7, 8]);
+    save.save_entities(vec![(source, vec![item.clone(), pig.clone()])])
+        .unwrap();
+    let mut batch = vec![(source, vec![cow.clone()]), (destination, vec![item.clone()])];
+    let merged = stored_tree::merge(
+        &mut batch,
+        &HashSet::from([source]),
+        &HashSet::from([destination]),
+        |(x, z)| save.try_load_entities(x, z),
+        |_| false,
+    );
+    assert!(merged.unread.is_empty());
+    assert_eq!(batch[0].1, [item, pig, cow]);
+}
+
+/// A destination region that cannot be written must leave the source's only disk copy.
+#[test]
+fn failed_destination_write_keeps_the_source_disk_copy() {
+    use horizon_client::save::{LevelShape, SaveDir};
+    let dir = tempfile::tempdir().unwrap();
+    let open = || SaveDir::new(dir.path().into(), LevelShape::OVERWORLD);
+    let save = open();
+    let source = (0, 0);
+    let destination = (32, 0);
+    let item = item_tag([1, 2, 3, 4]);
+    let cow = cow_tag([5, 6, 7, 8]);
+    save.save_entities(vec![(source, vec![item.clone()])])
+        .unwrap();
+    let mut batch = vec![(source, vec![cow.clone()]), (destination, vec![item.clone()])];
+    let merged = stored_tree::merge(
+        &mut batch,
+        &HashSet::from([source]),
+        &HashSet::from([destination]),
+        |(x, z)| save.try_load_entities(x, z),
+        |_| false,
+    );
+    assert!(merged.unread.is_empty());
+    save.store_pending_entity_moves(&merged.moves).unwrap();
+    std::fs::create_dir(save.root.join("entities/r.1.0.mca")).unwrap();
+    assert!(save.save_entities_fenced(batch, true, None).is_err());
+    drop(save);
+    let source_record = open().try_load_entities(0, 0).unwrap();
+    assert!(
+        uuids_in(&source_record).contains(&[1, 2, 3, 4]),
+        "the source must keep the item when the destination write fails: {source_record:?}"
+    );
+}
+
+/// Fallback copies stay on disk, but the save census counts the live destination item once.
+#[test]
+fn fallback_item_is_counted_once_in_the_save_census() {
+    let item = item_tag([1, 2, 3, 4]);
+    let cow = cow_tag([5, 6, 7, 8]);
+    let source = vec![item.clone(), cow.clone()];
+    let destination = vec![item.clone()];
+    let skip = horizon_client::fast_hash::FxHashSet::from_iter([[1, 2, 3, 4]]);
+    let counted_source = stored_tree::census_trees(&source, &skip);
+    let mut counted = uuids_in(&counted_source);
+    counted.extend(uuids_in(&destination));
+    assert_eq!(
+        counted.iter().filter(|uuid| **uuid == [1, 2, 3, 4]).count(),
+        1,
+        "the fallback item must not be counted in both chunks"
+    );
+    assert_eq!(counted_source, [cow]);
+}
+
+/// Stopping between the destination write and the source cleanup must not duplicate the item.
+#[test]
+fn interrupted_cleanup_does_not_duplicate_a_moved_item() {
+    use horizon_client::save::{LevelShape, SaveDir};
+    let dir = tempfile::tempdir().unwrap();
+    let open = || SaveDir::new(dir.path().into(), LevelShape::OVERWORLD);
+    let source = (0, 0);
+    let destination = (32, 0);
+    let item = item_tag([1, 2, 3, 4]);
+    let cow = cow_tag([5, 6, 7, 8]);
+    let save = open();
+    save.save_entities(vec![(source, vec![item.clone()])])
+        .unwrap();
+    let mut batch = vec![
+        (source, vec![cow.clone()]),
+        (destination, vec![item.clone()]),
+    ];
+    let merged = stored_tree::merge(
+        &mut batch,
+        &HashSet::from([source]),
+        &HashSet::from([destination]),
+        |(x, z)| save.try_load_entities(x, z),
+        |_| false,
+    );
+    save.store_pending_entity_moves(&merged.moves).unwrap();
+    save.save_entities(batch).unwrap();
+    save.flush_durable().unwrap();
+    drop(save);
+    // Reopen at the boundary after both records landed and before cleanup.
+    let save = open();
+    let source_record = save.try_load_entities(0, 0).unwrap();
+    let dest_record = save.try_load_entities(32, 0).unwrap();
+    assert_eq!(dest_record, std::slice::from_ref(&item));
+    assert_eq!(source_record, std::slice::from_ref(&cow));
+    assert_eq!(
+        uuids_in(&source_record)
+            .into_iter()
+            .chain(uuids_in(&dest_record))
+            .filter(|uuid| *uuid == [1, 2, 3, 4])
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn successful_cleanup_leaves_the_moved_item_only_at_the_destination() {
+    use horizon_client::save::{LevelShape, SaveDir};
+    let dir = tempfile::tempdir().unwrap();
+    let open = || SaveDir::new(dir.path().into(), LevelShape::OVERWORLD);
+    let source = (0, 0);
+    let destination = (32, 0);
+    let item = item_tag([1, 2, 3, 4]);
+    let cow = cow_tag([5, 6, 7, 8]);
+    let save = open();
+    save.save_entities(vec![(source, vec![item.clone()])])
+        .unwrap();
+    let mut batch = vec![
+        (source, vec![cow.clone()]),
+        (destination, vec![item.clone()]),
+    ];
+    let merged = stored_tree::merge(
+        &mut batch,
+        &HashSet::from([source]),
+        &HashSet::from([destination]),
+        |(x, z)| save.try_load_entities(x, z),
+        |_| false,
+    );
+    save.store_pending_entity_moves(&merged.moves).unwrap();
+    save.save_entities_fenced(batch, true, None).unwrap();
+    stored_tree::finish(&save, &merged.moves, None).unwrap();
+    assert_eq!(open().try_load_entities(0, 0).unwrap(), [cow]);
+    assert_eq!(open().try_load_entities(32, 0).unwrap(), [item]);
 }
 
 /// A one-chunk save, a multi-chunk batch, and the single-chunk

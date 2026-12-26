@@ -685,6 +685,7 @@ impl SaveDir {
     /// A removal can overlap another region's whole save of the source chunk.
     /// Additions go only to chunks the submitting region holds.
     pub fn save_together(&self, mut job: Together, fence: Option<&AtomicBool>) -> Result<()> {
+        self.recover_pending_entity_moves();
         let _turn = self.together.lock().unwrap_or_else(|e| e.into_inner());
         let mut registered = self.register_edits(&job.entities);
         let write = (self.check_storage()).and_then(|()| self.nothing_to_write(fence));
