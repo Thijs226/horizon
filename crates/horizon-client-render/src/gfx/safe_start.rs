@@ -430,21 +430,7 @@ mod tests {
         {
             let mut old = String::new();
             std::io::Read::read_to_string(&mut open, &mut old).unwrap();
-            use std::os::unix::fs::MetadataExt as _;
-            let replaced =
-                open.metadata().unwrap().ino() != std::fs::metadata(dir.join(FILE)).unwrap().ino();
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
-            assert!(!replaced);
-            // Linux can also retain the inode when replacement cannot preserve its ACL.
-            let current = std::fs::read_to_string(dir.join(FILE)).unwrap();
-            assert_eq!(
-                old,
-                if replaced {
-                    "hdrFailedStart:other\n"
-                } else {
-                    current.as_str()
-                }
-            );
+            assert_eq!(old, "hdrFailedStart:other\n");
         }
         assert!(!marker.exists());
         let saved = Graphics::parse(&std::fs::read_to_string(dir.join(FILE)).unwrap());
@@ -516,21 +502,7 @@ mod tests {
         );
         let mut old = String::new();
         std::io::Read::read_to_string(&mut open, &mut old).unwrap();
-        use std::os::unix::fs::MetadataExt as _;
-        let replaced =
-            open.metadata().unwrap().ino() != std::fs::metadata(dir.join(FILE)).unwrap().ino();
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        assert!(!replaced);
-        // Linux can also retain the inode when replacement cannot preserve its ACL.
-        let current = std::fs::read_to_string(dir.join(FILE)).unwrap();
-        assert_eq!(
-            old,
-            if replaced {
-                "fog:false\n"
-            } else {
-                current.as_str()
-            }
-        );
+        assert_eq!(old, "fog:false\n");
         let saved = Graphics::parse(&std::fs::read_to_string(dir.join(FILE)).unwrap());
         assert!(!saved.fog);
         assert_eq!(saved.watchdog_api, Some(GraphicsApi::Dx12));

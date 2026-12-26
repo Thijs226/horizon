@@ -296,19 +296,7 @@ mod tests {
         prefs.save(&home).unwrap();
         let mut old = String::new();
         std::io::Read::read_to_string(&mut open, &mut old).unwrap();
-        use std::os::unix::fs::MetadataExt as _;
-        let replaced = open.metadata().unwrap().ino() != std::fs::metadata(&path).unwrap().ino();
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        assert!(!replaced);
-        // Linux can also retain the inode when replacement cannot preserve its ACL.
-        assert_eq!(
-            old,
-            if replaced {
-                before
-            } else {
-                "noAi:true\ncosmeticsMine:false\ncosmeticsHideFx:false\n"
-            }
-        );
+        assert_eq!(old, before);
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             "noAi:true\ncosmeticsMine:false\ncosmeticsHideFx:false\n"

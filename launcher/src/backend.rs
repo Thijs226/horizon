@@ -7087,20 +7087,7 @@ pub fn {f}("
         {
             let mut old = String::new();
             std::io::Read::read_to_string(&mut open, &mut old).unwrap();
-            use std::os::unix::fs::MetadataExt as _;
-            let replaced = open.metadata().unwrap().ino()
-                != std::fs::metadata(home.join(GRAPHICS_FILE)).unwrap().ino();
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
-            assert!(!replaced);
-            // Linux can also retain the inode when replacement cannot preserve its ACL.
-            assert_eq!(
-                old,
-                if replaced {
-                    "sky:false\ngraphicsApi:auto\nfog:true\n"
-                } else {
-                    "sky:false\ngraphicsApi:dx12\nfog:true\n"
-                }
-            );
+            assert_eq!(old, "sky:false\ngraphicsApi:auto\nfog:true\n");
         }
         assert_eq!(
             fs::read_to_string(home.join(GRAPHICS_FILE)).unwrap(),

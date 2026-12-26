@@ -25,7 +25,12 @@ pub fn preference(dir: &Path, key: &str) -> Option<String> {
 }
 /// Set (or with None remove) one preference, keeping the others.
 pub(crate) fn set_preference(dir: &Path, key: &str, value: Option<&str>) {
-    let text = std::fs::read_to_string(dir.join("horizon.txt")).unwrap_or_default();
+    let path = dir.join("horizon.txt");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return,
+    };
     let mut lines: Vec<String> = text
         .lines()
         .filter(|l| l.split_once(':').is_none_or(|(k, _)| k.trim() != key))
@@ -36,7 +41,7 @@ pub(crate) fn set_preference(dir: &Path, key: &str, value: Option<&str>) {
     }
     let mut out = lines.join("\n");
     out.push('\n');
-    let _ = horizon_core::settings_file::write(&dir.join("horizon.txt"), &out);
+    let _ = horizon_core::settings_file::write(&path, &out);
 }
 
 /// The overlays' palette (`menu_style`) in the HUD's colour encoding, plus the
@@ -1145,23 +1150,14 @@ mod tests {
         set_preference(&dir, "choice", Some("new"));
         let mut old = String::new();
         std::io::Read::read_to_string(&mut open, &mut old).unwrap();
-        use std::os::unix::fs::MetadataExt as _;
-        let replaced = open.metadata().unwrap().ino() != std::fs::metadata(&path).unwrap().ino();
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        assert!(!replaced);
-        // Linux can also retain the inode when replacement cannot preserve its ACL.
-        assert_eq!(
-            old,
-            if replaced {
-                "other:true\nchoice:old\n"
-            } else {
-                "other:true\nchoice:new\n"
-            }
-        );
+        assert_eq!(old, "other:true\nchoice:old\n");
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "other:true\nchoice:new\n"
         );
+        std::fs::write(&path, b"other:\xff").unwrap();
+        set_preference(&dir, "choice", Some("next"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"other:\xff");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
