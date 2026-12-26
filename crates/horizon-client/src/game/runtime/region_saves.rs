@@ -115,6 +115,8 @@ pub(super) struct SaveRounds {
 impl SaveRounds {
     /// Records an incoming save ask with an optional earliest start time for routine rounds.
     /// Explicit (`not_before == None`), flushing, and already-immediate pending saves stay immediate.
+    /// A pending routine save keeps the earlier deadline when the same round or a newer one arrives,
+    /// matching [`Self::absorb`], so repeated asks cannot push the write past the original bound.
     fn apply_ask(&mut self, (asked, flush): (u64, u64), not_before: Option<std::time::Instant>) {
         if asked <= self.saved {
             return;
@@ -122,10 +124,12 @@ impl SaveRounds {
         let flush = flush > self.saved || self.due.is_some_and(|(_, f)| f);
         let due_at = if flush || not_before.is_none() {
             None
-        } else if self.due.is_some_and(|(r, _)| r == asked) {
-            self.due_at.zip(not_before).map(|(a, b)| a.min(b))
-        } else if self.due.is_some() && self.due_at.is_none() {
-            None
+        } else if self.due.is_some() {
+            // Same round or a newer one: earlier deadline wins; an immediate pending save stays
+            // immediate (`due_at == None`).
+            self.due_at
+                .zip(not_before)
+                .map(|(existing, incoming)| existing.min(incoming))
         } else {
             not_before
         };
@@ -499,7 +503,12 @@ impl Game<'_> {
         let Some((round, flush)) = self.regions.saves.due else {
             return RegionSaveStep::Ok;
         };
-        if self.regions.saves.is_deferred(std::time::Instant::now()) {
+        // A crossing parcel stays held until this region writes the sender's round, so the entity
+        // is in neither live list. Waiting out a stagger deadline would leave it gone for that
+        // window; a held parcel runs the due save at the next opportunity instead.
+        if self.regions.saves.is_deferred(std::time::Instant::now())
+            && self.regions.crossing.held_entities_in_dim(self.dim) == 0
+        {
             return RegionSaveStep::Ok;
         }
         let saved = if self.regions.worker {
@@ -941,10 +950,7 @@ mod tests {
         assert_eq!(parent.due_at, None);
 
         // `merge_due_at` forces `None` even when only one side carries a flush.
-        assert_eq!(
-            merge_due_at(Some((3, true)), Some(late), None, None),
-            None
-        );
+        assert_eq!(merge_due_at(Some((3, true)), Some(late), None, None), None);
 
         // Catch-up flush forced by `max_saved > min_saved` clears `due_at`.
         let mut behind = SaveRounds {
@@ -1017,6 +1023,42 @@ mod tests {
         assert!(server.resave);
         assert_eq!((server.asked, server.completed), (5, 5));
         assert_eq!(failed_worker.due, None);
+    }
+
+    #[test]
+    fn apply_ask_keeps_earlier_deadline_across_newer_routine_rounds() {
+        let start = std::time::Instant::now();
+        let first_deadline = start + std::time::Duration::from_millis(50);
+        let later_deadline = start + std::time::Duration::from_millis(1500);
+        let even_later = start + std::time::Duration::from_millis(1900);
+
+        let mut rounds = SaveRounds {
+            saved: 1,
+            ..SaveRounds::default()
+        };
+        rounds.apply_ask((2, 1), Some(first_deadline));
+        assert_eq!(rounds.due, Some((2, false)));
+        assert_eq!(rounds.due_at, Some(first_deadline));
+        assert!(rounds.is_deferred(start));
+
+        // A newer routine round must not replace the earlier deadline with a later one.
+        rounds.apply_ask((3, 1), Some(later_deadline));
+        assert_eq!(rounds.due, Some((3, false)));
+        assert_eq!(rounds.due_at, Some(first_deadline));
+        assert!(rounds.is_deferred(start));
+        assert!(!rounds.is_deferred(first_deadline));
+
+        // Repeated newer asks still cannot push the write past the original 50 ms bound.
+        rounds.apply_ask((4, 1), Some(even_later));
+        assert_eq!(rounds.due, Some((4, false)));
+        assert_eq!(rounds.due_at, Some(first_deadline));
+        assert!(!rounds.is_deferred(first_deadline));
+
+        // A newer ask with an earlier deadline may bring the write forward.
+        let sooner = start + std::time::Duration::from_millis(10);
+        rounds.apply_ask((5, 1), Some(sooner));
+        assert_eq!(rounds.due, Some((5, false)));
+        assert_eq!(rounds.due_at, Some(sooner));
     }
 
     #[test]
