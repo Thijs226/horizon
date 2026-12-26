@@ -2163,6 +2163,6 @@
   "This computer has no private network address, so there is no router to ask.": "This computer has no private network address, so there is no router to ask.",
   "Expected a file.": "Expected a file.",
   "Expected a folder.": "Expected a folder.",
-  "Symbolic links and reparse points cannot be exported.": "Symbolic links and reparse points cannot be exported.",
+  "Cannot export this symbolic link or junction.": "Cannot export this symbolic link or junction.",
   "Only regular files and folders can be exported.": "Only regular files and folders can be exported."
 }

@@ -89,7 +89,7 @@ pub fn export(
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     for f in FILES {
         let path = home.join(f);
-        if let Some(kind) = optional_kind(&path)? {
+        if let Some(kind) = optional_kind(home, &path)? {
             if !kind.is_file() {
                 return Err(path_error(&path, crate::i18n::tr("Expected a file.")));
             }
@@ -98,7 +98,7 @@ pub fn export(
     }
     for folder in FOLDERS {
         let path = home.join(folder);
-        if let Some(kind) = optional_kind(&path)? {
+        if let Some(kind) = optional_kind(home, &path)? {
             if !kind.is_dir() {
                 return Err(path_error(&path, crate::i18n::tr("Expected a folder.")));
             }
@@ -116,14 +116,14 @@ pub fn export(
         if world.contains(['/', '\\'])
             || !matches!(parts.next(), Some(std::path::Component::Normal(_)))
             || parts.next().is_some()
-            || !optional_kind(&saves)?.is_some_and(|kind| kind.is_dir())
-            || !optional_kind(&dir)?.is_some_and(|kind| kind.is_dir())
-            || !optional_kind(&dir.join("level.dat"))?.is_some_and(|kind| kind.is_file())
+            || !optional_kind(home, &saves)?.is_some_and(|kind| kind.is_dir())
+            || !optional_kind(home, &dir)?.is_some_and(|kind| kind.is_dir())
+            || !optional_kind(home, &dir.join("level.dat"))?.is_some_and(|kind| kind.is_file())
         {
             return Err(format!("{name} has no world {world}."));
         }
         // The lock itself is not exported, but opening it must not follow a link either.
-        optional_kind(&dir.join("session.lock"))?;
+        optional_kind(home, &dir.join("session.lock"))?;
         locks.push(crate::worlds::lock_world(&dir).map_err(|e| path_error(&dir, e))?);
         walk(home, &dir, &PER_PLAYER, &mut files)?;
     }
@@ -232,21 +232,26 @@ fn path_error(path: &Path, error: impl std::fmt::Display) -> String {
     format!("{}: {error}", path.display())
 }
 
-/// Do not follow links: an exported folder can otherwise include files from elsewhere on the
-/// player's computer. A linked folder may be intentional, so fail rather than omit it.
-fn checked_kind(path: &Path) -> std::io::Result<fs::FileType> {
-    let meta = fs::symlink_metadata(path)?;
-    #[cfg(windows)]
-    let reparse = {
-        use std::os::windows::fs::MetadataExt;
-        meta.file_attributes() & 0x400 != 0
-    };
-    #[cfg(not(windows))]
-    let reparse = false;
-    let kind = meta.file_type();
-    if kind.is_symlink() || reparse {
+/// Profiles may share the top-level pack directories. Everything inside them
+/// follows the same no-links rule as the rest of the instance. On Windows,
+/// is_symlink covers junctions too, but leaves ordinary cloud placeholders alone.
+fn checked_kind(home: &Path, path: &Path) -> std::io::Result<fs::FileType> {
+    let kind = fs::symlink_metadata(path)?.file_type();
+    if kind.is_symlink() {
+        if path.parent() == Some(home)
+            && matches!(
+                path.file_name().and_then(|n| n.to_str()),
+                Some("resourcepacks" | "shaderpacks")
+            )
+        {
+            // A dangling link is an export error, not an absent optional directory.
+            let target = fs::metadata(path).map_err(std::io::Error::other)?;
+            if target.is_dir() {
+                return Ok(target.file_type());
+            }
+        }
         return Err(std::io::Error::other(crate::i18n::tr(
-            "Symbolic links and reparse points cannot be exported.",
+            "Cannot export this symbolic link or junction.",
         )));
     }
     if !kind.is_file() && !kind.is_dir() {
@@ -258,8 +263,8 @@ fn checked_kind(path: &Path) -> std::io::Result<fs::FileType> {
 }
 
 /// Settings and pack folders need not exist yet; other inspection errors must reach the player.
-fn optional_kind(path: &Path) -> Result<Option<fs::FileType>, String> {
-    match checked_kind(path) {
+fn optional_kind(home: &Path, path: &Path) -> Result<Option<fs::FileType>, String> {
+    match checked_kind(home, path) {
         Ok(kind) => Ok(Some(kind)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(path_error(path, e)),
@@ -285,7 +290,7 @@ fn walk(
             continue;
         }
         let path = e.path();
-        if checked_kind(&path)
+        if checked_kind(home, &path)
             .map_err(|e| path_error(&path, e))?
             .is_dir()
         {
@@ -390,7 +395,7 @@ fn pack_file(home: &Path, file: &str) -> Option<PathBuf> {
         }
         relative.push(part);
         let path = home.join(&relative);
-        let kind = checked_kind(&path).ok()?;
+        let kind = checked_kind(home, &path).ok()?;
         if parts.peek().is_none() {
             return kind.is_file().then_some(path);
         }

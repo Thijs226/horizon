@@ -2276,6 +2276,6 @@
   "This computer has no private network address, so there is no router to ask.": "这台电脑没有专用网络地址，因此没有可请求的路由器。",
   "Expected a file.": "应为文件。",
   "Expected a folder.": "应为文件夹。",
-  "Symbolic links and reparse points cannot be exported.": "无法导出符号链接和重解析点。",
+  "Cannot export this symbolic link or junction.": "无法导出此符号链接或目录联接。",
   "Only regular files and folders can be exported.": "只能导出普通文件和文件夹。"
 }

@@ -407,7 +407,7 @@ fn an_unreadable_world_folder_keeps_the_previous_export() {
     }
 }
 
-/// A link is not copied or silently omitted, even when it is a deliberately shared folder.
+/// Links outside shared pack roots must fail without replacing an earlier export.
 #[cfg(unix)]
 #[test]
 fn export_refuses_links_in_selected_files_and_folders() {
@@ -415,7 +415,11 @@ fn export_refuses_links_in_selected_files_and_folders() {
     for (name, dir, internal, world) in [
         ("config/link", true, false, false),
         ("config/link", false, false, false),
-        ("resourcepacks", true, false, false),
+        ("config", true, false, false),
+        ("resourcepacks", false, false, false),
+        ("shaderpacks", false, false, false),
+        ("resourcepacks/nested", true, false, false),
+        ("shaderpacks/nested", false, false, false),
         ("horizon-extras.txt", false, false, false),
         ("config/link", false, true, false),
         ("config/missing", false, false, false),
@@ -471,72 +475,68 @@ fn export_refuses_links_in_selected_files_and_folders() {
     }
 }
 
-/// A Modrinth pack with the expected checksum still must not be read through a link while
-/// preparing the download list, before the export has had a chance to refuse it.
-#[cfg(unix)]
+/// The launcher supports two profiles sharing the same pack folder, including
+/// when the installed pack can be listed by download instead of copied.
+#[cfg(any(unix, windows))]
 #[test]
-fn preparing_the_download_list_does_not_follow_links() {
-    use std::os::unix::fs::symlink;
-    for linked_folder in [false, true] {
-        let home = home(if linked_folder {
-            "linked-packs"
-        } else {
-            "linked-pack"
-        });
-        let outside = tempfile::tempdir().unwrap();
-        let packs = home.join("resourcepacks");
-        let target = outside.path().join("Glass.zip");
-        put(&target, b"glass pack");
-        let link = if linked_folder {
-            fs::remove_dir_all(&packs).unwrap();
-            symlink(outside.path(), &packs).unwrap();
-            packs
-        } else {
-            let link = packs.join("Glass.zip");
-            fs::remove_file(&link).unwrap();
-            symlink(&target, &link).unwrap();
-            link
-        };
-        let linked = linkable(&home, &served);
-        // The manifest has only this one Modrinth entry.
-        assert!(linked.is_empty());
-        assert!(link.is_symlink());
-        fs::remove_dir_all(&home).unwrap();
+fn shared_pack_roots_export_but_nested_links_do_not() {
+    #[cfg(windows)]
+    use crate::sources::junction as link_dir;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink as link_dir;
+    let home = home("shared-packs");
+    let other = tempfile::tempdir().unwrap();
+    let packs = home.join("resourcepacks");
+    let shaders = home.join("shaderpacks");
+    fs::remove_dir_all(&packs).unwrap();
+    let resources = other.path().join("resources");
+    let effects = other.path().join("effects");
+    put(&resources.join("Glass.zip"), b"glass pack");
+    put(&effects.join("Light.zip"), b"shader");
+    link_dir(&resources, &packs).unwrap();
+    link_dir(&effects, &shaders).unwrap();
+    let linked = linkable(&home, &served);
+    assert_eq!(linked.len(), 1);
+    assert_eq!(linked[0].path, "resourcepacks/Glass.zip");
+    let out = home.join("Previous.zip");
+    export(&home, "Shared", Format::Zip, &[], &linked, &out).unwrap();
+    assert_eq!(read(&out, "resourcepacks/Glass.zip"), b"glass pack");
+    assert_eq!(read(&out, "shaderpacks/Light.zip"), b"shader");
+    let done = export(&home, "Shared", Format::Mrpack, &[], &linked, &out).unwrap();
+    assert_eq!(done.linked, 1);
+    assert_eq!(read(&out, "overrides/shaderpacks/Light.zip"), b"shader");
+
+    let old = fs::read(&out).unwrap();
+    let nested = resources.join("nested");
+    link_dir(&effects, &nested).unwrap();
+    for format in [Format::Zip, Format::Mrpack] {
+        let error = export(&home, "Shared", format, &[], &linked, &out).unwrap_err();
+        assert!(
+            error.contains(&*packs.join("nested").to_string_lossy()),
+            "{error}"
+        );
+        assert_eq!(fs::read(&out).unwrap(), old);
+        assert_eq!(fs::read(effects.join("Light.zip")).unwrap(), b"shader");
     }
+    #[cfg(windows)]
+    for link in [&nested, &packs, &shaders] {
+        fs::remove_dir(link).unwrap();
+    }
+    fs::remove_dir_all(&home).unwrap();
 }
 
-/// Windows folder junctions need no symlink privilege. The pack is otherwise eligible for
-/// a download, but neither adding it to the download list nor exporting its folder is safe.
-#[cfg(windows)]
+#[cfg(unix)]
 #[test]
-fn export_refuses_a_junction_to_selected_packs() {
-    use std::os::windows::fs::MetadataExt;
-    let home = home("junction-packs");
+fn preparing_the_download_list_does_not_follow_pack_file_links() {
+    use std::os::unix::fs::symlink;
+    let home = home("linked-pack");
     let outside = tempfile::tempdir().unwrap();
     let target = outside.path().join("Glass.zip");
     put(&target, b"glass pack");
-    let packs = home.join("resourcepacks");
-    fs::remove_dir_all(&packs).unwrap();
-    crate::sources::junction(outside.path(), &packs).unwrap();
-    assert_ne!(
-        fs::symlink_metadata(&packs).unwrap().file_attributes() & 0x400,
-        0
-    );
-    let linked = linkable(&home, &served);
-    assert!(linked.is_empty());
-    let out = home.join("Previous.zip");
-    let old = b"previous export";
-    fs::write(&out, old).unwrap();
-    for format in [Format::Zip, Format::Mrpack] {
-        let error = export(&home, "Linked", format, &[], &linked, &out).unwrap_err();
-        assert!(error.contains(&*packs.to_string_lossy()), "{error}");
-        assert_eq!(fs::read(&out).unwrap(), old);
-        assert_eq!(fs::read(&target).unwrap(), b"glass pack");
-        assert_ne!(
-            fs::symlink_metadata(&packs).unwrap().file_attributes() & 0x400,
-            0
-        );
-    }
-    fs::remove_dir(&packs).unwrap();
+    let link = home.join("resourcepacks/Glass.zip");
+    fs::remove_file(&link).unwrap();
+    symlink(&target, &link).unwrap();
+    assert!(linkable(&home, &served).is_empty());
+    assert!(link.is_symlink());
     fs::remove_dir_all(&home).unwrap();
 }
