@@ -123,8 +123,23 @@ impl Fields {
     }
 
     fn field(&mut self, value: &Value, field: &str, registry: Registry, path: &str) {
-        if let Some(child) = value.get(field) {
-            self.holder(child, registry, &format!("{path}.{field}"));
+        let Some(child) = value.get(field) else {
+            return;
+        };
+        let path = format!("{path}.{field}");
+        // `LootItemFunctions.DIRECT_CODEC` also reads `SequenceFunction.INLINE_CODEC`, and
+        // `SlotSources.DIRECT_CODEC` a group's: a tag where one modifier or source goes.
+        let inline = match registry {
+            Registry::Modifier => Some("functions"),
+            Registry::Slots => Some("terms"),
+            _ => None,
+        };
+        if let Some(list) = inline
+            && child.as_str().is_some_and(|s| s.starts_with('#'))
+        {
+            self.set(child, registry, &format!("{path}.{list}"));
+        } else {
+            self.holder(child, registry, &path);
         }
     }
 
@@ -363,6 +378,14 @@ impl Fields {
                 for (field, registry) in [("floats", Registry::Float), ("colors", Registry::Int)] {
                     if let Some(entries) = value[field]["values"].as_array() {
                         for (index, entry) in entries.iter().enumerate() {
+                            // COLOR_PROVIDER_CODEC also accepts a literal RGB vector.
+                            if field == "colors"
+                                && let Some(rgb) = entry.as_array()
+                                && rgb.len() == 3
+                                && rgb.iter().all(Value::is_number)
+                            {
+                                continue;
+                            }
                             self.holder(
                                 entry,
                                 registry,

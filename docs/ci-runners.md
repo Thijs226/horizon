@@ -59,11 +59,12 @@ maintainers' vanilla data.
   `horizon-perf-share` and `horizon-server` on Blacksmith's `blacksmith-8vcpu-windows-2025` and
   `blacksmith-6vcpu-macos-15`, with all targets and warnings denied.
   These two jobs run beside Linux `verify-lint`, skip documentation-only pull requests and run no tests or
-  release builds. Their result feeds the required `verify` aggregate: a failure or cancellation blocks it, while a
+  release builds. A pull request gets the macOS one only when it changes a Rust file that names a platform, a module only macOS builds, or what every
+  crate is built with (`needs_macos_lint` in `tools/ci/rust_changes.py`). Their result feeds the required `verify` aggregate: a failure or cancellation blocks it, while a
   skipped job passes. Main and manual runs also lint; main saves the per-OS Rust caches that pull requests read, which
   Blacksmith's runners keep in Blacksmith's cache. The runners are disposable, so untrusted builds stay away from the
   Mac mini's game files and signing setup; their tokens are read-only.
-  The merge queue skips `verify-lint` and therefore its native jobs too; each queued pull request was already linted.
+  The merge queue skips them; each queued pull request was already linted.
   Windows moved off GitHub's `windows-latest` on 2026-12-23 (#27155): it finished last in most pull request runs.
   Blacksmith's Windows runners are in public beta; going back means changing that matrix entry and the one
   `test_native_lint_coverage_and_host_isolation` expects (`tests/test_ci_runners.py`).
@@ -79,15 +80,21 @@ per part, side by side, each on a size that fits it:
 | --- | --- | --- |
 | `verify (which parts run)` (`verify-scope`): `tools/ci/rust_changes.py`'s answers for the launcher and Rust parts, so a change that doesn't reach a part never starts its runner | 2 vCPU | yes |
 | `verify (tree and Python tests)` (`verify-tree`) | 8 vCPU: the Python tests run one module per process (`tools/ci/unittest_parallel.py`) | yes |
-| `verify (format and lint)` (`verify-lint`), when `verify-scope` finds a Rust change (always on main's pushes) | 16 vCPU: clippy keeps them busy | no |
+| `verify (format and lint)` (`verify-lint`), when `verify-scope` finds a Rust change (always on main's pushes) | 8 vCPU: clippy kept 16% of 16 busy | yes, without Clippy's own lints; `QUEUE_LINT=off` leaves it out |
 | `verify (server build lint)` (`verify-server`), when `verify-scope` finds a Rust change | 4 vCPU: its clippy keeps about two cores busy | no |
-| `verify (launcher)` (`verify-launcher`), when `verify-scope` (`rust_changes.py --launcher`) says the change reaches it | 8 vCPU | no |
+| `verify (launcher)` (`verify-launcher`), when `verify-scope` (`rust_changes.py --launcher`) says the change reaches it | 4 vCPU: it kept 29% of 8 busy | yes, its tests |
 | `verify (Rust tests)` (`verify-test`), when `verify-scope` finds a Rust change | 16 vCPU: a cold build folder compiles the workspace | yes |
 | `verify (mod API)` (`verify-mod-api`), when `verify-scope` says the change can reach the mod API: the comparison and the surface report run on pull requests only; elsewhere it builds the generator to warm its disk | 4 vCPU: the generator and the comparison use one core; only its compiles use more (8 vCPU ran at ~13%) | yes |
-| `verify (native and wasm mods)` (`verify-extension-pair`), when `verify-scope` says the change reaches the mod API, the wasm runtime or `cargo horizon-mod` (always on main's pushes): builds a wasm mod and runs it beside a native one (`tools/ci/extension_pair.sh`) | 8 vCPU | no |
+| `verify (native and wasm mods)` (`verify-extension-pair`), runs a wasm mod beside a native one (`tools/ci/extension_pair.sh`) on main's pushes and try runs. Pull requests use the separate `extension_pair` selector in `rust_changes.py` for the mod crates, `cargo horizon-mod`, guest stack, selected core files and build inputs. A client hook can select `mod_api` alone. | 8 vCPU | no |
 | `verify (Windows Wasm cache)` (`verify-windows-wasm-cache`), also runs chunk-store tests; on pull requests changing `crates/horizon-mod-wasm/`, `crates/horizon-chunk-store/`, workspace Cargo configuration, the Rust toolchain pin, the workflow, or the selector | Blacksmith's `blacksmith-8vcpu-windows-2025`, x64 MSVC | no |
 | `verify (Linux ARM64 check)` (`verify-linux-arm64`), when `verify-scope` finds a Rust change: a cross `cargo check` for `aarch64-unknown-linux-gnu` of the engine crates (SIMD, core, threads, world, chunk store), with the C cross compiler mimalloc needs | 4 vCPU, x64 cross-checking | no |
 | `verify (Android ARM64 check)` (`verify-android`): a cross `cargo check` for `aarch64-linux-android` of `horizon-threads`, `horizon-system`, `horizon-client-input`, `horizon-client-render` and `horizon-client`, with the Android NDK and default features disabled. Runs on try runs and pull requests touching those crates, the shared client library, workspace build configuration or vendored dependencies. Main runs the same check in the separate `Android ARM64` workflow, outside the desktop release gate | GitHub's `ubuntu-24.04`, x64 cross-checking | no |
+
+**When the lint part blocks the merge queue.** CI installs the newest stable Rust. A new release's Clippy lints can't
+fail the queue (it runs `clippy -D warnings -A clippy::all`), but a new warning of rustc itself can, for code nobody
+touched. Then set the repository variable `QUEUE_LINT` to `off` (`gh variable set QUEUE_LINT --body off`): new
+queue runs leave the part out and `verify` accepts that. A run that has already started doesn't change, so queue its
+entry again. Pull requests and main still lint. Delete the variable once main is fixed (`gh variable delete QUEUE_LINT`).
 
 Only `verify` is required, and it waits for all the parts. `SELF_HOSTED_CI=all` sends the Linux parts to our checks
 runners. The Windows part runs the `horizon-mod-wasm` `module_cache` tests and the `horizon-chunk-store` tests on a
@@ -112,7 +119,8 @@ incremental compilation on, except `verify-test` (`BUILD_INCREMENTAL=0`): its bu
 behind the disk, where writing the incremental state cost more than reusing it saved (#27157). Testboxes mount its
 disk and build the same way. Only main's pushes and the merge queue
 ask to save the disks (`SAVE_BUILD_DISK` in `ci.yml`); pull requests and [try runs](#try-runs) say `commit: false`,
-build on main's latest and discard what they add. The organisation's branch-protected caches setting also refuses,
+build on main's latest and discard what they add. In the queue, `verify (launcher)` does the same, and
+`verify (format and lint)` saves a disk only queue runs mount (`-verify-lint-queue-own`). The organisation's branch-protected caches setting also refuses,
 on Blacksmith's side, a pull request's save ("... not a trusted trigger" in its logs) and that of a run on any other
 branch than main ("... is not the default branch"), the merge queue's excepted: its save is accepted (run
 44622983852). So a pull request's disks are warm only once main has pushed since the job's disk was created, and a
@@ -183,7 +191,8 @@ last built, and nothing it builds reaches that disk or the next session (`commit
 the job's end; a session with sudo could ask otherwise, as a [try run](#try-runs) of unreviewed code already could). The settings match verify-test's (runner
 size, checkout path, toolchain, rustflags, no incremental compilation), so `cargo test --locked --workspace --lib --bins
 --tests` rebuilds only the workspace crates the session's tree changed and those above them (plus
-`horizon-mod-host`, which embeds the commit). The CLI copies changed files with their laptop dates, so a `cargo` wrapper
+`horizon-mod-host`, which embeds the commit, and horizon-client's unit tests, which verify-test builds with
+`HORIZON_SKIP_DAILY_TESTS=1`: see [the daily tests](#the-daily-tests)). The CLI copies changed files with their laptop dates, so a `cargo` wrapper
 in `~/.local/bin` first dates files that differ from `HEAD` and predate the session now: an edit made before main's
 last build would otherwise look already built. The sync also dates now every file that differs from the dispatched
 `testbox/*` ref, changed or not, so before the session's first build the same wrapper gives main's dates back to what
@@ -195,6 +204,9 @@ otherwise rewrite, and so date now, every file whose restored date the index did
 A session ends after its idle timeout or at the job's 120-minute limit, whichever comes first. The idle timeout
 (`--idle-timeout`) counts minutes with neither a `testbox run` nor an open SSH connection to the runner: a command
 still running, a copy over SSH or a forgotten interactive session keeps the session alive, and billed, until the limit.
+`testbox.yml` caps it at 10 minutes, whatever the command asked for: a session left idle for longer costs more than
+warming up a new one, which starts from main's build again.
+A job left in the background (`nohup`) does not count as activity: keep its `testbox run` open.
 Billing stops with the session, so the limit costs nothing in normal use and only caps a session that keeps running.
 It is 120 rather than 60 because a release build starts cold (verify-test's disk holds only the test build): a cold
 release build of the game, the server and the bots took 9 minutes on 2026-11-22, and comparing a branch with its base
@@ -342,10 +354,10 @@ A push the spacing job ended is green but has no verdict, so it never counts.
   - harnesses the `hosted` entry of `tools/parity_hosts.json` excludes (none now: `datafix` makes its shard's sample
     worlds there with the older servers, which `tools/datafix_worlds.py` downloads and checks);
   - `named_only` and `local_only` ones, and known-failing registry ones except in a full run.
-- **A full run (main's pushes), 2026-11-23.** 659 harnesses (17 of them known failing; 42 left out), in 14 shards
-  of about 50, then about 20-30 min a shard (a 50-harness shard took 29 min on 2026-11-22): about 280-420 minutes
-  of 16-vCPU runner time and 30-35 min of wall time per run. With the spacing, about 8 a day: about 2,200-3,400
-  16-vCPU minutes a day, plus a minute or two of 2-vCPU time for each push that is skipped.
+- **A full run (main's pushes), 2026-12-25.** 735 harnesses in 5 shards of 147: 38-47 min a shard, about 20 of it
+  building the same probes on each. 209 minutes of 16-vCPU runner time and 47 min of wall time (run 51713309243); in
+  15 shards of 49 it was 442 and 38 (run 51655857273). With the spacing, about 8 a day, plus a minute or two of
+  2-vCPU time for each push that is skipped.
 - **Cache entries by the week.** A key is never overwritten, and the runners' cache can be pruned only from its
   dashboard or with an account token no workflow holds. So the build and oracle keys name the UTC week instead of
   the commit: main's first full run of a week saves the build (about 15 GB) and one oracle entry per shard (about
@@ -419,6 +431,9 @@ pull request, the merge queue or a Nightly. It takes the data by the fuzzer's ru
   above, write access is the guard against a branch that edits the workflow file itself.
 - **One process per test.** `tools/ci/daily_each.py` runs the program the build job made: a test that crashes, hangs or
   fills the memory costs its own result only. One that fails runs once more, alone, before it counts.
+- **Built here only.** `verify` and `tools/pr_ready.py` (except its Parity step) set `HORIZON_SKIP_DAILY_TESTS=1`:
+  horizon-client's daily tests are then type-checked but not built (`crates/horizon-test-macros`), and one run from such
+  a build fails and names the variable. Everything else builds them, a plain `cargo test` too.
 - **Skipped tests.** Rows with the reason `wasm-fixture` need a compiled guest that no workflow builds. The log, the run's
   summary and the issue name them with that reason. One whose test is gone makes the run red, like any other row.
 - **What leaves the runner.** One JSON file per job with test names, panic locations in tracked sources and counts. What

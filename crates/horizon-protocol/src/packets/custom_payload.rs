@@ -67,6 +67,9 @@ fn uses_registered_payload_codec(channel: &str, play: bool, clientbound: bool) -
     match channel {
         "minecraft:brand" => true,
         crate::mod_list::CHANNEL => !play && !clientbound,
+        // Vanilla's diagnostic mirror: sent by clients in configuration,
+        // accepted by servers in both phases like vanilla's common packet.
+        crate::mod_list::VANILLA_CHANNEL => !clientbound,
         "horizon:block_registry" => !play,
         crate::quiet::CHANNEL => {
             if play {
@@ -256,6 +259,7 @@ mod tests {
             ("minecraft:brand", [true, true, true, true]),
             ("horizon:quiet_commands", [false, true, true, false]),
             ("horizon:mod_list", [true, false, false, false]),
+            ("minecraft:mod_list", [true, false, true, false]),
             ("horizon:attachment_sync", [false, false, false, true]),
             ("horizon:exhaustion_sync", [false, false, false, true]),
             ("horizon:head_rotation_sync", [false, false, false, true]),

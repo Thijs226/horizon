@@ -55,13 +55,16 @@ class TableTests(unittest.TestCase):
     def test_english_variants_are_not_portuguese_and_traditional_chinese_is_not_simplified(self):
         for locales in (crowdin_import.LOCALES, crowdin_import.LAUNCHER_LOCALES):
             table = crowdin_import.index(locales)
-            for locale in ("en_PT", "en_GB", "en", "zh_TW", "zh_HK", "zh_Hant"):
+            excluded = ("en_PT", "en_GB", "en", "zh_HK", "zh_Hant")
+            if locales is crowdin_import.LAUNCHER_LOCALES:
+                excluded = (*excluded, "zh_TW")
+            for locale in excluded:
                 with self.subTest(locale=locale, catalog=locales is crowdin_import.LOCALES):
                     self.assertIsNone(crowdin_import.language(locale, table))
 
     def test_crowdin_writes_a_locale_with_underscores(self):
         table = crowdin_import.index()
-        for locale, code in [("sv_SE", "sv_se"), ("pt_BR", "pt_br"), ("zh_CN", "zh_cn"), ("pt_PT", "pt_pt")]:
+        for locale, code in [("sv_SE", "sv_se"), ("pt_BR", "pt_br"), ("zh_CN", "zh_cn"), ("zh_TW", "zh_tw"), ("pt_PT", "pt_pt")]:
             with self.subTest(locale=locale):
                 self.assertEqual(crowdin_import.language(locale, table), code)
 
@@ -250,7 +253,8 @@ class SyncTests(unittest.TestCase):
 
     def test_project_only_exports_do_not_collide_or_contaminate_supported_catalogs(self):
         # The real nightly export contains all four locale files, in both
-        # translation and approval downloads. Unsupported variants stay in Crowdin.
+        # translation and approval downloads. Unsupported variants stay in Crowdin;
+        # the game imports zh_TW into zh_tw while the launcher still skips it.
         for launcher in (False, True):
             with self.subTest(launcher=launcher), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -262,6 +266,8 @@ class SyncTests(unittest.TestCase):
                 write(lang, source, {field: english})
                 write(lang, f"{pt}.json", {field: "Anterior"})
                 write(lang, f"{zh}.json", {field: "以前"})
+                if not launcher:
+                    write(lang, "zh_tw.json", {field: "以前"})
                 for folder in (export, approved):
                     for locale, translated in (("pt_PT", "Maçã"), ("en_PT", "Arrr matey"),
                                                ("zh_CN", "苹果"), ("zh_TW", "蘋果")):
@@ -270,15 +276,21 @@ class SyncTests(unittest.TestCase):
                                    "--translations", export, "--approved", approved,
                                    "--lang", lang, "--review", review)
                 self.assertEqual(code, 0, err)
+                skipped = ("en_PT", "zh_TW") if launcher else ("en_PT",)
                 for folder in ("export", "approved"):
-                    for locale in ("en_PT", "zh_TW"):
+                    for locale in skipped:
                         self.assertIn(f"{folder}/{locale}.json: no local catalog", err)
-                for language_code, wanted in ((pt, "Maçã"), (zh, "苹果")):
+                expected = [(pt, "Maçã"), (zh, "苹果")]
+                if not launcher:
+                    expected.append(("zh_tw", "蘋果"))
+                for language_code, wanted in expected:
                     for folder in (lang, review):
                         self.assertEqual(json.loads((folder / f"{language_code}.json").read_text(
                             encoding="utf-8")), {field: wanted})
-                self.assertEqual({p.stem for p in review.glob("*.json")}, {pt, zh})
-                self.assertEqual({p.stem for p in lang.glob("*.json")}, {Path(source).stem, pt, zh})
+                expected_codes = {code for code, _ in expected}
+                self.assertEqual({p.stem for p in review.glob("*.json")}, expected_codes)
+                self.assertEqual({p.stem for p in lang.glob("*.json")},
+                                 {Path(source).stem} | expected_codes)
                 self.assertTrue((export / "en_PT.json").exists())
                 self.assertTrue((approved / "zh_TW.json").exists())
 

@@ -1537,17 +1537,15 @@ impl Game<'_> {
         // The chain's next behaviour is drop_item.
         (self.default_execute(pos, facing, stack), CLICK)
     }
-    /// `BoatDispenseItemBehavior`.
+    /// `PlaceBoatDispenseBehavior`, then the list's `drop_item` when it fails.
     fn dispense_boat(&mut self, pos: Pos, facing: Direction, stack: ItemStack) -> Dispensed {
-        let Some((wood, chest)) =
-            super::boats::any_boat_wood(&stack.item).map(|(w, c)| (w.to_owned(), c))
-        else {
+        let Some((wood, chest)) = self.boat_item_wood(&stack) else {
             return (self.default_execute(pos, facing, stack), CLICK);
         };
         let front = offset(pos, facing);
         let s = step(facing);
         let c = Self::center(pos);
-        // Boat width 1.375.
+        // `EntityType.getWidth`: 1.375 for every boat and raft.
         let outside = 0.5625 + 1.375 / 2.0;
         let (x, y, z) = (
             c[0] + f64::from(s[0]) * outside,
@@ -1562,13 +1560,10 @@ impl Game<'_> {
         } else {
             return (self.default_execute(pos, facing, stack), CLICK);
         };
-        if !self.boat_models.has(&wood, chest) {
-            return (self.default_execute(pos, facing, stack), CLICK);
-        }
         self.next_entity += 1;
         let mut boat = super::boats::Boat::new(
             self.next_entity,
-            wood.as_str().into(),
+            wood,
             Vec3::new(x, y + y_offset, z),
             y_rot(facing),
         );
@@ -1591,9 +1586,9 @@ impl Game<'_> {
         }
         (shrink(stack), CLICK)
     }
-    /// `MinecartDispenseItemBehavior`.
+    /// `PlaceMinecartDispenseBehavior`, then the list's `drop_item` when it fails.
     fn dispense_minecart(&mut self, pos: Pos, facing: Direction, stack: ItemStack) -> Dispensed {
-        let Some(kind) = super::minecarts::CartKind::from_id(&stack.item) else {
+        let Some(kind) = self.cart_item_kind(&stack) else {
             return (self.default_execute(pos, facing, stack), CLICK);
         };
         let s = step(facing);
@@ -2201,6 +2196,7 @@ impl Game<'_> {
             "minecraft:harvest/beehive",
             "minecraft:harvest/beehive",
             None,
+            Self::center(target),
         ) {
             self.pop_resource(p, stack);
         }
@@ -2214,7 +2210,21 @@ impl Game<'_> {
     /// `LootTable.getRandomItems` of `table` in the context of `parent`: the
     /// draws come from `parent`'s server random sequence when it names one (a
     /// nested `loot_table` entry shares its parent's context), else the level's.
+    /// `origin` is the block's centre or the mob's position.
     pub(super) fn sequence_loot(
+        &mut self,
+        parent: &str,
+        table: &str,
+        held: Option<&ItemStack>,
+        origin: [f64; 3],
+    ) -> Vec<ItemStack> {
+        let place = self.loot_place_at(origin, None);
+        horizon_world::loot::with_native_loot_place(place, || {
+            self.sequence_loot_here(parent, table, held)
+        })
+    }
+    /// `sequence_loot` in the place its caller set around it.
+    fn sequence_loot_here(
         &mut self,
         parent: &str,
         table: &str,
@@ -2281,18 +2291,30 @@ impl Game<'_> {
         target: Option<&horizon_world::loot::LootEntity>,
         interacting: Option<&horizon_world::loot::LootEntity>,
     ) -> Vec<ItemStack> {
+        let place = self.hit_place(None);
+        horizon_world::loot::with_native_loot_place(place, || {
+            self.entity_interact_loot_here(table, held, target, interacting)
+        })
+    }
+    fn entity_interact_loot_here(
+        &mut self,
+        table: &str,
+        held: Option<&ItemStack>,
+        target: Option<&horizon_world::loot::LootEntity>,
+        interacting: Option<&horizon_world::loot::LootEntity>,
+    ) -> Vec<ItemStack> {
         let Some(data) = horizon_client::structure_blocks::loot_data(
             &self.options.resources,
             &self.pack_files(),
             self.res.item_defaults(),
         ) else {
-            return self.sequence_loot(table, table, held);
+            return self.sequence_loot_here(table, table, held);
         };
         let matcher = |predicate: &serde_json::Value, entity: &horizon_world::loot::LootEntity| {
             data.entity_matches(predicate, Some(entity))
         };
         let items = world_items!(self);
-        match items.loot_sequence(table) {
+        let mut drops = match items.loot_sequence(table) {
             Some(sequence) => {
                 let random = self.rand_sequences.get(&sequence, self.level.seed);
                 items.loot_table_entity_interact(table, held, target, interacting, &matcher, random)
@@ -2301,7 +2323,9 @@ impl Game<'_> {
                 let random = &mut self.world.random;
                 items.loot_table_entity_interact(table, held, target, interacting, &matcher, random)
             }
-        }
+        };
+        self.search_drop_maps(&mut drops, None, false);
+        drops
     }
     /// `Entity.spawnAtLocation(level, stack, offset)`: an item at the entity's
     /// feet plus the offset, moving as `new ItemEntity` makes it.
@@ -2348,8 +2372,12 @@ impl Game<'_> {
             false,
             |game, _| {
                 game.mooshroom_shear_puff([at.x, at.y, at.z], height);
-                let mut drops =
-                    game.sequence_loot("minecraft:shearing/mooshroom", table, Some(tool));
+                let mut drops = game.sequence_loot(
+                    "minecraft:shearing/mooshroom",
+                    table,
+                    Some(tool),
+                    [at.x, at.y, at.z],
+                );
                 game.native_use_drops(
                     table,
                     [at.x, at.y, at.z],
@@ -2443,6 +2471,7 @@ impl Game<'_> {
                     "minecraft:shearing/sheep",
                     &format!("minecraft:shearing/sheep/{color}"),
                     Some(shears),
+                    [at.x, at.y, at.z],
                 );
                 for stack in drops {
                     for _ in 0..stack.count {
@@ -2481,6 +2510,7 @@ impl Game<'_> {
                     "minecraft:shearing/bogged",
                     "minecraft:shearing/bogged",
                     Some(shears),
+                    [at.x, at.y, at.z],
                 );
                 for stack in drops {
                     self.spawn_at_location(at, height, stack);
@@ -2499,6 +2529,7 @@ impl Game<'_> {
                     "minecraft:shearing/snow_golem",
                     "minecraft:shearing/snow_golem",
                     Some(shears),
+                    [at.x, at.y, at.z],
                 );
                 for stack in drops {
                     self.spawn_at_location(at, eye, stack);
@@ -2695,6 +2726,11 @@ impl Game<'_> {
                 count: 1,
                 ..stack.clone()
             }));
+            // SulfurCube.equipItem: setItemSlotAndDropWhenKilled.
+            horizon_client::mobs::finalize::guarantee_equipped_drop(
+                m,
+                horizon_items::equipment::BODY,
+            );
             m.persistent = true;
             let (at, id) = (m.position, m.id);
             // setItemSlot(BODY, stack): a body item without `equippable`

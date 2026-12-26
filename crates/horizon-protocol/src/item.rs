@@ -705,9 +705,11 @@ impl Component {
                 color,
                 rest,
             } => {
+                // A potion an older client lacks goes out as none.
+                let potion = potion.and_then(ids::potion_down);
                 w.bool(potion.is_some());
                 if let Some(id) = potion {
-                    w.varint(*id);
+                    w.varint(id);
                 }
                 w.bool(color.is_some());
                 if let Some(color) = color {
@@ -1658,6 +1660,34 @@ impl WirePatch {
             }
         }
         Ok((added, read_removed(&mut r, negative)?))
+    }
+
+    /// Whether [`Self::decode`] of `patch` could add or remove one of `kinds`, read from the
+    /// component ids alone. A caller that wants a component or two asks this first: decoding
+    /// parses and allocates every value in the patch. A patch whose ids can't be read answers
+    /// true, so decoding it decides.
+    pub fn mentions(patch: &[u8], kinds: &[i32]) -> bool {
+        fn scan(patch: &[u8], kinds: &[i32]) -> Result<bool> {
+            let wanted =
+                |raw| ids::dropped_component(raw).is_none() && kinds.contains(&ids::component(raw));
+            let mut r = Reader::new(patch);
+            let positive = r.count(65536)?;
+            let negative = r.count(65536)?;
+            for _ in 0..positive {
+                if wanted(r.varint()?) {
+                    return Ok(true);
+                }
+                let len = r.count(r.remaining())?;
+                r.bytes(len)?;
+            }
+            for _ in 0..negative {
+                if wanted(r.varint()?) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        scan(patch, kinds).unwrap_or(true)
     }
 }
 impl PartialEq for WirePatch {
@@ -2918,6 +2948,35 @@ mod tests {
         );
     }
 
+    /// 26.3's `Potions` ends at `infested` (45); 26.4's `freezing` (46) and `long_freezing` (47) follow it.
+    #[test]
+    fn a_potion_an_older_client_lacks_is_written_as_no_potion() {
+        use crate::adapter::{
+            ServerVersion,
+            ids::{self, Way},
+        };
+        let written = |version: ServerVersion, potion: i32| {
+            let _down = ids::renumbering(version.ids().unwrap(), Way::Down);
+            let contents = Component::Potion {
+                potion: Some(potion),
+                color: None,
+                rest: Vec::new(),
+            };
+            let mut w = Writer::new();
+            write_value(component::POTION_CONTENTS, &contents, &mut w);
+            w.data
+        };
+        // Potion, colour, custom effects, and the custom name 1.21.1 has no field for.
+        for lacked in [46, 47] {
+            assert_eq!(written(ServerVersion::V26_3, lacked), [0, 0, 0, 0]);
+            assert_eq!(written(ServerVersion::V1_21_8, lacked), [0, 0, 0, 0]);
+            assert_eq!(written(ServerVersion::V1_21_1, lacked), [0, 0, 0]);
+        }
+        assert_eq!(written(ServerVersion::V26_3, 45), [1, 45, 0, 0, 0]);
+        assert_eq!(written(ServerVersion::V1_21_1, 45), [1, 45, 0, 0]);
+        assert_eq!(written(ServerVersion::V26_4, 46), [1, 46, 0, 0, 0]);
+    }
+
     #[test]
     fn an_older_servers_typed_entity_data_takes_pinned_ids_and_back() {
         use crate::adapter::{
@@ -3505,6 +3564,29 @@ mod tests {
         assert!(WirePatch::adds(&w.data, component::CAN_BREAK));
         assert!(!WirePatch::adds(&w.data, component::ENCHANTMENTS));
         assert!(!WirePatch::adds(&[], component::CAN_BREAK));
+    }
+
+    #[test]
+    fn a_wire_patch_mentions_what_decoding_it_would_change() {
+        let mut w = Writer::new();
+        w.varint(1);
+        w.varint(1);
+        w.varint(component::DAMAGE);
+        w.byte_array(&[3]);
+        w.varint(component::EQUIPPABLE);
+        let (added, removed) = WirePatch::decode(&w.data).unwrap();
+        assert_eq!(
+            (added[0].0, removed[0]),
+            (component::DAMAGE, component::EQUIPPABLE)
+        );
+        assert!(WirePatch::mentions(&w.data, &[component::DAMAGE]));
+        assert!(WirePatch::mentions(
+            &w.data,
+            &[component::GLIDER, component::EQUIPPABLE]
+        ));
+        assert!(!WirePatch::mentions(&w.data, &[component::GLIDER]));
+        // A patch that can't be read is left to `decode`.
+        assert!(WirePatch::mentions(&[], &[component::GLIDER]));
     }
 
     #[test]

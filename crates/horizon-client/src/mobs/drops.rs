@@ -61,6 +61,8 @@ pub struct Death<'a> {
     /// compound (empty when it has none). `None` is an unprojected capture
     /// (a `custom_data` predicate fails closed there).
     pub custom_data: Option<horizon_core::nbt::Tag>,
+    /// The dying mob's score in each objective that has one.
+    pub scores: std::collections::BTreeMap<String, i32>,
 }
 
 /// What a death's loot rolls with: the world's random sequences, the level's
@@ -497,7 +499,14 @@ pub fn loot_entity(m: &Mob, vehicle: Option<LootEntity>) -> LootEntity {
     e.custom_name = m.custom_name_tag();
     e.equipment = SLOTS
         .iter()
-        .filter_map(|slot| slot_item(m, slot).map(|i| (slot.to_string(), i)))
+        .filter_map(|slot| {
+            let mut stack = slot_item(m, slot)?;
+            // Item predicates read the whole stack the mob keeps.
+            if let Some(full) = stored_slot_stack(m, slot) {
+                stack.components = full.loot_components();
+            }
+            Some((slot.to_string(), stack))
+        })
         .collect();
     e
 }
@@ -562,6 +571,7 @@ pub fn roll_death(m: &mut Mob, d: &Death, rolls: &mut dyn DeathRolls) -> Rolled 
         this.has_raid = d.raid_at;
     }
     this.custom_data = d.custom_data.clone();
+    this.scores = d.scores.clone();
     let mut skulls = false;
     // Creeper.killedEntity: a charged creeper's victim drops its head.
     if let Some(source) = d.damage.as_ref().and_then(|x| x.source.as_ref())
@@ -1002,6 +1012,7 @@ mod death_loot_table_tests {
             world_seed: 0,
             raid_at: false,
             custom_data: None,
+            scores: Default::default(),
         };
         let items = |seed: i64, own: bool| {
             let kind = crate::mobs::sensor_scan_tests::kind();
@@ -1056,6 +1067,7 @@ mod death_loot_table_tests {
                 world_seed: 0,
                 raid_at: false,
                 custom_data,
+                scores: Default::default(),
             };
             let kind = crate::mobs::sensor_scan_tests::kind();
             let mut m = Mob::new(1, kind, horizon_core::geometry::Vec3::ZERO, 0.0);
@@ -1083,7 +1095,8 @@ mod death_loot_table_tests {
                 "name":"minecraft:ender_pearl","modifier":{modifier}}}]}}]}}"#
         );
         std::fs::write(dir.join("test.json"), table).unwrap();
-        std::fs::write(root.join("items.json"), "{}").unwrap();
+        let items = r#"{"minecraft:ender_pearl":{"minecraft:max_stack_size":16}}"#;
+        std::fs::write(root.join("items.json"), items).unwrap();
         let defaults = horizon_world::item_defaults::read(&root).unwrap();
         let loot = LootData::load(&root, &PackOverlay::NONE, &defaults).unwrap();
         let _ = std::fs::remove_dir_all(&root);
@@ -1098,6 +1111,7 @@ mod death_loot_table_tests {
             world_seed: 0,
             raid_at: false,
             custom_data: None,
+            scores: Default::default(),
         };
         let kind = crate::mobs::sensor_scan_tests::kind();
         let mut m = Mob::new(1, kind, horizon_core::geometry::Vec3::ZERO, 0.0);
@@ -1143,6 +1157,7 @@ mod death_loot_table_tests {
                 world_seed: 0,
                 raid_at,
                 custom_data: None,
+                scores: Default::default(),
             };
             let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
             kind.id = "minecraft:pillager".into();
@@ -1244,6 +1259,7 @@ mod death_loot_table_tests {
             world_seed: 0,
             raid_at: false,
             custom_data: None,
+            scores: Default::default(),
         };
         let run = |mut level_random: LegacyRandom, draws: bool| {
             let mut sequences = RandomSequences::default();
@@ -1289,6 +1305,7 @@ mod death_loot_table_tests {
             world_seed: 0,
             raid_at: false,
             custom_data: None,
+            scores: Default::default(),
         };
         let run = |chosen: Option<f32>| {
             let kind = crate::mobs::sensor_scan_tests::kind();
@@ -1431,6 +1448,7 @@ mod slot_tests {
             world_seed: 0,
             raid_at: false,
             custom_data: None,
+            scores: Default::default(),
         };
         let zombie = |helmet: bool| {
             let mut m = mob("minecraft:zombie", Species::Zombie);

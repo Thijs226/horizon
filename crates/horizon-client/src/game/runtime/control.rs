@@ -661,7 +661,7 @@ impl Game<'_> {
             Screen::Social => self.social_type(text),
             Screen::BlockEditor => self.block_editor_type(text),
             Screen::DebugOptions => self.debug_options_type(text),
-            Screen::Options => self.ui.options.type_text(&self.gui.atlas, text),
+            Screen::Options => self.options_type_text(text),
             // The port, or the game rules' search and number boxes.
             Screen::WorldOptions => self.world_options_text(Some(text)),
             Screen::Inventory | Screen::Creative if self.mod_browser_typing() => {
@@ -1841,9 +1841,11 @@ impl Game<'_> {
                 let seed = words.get(2).map(|s| s.parse::<i64>()).transpose()?;
                 let creative = words.get(3) == Some(&"creative");
                 let refusal = self.title.as_ref().and_then(|t| t.open_refusal(folder));
+                // An earlier world's refusal is not this one's.
+                self.world_refused = None;
                 // The title shows the refusal too; the client hears it instead of `ok`.
                 self.open_world(folder, Some(folder), seed, creative, None)?;
-                match refusal {
+                match refusal.or_else(|| self.world_refused.take()) {
                     Some(why) => Err(why.into()),
                     None => ok(),
                 }

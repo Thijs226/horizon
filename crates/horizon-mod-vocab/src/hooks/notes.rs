@@ -1122,9 +1122,8 @@ whatever conditions the mod reads:
   The context is a scoped game resource, borrowed only for this test; neither it nor its private world can be retained.
   `criterion.conditions_json()` gives owned JSON (`"null"` when conditions are absent).
   `criterion.item(key, &stack)` tests the item predicate under `key` as the game's own triggers read one: `items`
-  (an id, a list or a `#tag`), `count`, the `potion_contents` and `damage` components, and the `enchantments` and
-  `damage` predicates. Other components and predicates aren't checked. A missing key passes. Tag membership is
-  evaluated in the target player's world, not from a detached conditions snapshot.
+  (an id, a list or a `#tag`), `count`, and every entry of `components` and `predicates`. A missing key passes.
+  Tag membership is evaluated in the target player's world, not from a detached conditions snapshot.
 - It reaches the acting player inside their hook, and another player on the server in their own level, including
   during a guest's turn. A displaced outer player is unavailable. `Ok(())` means the player was reached, not that
   anything was granted. `TriggerCriterionError` distinguishes an invalid trigger (`minecraft:` is reserved; empty

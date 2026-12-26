@@ -476,10 +476,10 @@ impl Game<'_> {
         // A 26.4 server's sections hold a biome per block: the block's, or for the noise
         // biome its quart cell's centre block (`chunk::noise_biomes_of`).
         let chunk_here = world.chunks.get(&(pos[0] >> 4, pos[2] >> 4));
+        let y = pos[1].clamp(world.shape.min_y, world.shape.max_y() - 1);
         if let Some(chunk) = chunk_here
-            && chunk.block_biomes_at_y(pos[1])
+            && chunk.block_biomes_at_y(y)
         {
-            let y = pos[1].clamp(world.shape.min_y, world.shape.max_y() - 1);
             let at = [pos[0], y, pos[2]];
             let at = if zoomed { at } else { at.map(|v| v & !3 | 2) };
             return Some(chunk.biome(at[0], at[1], at[2]));

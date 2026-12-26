@@ -1503,6 +1503,41 @@ fn a_remote_mount_screen_with_nine_columns_keeps_every_chest_slot() {
     });
 }
 
+/// `handleSetSpawn` keeps the spawn's dimension, so a compass points at a spawn
+/// outside the Overworld.
+#[test]
+#[ignore = "daily"]
+fn a_servers_spawn_keeps_its_dimension_for_the_compass() {
+    use super::super::native_entity_refs::tests::with_game;
+    use horizon_protocol::packets::play::{
+        Clientbound as C, GlobalPos, SetDefaultSpawnPosition,
+    };
+    with_game(|game| {
+        let (_reader, _writer) = connect_menu_test(game);
+        spawn_menu_test(game);
+        // The Nether's spawn lies outside the border of the level the player is in.
+        game.border.set_size(100.0);
+        for (dimension, pos) in [
+            ("minecraft:the_nether", [500, 70, -900]),
+            ("minecraft:overworld", [5, 70, -9]),
+        ] {
+            // The level state is kept for a frame.
+            game.frames += 1;
+            game.handle_packet(C::SetDefaultSpawnPosition(SetDefaultSpawnPosition {
+                pos: GlobalPos {
+                    dimension: dimension.into(),
+                    pos,
+                },
+                yaw: 0.0,
+                pitch: 0.0,
+            }))
+            .unwrap();
+            let target = game.with_item_level(|level| level.respawn.clone()).unwrap();
+            assert_eq!((&*target.dimension, target.pos), (dimension, pos));
+        }
+    });
+}
+
 /// A remote mount packet with zero or negative columns opens a mount menu
 /// with no chest (vanilla adds chest slots only for a positive count), and
 /// an absurd count is held in bounds: none of them divides by zero, indexes
@@ -6987,48 +7022,6 @@ fn a_rocket_used_while_gliding_ends_the_click() {
         let pumpkin = items.get("minecraft:carved_pumpkin").unwrap();
         assert!(!super::use_ends_click(pumpkin, gliding));
     }
-}
-
-/// `ClientPacketListener.handleGameEvent`: verify that the game event packet
-/// types for arrow hit, pufferfish sting and limited crafting match vanilla.
-#[test]
-fn game_event_constants_and_types_match_vanilla() {
-    use horizon_protocol::packets::play::GameEvent;
-    // Event types from ClientboundGameEventPacket:
-    // 6 = PLAY_ARROW_HIT_SOUND, 7 = RAIN_LEVEL_CHANGE, 8 = THUNDER_LEVEL_CHANGE,
-    // 9 = PUFFER_FISH_STING, 11 = IMMEDIATE_RESPAWN, 12 = LIMITED_CRAFTING.
-    let arrow = GameEvent {
-        event: 6,
-        param: 0.0,
-    };
-    let rain = GameEvent {
-        event: 7,
-        param: 0.5,
-    };
-    let thunder = GameEvent {
-        event: 8,
-        param: 0.2,
-    };
-    let puffer = GameEvent {
-        event: 9,
-        param: 0.0,
-    };
-    let respawn = GameEvent {
-        event: 11,
-        param: 1.0,
-    };
-    let crafting = GameEvent {
-        event: 12,
-        param: 1.0,
-    };
-
-    assert_eq!(arrow.event, 6);
-    assert_eq!(rain.event, 7);
-    assert_eq!(thunder.event, 8);
-    assert_eq!(puffer.event, 9);
-    assert_eq!(respawn.event, 11);
-    assert_eq!(crafting.event, 12);
-    assert!(crafting.param == 1.0);
 }
 
 /// #14773: Flint and steel and fire charge useOn on a client level ends the

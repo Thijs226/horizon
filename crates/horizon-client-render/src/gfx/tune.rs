@@ -1,15 +1,17 @@
-//! Whether a native pack's solid terrain takes its depth pre-pass (`DepthPipelines`), measured
-//! here. The pre-pass draws the terrain twice so the material shades each pixel once: it pays
-//! where the material is dear and the frame has many pixels, and costs where the terrain's
-//! vertices are the dearer part. Which it is depends on the pack, the render size, the view and
-//! the GPU, and the picture is the same either way.
+//! Which of two ways of drawing the same picture takes the less GPU time, measured here:
 //!
-//! So the two are timed in turns, a few frames each, in the order current, other, other,
-//! current: a drifting GPU clock or scene falls on both alike. Each pair of neighbouring turns
-//! gives one ratio of medians; the other way is taken only when it was faster in most pairs and
-//! by more than `GAIN` in the median one, so two about equal ways never alternate. It is timed
-//! again soon after, then ever more rarely while the answer holds, and from the start when the
-//! render size, the loaded sections or the sample count changes.
+//! - whether a native pack's solid terrain takes its depth pre-pass (`DepthPipelines`): it draws
+//!   the terrain twice so the material shades each pixel once, which pays where the material is
+//!   dear and costs where the terrain's vertices are the dearer part (`PREPASS`);
+//! - whether an integrated GPU culls the solid draws' quads one by one (`quad_cull`, `QUADS`).
+//!
+//! Which it is depends on the render size, the view and the GPU. So the two are timed in turns,
+//! a few frames each, in the order current, other, other, current: a drifting GPU clock or scene
+//! falls on both alike. Each pair of neighbouring turns gives one ratio of medians; the other way
+//! is taken only when it was faster in most pairs and by more than `Rules::gain` in the median
+//! one, so two about equal ways never alternate. It is timed again soon after, then ever more
+//! rarely while the answer holds, and from the start when the render size, the loaded sections or
+//! the sample count changes.
 
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
@@ -28,13 +30,10 @@ const LATE: u32 = 32;
 /// Pairs that must have both sides timed, and the share of them that must favour a switch.
 const MIN_PAIRS: usize = PAIRS as usize / 2;
 const AGREE: f32 = 0.7;
-/// The other way must be this much faster to be taken.
-const GAIN: f32 = 0.02;
 /// A new pack, render size or world is timed after this long without another change.
 const WARM_UP: Duration = Duration::from_secs(3);
-/// Again after this long, doubling while the answer holds, up to `LONGEST`.
+/// Again after this long, doubling while the answer holds, up to `Rules::longest`.
 const SOON: Duration = Duration::from_secs(30);
-const LONGEST: Duration = Duration::from_secs(600);
 /// A change of render size or loaded sections by this factor starts over.
 const MUCH: f32 = 1.3;
 
@@ -56,6 +55,43 @@ impl Key {
     }
 }
 
+/// What is being chosen.
+pub struct Rules {
+    /// For the log.
+    what: &'static str,
+    /// The way drawn until measured: what the engine does without a tuner.
+    first: bool,
+    /// The other way must be this much faster to be taken.
+    gain: f32,
+    /// The longest wait between two trials while `first` holds, and while the other way does.
+    longest: Duration,
+    longest_other: Duration,
+    /// Whether a change that starts over also goes back to `first` until measured there.
+    revert: bool,
+}
+
+const PREPASS: Rules = Rules {
+    what: "shader pack depth pre-pass",
+    first: true,
+    gain: 0.02,
+    longest: Duration::from_secs(600),
+    longest_other: Duration::from_secs(600),
+    revert: false,
+};
+
+/// Per-quad culling also costs CPU time, which the GPU's timestamps don't see: it has to win by
+/// more. How many quads it can reject changes with the view, so while it is on it is timed
+/// again within a minute. While it is off nothing is lost against not having it, and trials,
+/// whose turns with it may be the slower ones, grow rare.
+pub const QUADS: Rules = Rules {
+    what: "per-quad culling",
+    first: false,
+    gain: 0.05,
+    longest: Duration::from_secs(600),
+    longest_other: Duration::from_secs(60),
+    revert: true,
+};
+
 struct Trial {
     /// The next frame of it.
     frame: u32,
@@ -63,10 +99,11 @@ struct Trial {
     times: Vec<Vec<f32>>,
 }
 
-pub struct PrepassTune {
-    /// Whether the pre-pass is on outside a trial: what the engine did before, until measured.
+pub struct Tune {
+    rules: &'static Rules,
+    /// Whether it is on outside a trial.
     chosen: bool,
-    /// Whether this frame draws it.
+    /// Whether this frame has it on.
     now: bool,
     key: Option<Key>,
     trial: Option<Trial>,
@@ -77,17 +114,10 @@ pub struct PrepassTune {
     next: Option<Instant>,
 }
 
-impl Default for PrepassTune {
+impl Default for Tune {
+    /// The pre-pass's (`native_pack`).
     fn default() -> Self {
-        Self {
-            chosen: true,
-            now: true,
-            key: None,
-            trial: None,
-            serial: 0,
-            wait: SOON,
-            next: None,
-        }
+        Self::new(&PREPASS)
     }
 }
 
@@ -96,13 +126,26 @@ fn other(turn: u32) -> bool {
     matches!(turn % 4, 1 | 2)
 }
 
-impl PrepassTune {
-    /// Whether this frame draws the pre-pass.
+impl Tune {
+    pub fn new(rules: &'static Rules) -> Self {
+        Self {
+            rules,
+            chosen: rules.first,
+            now: rules.first,
+            key: None,
+            trial: None,
+            serial: 0,
+            wait: SOON,
+            next: None,
+        }
+    }
+
+    /// Whether this frame has it on.
     pub fn on(&self) -> bool {
         self.now
     }
 
-    /// Before a frame that draws the pack's terrain and can be timed. Returns the mark its GPU
+    /// Before a frame that could have it either way and can be timed. Returns the mark its GPU
     /// time comes back with (`sample`), while a trial runs.
     pub fn frame(&mut self, key: Key, now: Instant) -> Option<u32> {
         if self.key.is_none_or(|then| key.far_from(then)) {
@@ -110,6 +153,9 @@ impl PrepassTune {
             self.trial = None;
             self.wait = SOON;
             self.next = Some(now + WARM_UP);
+            if self.rules.revert {
+                self.chosen = self.rules.first;
+            }
         }
         if self.next.is_some_and(|at| now >= at) {
             self.next = None;
@@ -173,9 +219,10 @@ impl PrepassTune {
         let ratio = median(&mut ratios);
         let switch = pairs >= MIN_PAIRS
             && faster as f32 >= pairs as f32 * AGREE
-            && ratio.is_some_and(|r| r < 1.0 - GAIN);
+            && ratio.is_some_and(|r| r < 1.0 - self.rules.gain);
         log::info!(
-            "Horizon: shader pack depth pre-pass {}: the other way took {:.3}x the GPU time, faster in {faster} of {pairs} turns",
+            "Horizon: {} {}: the other way took {:.3}x the GPU time, faster in {faster} of {pairs} turns",
+            self.rules.what,
             if self.chosen != switch { "on" } else { "off" },
             ratio.unwrap_or(f32::NAN),
         );
@@ -184,7 +231,12 @@ impl PrepassTune {
             self.wait = SOON;
         }
         self.next = Some(now + self.wait);
-        self.wait = (self.wait * 2).min(LONGEST);
+        let longest = if self.chosen == self.rules.first {
+            self.rules.longest
+        } else {
+            self.rules.longest_other
+        };
+        self.wait = (self.wait * 2).min(longest);
     }
 }
 
@@ -206,7 +258,7 @@ mod tests {
     /// Runs `seconds` of frames of 10 ms whose GPU time is `cost(pre-pass, frame)`, delivered
     /// three frames late. Returns how often the choice outside trials changed.
     fn run(
-        tune: &mut PrepassTune,
+        tune: &mut Tune,
         clock: &mut Instant,
         key: Key,
         seconds: u32,
@@ -231,7 +283,7 @@ mod tests {
 
     #[test]
     fn it_takes_the_faster_way_and_again_at_a_new_size() {
-        let (mut tune, mut clock) = (PrepassTune::default(), Instant::now());
+        let (mut tune, mut clock) = (Tune::default(), Instant::now());
         // Today's way until measured.
         assert!(tune.frame(KEY, clock).is_none() && tune.on());
         // A GPU clock that drifts by half while the pre-pass costs 15 % more.
@@ -248,7 +300,7 @@ mod tests {
 
     #[test]
     fn about_equal_ways_never_switch() {
-        let (mut tune, mut clock) = (PrepassTune::default(), Instant::now());
+        let (mut tune, mut clock) = (Tune::default(), Instant::now());
         // Noise of 10 %, the other way 1 % faster.
         let cost = |pre: bool, i: u32| {
             let noise = 1.0 + 0.1 * ((i.wrapping_mul(2_654_435_761) >> 16) % 100) as f32 / 100.0;

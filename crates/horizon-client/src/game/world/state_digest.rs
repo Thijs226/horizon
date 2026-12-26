@@ -1189,7 +1189,7 @@ impl Game<'_> {
 
     fn collect_seat_digest_entries(&self, dim: Dim, local: bool) -> Vec<SeatDigestEntry> {
         let mut entries = Vec::new();
-        for (&vehicle, slots) in &self.persist.passenger_slots {
+        for (&vehicle, slots) in self.persist.passenger_slots.iter() {
             let slot_hashes: Vec<SeatSlotDigest> = slots
                 .iter()
                 .map(|slot| match slot {

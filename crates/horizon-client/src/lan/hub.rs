@@ -11,7 +11,7 @@ use super::{
     data::SyncData,
     entity::{Entities, EntityState},
     equipment_cache,
-    guest::{Guest, InboxItem, SentEffect, TickMovement, stack_to_network},
+    guest::{Guest, InboxItem, SentEffect, TickMovement, stack_with_blocks},
     pullback::Cause,
 };
 use crate::{
@@ -1559,7 +1559,12 @@ impl Hub {
                 .and_then(|i| i.id(name))
                 .unwrap_or(0)
         };
-        let mut stack = stack_to_network(item_id, |registry, name| sync.id(registry, name), s)?;
+        let mut stack = stack_with_blocks(
+            item_id,
+            |registry, name| sync.id(registry, name),
+            s,
+            self.encoder.blocks,
+        )?;
         // `ResolvableProfile` resolution: a head of a player who is on shows their skin.
         super::guest::resolve_profile(&mut stack, |id, name| {
             let g = match id {
@@ -3839,6 +3844,9 @@ impl Hub {
             // ChunkMap.addEntity pairs a joining entity with the players there are; with none,
             // a later viewer pairs it from its state then, so nothing is kept for one.
             self.fresh_joined.remove(&self.config.dimension);
+            if let Some(level) = self.entities.get_mut(&self.config.dimension) {
+                level.trim();
+            }
             if !self
                 .guests
                 .iter()
@@ -5679,7 +5687,8 @@ impl Hub {
                     .then_some((mobs, severe))
             });
             if let Some((mobs, severe)) = pressure {
-                mob_flow::pace(&mut g.tracker, out, mobs, ticks, severe);
+                let older = g.sender.client_release();
+                mob_flow::pace(&mut g.tracker, out, mobs, ticks, severe, older);
             } else {
                 mob_flow::flush(&mut g.tracker, out);
             }
@@ -6290,6 +6299,7 @@ impl Hub {
         events: &mut Vec<HostEvent>,
         begin: bool,
         held: &mut bool,
+        dig_started: &mut bool,
     ) -> bool {
         let mut credits = Vec::new();
         // ServerGamePacketListenerImpl.tickPlayer ran between the last
@@ -6313,8 +6323,15 @@ impl Hub {
         // move waits for the next tick, but what the client sent right after the
         // action, before that move, is still handled with it, as vanilla handles
         // every packet of the tick in order: the arm swing (it starts the attack
-        // strength again, #7817) and another drop (holding key.drop sends several a
-        // tick; each reads the same position and slot as the one before it, #24560).
+        // strength again, #7817), another drop (holding key.drop sends several a
+        // tick; each reads the same position and slot as the one before it, #24560)
+        // and the first START of the turn: MultiPlayerGameMode.startDestroyBlock sends the
+        // ABORT of a dig it left and the START of the next block together, and a START
+        // left for the next tick behind its ABORT took two server ticks for each
+        // client tick, so insta-mined drops fell further and further behind (#28642).
+        // Only one START a turn, and no ABORT or STOP after it: the game breaks a one-hit
+        // block in the player tick, from its one dig slot, so a second START or a stale
+        // ABORT handled before then would take the break away.
         loop {
             // What came with the player from another game is done first (`Guest::unhandled`): what is read
             // meanwhile would pile up behind it with its credit given back.
@@ -6339,6 +6356,14 @@ impl Hub {
                             | InboxItem::Raw(_, _)
                     )
                 )
+                && !(!*dig_started
+                    && matches!(
+                        self.guests[i].inbox.front(),
+                        Some(InboxItem::Packet(
+                            S::PlayerAction(play::PlayerAction { action: 0, .. }),
+                            _
+                        ))
+                    ))
             {
                 break;
             }
@@ -6846,6 +6871,7 @@ impl Hub {
                             }
                         }
                     });
+                    *dig_started |= p.action == 0;
                     events.push(HostEvent::Packet(conn, Box::new(S::PlayerAction(p))));
                     *held = !stab && self.move_queued(i);
                 }
@@ -8198,8 +8224,24 @@ impl Hub {
     }
     /// A stack a client sent (`SetCreativeModeSlot`), read with this
     /// server's registries.
-    pub fn stack_from_network(&self, s: &horizon_protocol::item::Stack) -> crate::items::ItemStack {
-        crate::item_sync::from_network(s, &self.sync.builtin, &self.sync.dynamic)
+    pub fn stack_from_network(
+        &mut self,
+        gi: usize,
+        s: &horizon_protocol::item::Stack,
+    ) -> Option<crate::items::ItemStack> {
+        let stack = crate::item_sync::creative_stack(
+            s,
+            &self.sync.builtin,
+            &self.sync.dynamic,
+            self.encoder.blocks,
+        );
+        // Vanilla fails in validatedStreamCodec before the handler. Our
+        // decoder can reject more, so undo the client's prediction without
+        // disconnecting it or treating a failed decode as an empty slot.
+        if stack.is_none() && self.guests[gi].creative() {
+            self.send_inventory(gi);
+        }
+        stack
     }
 
     /// ServerLevel.removePlayerImmediately, then addRespawnedPlayer: the other players

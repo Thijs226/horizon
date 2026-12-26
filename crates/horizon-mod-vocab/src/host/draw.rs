@@ -99,6 +99,18 @@ pub trait DrawContext {
     fn triangles(&mut self, triangles: &[[GuiVertex; 3]]) {
         unimplemented!("DrawContext::triangles")
     }
+    /// Textured triangles using sprite `name` (a GUI sprite id such as `container/slot`,
+    /// `minecraft:container/slot`, or `mymod:panel`, as well as dynamic textures and registered
+    /// atlas sprites). Each corner carries a GUI-pixel position, a UV in the sprite's own pixels,
+    /// and a straight-alpha ARGB tint (`0xAARRGGBB`). Either winding draws, under the current
+    /// translation and clip ([`push_clip`](Self::push_clip)). Returns `false` and draws nothing
+    /// if `triangles` is empty, the sprite is unknown, any corner or UV is non-finite before or
+    /// after translation, or (for GUI atlas sprites) any UV falls outside the sprite's pixel
+    /// bounds (`0..=width`, `0..=height`). Standalone dynamic textures keep their configured
+    /// sampler addressing mode.
+    fn sprite_triangles(&mut self, name: &str, triangles: &[[GuiTexturedVertex; 3]]) -> bool {
+        unimplemented!("DrawContext::sprite_triangles")
+    }
     /// Part `src` (`[x, y, w, h]` in the sprite's own pixels) of sprite
     /// `name` (a GUI sprite id such as `container/slot`, `minecraft:container/slot`,
     /// or `mymod:panel`, as well as dynamic textures and registered atlas sprites),

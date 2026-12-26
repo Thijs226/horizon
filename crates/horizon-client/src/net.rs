@@ -1888,11 +1888,21 @@ fn run(
     let e = |e: horizon_protocol::Error| connection_lost(e, lang);
     status(send, &tr(lang, "connect.joining"));
     // ClientHandshakePacketListenerImpl.handleLoginFinished: the brand, then
-    // the client information.
+    // vanilla's empty mod list, then the client information. Horizon's own
+    // list in `configure` stays Horizon-servers-only.
     c.send(
         &cfg::Serverbound::CustomPayload(cfg::CustomPayload {
             channel: "minecraft:brand".into(),
             data: brand(),
+        })
+        .try_encode()
+        .map_err(e)?,
+    )
+    .map_err(e)?;
+    c.send(
+        &cfg::Serverbound::CustomPayload(cfg::CustomPayload {
+            channel: horizon_protocol::mod_list::VANILLA_CHANNEL.into(),
+            data: horizon_protocol::mod_list::encode_vanilla(&[]),
         })
         .try_encode()
         .map_err(e)?,
@@ -2795,6 +2805,7 @@ fn configure(
 ) -> Result<Dynamic, Reason> {
     let mut registries = Dynamic::default();
     let mut content_verified = false;
+    let mut announced_mods = false;
     let mut reset_chat = false;
     payloads.begin_configuration();
     crate::chunk_ref_net::close();
@@ -2937,6 +2948,7 @@ fn configure(
                         channel: "minecraft:brand".into(),
                         data: w.data,
                     }))?;
+                    announced_mods = true;
                     // Announce before replying to known packs, even when the
                     // server has no mods. Never disclose this to vanilla servers.
                     reply(cfg::Serverbound::CustomPayload(cfg::CustomPayload {
@@ -2952,6 +2964,11 @@ fn configure(
                             data,
                         }))?;
                     }
+                }
+                if announced_mods && p.channel == horizon_protocol::mod_list::CHANNEL {
+                    use horizon_protocol::mod_list;
+                    registries.matching_mods = mod_list::decode(&p.data)
+                        .is_ok_and(|mods| mod_list::compare(&mods, &mod_list::local()).is_empty());
                 }
                 receive_brand(&p, send);
             }
@@ -4341,15 +4358,59 @@ mod tests {
         // Each brand's configuration completes and reinstalls the
         // process-global synced looks: keep it out of the looks tests.
         let _looks = crate::mobs::pack_variants::looks_test_guard();
-        for (server_brand, expected_mods) in [
-            ("vanilla", false),
-            ("vanilla (Velocity)", false),
-            ("horizon (custom)", false),
-            ("horizon (Proxy)", false),
-            ("horizon", true),
-            ("horizon (Velocity)", true),
+        #[derive(Clone, Copy)]
+        enum ModListReply {
+            Ignored,
+            Echo,
+            Incompatible,
+        }
+        for (case, server_brand, expected_mods, mod_list_reply, matching_mods) in [
+            ("vanilla", "vanilla", false, ModListReply::Ignored, false),
+            (
+                "vanilla-velocity",
+                "vanilla (Velocity)",
+                false,
+                ModListReply::Ignored,
+                false,
+            ),
+            (
+                "horizon-custom",
+                "horizon (custom)",
+                false,
+                ModListReply::Ignored,
+                false,
+            ),
+            (
+                "horizon-proxy",
+                "horizon (Proxy)",
+                false,
+                ModListReply::Ignored,
+                false,
+            ),
+            ("horizon", "horizon", true, ModListReply::Echo, true),
+            (
+                "horizon-velocity",
+                "horizon (Velocity)",
+                true,
+                ModListReply::Echo,
+                true,
+            ),
+            (
+                "horizon-no-reply",
+                "horizon",
+                true,
+                ModListReply::Ignored,
+                false,
+            ),
+            (
+                "horizon-incompatible",
+                "horizon",
+                true,
+                ModListReply::Incompatible,
+                false,
+            ),
         ] {
-            let (root, data) = empty_item_data(&format!("mod-list-{server_brand}"));
+            let (root, data) = empty_item_data(&format!("mod-list-{case}"));
             let (client, server) = horizon_protocol::connection::Pipe::pair();
             let (mut reader, writer) = Connection::local(client).split();
             reader
@@ -4454,13 +4515,47 @@ mod tests {
                         if p.channel == horizon_protocol::mod_list::CHANNEL =>
                     {
                         declared_mods = true;
+                        let reply = match mod_list_reply {
+                            ModListReply::Ignored => None,
+                            ModListReply::Echo => Some(p.data.clone()),
+                            ModListReply::Incompatible => {
+                                use horizon_protocol::mod_list::{Entry, Side};
+                                let mut list = horizon_protocol::mod_list::local();
+                                if let Some(first) = list.iter_mut().find(|e| e.side == Side::Both)
+                                {
+                                    first.version = if first.version == "incompatible" {
+                                        "other".into()
+                                    } else {
+                                        "incompatible".into()
+                                    };
+                                } else {
+                                    list.push(Entry {
+                                        id: "incompatible".into(),
+                                        version: "1".into(),
+                                        side: Side::Both,
+                                    });
+                                }
+                                Some(horizon_protocol::mod_list::encode(&list))
+                            }
+                        };
+                        if let Some(data) = reply {
+                            server
+                                .send(
+                                    &cfg::Clientbound::CustomPayload(cfg::CustomPayload {
+                                        channel: p.channel,
+                                        data,
+                                    })
+                                    .encode(),
+                                )
+                                .unwrap();
+                        }
                     }
                     cfg::Serverbound::SelectKnownPacks(_) => break,
                     _ => {}
                 }
             }
-            assert_eq!(declared_mods, expected_mods, "{server_brand}");
-            assert_eq!(saw_offer, expected_mods, "{server_brand}");
+            assert_eq!(declared_mods, expected_mods, "{case}");
+            assert_eq!(saw_offer, expected_mods, "{case}");
             server
                 .send(&cfg::Clientbound::FinishConfiguration(Empty).encode())
                 .unwrap();
@@ -4469,10 +4564,11 @@ mod tests {
                 cfg::Serverbound::decode(id, &body).unwrap(),
                 cfg::Serverbound::FinishConfiguration(Empty)
             );
-            thread
+            let registries = thread
                 .join()
                 .unwrap()
                 .unwrap_or_else(|reason| panic!("configuration failed: {}", reason.text));
+            assert_eq!(registries.matching_mods, matching_mods, "{case}");
             drop(shared_writer);
             std::fs::remove_dir_all(root).unwrap();
         }
@@ -4785,13 +4881,21 @@ mod tests {
                 login::Serverbound::decode(id, &body).unwrap(),
                 login::Serverbound::LoginAcknowledged(_)
             ));
-            // handleLoginFinished: the brand first, then the information.
+            // handleLoginFinished: the brand, then vanilla's mod list, then the information.
             let (id, body) = server.recv().unwrap();
             assert_eq!(
                 cfg::Serverbound::decode(id, &body).unwrap(),
                 cfg::Serverbound::CustomPayload(cfg::CustomPayload {
                     channel: "minecraft:brand".into(),
                     data: b"\x07vanilla".to_vec(),
+                })
+            );
+            let (id, body) = server.recv().unwrap();
+            assert_eq!(
+                cfg::Serverbound::decode(id, &body).unwrap(),
+                cfg::Serverbound::CustomPayload(cfg::CustomPayload {
+                    channel: horizon_protocol::mod_list::VANILLA_CHANNEL.into(),
+                    data: vec![0],
                 })
             );
             let (id, body) = server.recv().unwrap();

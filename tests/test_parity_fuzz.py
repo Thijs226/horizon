@@ -96,6 +96,49 @@ class SnbtDiffTests(unittest.TestCase):
         self.assertEqual(fuzz.compare(vanilla, vanilla), [])
         self.assertEqual(fuzz.compare(vanilla, horizon), [('OnGround', '1b', '0b')])
 
+    def test_quoted_compound_keys_keep_quote_characters_inside_delimiters(self):
+        # TextComponentTagVisitor prints the opposite quote delimiter for a key
+        # containing a quote. Stripping both quote characters loses the real key.
+        for label, left, right, expected in (
+                ('ordinary key next to apostrophe',
+                 '{owner: 1, "owner\'": 2}', '{owner: 9, "owner\'": 2}',
+                 [('owner', '1', '9')]),
+                ('trailing apostrophe key',
+                 '{owner: 1, "owner\'": 2}', '{owner: 1, "owner\'": 9}',
+                 [("owner'", '2', '9')]),
+                ('lost apostrophe key',
+                 '{owner: 1, "owner\'": 2}', '{owner: 2}',
+                 [('owner', '1', '2'), ("owner'", '2', None)]),
+                ('leading apostrophe key',
+                 '{owner: 2, "\'owner": 1}', '{owner: 2, "\'owner": 9}',
+                 [("'owner", '1', '9')]),
+                ('ordinary key next to double quote',
+                 '{owner: 1, \'owner"\': 2}', '{owner: 9, \'owner"\': 2}',
+                 [('owner', '1', '9')]),
+                ('trailing double quote key',
+                 '{owner: 1, \'owner"\': 2}', '{owner: 1, \'owner"\': 9}',
+                 [('owner"', '2', '9')]),
+                ('leading double quote key',
+                 '{owner: 2, \'"owner\': 1}', '{owner: 2, \'"owner\': 9}',
+                 [('"owner', '1', '9')]),
+                ('nested compound',
+                 '{outer: {owner: 1, "owner\'": 2}}', '{outer: {owner: 9, "owner\'": 2}}',
+                 [('outer.owner', '1', '9')]),
+                ('canonical escaped backslash',
+                 '{owner: 1, "owner\\\\": 3, "owner\'": 2}', '{owner: 1, "owner\\\\": 9, "owner\'": 2}',
+                 [('owner\\\\', '3', '9')]),
+                ('identical quoted keys',
+                 '{owner: 1, "owner\'": 2}', '{owner: 1, "owner\'": 2}',
+                 []),
+                ('ordinary key control',
+                 '{owner: 2}', '{owner: 7}',
+                 [('owner', '2', '7')]),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual(fuzz.compare(
+                    record('Pig has the following entity data: ' + left),
+                    record('Pig has the following entity data: ' + right)), expected)
+
     def test_list_lengths_names_and_missing_data_differ(self):
         self.assertEqual(fuzz.diff({'Items': ['1', '2']}, {'Items': ['1']}), [('Items[#]', 2, 1)])
         self.assertEqual(fuzz.diff({'a': {'b': '1s'}}, {'a': {}}), [('a.b', '1s', None)])
@@ -168,6 +211,29 @@ class FamilyTests(unittest.TestCase):
                 self.assertEqual(scenario, family(random.Random(seed), seed))
                 self.assertTrue(fuzz.runnable(scenario), (name, seed))
                 self.assertTrue(any(op.get('read') for op in fuzz.render(scenario, 1)), (name, seed))
+
+
+class TransitionTests(unittest.TestCase):
+    def test_freezing_samples_both_sides_of_leaving_snow(self):
+        for seed in range(50):
+            ops = fuzz.render(families.freeze(random.Random(seed), seed), 0)
+            snow = next(i for i, op in enumerate(ops) if op.get('cmd', '').endswith(' powder_snow'))
+            air = next(i for i, op in enumerate(ops) if op.get('cmd', '').endswith(' air'))
+            for phase in (ops[snow + 1:air], ops[air + 1:]):
+                tick = next(i for i, op in enumerate(phase) if op['op'] == 'tick')
+                self.assertTrue(any(op.get('cmd', '').endswith(' TicksFrozen') for op in phase[tick + 1:]))
+
+    def test_the_rider_that_leaves_is_read_on_both_sides_of_dismount(self):
+        for seed in range(50):
+            ops = fuzz.render(families.ride(random.Random(seed), seed), 0)
+            commands = [op['cmd'] for op in ops if 'cmd' in op]
+            leave = next(cmd for cmd in commands if cmd.endswith(' dismount'))
+            rider = leave.split()[1]
+            before, after = commands[:commands.index(leave)], commands[commands.index(leave) + 1:]
+            self.assertTrue(any(cmd.startswith(f'/ride {rider} mount ') for cmd in before))
+            for phase in (before, after):
+                for path in ('Pos', 'Motion'):
+                    self.assertIn(f'/data get entity {rider} {path}', phase)
 
 
 class StackTests(unittest.TestCase):
@@ -801,6 +867,58 @@ class ShulkerHitTests(unittest.TestCase):
         ticks = [i for i, op in enumerate(ops) if op['op'] == 'tick']
         self.assertLess(ops.index(player_modes[0]), min(ticks))
         self.assertGreater(ops.index(player_modes[1]), max(ticks))
+
+
+class PlayerTests(unittest.TestCase):
+    scenario = {'family': 'player', 'seed': 1, 'player_at': [7.5, 0, 4.5], 'look': [0, 30], 'steps': [
+        {'k': 'use', 'at': [7, 0, 7], 'face': 1, 'cursor': [0.5, 1.0, 0.5]},
+        {'k': 'states', 'from': [6, 0, 6], 'to': [8, 1, 8], 'subject': 'use pot'},
+        {'k': 'read_player', 'path': 'Inventory', 'subject': 'use pot>player'}]}
+
+    def test_the_player_looks_at_the_block_and_leaves_nothing_for_the_next_scenario(self):
+        ops = fuzz.render(self.scenario, 0)
+        teleport = next(op['cmd'] for op in ops if op.get('cmd', '').startswith('/tp'))
+        use = next(i for i, op in enumerate(ops) if op['op'] == 'use_block')
+        x, y, z = ops[use]['pos']
+        self.assertEqual(teleport, f'/tp @a {x + 0.5} {y} {z - 2.5} 0 30')
+        after = [op.get('cmd', op['op']) for op in ops[use:]]
+        self.assertLess(after.index('close_menu'), after.index('/clear @s'))
+        self.assertIn('/ride @s dismount', after)
+        # `/item replace` stops after its one stack of air; `fill` empties every slot.
+        self.assertIn('/item fill entity @s enderchest.* with minecraft:air', after)
+
+    def test_every_player_action_is_in_the_family(self):
+        kinds = {step['k'] for seed in range(100) for step in families.FAMILIES['player'](random.Random(seed), seed)['steps']}
+        self.assertLessEqual({'use', 'break', 'interact', 'click', 'close'}, kinds)
+
+    def test_a_changed_block_state_is_a_divergence_at_its_place(self):
+        states = [{'cmd': '#block_states', 'messages': [], 'results': [], 'state': {'1 0 1': state}}
+                  for state in ('minecraft:comparator[powered=true]', 'minecraft:comparator[powered=false]')]
+        self.assertEqual(fuzz.compare(states[0], states[0]), [])
+        (path, vanilla, horizon), = fuzz.compare(*states)
+        self.assertIn('1 0 1', path)
+        self.assertNotEqual(vanilla, horizon)
+
+    def test_a_scenario_that_reads_only_block_states_still_shrinks(self):
+        only = {**self.scenario, 'steps': [{'k': 'tick', 'n': 3}, *self.scenario['steps'][:2]]}
+        self.assertTrue(fuzz.runnable(fuzz.reduce(only, {('drop', 0)})))
+        self.assertFalse(fuzz.runnable(fuzz.reduce(only, {('drop', 2)})))
+
+    def test_an_ender_chest_and_what_dropped_are_read_after_the_ticks_too(self):
+        for seed in range(400):
+            steps = families.FAMILIES['player'](random.Random(seed), seed)['steps']
+            tick = max(i for i, step in enumerate(steps) if step['k'] == 'tick')
+            after = steps[tick + 1:]
+            self.assertTrue(any(step['k'] == 'read_near' for step in after), seed)
+            if any(step.get('subject') == 'menu ender_chest' for step in steps):
+                self.assertTrue(any(step.get('path') == 'EnderItems' for step in after), seed)
+
+    def test_shrinking_keeps_where_the_player_looks(self):
+        reduced = fuzz.reduce(self.scenario, {('drop', 2)})
+        self.assertEqual((reduced['look'], len(reduced['steps'])), ([0, 30], 2))
+        self.assertEqual(fuzz.strip_scenario({**self.scenario, 'commands': []}), self.scenario)
+        with self.assertRaises(ValueError):
+            fuzz.validate_scenario({**self.scenario, 'look': [0]})
 
 
 class ReloadWitnessTests(unittest.TestCase):

@@ -275,6 +275,7 @@ def parse_callgrind_file(path: Path):
     funcs: dict = {}
     idmap: dict = {}
     current = None
+    call_cost = False
     for raw in path.read_text(errors="replace").splitlines():
         line = raw.strip()
         if line.startswith("events:"):
@@ -286,14 +287,22 @@ def parse_callgrind_file(path: Path):
         elif line.startswith("fn="):
             name, _ = _fn_ref(line[3:], idmap)
             current = name if name is not None else "?"
+            call_cost = False
         elif line.startswith("cfn="):
             _fn_ref(line[4:], idmap)  # definitions here name later fn= refs
+        elif line.startswith(("fe=", "fi=", "cob=", "cfi=", "cfl=")):
+            pass  # inlined files and call-target metadata keep the active fn
+        elif line.startswith("calls="):
+            call_cost = True
+        elif line.startswith(("pv=", "sim=", "jump=")):
             current = None
-        elif line.startswith(("fe=", "fi=")):
-            pass  # source-file change within a function: keep the active fn
-        elif line.startswith(("calls=", "cob=", "pv=", "sim=", "jump=")):
-            current = None
+            call_cost = False
         elif current is not None:
+            # Only the cost row following calls= is inclusive; later rows are
+            # the caller's own cost again. A row can omit its (zero) cost.
+            if call_cost and re.match(r"^(?:\*|[+-]?\d+)(?:\s|$)", line):
+                call_cost = False
+                continue
             # Compressed positions: `* cost`, `+n cost`, `-n cost`, `line cost`.
             m = re.match(r"^(?:\*|[+-]?\d+)\s+(\d+)", line)
             if m:

@@ -14,9 +14,8 @@ pub trait CriterionContext {
     fn conditions_json(&self) -> String;
 
     /// Whether `stack` passes the item predicate under `key` in the conditions, as the game's
-    /// own triggers read an `ItemPredicate`: `items` (an id, a list or a `#tag`), `count`, the
-    /// `potion_contents` and `damage` components, and the `enchantments` and `damage`
-    /// predicates; other components and predicates aren't checked. A missing key passes, as
+    /// own triggers read an `ItemPredicate`: `items` (an id, a list or a `#tag`), `count`, and
+    /// every entry of `components` and `predicates`. A missing key passes, as
     /// an absent `Optional<ItemPredicate>` does. Tag lookups use the target player's world.
     fn item(&self, key: &str, stack: &ItemStack) -> bool;
 

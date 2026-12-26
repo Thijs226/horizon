@@ -455,7 +455,7 @@ impl Game<'_> {
         stack: &ItemStack,
         power: f32,
         uncertainty: f32,
-        owner: Option<[i32; 4]>,
+        spawner_owner: Option<[i32; 4]>,
     ) {
         // Only a whole stack takes its ID along: two stacks never share one.
         let one = Self::one_of(stack);
@@ -494,7 +494,14 @@ impl Game<'_> {
             .and_then(|d| d.other("minecraft:can_break"))
             .and_then(horizon_client::projectiles::can_break_predicate);
         t.stack = one;
-        t.pickup = Pickup::Allowed;
+        // TridentItem.asProjectile allows pickup, but AbstractArrow.setOwner
+        // changes it to DISALLOWED for an OminousItemSpawner. A dispenser's
+        // ownerless projectile keeps ALLOWED.
+        t.pickup = if spawner_owner.is_some() {
+            Pickup::Disallowed
+        } else {
+            Pickup::Allowed
+        };
         let mut shot = horizon_client::projectiles::Projectile::new(
             horizon_client::projectiles::ProjectileKind::Trident { critical: false },
             at,
@@ -508,7 +515,7 @@ impl Game<'_> {
         if let Some(uuid) = shot.uuid {
             self.persist.uuids.insert(t.id, uuid);
         }
-        t.owner_uuid = owner;
+        t.owner_uuid = spawner_owner;
         self.tridents.push(t);
     }
     /// The thrower's `PLAYER_HURT_ENTITY` for a trident hit: run as the
@@ -721,6 +728,38 @@ impl Game<'_> {
             );
         }
         true
+    }
+    /// `AbstractArrow.stepMoveAndHit`'s `handlePortal`, once `t` has flown from `from` to `to`:
+    /// None when a portal takes it out of the level, else the trident, to go on with what it hit.
+    fn trident_past_portals(
+        &mut self,
+        index: usize,
+        mut t: ThrownTrident,
+        from: Vec3,
+        to: Vec3,
+    ) -> Option<ThrownTrident> {
+        let mut sections = std::mem::take(&mut self.portals.sections);
+        let way = (self.remote.is_none() && self.level_may_hold_portal(&mut sections))
+            .then(|| self.portal_in_flight(&t, from, to, None, &mut sections))
+            .flatten();
+        self.portals.sections = sections;
+        let Some(way) = way else {
+            return Some(t);
+        };
+        // The mods see it in the level, where it flew to.
+        let (id, velocity) = (t.id, t.velocity);
+        t.position = to;
+        self.tridents.insert(index.min(self.tridents.len()), t);
+        self.entity_section_step(id, from.components(), to.components());
+        if self.may_leave_by(id, way) || self.persist.removals.contains(&Target::Trident(id)) {
+            return None;
+        }
+        // A mod keeps it here. One it also moved or turned is done for this tick.
+        let index = (self.tridents.iter())
+            .position(|t| t.id == id && (t.position, t.velocity) == (to, velocity))?;
+        let mut t = self.tridents.remove(index);
+        t.position = from;
+        Some(t)
     }
     /// `Entity.applyEffectsFromBlocks`: apply movement effects before impact callbacks run.
     fn trident_block_effects(
@@ -1188,9 +1227,19 @@ impl Game<'_> {
                     );
                     (id, at)
                 });
+                let thrower = owner.map(|_| Who::Player).or(owner_who);
+                let to = hit_at.map_or(stop, |(_, at)| at);
+                self.trident_block_effects(&mut t, thrower, from, to);
+                // A portal on the way comes before what the trident hit, and before this tick's
+                // drag and gravity.
+                let Some(here) = self.trident_past_portals(i, t, from, to) else {
+                    if !self.persist.removals.contains(&Target::Trident(id)) {
+                        self.native_tick_post_one(&round, id, "minecraft:trident");
+                    }
+                    continue;
+                };
+                t = here;
                 let canceled_mob = if let Some((id, at)) = hit_at {
-                    let thrower = owner.map(|_| Who::Player).or(owner_who);
-                    self.trident_block_effects(&mut t, thrower, from, at);
                     let Some((back, canceled)) =
                         self.native_trident_impact(i, t, Some(id), [0; 3], [0; 3], at)
                     else {
@@ -1501,9 +1550,6 @@ impl Game<'_> {
                     // leave the world border on it instead), then
                     // `AbstractArrow.onHitBlock` on a hit. Block effects
                     // reach the clip location before onHitBlock backs off.
-                    let fire_to = border.map_or(end, |b| b.at);
-                    let thrower = owner.map(|_| Who::Player).or(owner_who);
-                    self.trident_block_effects(&mut t, thrower, from, fire_to);
                     // `hitTargetOrDeflectSelf` on the border: REVERSE at 0.2,
                     // no `onHit`, so no impact hook, sound or sticking.
                     let clip = if let Some(stop) = border {
@@ -1778,7 +1824,7 @@ impl Game<'_> {
                 * glam::Mat4::from_rotation_y((t.yaw - 90.0).to_radians())
                 * glam::Mat4::from_rotation_z((t.pitch + 90.0).to_radians());
             let l = self.trident_light(t);
-            if t.fire_ticks > 0 && seen {
+            if t.fire_ticks > 0 && seen && !self.entity_flames_hidden(t.id, "minecraft:trident") {
                 // The flames face the camera, turned round in the front view.
                 let fire_yaw =
                     if self.camera_type == horizon_client::camera::CameraType::ThirdPersonFront {
@@ -3033,12 +3079,12 @@ mod tests {
         });
     }
 
-    /// An ominous item spawner's trident is one item of its stack, and of two it has no ID of
-    /// its own. A guest who takes it is seen taking it: the ledger gives it an ID in the
-    /// guest's inventory at once, and nothing raises an alert.
+    /// An ominous item spawner's trident cannot be picked up. An ownerless
+    /// shot of one item from a stack of two can be: the ledger gives the item
+    /// an ID in the guest's inventory at once, and nothing raises an alert.
     #[test]
     #[ignore = "daily"]
-    fn provenance_a_guest_takes_a_spawners_trident_into_the_ledger() {
+    fn provenance_a_guest_cannot_take_a_spawners_trident_but_can_take_an_ownerless_one() {
         use crate::game::native_guest_turn_tests::with_guests;
         use horizon_core::provenance::{Actor, Loaded, Query, StackId};
 
@@ -3067,10 +3113,44 @@ mod tests {
             assert_eq!(game.tridents[0].stack.count, 1);
             assert!(!game.tridents[0].stack.stack_id.is_tracked());
 
-            // As `tick_tridents` does: the trident leaves the list, then the guest takes it.
             let catchers = game.trident_catchers();
             let by = catchers.iter().find(|c| c.guest == Some(12)).unwrap();
             let t = game.tridents.remove(0);
+            let before = game
+                .lan
+                .as_ref()
+                .unwrap()
+                .hub
+                .guest(12)
+                .unwrap()
+                .inventory
+                .clone();
+            assert_eq!(t.pickup, super::Pickup::Disallowed);
+            assert!(!game.trident_taken(&t, by));
+            assert_eq!(
+                game.lan.as_ref().unwrap().hub.guest(12).unwrap().inventory,
+                before
+            );
+
+            // TridentItem.asProjectile without an ominous owner, as used by a
+            // projectile dispenser: keep the original ledger pickup control.
+            let mut stack = super::ItemStack::new("minecraft:trident", 2);
+            let source = StackId::from_raw(sink.reserve(1).start);
+            stack.stack_id = source;
+            game.shoot_trident_item(
+                horizon_core::geometry::Vec3::new(0.5, 80.0, 0.5),
+                [0.0, -1.0, 0.0],
+                &stack,
+                1.1,
+                6.0,
+                None,
+            );
+            let t = game.tridents.remove(0);
+            assert_eq!(t.pickup, super::Pickup::Allowed);
+            assert_eq!(t.owner_uuid, None);
+            assert_eq!(t.stack.count, 1);
+            assert!(!t.stack.stack_id.is_tracked());
+            // As tick_tridents does: remove it from the list before taking it.
             assert!(game.trident_taken(&t, by));
             let hub = &game.lan.as_ref().unwrap().hub;
             let inventory = &hub.guest(12).unwrap().inventory;

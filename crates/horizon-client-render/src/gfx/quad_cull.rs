@@ -18,11 +18,24 @@
 //! place (a face and the overlay drawn over it) always go in the same phase, in order.
 //!
 //! Where the buffer has no room for a chunk's choice, the chunk is drawn whole.
+//!
+//! On a discrete GPU every frame with enough quads culls them. On an integrated one the
+//! compute shares the chip with the vertex work it saves, so frames with and without it are
+//! timed in turns there and the faster way is taken (`tune`).
 
-use super::{arena::Arena, flat::Flat, pack_timing::PassTiming, upload::Uploads};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU8, Ordering},
+use super::{
+    arena::Arena,
+    flat::Flat,
+    pack_timing::PassTiming,
+    tune::{Key, QUADS, Tune},
+    upload::Uploads,
+};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::Instant,
 };
 
 /// Quads in a chunk at most: its draw's indices are within 16 bits.
@@ -268,8 +281,22 @@ fn split(
     (list, runs, first_runs, first_chunks)
 }
 
+/// How a device that can cull quads does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Mode {
+    /// In every frame the gate lets through.
+    Always,
+    /// In those frames where timing them both ways found it faster (`tune`).
+    Measured,
+}
+
 pub struct QuadCull {
     pub(super) gate: Gate,
+    /// `Mode::Measured`'s choice.
+    tune: Option<Tune>,
+    /// Whether the tuner has this frame cull, and the mark its GPU time comes back with.
+    on: bool,
+    mark: Option<u32>,
     first: wgpu::ComputePipeline,
     second: wgpu::ComputePipeline,
     globals_layout: wgpu::BindGroupLayout,
@@ -335,21 +362,31 @@ fn entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntr
     }
 }
 
-/// Where it is on: `HORIZON_QUAD_CULL=1` or `0` says, else on discrete NVIDIA and AMD
-/// GPUs under Vulkan, where the vertex work it saves is far past the compute it costs.
-pub(super) fn wanted(info: &wgpu::AdapterInfo, device: &wgpu::Device) -> bool {
+/// Whether and how: `HORIZON_QUAD_CULL=1`, `0` or `measure` says. Else, under Vulkan, always
+/// on discrete NVIDIA and AMD GPUs, where the vertex work it saves is far past the compute it
+/// costs, and where it measures faster on integrated AMD and Intel GPUs.
+pub(super) fn wanted(info: &wgpu::AdapterInfo, device: &wgpu::Device) -> Option<Mode> {
     let limits = device.limits();
     if limits.max_storage_buffers_per_shader_stage < 8 || limits.max_bind_groups < 4 {
-        return false;
+        return None;
     }
     match std::env::var("HORIZON_QUAD_CULL").as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => {
-            info.backend == wgpu::Backend::Vulkan
-                && info.device_type == wgpu::DeviceType::DiscreteGpu
-                && matches!(info.vendor, 0x10de | 0x1002)
-        }
+        Ok("0") => None,
+        Ok("1") => Some(Mode::Always),
+        Ok("measure") => Some(Mode::Measured),
+        _ => default_mode(info),
+    }
+}
+
+fn default_mode(info: &wgpu::AdapterInfo) -> Option<Mode> {
+    use wgpu::DeviceType::{DiscreteGpu, IntegratedGpu};
+    if info.backend != wgpu::Backend::Vulkan {
+        return None;
+    }
+    match (info.device_type, info.vendor) {
+        (DiscreteGpu, 0x10de | 0x1002) => Some(Mode::Always),
+        (IntegratedGpu, 0x1002 | 0x8086) => Some(Mode::Measured),
+        _ => None,
     }
 }
 
@@ -360,10 +397,11 @@ impl QuadCull {
         device: &wgpu::Device,
         terrain: &str,
         hiz: &wgpu::BindGroupLayout,
+        mode: Mode,
     ) -> Option<Self> {
         let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let cull = Self::build(device, terrain, hiz);
+        let cull = Self::build(device, terrain, hiz, mode);
         let validation = pollster::block_on(validation.pop());
         let memory = pollster::block_on(memory.pop());
         if let Some(e) = validation.or(memory) {
@@ -373,7 +411,12 @@ impl QuadCull {
         Some(cull)
     }
 
-    fn build(device: &wgpu::Device, terrain: &str, hiz: &wgpu::BindGroupLayout) -> Self {
+    fn build(
+        device: &wgpu::Device,
+        terrain: &str,
+        hiz: &wgpu::BindGroupLayout,
+        mode: Mode,
+    ) -> Self {
         use wgpu::BufferBindingType::{Storage, Uniform};
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Quad culling"),
@@ -435,6 +478,9 @@ impl QuadCull {
         let storage = wgpu::BufferUsages::STORAGE;
         Self {
             gate: Gate::default(),
+            tune: (mode == Mode::Measured).then(|| Tune::new(&QUADS)),
+            on: false,
+            mark: None,
             first: pipeline("cull_first"),
             second: pipeline("cull_second"),
             globals_layout,
@@ -482,6 +528,38 @@ impl QuadCull {
             run_list: Vec::new(),
             first_runs: 0,
             first_chunks: 0,
+        }
+    }
+
+    /// Before every frame: an abandoned one may have left its choice and mark.
+    pub(super) fn begin_frame(&mut self) {
+        self.on = false;
+        self.mark = None;
+    }
+
+    /// Before a frame that could cull quads: whether it should, which also forces `cull`'s
+    /// section test. Where measured, this is one frame of the tuner's.
+    pub(super) fn wants(&mut self, key: Key, now: Instant) -> bool {
+        if !self.gate.on() {
+            return false;
+        }
+        let Some(tune) = &mut self.tune else {
+            return true;
+        };
+        self.mark = tune.frame(key, now);
+        self.on = tune.on();
+        self.on
+    }
+
+    /// Whether the tuner lets this frame cull, after `wants`.
+    pub(super) fn allowed(&self) -> bool {
+        self.tune.is_none() || self.on
+    }
+
+    /// The GPU time of a marked frame, this one's or another tuner's.
+    pub(super) fn sample(&mut self, mark: u32, ms: f32) {
+        if let Some(tune) = &mut self.tune {
+            tune.sample(mark, ms);
         }
     }
 
@@ -548,11 +626,14 @@ impl QuadCull {
     }
 
     /// After each world frame: a while without culling lets go of the pages, so a page the
-    /// arena retired is not kept alive by a binding.
-    pub(super) fn end_frame(&mut self, culled: bool) {
+    /// arena retired is not kept alive by a binding. Returns the mark to time this frame with,
+    /// if it is one of a trial and was drawn the way the trial asked.
+    pub(super) fn end_frame(&mut self, culled: bool) -> Option<u32> {
         if self.gate.idle(culled) {
             self.release();
         }
+        let on = std::mem::take(&mut self.on);
+        self.mark.take().filter(|_| culled == on)
     }
 
     /// The frame's chunks and buffers, and phase 1's pass, recorded before the world pass.
@@ -913,6 +994,29 @@ mod tests {
         }
         assert!(!gate.listed(0));
         assert!(!gate.listed(super::MIN_QUADS - 1));
+    }
+
+    #[test]
+    fn only_vulkan_gpus_cull_and_integrated_ones_only_as_measured() {
+        use super::{Mode, default_mode};
+        use wgpu::{Backend, DeviceType};
+        let mode = |backend, device_type, vendor| {
+            let mut info = wgpu::AdapterInfo::new(device_type, backend);
+            info.vendor = vendor;
+            default_mode(&info)
+        };
+        let (vulkan, discrete, shared) = (
+            Backend::Vulkan,
+            DeviceType::DiscreteGpu,
+            DeviceType::IntegratedGpu,
+        );
+        assert_eq!(mode(vulkan, discrete, 0x10de), Some(Mode::Always));
+        assert_eq!(mode(vulkan, shared, 0x1002), Some(Mode::Measured));
+        assert_eq!(mode(vulkan, shared, 0x8086), Some(Mode::Measured));
+        assert_eq!(mode(vulkan, shared, 0x10de), None);
+        assert_eq!(mode(Backend::Gl, shared, 0x8086), None);
+        assert_eq!(mode(Backend::Dx12, discrete, 0x10de), None);
+        assert_eq!(mode(vulkan, DeviceType::Cpu, 0x10005), None);
     }
 
     #[test]

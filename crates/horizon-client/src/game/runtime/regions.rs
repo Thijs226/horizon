@@ -1399,6 +1399,7 @@ impl Game<'_> {
         // The native mods' open world: the same handles, delayed tasks, HTTP queue and detached command replies on every thread.
         self.native_lifecycle
             .share_world_from(&from.native_lifecycle);
+        self.refresh_prediction_epoch();
         self.native_commands.replies = from.native_commands.replies.clone();
         self.world_flat = from.world_flat;
         self.world_debug = from.world_debug;
@@ -1444,17 +1445,17 @@ impl Game<'_> {
     /// What a command is parsed against, as the server's game has it: the command tree and the registries (item
     /// ids, effects, recipes, functions, loot tables...). A region runs its players' commands itself, so
     /// `/give Bob minecraft:diamond` must find the item there. Built once by the server and copied when a
-    /// table it holds has a different size (a datapack reload), not at every lend.
+    /// datapack reload changes the server's revision, not at every lend.
     fn copy_command_tables_from(&mut self, from: &Game<'_>) {
         // The functions a command runs (`/function`, a command block's), loaded by the server's game.
-        self.fns.share_from(&from.fns);
+        let fns_changed = self.fns.share_from(&from.fns);
         let (a, b) = (&self.ui.registries, &from.ui.registries);
         let same = a.items.len() == b.items.len()
             && a.functions.len() == b.functions.len()
             && a.recipes.len() == b.recipes.len()
             && a.loot_tables.len() == b.loot_tables.len()
             && a.effects.len() == b.effects.len();
-        if same && !a.items.is_empty() {
+        if same && !fns_changed && !a.items.is_empty() {
             return;
         }
         let permission = self.ui.registries.permission;
@@ -3257,6 +3258,14 @@ impl Game<'_> {
                 self.regions.resident.insert(dim, set);
                 continue;
             }
+            let mut workers: Vec<_> = set
+                .games
+                .iter_mut()
+                .filter(|slot| !slot.stopped)
+                .filter_map(|slot| slot.game.as_deref_mut())
+                .filter(|w| w.region_write_allowed())
+                .collect();
+            self.stop_handover(&mut workers, &set.shared);
             for slot in &mut set.games {
                 if let Some(w) = slot.game.as_deref_mut() {
                     for (_, parcel) in w.take_arrivals_by(|_, _| Some(())) {
@@ -3336,20 +3345,20 @@ impl Game<'_> {
         // What the blocks spawned (a dispensed minecart, a lit TNT, a placed boat) joins before entities tick.
         self.native_joins_flush(false, 0);
         self.lan_mark_synced();
+        // Arrivals join before both entity-pass cutoffs, as in `tick_world`.
+        self.tick_portal_arrivals();
         self.ticked_entities_through = self.next_entity;
         self.begin_ordered_ticks();
         self.tick_paintings();
         self.tick_item_frames();
         self.tick_explicit_knots();
         self.tick_summoned_eyes();
+        // Each vehicle, stand, rocket, TNT and orb handles its portal as its own tick opens, as in `tick_world`.
+        self.handle_vehicle_portals();
         self.ordered_before(super::ordered_tick::Batch::ArmorStands)?;
         let late_stands = self.late_armor_stand_joins();
         self.tick_armor_stands_if(|a| !late_stands.contains(&a.join))?;
         self.tick_cushions();
-        // The arrivals in its own ground land before its entities tick, and each vehicle handles its portal as
-        // its own tick opens, as the server's tick does (`tick_world`).
-        self.tick_portal_arrivals();
-        self.handle_vehicle_portals();
         self.ordered_before(super::ordered_tick::Batch::Boats)?;
         self.tick_boats();
         self.ordered_before(super::ordered_tick::Batch::Carts)?;
@@ -6881,7 +6890,7 @@ pub(super) mod tests {
 
     /// Sets up a single worker region over a 3x3 lit chunk grid around `(0, 0)` with guests resident,
     /// pausing chunk streaming so synthetic test chunks stay loaded while `tick_region_phases()` runs.
-    pub(super) fn with_worker_region(
+    pub(in crate::game) fn with_worker_region(
         dim: Dim,
         test: impl FnOnce(&mut Game<'_>, Arc<Spares>) + Send + 'static,
     ) {

@@ -216,13 +216,6 @@ def main():
     if args.loaded_fixture:
         for name in ['client_config.json', 'rust-client-config.json']:
             (build / name).unlink(missing_ok=True)
-    if args.prepare:
-        lab.prepare()
-    lock, jars, libraries = base.verify_artifacts()
-    oracle = lab.ROOT / 'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaCommandExecOracle.java'
-    classes = build / 'classes'
-    classes.mkdir(exist_ok=True)
-    dependency_path = os.pathsep.join(map(str, libraries))
 
     def run(command, name, **kw):
         with (build / (name + '.log')).open('w', encoding='utf-8') as log:
@@ -535,6 +528,16 @@ def main():
         groups = [('setup', corpus_module.group_setup()),
                   *[(name, ops) for name, ops in json.loads(args.groups_file.read_text(encoding='utf-8'))]]
     script = assemble(groups, args.unsynced_randoms)
+    if not any(records(op) for op in script):
+        parser.error('no recorded operations in the selected script; check --only or --groups-file')
+    if args.prepare:
+        lab.prepare()
+    lock, jars, libraries = base.verify_artifacts()
+    oracle = lab.ROOT / 'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaCommandExecOracle.java'
+    classes = build / 'classes'
+    classes.mkdir(exist_ok=True)
+    dependency_path = os.pathsep.join(map(str, libraries))
+
     # docs/parity-workflow.md "Randoms that repeat": both engines' unseeded randoms repeat for a script that syncs them.
     synced = any(op['op'] == 'sync_randoms' for op in script)
     script_path = build / 'script.jsonl'
@@ -736,7 +739,7 @@ def main():
     failed_positions = set()
     for position, (v, r) in enumerate(zip(vanilla, rust)):
         assert v['cmd'] == r['cmd'], (v['cmd'], r['cmd'])
-        kind = ('strict_record' if v != r else None) if args.merchant_gate_fixture or args.merchant_crafted_fixture or args.merchant_restock_fixture else compare(v, r, recorded_ops[position].get('comparison'))
+        kind = compare_strict(v, r) if args.merchant_gate_fixture or args.merchant_crafted_fixture or args.merchant_restock_fixture else compare(v, r, recorded_ops[position].get('comparison'))
         if kind:
             failed_positions.add(position)
             mismatches.append({'kind': kind, 'cmd': v['cmd'], 'vanilla': v, 'rust': r})
@@ -758,7 +761,7 @@ def main():
               'commands': total, 'mismatches': len(mismatches), 'groups': summary,
               'comparison_overrides': [
                   {'cmd': op['cmd'], 'comparison': op['comparison'],
-                   'vanilla_results': v['results'], 'rust_results': r['results']}
+                   'vanilla_results': v.get('results'), 'rust_results': r.get('results')}
                   for op, v, r in zip(recorded_ops, vanilla, rust) if op.get('comparison')],
               'vanilla_help_projection': {
                   'excluded_native_roots': sorted(HORIZON_ONLY_COMMAND_ROOTS),
@@ -778,7 +781,7 @@ ALWAYS_RECORDED_OPS = frozenset({
     'falling', 'destroy_progress', 'weather_state', 'chunk_ready',
     'server_distances', 'map_state', 'frame_map_state', 'light',
     'player_state', 'player_loop', 'mob_anger', 'mob_repellent', 'projectile_saved_type',
-    'raid_state', 'menu_state', 'craft_menu_state', 'map_files',
+    'raid_state', 'menu_state', 'craft_menu_state', 'map_files', 'block_states',
     'merchant_state', 'merchant_saved_stats',
 })
 
@@ -996,6 +999,30 @@ def vanilla_help(record):
     return {**record, 'messages': kept, 'results': [[True, results[0][1] - len(excluded)]]}
 
 
+def json_values_equal(left, right):
+    """JSON booleans differ from numbers, but equivalent numeric spellings still match."""
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(json_values_equal(left[key], right[key]) for key in left)
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(json_values_equal(a, b) for a, b in zip(left, right))
+    return isinstance(left, bool) == isinstance(right, bool) and left == right
+
+
+def valid_callbacks(results):
+    """The oracle's callback records are pairs of (boolean success, integer value)."""
+    return isinstance(results, list) and all(
+        isinstance(pair, list) and len(pair) == 2 and type(pair[0]) is bool and type(pair[1]) is int
+        for pair in results
+    )
+
+
+def compare_strict(v, r):
+    """Merchant fixtures compare whole raw records, without the default message masks."""
+    if not valid_callbacks(v.get('results')) or not valid_callbacks(r.get('results')) or not json_values_equal(v, r):
+        return 'strict_record'
+    return None
+
+
 def compare(v, r, comparison=None):
     # Explicit per-operation scope retains all raw feedback/results in the JSON
     # and report. The default still compares exact feedback, styles and results.
@@ -1010,12 +1037,18 @@ def compare(v, r, comparison=None):
             return 'vanilla_help'
     elif comparison is not None:
         raise ValueError(f'unknown command comparison: {comparison}')
-    if v.get("state") != r.get("state"):
+    if not json_values_equal(v.get("state"), r.get("state")):
         return "state"
     if masked(v) != masked(r):
         return 'messages'
-    if v['results'] != r['results']:
-        if v['cmd'].startswith('/debug stop'):
+    left, right = v.get('results'), r.get('results')
+    if not valid_callbacks(left) or not valid_callbacks(right):
+        return 'results'
+    if left != right:
+        # Debug stop reports a wall-clock-dependent value, not different callback
+        # success flags or a different number of callbacks.
+        if v['cmd'].startswith('/debug stop') and len(left) == len(right) and all(
+                a[0] and b[0] for a, b in zip(left, right)):
             return None
         return 'results'
     return None
@@ -1023,7 +1056,9 @@ def compare(v, r, comparison=None):
 
 def render(record):
     lines = [''.join(span[0] for span in m) for m in record['messages']]
-    return json.dumps({'messages': lines, 'styles': [[span[1] for span in m] for m in record['messages']], 'results': record['results']}, ensure_ascii=False)
+    # Missing callback fields are already mismatches; keep reporting them. The
+    # untouched raw rows in mismatches.jsonl retain missing versus explicit null.
+    return json.dumps({'messages': lines, 'styles': [[span[1] for span in m] for m in record['messages']], 'results': record.get('results')}, ensure_ascii=False)
 
 
 if __name__ == '__main__':

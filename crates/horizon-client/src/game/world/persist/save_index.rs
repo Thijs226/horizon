@@ -83,7 +83,7 @@ impl SaveIndex {
         for riders in index.riders_by_mount.values_mut() {
             riders.sort_by_key(|&(order, id, _)| (order, id));
         }
-        for (&vehicle, slots) in &game.persist.passenger_slots {
+        for (&vehicle, slots) in game.persist.passenger_slots.iter() {
             for slot in slots {
                 if let PassengerSlot::Live(rider) = slot {
                     let vehicles = index.slot_vehicles.entry(*rider).or_default();

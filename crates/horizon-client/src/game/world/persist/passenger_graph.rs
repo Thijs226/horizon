@@ -15,8 +15,13 @@ impl Game<'_> {
 }
 
 pub(super) fn take_passengers(tag: &mut Tag) -> Option<Tag> {
+    take_riders(tag, "Passengers")
+}
+
+/// What `tag` has under `key`, one of the [`entity_nbt::rider_keys`].
+pub(super) fn take_riders(tag: &mut Tag, key: &str) -> Option<Tag> {
     if let Tag::Compound(c) = tag {
-        c.remove(&"Passengers".into())
+        c.remove(&key.into())
     } else {
         None
     }
@@ -94,15 +99,15 @@ impl Game<'_> {
     /// `link_loaded_passenger` made, so a slot-linked boat, cart or primed
     /// TNT rides that vehicle even before residency publishes it.
     pub(in crate::game) fn slot_passenger_vehicle(&self, id: u32) -> Option<u32> {
-        self.persist
-            .passenger_slots
-            .iter()
-            .find_map(|(&vehicle, slots)| {
-                slots
-                    .iter()
-                    .any(|slot| matches!(slot, PassengerSlot::Live(rider) if *rider == id))
-                    .then_some(vehicle)
-            })
+        self.persist.passenger_slots.vehicle(id)
+    }
+
+    /// Whether a server's boat or cart rides something: such a vehicle rides through its slot only.
+    pub(in crate::game) fn vehicle_rides(&self, id: u32) -> bool {
+        self.remote.is_none()
+            && self
+                .slot_passenger_vehicle(id)
+                .is_some_and(|vehicle| self.passenger_object_present(vehicle))
     }
 
     /// Merge fresh riders by boarding order only on mixed vehicles. The
@@ -271,8 +276,15 @@ impl Game<'_> {
                 }
                 continue;
             }
+            // Whoever rode one that is in the level already rides `vehicle` itself.
+            if let Some(rest) = self.rest_of_general_tree(&tag) {
+                log::warn!("loading the saved {kind} on a vehicle without those of it that are live");
+                self.load_passengers(vehicle, Tag::List(rest));
+                continue;
+            }
             let is_mob = self.res.mob_types().contains_key(&kind);
-            if !is_mob && entity_nbt::uuid(&tag).is_some_and(|u| self.target_with_uuid(u).is_some())
+            if !is_mob
+                && entity_nbt::uuid(&tag).is_some_and(|u| self.target_with_uuid(u).is_some())
             {
                 // Non-mob disk duplicates retain their saved slot, not a new resident.
                 self.persist
@@ -455,7 +467,13 @@ impl Game<'_> {
             with_entity_mut!(self, handle, entity => {
                 if entity.id() == id {
                     entity.set_position(at);
-                    *entity.velocity_mut() = horizon_core::geometry::Vec3::ZERO;
+                    // These start their riding tick from rest and keep the motion it leaves.
+                    if !matches!(
+                        target,
+                        Target::Stand(_) | Target::Boat(_) | Target::Cart(_)
+                    ) {
+                        *entity.velocity_mut() = horizon_core::geometry::Vec3::ZERO;
+                    }
                 }
             });
         }

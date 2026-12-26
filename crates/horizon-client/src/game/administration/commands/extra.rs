@@ -182,7 +182,8 @@ pub(in crate::game) struct CommandExtras {
     pub waypoint_icons: HashMap<Target, Icon>,
     /// `/datapack disable vanilla` took the built-in pack out of the selection.
     pub vanilla_disabled: bool,
-    /// The waypoint manager's tracked transmitters (None until first used).
+    /// The tracked transmitters of every level (None until first used), but a hosted
+    /// world's players: `LanHost::waypoints` tracks those.
     pub waypoints: Option<Vec<Target>>,
     /// Entities whose waypoint transmit range changed since they last ticked.
     pub waypoint_dirty: Vec<Target>,
@@ -366,11 +367,6 @@ impl Game<'_> {
 
     /// A living entity's `waypoint_transmit_range` (`isTransmittingWaypoint`).
     fn transmit_range(&mut self, t: Target) -> f64 {
-        if matches!(t, Target::Guest(_)) {
-            return self
-                .for_player(t, |g| g.transmit_range(Target::Player))
-                .unwrap_or(0.0);
-        }
         if t == Target::Player {
             return self
                 .player
@@ -392,35 +388,57 @@ impl Game<'_> {
             None => 0.0,
         }
     }
-    /// `ServerWaypointManager.transmitters()`: the tracked set. The player
-    /// joins tracked when transmitting; a changed range takes effect when the
-    /// entity next ticks (`LivingEntity.onAttributeUpdated`), and
-    /// `/waypoint modify` re-tracks its waypoint whatever its range.
+    /// The tracked set but a host's players: a player with no host joins tracked
+    /// when transmitting; a changed range takes effect when the entity next ticks
+    /// (`LivingEntity.onAttributeUpdated`), and `/waypoint modify` re-tracks its
+    /// waypoint whatever its range.
     fn refresh_waypoint_transmitters(&mut self) {
         let mut tracked = self.cmds.waypoints.take().unwrap_or_else(|| {
-            if self.transmit_range(Target::Player) > 0.0 {
-                vec![self.waypoint_target(Target::Player)]
+            if self.lan.is_none() && self.transmit_range(Target::Player) > 0.0 {
+                vec![Target::Player]
             } else {
                 Vec::new()
             }
         });
-        tracked.retain(|t| self.target_position(*t).is_some());
+        // An entity of another level has no position here, but is still tracked there.
+        tracked.retain(|t| {
+            self.target_position(*t).is_some() || self.resident_target_dimension(*t).is_some()
+        });
         self.cmds.waypoints = Some(tracked);
     }
 
+    /// `ServerWaypointManager.transmitters()` of the level in place.
     fn waypoint_transmitters(&mut self) -> Vec<Target> {
         self.refresh_waypoint_transmitters();
-        self.cmds
-            .waypoints
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .copied()
-            .map(|t| match t {
-                Target::Guest(conn) if self.lan_acting == Some(conn) => Target::Player,
-                _ => t,
-            })
-            .collect()
+        let mut found = Vec::new();
+        let level = self.dim.id();
+        if let Some(host) = self.lan.as_ref()
+            && let Some(manager) = host.waypoints.get(level)
+        {
+            found.extend(
+                host.hub
+                    .online_players()
+                    .filter(|g| g.dimension == level && manager.tracks(g.uuid))
+                    .map(|g| match self.lan_acting {
+                        Some(conn) if conn == g.conn => Target::Player,
+                        _ => Target::Guest(g.conn),
+                    }),
+            );
+        }
+        // With no host the player is in the level the command came from.
+        let player_here = self.lan.is_none()
+            && self
+                .command_source
+                .is_none_or(|s| s.origin_dimension == self.dim);
+        let tracked = self.cmds.waypoints.as_deref().unwrap_or_default();
+        found.extend(tracked.iter().copied().filter(|t| {
+            if t.is_player() {
+                player_here
+            } else {
+                self.target_position(*t).is_some()
+            }
+        }));
+        found
     }
     /// The waypoint part of a living entity's tick: dirty transmit ranges
     /// track or untrack it.
@@ -431,6 +449,9 @@ impl Game<'_> {
         }
         self.refresh_waypoint_transmitters();
         for t in dirty {
+            if t.is_player() && self.lan.is_some() {
+                continue;
+            }
             let on = self.transmit_range(t) > 0.0;
             if let Some(tracked) = self.cmds.waypoints.as_mut() {
                 tracked.retain(|x| *x != t);
@@ -494,16 +515,11 @@ impl Game<'_> {
                 };
                 // getFeedbackDisplayName().copy().withStyle(color): the
                 // waypoint colour replaces the team colour of the name.
-                let name = match (
-                    *t,
-                    self.score
-                        .board
-                        .players_team(super::super::chat::PLAYER_NAME),
-                ) {
+                let name = match (*t, self.score.board.players_team(self.acting_player_name())) {
                     (Target::Player, Some(team)) => {
                         let mut n = Text::empty();
                         n.push(horizon_client::scoreboard::comp_text(&team.prefix));
-                        n.push(super::super::chat::PLAYER_NAME);
+                        n.push(self.acting_player_name());
                         n.push(horizon_client::scoreboard::comp_text(&team.suffix));
                         n
                     }
@@ -569,13 +585,19 @@ impl Game<'_> {
             // icon when saving the guest, not into whichever compound is here now.
             if let Some(host) = self.lan.as_mut() {
                 host.hub.update_guest(conn, |g| g.waypoint_icon = icon);
+                if let Some(g) = host.hub.guest(conn) {
+                    host.waypoints
+                        .entry(g.dimension.to_string())
+                        .or_default()
+                        .retrack(g.uuid);
+                }
             }
-        } else {
-            if t == Target::Player {
-                Self::save_waypoint_icon(&icon, &mut self.level.player_extra);
-            }
-            self.cmds.waypoint_icons.insert(t, icon);
+            return;
         }
+        if t == Target::Player {
+            Self::save_waypoint_icon(&icon, &mut self.level.player_extra);
+        }
+        self.cmds.waypoint_icons.insert(t, icon);
         self.refresh_waypoint_transmitters();
         if let Some(tracked) = self.cmds.waypoints.as_mut() {
             tracked.retain(|x| *x != t);
@@ -1673,3 +1695,7 @@ mod perf_command_tests;
 
 #[cfg(test)]
 mod kick_selector_tests;
+
+#[cfg(test)]
+#[path = "waypoint_list_tests.rs"]
+mod waypoint_list_tests;

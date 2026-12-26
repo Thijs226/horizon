@@ -1436,8 +1436,7 @@ fn set_hdr(g: &mut crate::graphics::Graphics, hdr: HdrMode) {
 
 fn set_graphics_api(s: &mut Settings, api: GraphicsApi) {
     s.horizon.api = api;
-    s.horizon.watchdog_api = None;
-    s.horizon.watchdog_driver = None;
+    s.horizon.clear_api_holds();
     s.file.set_name(
         "preferredGraphicsBackend",
         match api {
@@ -1883,7 +1882,13 @@ fn row(setting: Setting, s: &Settings, out: &EffectiveOutput) -> Row<Item> {
     let default = (blocked.is_none() && item.has_default())
         .then(|| DEFAULTS.with(|d| self::value(item, d, out).1));
     let about = lang::get(setting.text);
-    let chosen = if item == Item::Vanilla(Opt::RenderDistance) && s.render_distance > 48 {
+    let chosen = if item == Item::Horizon(H::GraphicsApi)
+        && s.horizon.api == GraphicsApi::Auto
+        && (!s.horizon.lost_drivers.is_empty() || s.horizon.watchdog_api.is_some())
+        && let Some(api) = out.api
+    {
+        lang::tr("horizon.graphics.crash_switch", &[&api.label()])
+    } else if item == Item::Vanilla(Opt::RenderDistance) && s.render_distance > 48 {
         lang::tr(MESH_MEMORY, &[&estimated_mesh_memory_gb(s.render_distance)])
     } else {
         lang::get(description(item, s, out, setting.text))
@@ -2677,6 +2682,30 @@ mod tests {
         assert!(s.extras.fullbright);
         s.fullbright_held = false;
         assert!(listed(&s, fullbright));
+    }
+
+    #[test]
+    fn auto_explains_the_active_backend_after_a_graphics_crash_until_reselected() {
+        let mut s = Settings::default();
+        s.horizon.lost_drivers.push("Dx12 gpu".into());
+        let output = EffectiveOutput {
+            api: Some(GraphicsApi::OpenGl),
+            ..NONE
+        };
+        let setting = rows()
+            .into_iter()
+            .flat_map(|(_, groups)| groups)
+            .flat_map(|(_, rows)| rows)
+            .find(|r| r.item == Item::Horizon(H::GraphicsApi))
+            .unwrap();
+        lang::scoped(lang::Language::load(&[], "en_us"), || {
+            assert_eq!(
+                super::row(setting, &s, &output).chosen.as_deref(),
+                Some("Horizon switched to OpenGL after graphics crashes.")
+            );
+            set_graphics_api(&mut s, GraphicsApi::Auto);
+            assert!(super::row(setting, &s, &output).chosen.is_none());
+        });
     }
 
     /// The strip says what a row does, what its chosen value does where that differs, and why a
@@ -3751,10 +3780,12 @@ mod tests {
         assert!(s.horizon.hdr_failed_start.is_none());
         assert!(s.horizon.safe_start.is_none());
 
+        s.horizon.lost_drivers.push("driver".into());
         s.horizon.watchdog_api = Some(GraphicsApi::OpenGl);
         s.horizon.watchdog_driver = Some("driver".into());
         set_key(&mut s, "graphicsApi", "vulkan").unwrap();
         assert_eq!(s.horizon.api, GraphicsApi::Vulkan);
+        assert!(s.horizon.lost_drivers.is_empty());
         assert!(s.horizon.watchdog_api.is_none());
         assert!(s.horizon.watchdog_driver.is_none());
         assert_eq!(s.file.name("preferredGraphicsBackend"), "vulkan");

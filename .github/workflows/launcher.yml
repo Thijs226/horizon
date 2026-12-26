@@ -58,6 +58,7 @@ on:
       - 'crates/horizon-mod-source/**'
       - 'crates/horizon-mod-surface/**'
       - 'crates/horizon-mod-vocab/**'
+      - 'crates/horizon-modrinth/**'
       - 'crates/horizon-perf-format/**'
       - 'crates/horizon-platform/**'
       - 'crates/horizon-port-pack/**'
@@ -134,6 +135,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          filter: blob:none
       - id: mode
         # Off main every run is a dry run (a launcher branch's push only builds), and main=false: the build signs and
         # takes main's runner only on main. Compared in the shell, case-sensitively: an expression's == ignores case,
@@ -341,6 +343,120 @@ jobs:
             macOS) others=$(otool -L "$file" | tail -n +2 | awk '{print $1}' | grep -v -E '^(/usr/lib/|/System/Library/)' || true)
                    [[ -z "$others" ]] || { echo "::error::links $others"; exit 1; } ;;
           esac
+      # For the smoke job, which runs the game this launcher installs: never here, where that game could
+      # rewrite what gets packaged and signed.
+      - name: The launcher, for the smoke job
+        run: rm -rf smoke-bin && mkdir smoke-bin && cp "$BIN/${{ matrix.binary }}" smoke-bin/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: smoke-${{ matrix.name }}
+          path: launcher/smoke-bin/*
+          retention-days: 3
+      - name: The signing keychain, unlocked
+        if: >-
+          needs.decide.outputs.main == 'true' && needs.decide.outputs.hosted_macos != 'true'
+          && runner.os == 'macOS' && vars.MACOS_SIGN_IDENTITY != ''
+        env:
+          MACOS_SIGN_IDENTITY: ${{ vars.MACOS_SIGN_IDENTITY }}
+        run: ../packaging/macos/keychain.sh unlock
+      - name: Package
+        env:
+          MACOS_SIGN_IDENTITY: >-
+            ${{ needs.decide.outputs.main == 'true' && (!matrix.mac || needs.decide.outputs.hosted_macos != 'true')
+                && vars.MACOS_SIGN_IDENTITY || '' }}
+        run: |
+          rm -rf dist out && mkdir -p out
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            # Horizon.app, zipped (self-update) and in a .dmg (installer), signed (and notarized with
+            # Developer ID): packaging/macos.
+            python3 -m venv "$RUNNER_TEMP/dmg" && "$RUNNER_TEMP/dmg/bin/pip" install --quiet dmgbuild==1.6.5
+            version=${HORIZON_LAUNCHER_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}
+            DMGBUILD="$RUNNER_TEMP/dmg/bin/dmgbuild" ../packaging/macos/package.sh "$BIN/${{ matrix.binary }}" "$version" out ${{ matrix.mac_arch }}
+            rm -rf out/Horizon.app
+          else
+            version=${HORIZON_LAUNCHER_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}
+            if [[ "$RUNNER_OS" == "Linux" ]]; then
+              # The .tar.gz below is what the launcher updates itself from; the AppImage is what a
+              # player downloads and double-clicks, and it replaces itself instead
+              # (packaging/linux/appimage.sh, launcher/src/backend.rs).
+              ../packaging/linux/appimage.sh "$BIN/${{ matrix.binary }}" "$version" out
+            fi
+            mkdir -p dist
+            cp "$BIN/${{ matrix.binary }}" dist/
+            if [[ "${{ matrix.asset }}" == *.tar.gz ]]; then
+              (cd dist && tar czf ../out/${{ matrix.asset }} ${{ matrix.binary }})
+            else
+              (cd dist && 7z a ../out/${{ matrix.asset }} ${{ matrix.binary }})
+            fi
+          fi
+          ls -l out
+      - name: Setup exe (Windows)
+        # The launcher's binary under another name: started with no arguments it shows the per-user
+        # installer instead of Home (launcher/src/installer.rs). Its name is what makes it the setup,
+        # so the ZIP's copy stays the launcher. Both go into the release's signed SHA256SUMS.
+        if: runner.os == 'Windows'
+        run: cp "$BIN/${{ matrix.binary }}" "out/${{ matrix.setup_asset }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.asset }}
+          path: launcher/out/*
+          retention-days: 3
+      - name: The signing keychain, locked again
+        if: >-
+          always() && needs.decide.outputs.main == 'true' && needs.decide.outputs.hosted_macos != 'true'
+          && runner.os == 'macOS' && vars.MACOS_SIGN_IDENTITY != ''
+        run: ../packaging/macos/keychain.sh lock
+
+  # The launcher built above installs the latest game and starts it, on a machine thrown away afterwards: the
+  # game is downloaded code, and nothing it does can reach what is packaged and signed.
+  smoke:
+    needs: [decide, build]
+    if: needs.decide.outputs.release == 'true'
+    name: smoke ${{ matrix.name }}
+    continue-on-error: ${{ matrix.name == 'windows-arm64' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux
+            os: ubuntu-22.04
+            binary: horizon-launcher
+          - name: macos
+            os: macos-15
+            binary: horizon-launcher
+          - name: macos-x64
+            os: macos-15-intel
+            binary: horizon-launcher
+          - name: windows
+            os: windows-latest
+            binary: horizon-launcher.exe
+            pe_arch: x64
+          - name: windows-arm64
+            os: windows-11-vs2026-arm
+            binary: horizon-launcher.exe
+            pe_arch: arm64
+    # macos_on_intel is for when no Apple silicon runner answers: the arm64 launcher goes untested then, as in build.
+    runs-on: >-
+      ${{ matrix.name == 'macos' && needs.decide.outputs.macos_on_intel == 'true' && 'macos-15-intel' || matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: launcher
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.decide.outputs.head }}
+          persist-credentials: false
+      - name: Linux libraries the launcher links to
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libasound2-dev libudev-dev
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: smoke-${{ matrix.name }}
+          path: launcher/smoke-bin
       - name: Smoke test
         if: matrix.name != 'macos' || needs.decide.outputs.macos_on_intel != 'true'
         env:
@@ -351,7 +467,8 @@ jobs:
           export HORIZON_LAUNCHER_HOME="${RUNNER_TEMP//\\//}/horizon-launcher-smoke"
           export HORIZON_HOME="$HORIZON_LAUNCHER_HOME/game"
           rm -rf "$HORIZON_LAUNCHER_HOME"
-          launcher="$PWD/$BIN/${{ matrix.binary }}"
+          launcher="$PWD/smoke-bin/${{ matrix.binary }}"
+          chmod +x "$launcher"
           # GitHub's API rate-limits shared runner addresses now and then: try a few times.
           retry() { for i in 1 2 3 4; do "$@" && return 0; sleep $((i * 15)); done; return 1; }
           retry "$launcher" versions
@@ -410,63 +527,20 @@ jobs:
             rm -rf "$setup"
           fi
           rm -rf "$HORIZON_LAUNCHER_HOME"
-      - name: The signing keychain, unlocked
-        if: >-
-          needs.decide.outputs.main == 'true' && needs.decide.outputs.hosted_macos != 'true'
-          && runner.os == 'macOS' && vars.MACOS_SIGN_IDENTITY != ''
-        env:
-          MACOS_SIGN_IDENTITY: ${{ vars.MACOS_SIGN_IDENTITY }}
-        run: ../packaging/macos/keychain.sh unlock
-      - name: Package
-        env:
-          MACOS_SIGN_IDENTITY: >-
-            ${{ needs.decide.outputs.main == 'true' && (!matrix.mac || needs.decide.outputs.hosted_macos != 'true')
-                && vars.MACOS_SIGN_IDENTITY || '' }}
-        run: |
-          rm -rf dist out && mkdir -p out
-          if [[ "$RUNNER_OS" == "macOS" ]]; then
-            # Horizon.app, zipped (self-update) and in a .dmg (installer), signed (and notarized with
-            # Developer ID): packaging/macos.
-            python3 -m venv "$RUNNER_TEMP/dmg" && "$RUNNER_TEMP/dmg/bin/pip" install --quiet dmgbuild==1.6.5
-            version=${HORIZON_LAUNCHER_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}
-            DMGBUILD="$RUNNER_TEMP/dmg/bin/dmgbuild" ../packaging/macos/package.sh "$BIN/${{ matrix.binary }}" "$version" out ${{ matrix.mac_arch }}
-            rm -rf out/Horizon.app
-          else
-            version=${HORIZON_LAUNCHER_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}
-            if [[ "$RUNNER_OS" == "Linux" ]]; then
-              # The .tar.gz below is what the launcher updates itself from; the AppImage is what a
-              # player downloads and double-clicks, and it replaces itself instead
-              # (packaging/linux/appimage.sh, launcher/src/backend.rs).
-              ../packaging/linux/appimage.sh "$BIN/${{ matrix.binary }}" "$version" out
-            fi
-            mkdir -p dist
-            cp "$BIN/${{ matrix.binary }}" dist/
-            if [[ "${{ matrix.asset }}" == *.tar.gz ]]; then
-              (cd dist && tar czf ../out/${{ matrix.asset }} ${{ matrix.binary }})
-            else
-              (cd dist && 7z a ../out/${{ matrix.asset }} ${{ matrix.binary }})
-            fi
-          fi
-          ls -l out
-      - name: Setup exe (Windows)
-        # The launcher's binary under another name: started with no arguments it shows the per-user
-        # installer instead of Home (launcher/src/installer.rs). Its name is what makes it the setup,
-        # so the ZIP's copy stays the launcher. Both go into the release's signed SHA256SUMS.
-        if: runner.os == 'Windows'
-        run: cp "$BIN/${{ matrix.binary }}" "out/${{ matrix.setup_asset }}"
+      # This leg may fail without holding the release (continue-on-error): sign leaves the ARM64 files out unless
+      # it leaves this behind.
+      - name: Windows ARM64 passed
+        if: matrix.name == 'windows-arm64'
+        run: echo passed > smoke-passed
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.name == 'windows-arm64'
         with:
-          name: ${{ matrix.asset }}
-          path: launcher/out/*
+          name: smoke-passed-windows-arm64
+          path: launcher/smoke-passed
           retention-days: 3
-      - name: The signing keychain, locked again
-        if: >-
-          always() && needs.decide.outputs.main == 'true' && needs.decide.outputs.hosted_macos != 'true'
-          && runner.os == 'macOS' && vars.MACOS_SIGN_IDENTITY != ''
-        run: ../packaging/macos/keychain.sh lock
 
   sign:
-    needs: [decide, build]
+    needs: [decide, build, smoke]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -489,6 +563,15 @@ jobs:
           path: dist
           pattern: horizon-launcher-*
           merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: passed
+          pattern: smoke-passed-*
+          merge-multiple: true
+      - name: The Windows ARM64 launcher, only if it passed its smoke test
+        run: |
+          [[ -f passed/smoke-passed ]] ||
+            rm -f dist/horizon-launcher-windows-arm64.zip dist/horizon-launcher-setup-arm64.exe
       - id: upload-unsigned-windows
         name: Upload unsigned Windows binaries for SignPath
         if: needs.decide.outputs.main == 'true' && needs.decide.outputs.dry_run == 'false' && vars.SIGNPATH_ORGANIZATION_ID != ''
@@ -565,6 +648,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
+          pattern: '{horizon-launcher-*,signature,ephemeral.pub}'
           merge-multiple: true
       - name: Overlay signed Windows binaries
         if: needs.decide.outputs.main == 'true' && needs.decide.outputs.dry_run == 'false' && vars.SIGNPATH_ORGANIZATION_ID != ''
@@ -572,6 +656,14 @@ jobs:
         with:
           name: signed-windows
           path: dist
+      - name: The Windows ARM64 launcher, if it built and passed
+        # Its build or smoke test may fail without holding the release (continue-on-error): the release then has
+        # no ARM64 files, and ARM64 launchers stay on their version until one has (backend::launcher_update_from).
+        run: |
+          for file in horizon-launcher-windows-arm64.zip horizon-launcher-setup-arm64.exe; do
+            grep -qF "$file" dist/SHA256SUMS || rm -f "dist/$file"
+            [[ -f "dist/$file" ]] || echo "::warning::$file is missing: this release goes out without it"
+          done
       - name: The signature, checked as launchers check it
         env:
           TAG: ${{ needs.decide.outputs.tag }}
@@ -579,13 +671,6 @@ jobs:
         run: |
           key=(); [[ -n "$EPHEMERAL" ]] && key=(--key "$(cat dist/ephemeral.pub)")
           cargo run --locked --quiet -p horizon-release-sign -- verify --repository "$GITHUB_REPOSITORY" --tag "$TAG" --publishing "${key[@]}" dist
-      - name: The Windows ARM64 launcher, if it built
-        # Its build may fail without holding the release (continue-on-error): the release then has no ARM64
-        # files, and ARM64 launchers stay on their version until one has (backend::launcher_update_from).
-        run: |
-          for file in horizon-launcher-windows-arm64.zip horizon-launcher-setup-arm64.exe; do
-            [[ -f "dist/$file" ]] || echo "::warning::$file is missing: this release goes out without it"
-          done
       - name: Dry run, the release that would be published
         if: needs.decide.outputs.main != 'true' || needs.decide.outputs.dry_run != 'false'
         run: |
@@ -649,6 +734,11 @@ jobs:
         with:
           name: launcher-release-notes
           path: notes
+      - name: Without the ARM64 files sign left out
+        run: |
+          for file in horizon-launcher-windows-arm64.zip horizon-launcher-setup-arm64.exe; do
+            grep -qF "$file" dist/SHA256SUMS || rm -f "dist/$file"
+          done
       # Never marked latest: Horizon's own releases stay the repository's latest.
       - name: Publish ${{ needs.decide.outputs.tag }}
         env:

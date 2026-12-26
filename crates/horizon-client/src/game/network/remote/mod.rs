@@ -81,7 +81,7 @@ use {
     horizon_world::{
         level::InteractionResult,
         registry::BlockStateId,
-        stepped_interpolation::{Path, PosRot, Start, SteppedInterpolation},
+        stepped_interpolation::{Pace, Path, PosRot, Start, SteppedInterpolation},
     },
 };
 
@@ -222,7 +222,7 @@ pub(super) struct Tracked {
     pub(in crate::game) kind: String,
     /// The entity's UUID (`ClientboundAddEntityPacket`), as `Level.getEntity(UUID)`
     /// resolves it for waypoint and camera identity.
-    uuid: u128,
+    pub(super) uuid: u128,
     pub(in crate::game) position: [f64; 3],
     /// `Entity.getPositionCodec`'s base: the position the server last
     /// reported (AddEntity, MoveEntity, EntityPositionSync), which a move
@@ -439,6 +439,17 @@ impl CartLerp {
         c.yaw = yaw;
         c.pitch = pitch;
         true
+    }
+}
+
+fn interpolation_pace(version: horizon_protocol::adapter::ServerVersion) -> Pace {
+    use horizon_protocol::adapter::ServerVersion;
+    if version.is_pinned_layout() {
+        Pace::Weighted
+    } else if version == ServerVersion::V26_3 {
+        Pace::Eased
+    } else {
+        Pace::Linear
     }
 }
 
@@ -753,6 +764,8 @@ pub(super) struct Remote {
     /// Bumped whenever `inventory_extra_slots` geometry (count, id, position) changes.
     pub(in crate::game) inventory_extra_geometry_rev: u64,
     pub(super) entities: HashMap<i32, Tracked>,
+    /// `EntityLookup.byUuid`: the id each UUID in `entities` was added under.
+    pub(super) entity_uuids: HashMap<u128, i32>,
     /// The ids behind [`TrackedKind::Discarded`], until the server removes or re-adds them.
     pub(super) discarded: std::collections::HashSet<i32>,
     /// Per-tick remote entity scratch retained between frames.
@@ -945,6 +958,8 @@ pub(super) struct Remote {
     default_clock: Option<i32>,
     overworld_clock: Option<i32>,
     clock_game_time: i64,
+    /// The level the server's spawn (`Game::spawn`) is in: `RespawnData.dimension`.
+    pub(in crate::game) spawn_dimension: Option<String>,
     /// `ClientChunkCache.Storage`'s view centre (ClientboundSetChunkCacheCenterPacket).
     pub(in crate::game) chunk_center: (i32, i32),
     /// Ring-indexed slots mirroring `ClientChunkCache.Storage` eviction on slot reuse.
@@ -1336,6 +1351,25 @@ impl Game<'_> {
         r.entities
             .get(&id)
             .map_or(TrackedKind::Other, |t| tracked_kind(&t.kind))
+    }
+    /// The position in `mobs` of the mob or player a packet names. An entity tracked as a type
+    /// `spawn_entity` gives no `Mob` (an item, arrow, boat or minecart) answers `None` from its
+    /// type: `mob_index` keeps no slot for it, so asking there walks every mob.
+    pub(super) fn remote_mob_slot(&mut self, id: i32) -> Option<usize> {
+        if let Some(i) = self.mob_index.cached(&self.mobs, id as u32) {
+            return Some(i);
+        }
+        let mobless = self
+            .remote
+            .as_ref()
+            .and_then(|r| r.entities.get(&id))
+            .is_some_and(|t| {
+                t.kind != "minecraft:player" && !self.res.mob_types().contains_key(&t.kind)
+            });
+        if mobless {
+            return None;
+        }
+        self.mob_index.find(&self.mobs, id as u32)
     }
     pub(super) fn client_attachment_entity_exists(&self, holder: Holder) -> bool {
         self.client_attachment_entity_exists_body(holder)
@@ -2720,13 +2754,33 @@ impl Remote {
             .find(|(_, u)| **u == uuid)
             .map(|(id, _)| *id as u32)
     }
+    /// The player's place in its vehicle's `Entity.passengers`, which closes up when a
+    /// passenger before it leaves (`Entity.removePassenger`).
+    pub(super) fn refresh_passenger_index(&mut self) {
+        let Some(own) = self.passenger_vehicles.get(&(self.entity_id as u32)) else {
+            return;
+        };
+        self.passenger_index = self
+            .passenger_vehicles
+            .values()
+            .filter(|seat| seat.vehicle == own.vehicle && seat.index < own.index)
+            .count();
+        self.first_passenger = self.passenger_index == 0;
+    }
+    /// The local player belongs to the level too, outside the tracked entity map.
+    fn uuid_taken(&self, id: i32, uuid: u128) -> bool {
+        (self.logged_in && self.profile == uuid && self.entity_id != id)
+            || self.entity_id_by_uuid(uuid).is_some_and(|holder| {
+                holder != id as u32 && !self.discarded.contains(&(holder as i32))
+            })
+    }
     /// The entity id of a tracked entity, by the UUID its spawn carried
     /// (`Level.getEntity(UUID)` for any entity, not only players).
     pub(super) fn entity_id_by_uuid(&self, uuid: u128) -> Option<u32> {
-        self.entities
-            .iter()
-            .find(|(_, t)| t.uuid == uuid)
-            .map(|(id, _)| *id as u32)
+        let id = *self.entity_uuids.get(&uuid)?;
+        // The id may have been added again since, as an entity with another UUID.
+        let held = self.entities.get(&id).is_some_and(|t| t.uuid == uuid);
+        held.then_some(id as u32)
     }
     /// A tracked entity's UUID, by entity id: a player's profile UUID, or
     /// the UUID its spawn carried.
@@ -2908,6 +2962,8 @@ mod level_sound_tests;
 mod attachment_query_tests;
 #[cfg(test)]
 mod border_use_tests;
+#[cfg(test)]
+mod cooldown_use_tests;
 #[cfg(test)]
 mod item_menu_screen_tests;
 #[cfg(test)]

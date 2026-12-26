@@ -83,7 +83,7 @@ use {
         chunk_status::ChunkStatus,
         compression::Compression,
         heightmap::{Heightmap, HeightmapChunk, HeightmapState, HeightmapType},
-        region::{ChunkRecord, RegionFile},
+        region::{ChunkRecord, HeldChunks, RegionFile},
         registry::{BlockRegistry, BlockStateId},
         worldgen::terrain::TerrainBlockStates,
     },
@@ -2881,11 +2881,18 @@ type RegionCache = Mutex<RegionFiles>;
 /// open. Each holds a file descriptor: kept for every region ever visited,
 /// a server whose players travel runs out of them (`Too many open files`).
 const MAX_OPEN_REGIONS: usize = 256;
+/// A region's open file, `None` for one known to be missing, when it was last
+/// asked for, and the chunks the file holds.
+type CachedRegion = (Option<Arc<Mutex<RegionFile>>>, u64, Arc<HeldChunks>);
 /// A folder's region files, and the ones known to be missing, by region,
 /// with when each was last asked for.
 #[derive(Default)]
 struct RegionFiles {
-    regions: HashMap<(i32, i32), (Option<Arc<Mutex<RegionFile>>>, u64)>,
+    regions: HashMap<(i32, i32), CachedRegion>,
+    /// Held while a file is opened or created and put in `regions`, so that
+    /// there is one handle a file while the cache itself is not locked. Taken
+    /// before the cache's lock, never under it or a region's.
+    opening: Arc<Mutex<()>>,
     clock: u64,
     /// Each region's write stamp (`far_regions::writing`).
     written: HashMap<(i32, i32), u64>,
@@ -2901,7 +2908,32 @@ impl RegionFiles {
     /// The open region files.
     #[cfg(test)]
     fn open(&self) -> usize {
-        self.regions.values().filter(|(r, _)| r.is_some()).count()
+        self.regions.values().filter(|(r, ..)| r.is_some()).count()
+    }
+    /// The region as cached, `None` when its file must be opened first: it was
+    /// not asked for yet, or is missing and `create` makes it.
+    fn find(&mut self, key: (i32, i32), create: bool) -> Option<Option<Arc<Mutex<RegionFile>>>> {
+        self.clock += 1;
+        let (cached, used, _) = self.regions.get_mut(&key)?;
+        if cached.is_none() && create {
+            return None;
+        }
+        *used = self.clock;
+        Some(cached.clone())
+    }
+    /// Whether the region is in the cache and has no place for `chunk`: known
+    /// without its file, which the writer keeps locked while it syncs a batch.
+    /// A record being written is in `SaveDir::pending` until the region holds
+    /// it. A file a panic left locked is not trusted, so its error is reported.
+    fn lacks(&mut self, chunk: ChunkPos) -> bool {
+        let region = chunk.region();
+        self.clock += 1;
+        let Some((file, used, held)) = self.regions.get_mut(&(region.x, region.z)) else {
+            return false;
+        };
+        *used = self.clock;
+        file.as_ref()
+            .is_none_or(|file| !file.is_poisoned() && !held.holds(chunk))
     }
     /// Close the least recently used regions until there is room for one
     /// more, as `RegionFileStorage.getRegionFile` does. A region a reader or
@@ -2915,13 +2947,13 @@ impl RegionFiles {
             let oldest = self
                 .regions
                 .iter()
-                .filter(|(_, (r, _))| {
+                .filter(|(_, (r, ..))| {
                     r.as_ref().is_none_or(|r| {
                         Arc::strong_count(r) == 1
                             && r.try_lock().is_ok_and(|r| !r.has_staged_changes())
                     })
                 })
-                .min_by_key(|(_, (_, used))| *used)
+                .min_by_key(|(_, (_, used, _))| *used)
                 .map(|(key, _)| *key);
             let Some(key) = oldest else {
                 return;
@@ -2940,16 +2972,24 @@ fn cached_region(
     path: &Path,
     create: bool,
 ) -> Result<Option<Arc<Mutex<RegionFile>>>> {
-    let mut cache = cache.lock().map_err(|_| "region cache poisoned")?;
-    cache.clock += 1;
-    let now = cache.clock;
-    if let Some((cached, used)) = cache.regions.get_mut(&key)
-        && (cached.is_some() || !create)
+    let lock = || cache.lock().map_err(|_| "region cache poisoned");
+    let opening = {
+        let mut cache = lock()?;
+        if let Some(cached) = cache.find(key, create) {
+            return Ok(cached);
+        }
+        Arc::clone(&cache.opening)
+    };
+    // The disk is not waited for under the cache's lock: other regions, and
+    // this one while it is still known to be missing, are answered meanwhile.
+    let _opening = opening.lock().map_err(|_| "region cache poisoned")?;
     {
-        *used = now;
-        return Ok(cached.clone());
+        let mut cache = lock()?;
+        if let Some(cached) = cache.find(key, create) {
+            return Ok(cached);
+        }
+        cache.make_room();
     }
-    cache.make_room();
     // `open_writable` makes the missing folders, and the region's first
     // sync makes their names durable with the file's.
     // A file this process can't write (a read-only world) is still read.
@@ -2959,12 +2999,18 @@ fn cached_region(
         }
         other => other,
     };
-    let region = match region {
-        Ok(r) => Some(Arc::new(Mutex::new(r))),
-        Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => None,
+    let (region, held) = match region {
+        Ok(r) => {
+            let held = r.held_chunks();
+            (Some(Arc::new(Mutex::new(r))), held)
+        }
+        Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => (None, Arc::default()),
         Err(e) => return Err(e.into()),
     };
-    cache.regions.insert(key, (region.clone(), now));
+    let mut cache = lock()?;
+    cache.clock += 1;
+    let now = cache.clock;
+    cache.regions.insert(key, (region.clone(), now, held));
     Ok(region)
 }
 /// Write `records` into the region files of `folder` in place, as vanilla's
@@ -3650,14 +3696,20 @@ fn read_region_record(
     if let Some(backend) = backend {
         return backend.read_tag(folder, x, z);
     }
+    let chunk = ChunkPos::new(x, z);
+    if cache
+        .lock()
+        .map_err(|_| "region cache poisoned")?
+        .lacks(chunk)
+    {
+        return Ok(None);
+    }
     let key = (x >> 5, z >> 5);
     let path = region_path(root, folder, key.0, key.1);
     let Some(region) = cached_region(cache, key, &path, false)? else {
         return Ok(None);
     };
-    read_anvil_record(&region, ChunkPos::new(x, z), |record| {
-        record.nbt(Limits::saved())
-    })
+    read_anvil_record(&region, chunk, |record| record.nbt(Limits::saved()))
 }
 
 fn read_anvil_record(
@@ -3830,8 +3882,23 @@ fn entity_record((x, z): (i32, i32), entities: Vec<Tag>) -> NamedTag {
             ("DataVersion", Tag::Int(WORLD_DATA_VERSION)),
             ("Position", Tag::IntArray(vec![x, z])),
             ("Entities", Tag::List(entities)),
+            (EFFECT_MODIFIERS_SAVED, Tag::Byte(1)),
         ]),
     }
+}
+
+/// The entities of a stored record, with the effects marked that an earlier build saved
+/// without their modifiers. None when it has no list of them.
+fn record_entities(record: &Tag) -> Option<Vec<Tag>> {
+    let Some(Tag::List(list)) = record.get("Entities") else {
+        return None;
+    };
+    let mut list = list.clone();
+    if record.get(EFFECT_MODIFIERS_SAVED).is_none() {
+        list.iter_mut()
+            .for_each(crate::entity_nbt::mark_effects_without_modifiers);
+    }
+    Some(list)
 }
 
 /// One dimension folder (`dimensions/minecraft/<name>`). Region files are
@@ -3881,12 +3948,6 @@ pub struct SaveDir {
     section_palettes: Arc<SavedPaletteBudget>,
     /// Lazy cache of the block entity tags saved here, by store revision.
     block_entities: Arc<block_entity_cache::BlockEntityCache>,
-    /// Chunks whose entity record failed to read ([`Self::load_entities`]):
-    /// a later entity save must not write their (empty) list over the stored
-    /// record it could not read, which would delete it. Cleared per chunk by
-    /// a successful read, and whole when the level closes
-    /// ([`Self::clear_failed_entity_reads`]).
-    failed_entity_reads: Mutex<HashSet<(i32, i32)>>,
     /// Chunks whose entity record is damaged and not copied yet ([`damaged_entities`]).
     damaged_entities: Arc<damaged_entities::Marks>,
     /// Chunks whose entity record this folder knows holds entities. An empty
@@ -3897,7 +3958,7 @@ pub struct SaveDir {
     entity_records: Arc<Mutex<HashSet<(i32, i32)>>>,
     /// The edits of entity records on their way, and what failed ones left behind.
     entity_edits: Arc<Mutex<together::Edits>>,
-    /// Held while a [`together::Together`] is queued.
+    /// Orders entity edits and whole records from registration through submission.
     together: Mutex<()>,
     /// Gone once this folder is closed ([`Self::closed`]). Last: fields drop in order, after `Drop` has
     /// waited for the writer.
@@ -4151,7 +4212,6 @@ impl SaveDir {
             blending_lookup: OnceLock::new(),
             section_palettes: section_nbt::new_budget(),
             block_entities: Arc::default(),
-            failed_entity_reads: Default::default(),
             damaged_entities: Default::default(),
             entity_records: Default::default(),
             entity_edits: Default::default(),
@@ -4976,105 +5036,119 @@ impl SaveDir {
             .collect();
         self.queue(Folder::Region, records, false)
     }
-    /// Entities saved for a chunk in `entities/` (an old chunk's own list: [`Self::load`]).
-    ///
-    /// `try_read_record` tells a record that isn't there from one that failed
-    /// to read, and already reported the failure (`chunk_io::report_load_failure`:
-    /// logged, checked for low disk space, toasted). A failed read returns no
-    /// entities — the chunk's terrain still loads — but is remembered in
-    /// `failed_entity_reads`, so a later entity save skips the chunk instead
-    /// of deleting the stored record by writing this empty list over it. A
-    /// successful read, present or absent, clears the mark: the next read is
-    /// authoritative again. This never clears a native backend's world-wide
-    /// write stop, including when a present record has no valid entity list.
+    /// Stored entity trees, empty on failure. A holder uses the fallible read below.
     pub fn load_entities(&self, x: i32, z: i32) -> Vec<Tag> {
         self.try_load_entities(x, z).unwrap_or_default()
     }
-    /// Like [`Self::load_entities`], returning `Err` when reading the stored entity
-    /// record failed (or a native backend returned an invalid entity list), so callers
-    /// performing a limbo-chunk merge can distinguish a read failure from a genuinely
-    /// absent or empty record. A failed read is remembered in `failed_entity_reads` to
-    /// protect the stored record; a later successful read clears the mark. A record that
-    /// is damaged in itself reads as empty ([`damaged_entities`]).
+    /// An immediate consumer (including the terminal merge) accepts this read.
     pub fn try_load_entities(&self, x: i32, z: i32) -> Result<Vec<Tag>> {
-        let (read, edits) = loop {
-            // Edits are over only once the record has them: if none ended while it was read, it and they fit.
-            let edits = self.edits_of(x, z);
-            let read = self.try_read_record("entities", x, z);
-            if read.is_err() || self.edits_are((x, z), &edits) {
-                break (read, edits);
+        self.load_entities_from(x, z, None, || self.try_read_record("entities", x, z))
+    }
+
+    /// The same column may be read by several streamers. Only the result
+    /// the holder keeps can decide whether it may replace the record.
+    pub fn read_chunk_entities(&self, chunk: &mut Chunk) {
+        let (x, z) = (chunk.x, chunk.z);
+        chunk.entity_read = crate::chunk::EntityRead::Ready;
+        match self.load_entities_from(x, z, Some(&mut chunk.entity_read), || {
+            self.try_read_record("entities", x, z)
+        }) {
+            Ok(trees) if chunk.entity_read == crate::chunk::EntityRead::Ready => {
+                chunk.entities.extend(trees)
             }
-        };
-        let stored = (read.as_ref().ok()).and_then(|root| root.as_ref()?.tag.get("Entities"));
-        let entities = if let Some(Tag::List(list)) = stored {
-            self.note_entity_record(x, z, !list.is_empty());
-            list.clone()
-        } else {
-            let error = match self.entity_record_is_damaged(x, z) {
-                Ok(true) => None,
-                Ok(false) if matches!(read, Ok(None)) => None,
-                Ok(false) => Some("invalid saved entity list".into()),
-                Err(error) => Some(error),
+            // Edits over a damaged record come from the admission read.
+            Ok(_) => (),
+            Err(_) => chunk.entity_read = crate::chunk::EntityRead::Unreadable,
+        }
+    }
+
+    fn load_entities_from(
+        &self,
+        x: i32,
+        z: i32,
+        status: Option<&mut crate::chunk::EntityRead>,
+        mut read_record: impl FnMut() -> std::result::Result<Option<NamedTag>, ()>,
+    ) -> Result<Vec<Tag>> {
+        let key = (x, z);
+        // A pending record answers directly. Each retry needs another change
+        // to this very chunk (registration or settlement, even before disk I/O).
+        loop {
+            let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.entity_edits.lock().unwrap_or_else(|e| e.into_inner());
+            // A queued deletion and the edits after it are the entire answer.
+            // Never inspect the previous record for damage in this case.
+            if matches!(
+                pending.get(&(Folder::Entities, x, z)),
+                Some((_, Record::Delete))
+            ) {
+                let edits = state.visible(key);
+                drop(state);
+                drop(pending);
+                return Ok(together::with_edits(Vec::new(), edits));
+            }
+            let (generation, edits) = state.begin_read(key);
+            drop(state);
+            drop(pending);
+            let read = read_record();
+            let stored = read
+                .as_ref()
+                .ok()
+                .and_then(|root| record_entities(&root.as_ref()?.tag));
+            let (list, damage, error) = if let Some(list) = stored {
+                (Some(list), None, None)
+            } else {
+                match self.entity_record_damage(x, z) {
+                    Ok(None) if !matches!(read, Ok(None)) => {
+                        (None, None, Some("invalid saved entity list".into()))
+                    }
+                    Ok(why) => (None, why, None),
+                    Err(error) => (None, None, Some(error)),
+                }
             };
+            #[cfg(test)]
+            if damage.is_some() {
+                together::faults::refused(&self.root, "before damage publication", key);
+            }
+            // Only a current read can publish damage or record presence.
+            let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.entity_edits.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.finish_read(key, generation) {
+                continue;
+            }
             if let Some(error) = error {
-                // A read that failed is reported already.
+                drop(state);
+                drop(pending);
                 if read.is_ok() {
                     self.report_read_failure("entities", x, z, &error);
                 }
-                self.note_entity_read_failure(x, z);
                 return Err(format!("failed to read saved entities for chunk ({x}, {z})").into());
             }
-            self.note_entity_record(x, z, false);
-            Vec::new()
-        };
-        self.forget_entity_read_failure(x, z);
-        Ok(together::with_edits(entities, edits))
-    }
-    /// What the chunk's entity record holds, as [`Self::load_entities`] read it: an empty
-    /// record is no record for saving.
-    fn note_entity_record(&self, x: i32, z: i32, present: bool) {
-        let pending = self
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut records = self
-            .entity_records
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if present {
-            records.insert((x, z));
-        } else if !pending.contains_key(&(Folder::Entities, x, z)) {
-            records.remove(&(x, z));
+            if let Some(why) = damage {
+                if let Some(status) = status {
+                    *status = crate::chunk::EntityRead::Damaged;
+                } else {
+                    self.damaged_entities
+                        .lock()
+                        .map_err(|_| "poisoned")?
+                        .insert(key, why);
+                }
+            }
+            let mut records = self
+                .entity_records
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if list.as_ref().is_some_and(|list| !list.is_empty()) {
+                records.insert(key);
+            } else if edits.is_empty() && !pending.contains_key(&(Folder::Entities, x, z)) {
+                // A damaged record reads as empty and should stay untouched.
+                // A visible edit may already have written over an empty record.
+                records.remove(&key);
+            }
+            drop(records);
+            drop(state);
+            drop(pending);
+            return Ok(together::with_edits(list.unwrap_or_default(), edits));
         }
-    }
-    fn note_entity_read_failure(&self, x: i32, z: i32) {
-        self.failed_entity_reads
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert((x, z));
-    }
-    /// Whether an entity save leaves the chunk's record as it is, because it could not be read.
-    pub fn keeps_unread_entities(&self, x: i32, z: i32) -> bool {
-        self.failed_entity_reads
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(&(x, z))
-    }
-    fn forget_entity_read_failure(&self, x: i32, z: i32) {
-        self.failed_entity_reads
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&(x, z));
-    }
-    /// Forget every failed entity read: called when a level closes (and so
-    /// when the world switches, with every level closing), after that
-    /// level's final save. A level that opens again gets its own `SaveDir`,
-    /// and reads the record afresh there.
-    pub fn clear_failed_entity_reads(&self) {
-        self.failed_entity_reads
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
     }
     /// Write `chunks` into their region files and wait until they are on disk.
     pub fn save(
@@ -5252,12 +5326,6 @@ impl SaveDir {
     /// writer thread: returns before the files change, and loads see the chunks gone meanwhile (the
     /// pending write answers them). The caller keeps loaded chunks out of the list.
     pub fn delete_chunks(&self, chunks: &[(i32, i32)]) -> Result<()> {
-        // An erase asked for on purpose is not held back by a failed entity
-        // read: the records go, and with them any read failure marked for them.
-        self.failed_entity_reads
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|key| !chunks.contains(key));
         for folder in ["region", "entities", "poi"] {
             let records = chunks.iter().map(|&key| (key, None)).collect();
             self.write_records(folder, records, false)?;
@@ -5354,7 +5422,13 @@ impl SaveDir {
                 self.region_path(folder, 0, 0)
                     .with_file_name(format!("c.{x}.{z}.mcc"))
             }));
-            for file in files.into_iter().filter(|f| f.is_file()) {
+            for file in files {
+                match fs::metadata(&file) {
+                    Ok(meta) if !meta.is_file() => continue,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                    Ok(_) => {}
+                }
                 let dir = target.join(folder);
                 fs::create_dir_all(&dir)?;
                 let name = file.file_name().ok_or("a region file without a name")?;
@@ -5393,10 +5467,7 @@ impl SaveDir {
         wait: impl Into<writes::Wait<'a>>,
         fence: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
-        // A chunk whose entity read failed keeps its stored record: writing
-        // its list here (empty, since nothing was read) would delete the very
-        // record that could not be read. Healthy chunks in the same batch
-        // still save. A chunk with no entities and no record writes nothing:
+        // A chunk with no entities and no record writes nothing:
         // most resident chunks carry no entities, and a delete of a record
         // that was never written changes nothing. One an edit on its way can
         // still give a record to is erased after that.
@@ -5407,10 +5478,6 @@ impl SaveDir {
             }
             let mut queued = Vec::with_capacity(chunks.len());
             {
-                let failed = self
-                    .failed_entity_reads
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let edits = self
                     .entity_edits
                     .lock()
@@ -5420,9 +5487,6 @@ impl SaveDir {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 for ((x, z), entities) in chunks {
-                    if failed.contains(&(x, z)) {
-                        continue;
-                    }
                     if !entities.is_empty() {
                         queued.push(Queued::Write((x, z), entities));
                         continue;
@@ -5587,6 +5651,9 @@ pub use horizon_world::world_storage::{
     has_conversion_journal, is_native as is_native_world, is_native_store_dir, is_own_native_store,
     require_no_conversion_journal, store_dir_kind,
 };
+/// On an entity record: its mobs saved the modifiers of their effects in `attributes`.
+/// Earlier builds saved the effects alone, so a record without it gets them on load.
+const EFFECT_MODIFIERS_SAVED: &str = "horizon:effect_modifiers_saved";
 const NATIVE_GUARD_SERIES: &str = "horizon:native";
 const NATIVE_GUARD_VERSION: i32 = 0;
 const NATIVE_INITIALIZING: &str = "HorizonNativeInitializing";
@@ -6217,15 +6284,22 @@ fn own_staging(path: &Path) -> std::io::Result<PathBuf> {
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(dir)?;
     let first = (CLEANED.lock().unwrap_or_else(|e| e.into_inner())).insert(dir.to_path_buf());
-    if first {
-        for entry in fs::read_dir(dir)?.flatten() {
+    // Nothing the write needs: a folder that can't be listed is looked at again by the next one.
+    let listed = first.then(|| fs::read_dir(dir));
+    if let Some(Err(_)) = listed {
+        (CLEANED.lock().unwrap_or_else(|e| e.into_inner())).remove(dir);
+    }
+    if let Some(Ok(entries)) = listed {
+        for entry in entries.flatten() {
             let name = entry.file_name();
             let left = name.to_str().and_then(|n| n.rsplit_once("_new-"));
             if left.is_some_and(|(file, number)| {
                 let start = (number.split_once('-'))
                     .filter(|(_, n)| n.parse::<u64>().is_ok())
                     .and_then(|(start, _)| start.parse::<u128>().ok());
-                (file.ends_with(".dat") || file.ends_with(".json"))
+                [".dat", ".json", ".nbt"]
+                    .iter()
+                    .any(|kind| file.ends_with(kind))
                     && start.is_some_and(|start| start != *START)
             }) {
                 let _ = fs::remove_file(entry.path());
@@ -6509,8 +6583,56 @@ pub fn write_durable(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(write_durable_io(path, bytes)?)
 }
 
+/// What came of a write that replaces a file whole and did not fail before that.
+#[derive(Debug)]
+pub enum Replaced {
+    /// The new file is in place and synced to the disk, with the folders asked for.
+    Durable,
+    /// The new file is in place, but a folder could not be synced: a power cut may still bring
+    /// the old one back, or none.
+    Unsynced(std::io::Error),
+    /// The game that wrote it was let go: the old file is as it was.
+    Abandoned,
+}
+
+impl Replaced {
+    /// Whether the new file is in place, for a caller that needs it on the disk too.
+    fn durable(self) -> std::io::Result<bool> {
+        match self {
+            Self::Durable => Ok(true),
+            Self::Unsynced(e) => Err(e),
+            Self::Abandoned => Ok(false),
+        }
+    }
+}
+
 /// [`write_durable`], keeping the operating system's error (its kind and code).
 pub fn write_durable_io(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    stage_and_replace(path, bytes, None, folder_of(path), None)?
+        .durable()
+        .map(|_| ())
+}
+
+fn folder_of(path: &Path) -> &Path {
+    path.parent().unwrap_or(Path::new(""))
+}
+
+/// `bytes` staged beside `path` and renamed over it, with every folder from its own up to `root`
+/// synced after, and the permissions `old` from the start.
+fn stage_and_replace(
+    path: &Path,
+    bytes: &[u8],
+    abandoned: Option<&std::sync::atomic::AtomicBool>,
+    root: &Path,
+    old: Option<fs::Permissions>,
+) -> std::io::Result<Replaced> {
+    if let Some(abandoned) = abandoned {
+        let ours = || !abandoned.load(std::sync::atomic::Ordering::Acquire);
+        if !ours() {
+            return Ok(Replaced::Abandoned);
+        }
+        return write_durable_at(path, &own_staging(path)?, bytes, ours, root, old);
+    }
     let dir = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
@@ -6518,7 +6640,7 @@ pub fn write_durable_io(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
     let file = path.file_name().and_then(|n| n.to_str()).unwrap_or("data");
     let temporary = path.with_file_name(format!("{file}_new"));
-    write_durable_at(path, &temporary, bytes, || true).map(|_| ())
+    write_durable_at(path, &temporary, bytes, || true, root, old)
 }
 
 /// [`write_durable_io`] for a region's game, whose mark `abandoned` is, with the checks and the
@@ -6528,14 +6650,28 @@ pub fn write_durable_fenced(
     bytes: &[u8],
     abandoned: Option<&std::sync::atomic::AtomicBool>,
 ) -> std::io::Result<bool> {
-    let Some(abandoned) = abandoned else {
-        return write_durable_io(path, bytes).map(|()| true);
+    stage_and_replace(path, bytes, abandoned, folder_of(path), None)?.durable()
+}
+
+/// [`write_durable_fenced`] for a file below `root` that may be the first in its folders, and for a
+/// caller that tells a new file it could not sync from an old one left in place. An error: the old
+/// file is as it was.
+///
+/// Every folder up to `root` is synced, also those that were there: an earlier write may have made
+/// them and failed. A file that may not be written is not replaced either, and the new one has the
+/// old one's permissions (on Unix its mode; not its owner, nor an access list).
+pub fn replace_file_fenced(
+    path: &Path,
+    bytes: &[u8],
+    abandoned: Option<&std::sync::atomic::AtomicBool>,
+    root: &Path,
+) -> std::io::Result<Replaced> {
+    let old = match fs::OpenOptions::new().write(true).open(path) {
+        Ok(old) => Some(old.metadata()?.permissions()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
     };
-    let ours = || !abandoned.load(std::sync::atomic::Ordering::Acquire);
-    if !ours() {
-        return Ok(false);
-    }
-    write_durable_at(path, &own_staging(path)?, bytes, ours)
+    stage_and_replace(path, bytes, abandoned, root, old)
 }
 
 fn write_durable_at(
@@ -6543,10 +6679,24 @@ fn write_durable_at(
     temporary: &Path,
     bytes: &[u8],
     allow_commit: impl Fn() -> bool,
-) -> std::io::Result<bool> {
+    root: &Path,
+    old: Option<fs::Permissions>,
+) -> std::io::Result<Replaced> {
     use std::io::Write;
-    let mut file = horizon_core::no_follow::create(temporary)?;
-    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    let options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    let options = {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut options = options;
+        options.mode(old.as_ref().map_or(0o666, |old| old.mode() & 0o777));
+        options
+    };
+    let mut file = horizon_core::no_follow::create_with(options, temporary, folder_of(temporary))?;
+    // The mode above, without what the umask took from it.
+    let written = old
+        .map_or(Ok(()), |old| file.set_permissions(old))
+        .and_then(|()| file.write_all(bytes))
+        .and_then(|()| file.sync_all());
     drop(file);
     let placed = written.and_then(|()| {
         let turn = turn_at(path);
@@ -6558,10 +6708,13 @@ fn write_durable_at(
     });
     if !matches!(placed, Ok(true)) {
         let _ = fs::remove_file(temporary);
-        return placed;
+        return placed.map(|_| Replaced::Abandoned);
     }
-    sync_folder(path)?;
-    Ok(true)
+    let mut below_root = path.ancestors().take_while(|at| *at != root);
+    Ok(match below_root.try_for_each(sync_folder) {
+        Ok(()) => Replaced::Durable,
+        Err(e) => Replaced::Unsynced(e),
+    })
 }
 
 /// The folder of `path` synced, so that a rename into it is on the disk (POSIX; Windows has
@@ -6981,7 +7134,7 @@ pub(crate) fn floats(values: &[f32]) -> Tag {
 }
 pub(crate) fn read_doubles<const N: usize>(tag: Option<&Tag>) -> Option<[f64; N]> {
     match tag? {
-        Tag::List(l) if l.len() == N => {
+        Tag::List(l) if l.len() >= N => {
             let mut out = [0.0; N];
             for (o, v) in out.iter_mut().zip(l) {
                 *o = float(Some(v))?;
@@ -7665,22 +7818,28 @@ impl Level {
         if let Some(respawn) = respawn::read(p) {
             self.respawn_elsewhere = Some(respawn);
         }
-        let mut inventory = Vec::new();
+        let mut inventory: Vec<(u8, String, u32, u32)> = Vec::new();
         let mut inventory_components = HashMap::new();
         let mut ids = horizon_core::provenance::in_disk_codec().then(HashMap::new);
+        // Inventory.load replaces the whole stack, including an absent component patch.
+        let mut set_slot = |slot: u8, stack: &crate::items::ItemStack| {
+            inventory.retain(|(s, ..)| *s != slot);
+            inventory.push((slot, stack.item.to_string(), stack.count, stack.damage));
+            if let Some(extra) = &stack.extra {
+                inventory_components.insert(slot, extra.clone());
+            } else {
+                inventory_components.remove(&slot);
+            }
+            if let Some(ids) = &mut ids {
+                ids.insert(slot, stack.stack_id);
+            }
+        };
         if let Some(Tag::List(items)) = p.get("Inventory") {
             for it in items {
+                // Legacy armor slots 100..103 and offhand -106 (150).
                 let slot = number(it.get("Slot")).unwrap_or(0) as i8 as u8;
                 if let Some(stack) = item_from_nbt(it) {
-                    let slot = if slot as i8 == -106 { 150 } else { slot };
-                    if let Some(extra) = &stack.extra {
-                        inventory_components.insert(slot, extra.clone());
-                    }
-                    if let Some(ids) = &mut ids {
-                        ids.insert(slot, stack.stack_id);
-                    }
-                    // Legacy armor slots 100..103 and offhand -106 (150).
-                    inventory.push((slot, stack.item.to_string(), stack.count, stack.damage));
+                    set_slot(slot, &stack);
                 }
             }
         }
@@ -7688,14 +7847,7 @@ impl Level {
             let eq = horizon_items::equipment::Equipment::read(eq);
             for (ordinal, slot) in PLAYER_EQUIPMENT_SLOTS {
                 if let Some(stack) = eq.get(ordinal) {
-                    inventory.retain(|(s, ..)| *s != slot);
-                    if let Some(extra) = &stack.extra {
-                        inventory_components.insert(slot, extra.clone());
-                    }
-                    if let Some(ids) = &mut ids {
-                        ids.insert(slot, stack.stack_id);
-                    }
-                    inventory.push((slot, stack.item.to_string(), stack.count, stack.damage));
+                    set_slot(slot, stack);
                 }
             }
         }
@@ -8744,11 +8896,26 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
         for s in &mut chunk.sections {
             Arc::make_mut(s).compact();
         }
-        chunk.entities.extend(self.save.load_entities(x, z));
+        self.save.read_chunk_entities(&mut chunk);
         Some(chunk)
     }
-    fn stored_entities(&self, x: i32, z: i32) -> Vec<Tag> {
-        self.save.load_entities(x, z)
+    fn read_entities(&self, chunk: &mut Chunk) {
+        self.save.read_chunk_entities(chunk);
+    }
+    fn accept_entities(&self, chunk: &mut Chunk) {
+        use crate::chunk::EntityRead;
+        if chunk.entity_read != EntityRead::Ready {
+            // A deletion or replacement can land while this result waits for
+            // admission. This rare retry is deliberately synchronous. Append
+            // to any generated or legacy inline trees the terrain already had.
+            match self.save.try_load_entities(chunk.x, chunk.z) {
+                Ok(trees) => {
+                    chunk.entities.extend(trees);
+                    chunk.entity_read = EntityRead::Ready;
+                }
+                Err(_) => chunk.entity_read = EntityRead::Unreadable,
+            }
+        }
     }
     fn lod_surface(&self, worker: &mut G::Worker, x: i32, z: i32) -> Option<crate::lod::Surface> {
         // Resident/visited summaries override this procedural fallback in the LOD cache.
@@ -8759,6 +8926,9 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
     }
     fn forget_kept_starts(&self) {
         self.inner.forget_kept_starts();
+    }
+    fn forget_starts_of(&self, which: &dyn Fn(i32, i32) -> bool) {
+        self.inner.forget_starts_of(which);
     }
     fn all_idle(&self) {
         self.inner.all_idle();
@@ -8835,11 +9005,17 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
             .tables
             .get_or_init(|| Arc::new(SaveTables::new(&self.registry)));
         let key = (chunk.x, chunk.z);
-        let entities = std::mem::take(&mut chunk.entities);
+        ChunkGenerator::accept_entities(self, &mut chunk);
+        let trees = std::mem::take(&mut chunk.entities);
+        let entities =
+            (chunk.entity_read != crate::chunk::EntityRead::Unreadable).then_some((key, trees));
         let saved = self
             .save
             .save_later(&[Arc::new(chunk)], self.registry.registry, &self.biomes)
-            .and_then(|_| self.save.save_entities_later(vec![(key, entities)]));
+            .and_then(|_| {
+                self.save
+                    .save_entities_later(entities.into_iter().collect())
+            });
         if let Err(e) = saved
             && !e.is::<StorageFailed>()
         {

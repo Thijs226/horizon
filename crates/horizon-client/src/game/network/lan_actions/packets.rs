@@ -717,7 +717,7 @@ impl Game<'_> {
                     (g.uuid, g.name.clone())
                 };
                 self.as_guest(conn, |g| {
-                    g.swing_hand(Hand::Main, SwingAnimation::DEFAULT);
+                    g.swing_hand(Hand::Main, g.attack_animation());
                     g.reset_attack_strength();
                 });
                 self.native_player_attack_cooldown_reset(player, &name);
@@ -789,8 +789,11 @@ impl Game<'_> {
                 // What the use slows, for the prediction's replay of the tick it came in.
                 self.guest_use_judged(conn, p.sequence);
             }
+            // ServerGamePacketListenerImpl.handleAttack swings no arm: the client's Punch follows.
             S::Attack(p) => {
+                let prior = self.click_animations.take();
                 let _ = self.guest_attack(conn, gi, p.id);
+                self.click_animations = prior;
             }
             S::Interact(p) => {
                 let hand = if p.hand == 1 { Hand::Off } else { Hand::Main };
@@ -803,7 +806,7 @@ impl Game<'_> {
             S::SetCreativeModeSlot(p) if p.slot < 0 => {
                 // The codec's count range is read before the handler's own checks, so the stack is
                 // validated before the creative and slot filters below.
-                let Some(stack) = self.item_from_network(&p.item) else {
+                let Ok(Some(stack)) = self.item_from_network(gi, &p.item) else {
                     return;
                 };
                 if !self.creative_stack_valid(gi, &stack) {
@@ -836,7 +839,9 @@ impl Game<'_> {
             }
             S::SetCreativeModeSlot(p) => {
                 // Slot 0 is the crafting result: not a slot to set.
-                let item = self.item_from_network(&p.item);
+                let Ok(item) = self.item_from_network(gi, &p.item) else {
+                    return;
+                };
                 // As above: the codec's count range comes before the creative and slot filters.
                 if item
                     .as_ref()
@@ -1573,13 +1578,15 @@ impl Game<'_> {
         self.item_enabled(&s.item) && s.count <= item_max
     }
 
-    pub(super) fn item_from_network(
-        &self,
+    fn item_from_network(
+        &mut self,
+        gi: usize,
         stack: &Option<horizon_protocol::item::Stack>,
-    ) -> Option<ItemStack> {
-        let s = stack.as_ref()?;
-        let out = self.lan.as_ref()?.hub.stack_from_network(s);
-        (out.count > 0 && &*out.item != "minecraft:air").then_some(out)
+    ) -> Result<Option<ItemStack>, ()> {
+        let Some(s) = stack else { return Ok(None) };
+        let hub = &mut self.lan.as_mut().ok_or(())?.hub;
+        let out = hub.stack_from_network(gi, s).ok_or(())?;
+        Ok((out.count > 0 && &*out.item != "minecraft:air").then_some(out))
     }
 
     /// `LivingEntity.tickDeath`: 20 ticks after dying the player is removed,

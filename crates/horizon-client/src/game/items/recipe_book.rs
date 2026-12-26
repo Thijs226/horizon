@@ -41,6 +41,18 @@ const HEIGHT: f32 = 166.0;
 const SWAP_TICKS: f32 = 30.0;
 /// Widest GUI at which the book sits next to the menu (`widthTooNarrow`).
 const NARROW: f32 = 379.0;
+/// `RecipeBookComponent.pirateSpeechForThePeople`: searching `excitedze`
+/// switches the game to Pirate Speak, vanilla's `en_pt` language.
+const EXCITEDZE: &str = "excitedze";
+const PIRATE_SPEAK: &str = "en_pt";
+
+/// Whether a search box change asks for Pirate Speak: the trigger matches
+/// ASCII case-insensitively (`excitedze` is ASCII), and the switch happens
+/// once, only while another language is selected. The caller looks up
+/// whether `en_pt` exists only after this returns true.
+fn excitedze_switches(search: &str, selected_language: &str) -> bool {
+    search.eq_ignore_ascii_case(EXCITEDZE) && selected_language != PIRATE_SPEAK
+}
 
 /// `RecipeBookComponent.isOffsetNextToMainGUI`: false in a window narrower than
 /// `NARROW`, where the open book covers the menu. Escape closes only the book
@@ -341,20 +353,44 @@ impl Game<'_> {
     }
     /// Text typed (or one backspace) into the search box.
     pub(super) fn recipe_text(&mut self, text: Option<&str>, backspace: bool) {
-        let Some(search) = self.recipe_ui.search.as_mut() else {
-            return;
-        };
-        if backspace {
-            search.delete_chars(-1);
-        } else if let Some(text) = text {
-            search.insert_text(text);
+        if let Some(search) = self.recipe_ui.search.as_mut() {
+            if backspace {
+                search.delete_chars(-1);
+            } else if let Some(text) = text {
+                search.insert_text(text);
+            }
         }
+        self.recipe_search_responder();
     }
     /// Ctrl+A/C/V/X in the search box.
     pub(super) fn recipe_shortcut(&mut self, shortcut: horizon_client::clipboard::EditShortcut) {
         if let Some(search) = self.recipe_ui.search.as_mut() {
             search.shortcut(shortcut, &mut self.clipboard);
         }
+        self.recipe_search_responder();
+    }
+    /// `RecipeBookComponent.checkSearchStringUpdate` -> `pirateSpeechForThePeople`:
+    /// the responder runs for each search box change, not on Enter. Selecting
+    /// Pirate Speak goes the way of Options -> Language: keep the choice, load
+    /// its translations and save `options.txt`. The `en_pt` lookup waits until
+    /// the search matches and another language is selected; a missing `en_pt`
+    /// does nothing.
+    pub(super) fn recipe_search_responder(&mut self) {
+        let Some(search) = self.recipe_ui.search.as_ref() else {
+            return;
+        };
+        if !excitedze_switches(&search.value, &self.settings.language) {
+            return;
+        }
+        let pirate_available = horizon_client::lang::available(&[&self.pack.source])
+            .iter()
+            .any(|language| language.code == PIRATE_SPEAK);
+        if !pirate_available {
+            return;
+        }
+        self.settings.language = PIRATE_SPEAK.to_owned();
+        self.load_language(PIRATE_SPEAK);
+        self.settings.save(&Self::options_path());
     }
     /// A key press while the search box has focus.
     pub(super) fn recipe_key(&mut self, event: &winit::event::KeyEvent) {
@@ -387,6 +423,7 @@ impl Game<'_> {
             search.insert_text(&text);
         }
         search.reset_blink();
+        self.recipe_search_responder();
     }
 
     /// `RecipeToast.addOrUpdate` for each display of the recipes just
@@ -2033,7 +2070,7 @@ impl Game<'_> {
     // ---- drawing ----
 
     /// The book button, ghost recipe and open book, returning its deferred tooltip.
-    pub(super) fn draw_recipe_book(&mut self, batch: &mut HudBatch) -> Option<Vec<(Text, u32)>> {
+    pub(super) fn draw_recipe_book(&mut self, batch: &mut HudBatch) -> Option<BookTooltip> {
         if self.native_screen_shown() {
             return self.draw_mod_book(batch);
         }
@@ -2267,7 +2304,7 @@ impl Game<'_> {
         &mut self,
         batch: &mut HudBatch,
         book_type: BookType,
-    ) -> Option<Vec<(Text, u32)>> {
+    ) -> Option<BookTooltip> {
         let (xo, yo) = self.book_origin(batch);
         let cursor = self.cursor.pixel();
         let atlas = &self.gui.atlas;
@@ -2393,12 +2430,8 @@ impl Game<'_> {
     }
     /// Paints recipe book calls; returns the first tooltip set (vanilla keeps
     /// the first one a frame asks for).
-    fn paint_book(
-        &mut self,
-        batch: &mut HudBatch,
-        calls: &[Drawn],
-    ) -> Option<Vec<(horizon_client::text::Text, u32)>> {
-        let mut tooltip: Option<Vec<(horizon_client::text::Text, u32)>> = None;
+    fn paint_book(&mut self, batch: &mut HudBatch, calls: &[Drawn]) -> Option<BookTooltip> {
+        let mut tooltip: Option<BookTooltip> = None;
         for d in calls {
             let start = batch.vertices.len();
             let atlas = &self.gui.atlas;
@@ -2490,7 +2523,7 @@ impl Game<'_> {
                 },
                 Call::Tooltip(lines) => {
                     if tooltip.is_none() {
-                        tooltip = Some(
+                        tooltip = Some((
                             lines
                                 .iter()
                                 .map(|l| {
@@ -2502,7 +2535,8 @@ impl Game<'_> {
                                     )
                                 })
                                 .collect(),
-                        );
+                            None,
+                        ));
                     }
                 }
                 Call::ItemTooltip { stack, more } => {
@@ -2517,7 +2551,7 @@ impl Game<'_> {
                                 u32::MAX,
                             ));
                         }
-                        tooltip = Some(lines);
+                        tooltip = Some((lines, Some(stack.clone())));
                     }
                 }
                 Call::Stratum => {}
@@ -2533,6 +2567,10 @@ impl Game<'_> {
         tooltip
     }
 }
+
+/// The book's deferred tooltip: its lines, and the stack a recipe button shows them for
+/// (`Tooltip.createForItem`).
+pub(super) type BookTooltip = (Vec<(Text, u32)>, Option<ItemStack>);
 
 /// An ARGB colour as a HUD vertex colour.
 fn argb(c: i32) -> u32 {
@@ -2650,6 +2688,27 @@ mod tests {
         assert!(super::escape_closes_book(super::NARROW - 1.0, true));
         assert!(!super::escape_closes_book(super::NARROW, true));
         assert!(!super::escape_closes_book(super::NARROW - 1.0, false));
+    }
+
+    /// `RecipeBookComponent.pirateSpeechForThePeople`: `excitedze` in any case
+    /// picks Pirate Speak, and only that exact text; ASCII case folding is
+    /// enough for the trigger.
+    #[test]
+    fn excitedze_matches_in_any_case_and_only_verbatim() {
+        for search in ["excitedze", "EXCITEDZE", "ExcitedZe"] {
+            assert!(super::excitedze_switches(search, "en_us"), "{search}");
+        }
+        for search in ["excitedz", "excitedzee", " excitedze", "excitedze "] {
+            assert!(!super::excitedze_switches(search, "en_us"), "{search}");
+        }
+    }
+
+    /// No switch when Pirate Speak is already the selected language; the
+    /// caller stops here before looking up whether `en_pt` exists.
+    #[test]
+    fn excitedze_skips_when_pirate_speak_is_selected() {
+        assert!(super::excitedze_switches("excitedze", "fr_fr"));
+        assert!(!super::excitedze_switches("excitedze", "en_pt"));
     }
 
     /// `CraftingScreen` has the book; a server's menu without a grid has none.

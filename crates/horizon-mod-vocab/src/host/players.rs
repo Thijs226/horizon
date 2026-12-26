@@ -570,6 +570,25 @@ pub trait PlayersClientHost {
     #[access(ClientSetup)]
     fn local_advancement_progress(&self, id: &Identifier) -> Option<AdvancementProgress>;
     /// Side: client.
+    /// The ids of the advancements this client holds, in tree order. `None`
+    /// outside a logged-in client world. The result is exactly the set of ids
+    /// `local_advancement_progress` answers `Some` for at that moment: held,
+    /// untouched, partially done, and done advancements are all listed, and
+    /// the caller filters by reading progress for each id it cares about.
+    /// Order is tree order, the order of the client's advancement tree as the
+    /// screen holds it, stable across calls while the tree does not change.
+    /// It is not sorted, and it is not grouped by tab. A logged-in client
+    /// that holds nothing yet, including before the tree arrives, returns
+    /// `Some` of an empty list, because the set of readable ids is empty
+    /// rather than unknown to the caller. The list is owned: later packets,
+    /// removals, and resets do not change a list already read, and the next
+    /// call reflects the new tree. It reads only what the server already
+    /// sent this client, sends no packet, grants or revokes nothing, and
+    /// needs no wire change, so a withheld advancement stays withheld
+    /// exactly as it does today.
+    #[access(ClientSetup)]
+    fn local_advancement_ids(&self) -> Option<Vec<Identifier>>;
+    /// Side: client.
     /// Whether the local player glides with an elytra (`Player.isFallFlying`): the shared
     /// fall-flying flag, which the server owns and syncs back. False outside a logged-in client
     /// world; it reads this window's player and sends nothing.
@@ -1343,8 +1362,7 @@ pub trait PlayersBackendMut {
     /// Their recovery and lodestone compasses are not changed. The world's spawn replaces it
     /// again whenever the game sends it to them (a respawn, a change of level, `/setworldspawn`),
     /// so a mod that wants it to stay sends it again then; to point back at the spawn, send the spawn.
-    /// False for a stale or offline player, a player outside the Overworld (Horizon's client keeps
-    /// a spawn position only there) and on a client.
+    /// False for a stale or offline player and on a client.
     #[access(WorldOnly)]
     fn player_set_compass_target(&mut self, player: PlayerRef, pos: [i32; 3]) -> bool;
     /// Side: server.
@@ -2584,6 +2602,22 @@ pub trait PlayersBackendMut {
     /// client, or a player the server does not hold in place.
     #[access(WorldOnly)]
     fn player_set_sneaking(&mut self, player: PlayerRef, sneaking: bool) -> bool;
+    /// Side: server.
+    /// Says that the calling mod holds the player up on something the server doesn't know as a
+    /// block or an entity (a turning platform, a train). It counts for the rest of this server
+    /// tick and through the next, so call it every tick the player stands there. Meanwhile the
+    /// player isn't kicked for flying, the anticheat's `ground` check takes their claim of the
+    /// ground, and they don't fall: the fall distance so far is forgotten, and no move adds to it
+    /// or lands. Read `entity_fall_distance` first where the landing itself should hurt.
+    ///
+    /// It moves nobody and doesn't change `entity_on_ground`, which stays what the player's
+    /// client says (`set_local_player_on_ground` in the `local_player_moved` hook). The
+    /// anticheat's `prediction` check still compares the player's moves with their keys, and a
+    /// vehicle they drive is judged on its own. Takes fake players too. For a player the server
+    /// moves itself, without a client's reports, each call only forgets the fall so far. False
+    /// for a stale handle, a client, or a player the server does not hold in place.
+    #[access(WorldOnly)]
+    fn player_hold_up(&mut self, player: PlayerRef) -> bool;
     /// Side: server.
     /// Runs every mod's `anvil_update` listeners for `player` at `pos` with `update`'s inputs,
     /// vanilla result and starting edits, in that player's turn (`CommonHooks.onAnvilUpdate`).

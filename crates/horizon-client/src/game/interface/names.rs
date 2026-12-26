@@ -487,7 +487,8 @@ impl Game<'_> {
             for a in &self.armor_stands {
                 // The camera entity draws nothing, its name included, until the view detaches
                 // (F5): a server that films from an armor stand names it with what to show then.
-                if self.hides_as_camera(a.id) {
+                // One whose `render_living_pre` a mod canceled is named by that mod.
+                if self.hides_as_camera(a.id) || self.render_canceled(a.id) {
                     continue;
                 }
                 if !hooks {
@@ -519,7 +520,7 @@ impl Game<'_> {
                 ) {
                     continue;
                 }
-                let team = self.mob_team(a.id);
+                let team = self.stand_team(a.id);
                 // `ArmorStandRenderer.shouldShowName` overrides the living
                 // entity's rule with `isCustomNameVisible` alone: no team
                 // visibility, no F1, no invisibility.

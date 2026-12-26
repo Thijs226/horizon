@@ -126,10 +126,21 @@ spacing and UV inset. This applies to ordinary, polygon-offset, and see-through 
 With no replacement shader those draws still use Horizon's shared glyph atlas. Font rasterization
 and glyph selection are unchanged.
 
+The background of a name tag or a text display and the lines of underlined and struck text
+are the font's white glyph, drawn by the same program with vanilla's corner order in
+`gl_VertexIndex` and in the UV. As in vanilla, the opaque lines of all depth-tested text displays
+draw before any background or translucent line, so a background spread over the screen doesn't
+hide them. A see-through display draws its background and its lines together.
+
 Sign outlines use the ordinary text program and the letters use polygon offset. When a
-shader pack draws the sign with `gbuffers_block`, it also draws the lettering. With
-Improved Transparency, the depth-tested text variants must support all three OIT stages;
-an unsupported variant uses native text. See-through text is drawn separately.
+shader pack draws the sign with `gbuffers_block`, it also draws the lettering.
+
+The programs get vanilla 26.4's defines: `AFFECTED_BY_FOG_AND_LIGHT` for text in the world,
+except see-through text, and `IS_GRAYSCALE` for coverage pages. `IS_GUI` and `IS_SEE_THROUGH`,
+which 26.4 dropped, stay defined for packs made for 26.3. With Improved Transparency the
+pack's ordinary shader also draws the depth-tested text: Horizon ends it with its own three
+stages (`gfx/core_text/oit.glsl`), so the pack needs no `OIT` code and that define is never
+set. See-through text is drawn separately.
 
 `core/text` can `#include <polytone_globals.glsl>` and use expression uniforms from
 `assets/minecraft/polytone/shader_modifiers/core/text.json`. For example, `{"Weather":"g.rain"}`

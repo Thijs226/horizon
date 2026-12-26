@@ -501,7 +501,6 @@ class BranchBuilds(unittest.TestCase):
                     self.assertNotIn("The launcher and its tests, compiled in their turn", steps)
                     self.assertFalse(any("keychain.sh" in step["run"] for step in mac["steps"]))
                     self.assertFalse(any(saves_cache(step) for step in mac["steps"]))
-                    self.assertEqual(steps["Smoke test"], normal_steps["Smoke test"])
                     self.assertEqual(steps["Package"], {
                         **normal_steps["Package"], "env": {"MACOS_SIGN_IDENTITY": ""},
                     })
@@ -534,10 +533,15 @@ class BranchBuilds(unittest.TestCase):
         self.assertEqual(arm["secrets"], BRANCH_SECRETS)
         self.assertEqual((arm["environment"], arm["writes"]), ("", set()))
         names = {step["name"] for step in arm["steps"]}
-        # An Intel Mac can't run the arm64 launcher: no version check, no smoke test.
+        # An Intel Mac can't run the arm64 launcher: no version check.
         self.assertNotIn("Smoke test", names)
         self.assertNotIn("The version is the release's", names)
         self.assertEqual(hosted.pop("build macos")["env"]["ARM64_ON_INTEL"], "")
+        # Its smoke job asks for no Apple silicon runner either.
+        smoke = moved.pop("smoke macos")
+        self.assertEqual(smoke["runs_on"], "macos-15-intel")
+        self.assertNotIn("Smoke test", [step["name"] for step in smoke["steps"]])
+        self.assertEqual(hosted.pop("smoke macos")["runs_on"], "macos-15")
         self.assertEqual(moved, hosted)
         # Without hosted_macos, or off main, the input changes nothing.
         for event, ref, extra in (("workflow_dispatch", "refs/heads/main", {"hosted_macos": False}),
@@ -547,7 +551,53 @@ class BranchBuilds(unittest.TestCase):
                 self.assertEqual(outputs["macos_on_intel"], "false")
                 mac = next(job for job in jobs if job["job"] == "build macos")
                 self.assertNotEqual(mac["runs_on"], "macos-15-intel")
-                self.assertIn("Smoke test", {step["name"] for step in mac["steps"]})
+
+    def test_the_downloaded_game_never_runs_where_a_release_is_built(self):
+        # `install latest` and the game it brings are downloaded code: a job of its own, on a hosted
+        # machine with no signing secret, never one that packages or signs.
+        for event, inputs in self.MAIN_RELEASES:
+            _, jobs = run(event, "refs/heads/main", inputs)
+            installs = [job for job in jobs if any("install latest" in step["run"] for step in job["steps"])]
+            self.assertIn("smoke macos", [job["job"] for job in installs])
+            for job in installs:
+                where = job["job"]
+                self.assertTrue(where.startswith("smoke "), where)
+                self.assertTrue(job["hosted"], where)
+                self.assertEqual((job["secrets"] - {"token"}, job["writes"]), (set(), set()), where)
+                self.assertNotIn("Package", [step["name"] for step in job["steps"]], where)
+        workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+        self.assertIn("smoke", workflow["jobs"]["sign"]["needs"])
+
+    def test_a_windows_arm64_launcher_that_fails_its_smoke_test_is_left_out(self):
+        _, jobs = run("push", "refs/heads/main")
+        jobs = {job["job"]: job for job in jobs}
+
+        def script(job, step, folder):
+            body = next(s["run"] for s in jobs[job]["steps"] if s["name"].startswith(step))
+            subprocess.run([BASH, "-e", "-c", body], cwd=folder, check=True, capture_output=True)
+
+        arm = ["horizon-launcher-setup-arm64.exe", "horizon-launcher-windows-arm64.zip"]
+        x64 = ["horizon-launcher-windows-x86_64.zip"]
+        for passed in (True, False):
+            with self.subTest(passed=passed), tempfile.TemporaryDirectory() as temporary:
+                folder = Path(temporary)
+                (folder / "dist").mkdir()
+                (folder / "passed").mkdir()
+                for name in arm + x64:
+                    (folder / "dist" / name).touch()
+                if passed:
+                    (folder / "passed/smoke-passed").touch()
+                script("sign", "The Windows ARM64 launcher", folder)
+                kept = sorted(path.name for path in (folder / "dist").iterdir())
+                self.assertEqual(kept, sorted(x64 + arm * passed))
+                # The later jobs download the build's files again, and go by what sign listed.
+                (folder / "dist/SHA256SUMS").write_text("".join(f"00  {name}\n" for name in kept))
+                for job, step in (("release", "The Windows ARM64 launcher"), ("publish", "Without the ARM64")):
+                    for name in arm:
+                        (folder / "dist" / name).touch()
+                    script(job, step, folder)
+                    left = sorted(path.name for path in (folder / "dist").iterdir())
+                    self.assertEqual(left, sorted(["SHA256SUMS", *kept]), job)
 
     def test_macos_on_intel_releases_the_dispatched_commit(self):
         workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))

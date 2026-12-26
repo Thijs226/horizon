@@ -1191,3 +1191,397 @@ fn entity_chunks_keep_stack_ids_while_the_network_tick_has_the_hub_out() {
         );
     });
 }
+
+fn unload_snapshot(
+    save: &horizon_client::save::SaveDir,
+    chunk: Arc<Chunk>,
+    trees: Vec<Tag>,
+) -> bool {
+    let key = (chunk.x, chunk.z);
+    let mut keys = HashSet::from([key]);
+    let mut chunks = vec![(key, trees)];
+    let place = horizon_core::provenance::Place::EntityChunk {
+        dim: 0,
+        cx: key.0,
+        cz: key.1,
+    };
+    let mut census = Some(vec![(place, Vec::new())]);
+    Game::select_unload(&[chunk], &mut keys, &mut chunks, &mut census);
+    save.save_entities_for_census(chunks, &keys, None).unwrap();
+    !census.unwrap().is_empty()
+}
+
+#[test]
+fn an_unreadable_column_stays_protected_across_a_region_handover() {
+    use horizon_client::save::{LevelShape, SaveDir};
+    let dir = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(dir.path().into(), LevelShape::OVERWORLD);
+    let folder = save.root.join("entities");
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("r.0.0.mca");
+    std::fs::create_dir(&path).unwrap();
+    let mut chunk = Chunk::empty(0, 0);
+    save.read_chunk_entities(&mut chunk);
+    let mut map = horizon_client::chunk_map::ChunkMap::default();
+    map.insert((0, 0), Arc::new(chunk));
+    let part = map.lend(1, |_| Some(0), None).pop().unwrap();
+    map.take_back(part);
+    std::fs::remove_dir(&path).unwrap();
+    let stored = Tag::compound([("id", Tag::String("minecraft:pig".into()))]);
+    save.save_entities(vec![((0, 0), vec![stored.clone()])])
+        .unwrap();
+    assert_eq!(
+        save.try_load_entities(0, 0).unwrap(),
+        std::slice::from_ref(&stored)
+    );
+    assert!(!unload_snapshot(
+        &save,
+        map.remove(&(0, 0)).unwrap(),
+        vec![]
+    ));
+    assert_eq!(
+        SaveDir::new(dir.path().into(), LevelShape::OVERWORLD).load_entities(0, 0),
+        [stored]
+    );
+}
+
+#[test]
+fn discarded_reads_do_not_replay_an_earlier_unload_or_append_uuid_less_tags() {
+    use horizon_client::save::{LevelShape, SaveDir};
+    let dir = tempfile::tempdir().unwrap();
+    let open = || SaveDir::new(dir.path().into(), LevelShape::OVERWORLD);
+    let save = open();
+    let folder = save.root.join("entities");
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("r.0.0.mca");
+    let raw = Tag::compound([("id", Tag::String("minecraft:pig".into()))]);
+    let spawned = Tag::compound([
+        ("id", Tag::String("minecraft:cow".into())),
+        ("UUID", Tag::IntArray(vec![1, 2, 3, 4])),
+    ]);
+    save.save_entities(vec![((0, 0), vec![raw.clone()])])
+        .unwrap();
+    for trees in [vec![raw.clone(), spawned], vec![raw], vec![]] {
+        let mut held = Chunk::empty(0, 0);
+        save.read_chunk_entities(&mut held);
+        discard_failed_read(&save, &path);
+        assert!(unload_snapshot(&save, Arc::new(held), trees.clone()));
+        save.write_refused(true).unwrap();
+        save.flush_durable().unwrap();
+        assert_eq!(open().try_load_entities(0, 0).unwrap(), trees);
+    }
+}
+
+/// Make the codec unknown just for a speculative read on the same SaveDir.
+fn discard_failed_read(save: &horizon_client::save::SaveDir, path: &std::path::Path) {
+    use std::io::{Seek, SeekFrom, Write};
+    let bytes = std::fs::read(path).unwrap();
+    let sector = u32::from_be_bytes(bytes[..4].try_into().unwrap()) >> 8;
+    let codec = sector as usize * 4096 + 4;
+    let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    let mut set = |byte| {
+        file.seek(SeekFrom::Start(codec as u64)).unwrap();
+        file.write_all(&[byte]).unwrap();
+    };
+    set(127);
+    let mut discarded = Chunk::empty(0, 0);
+    save.read_chunk_entities(&mut discarded);
+    set(bytes[codec]);
+    assert!(discarded.entity_read == horizon_client::chunk::EntityRead::Unreadable);
+}
+
+#[test]
+fn a_discarded_failure_after_a_limbo_merge_does_not_skip_the_save() {
+    use horizon_client::save::{LevelShape, SaveDir};
+    let dir = tempfile::tempdir().unwrap();
+    let open = || SaveDir::new(dir.path().into(), LevelShape::OVERWORLD);
+    let save = open();
+    let raw = Tag::compound([("id", Tag::String("minecraft:pig".into()))]);
+    let cow = Tag::compound([
+        ("id", Tag::String("minecraft:cow".into())),
+        ("UUID", Tag::IntArray(vec![1, 2, 3, 4])),
+    ]);
+    save.save_entities(vec![((0, 0), vec![raw.clone()])])
+        .unwrap();
+    let mut batch = vec![((0, 0), vec![cow.clone()])];
+    let failed = stored_tree::merge(
+        &mut batch,
+        &HashSet::from([(0, 0)]),
+        &HashSet::new(),
+        |(x, z)| save.try_load_entities(x, z),
+        |_| false,
+    );
+    assert!(failed.is_empty());
+    discard_failed_read(&save, &save.root.join("entities/r.0.0.mca"));
+    save.save_entities_fenced(batch, true, None).unwrap();
+    assert_eq!(open().try_load_entities(0, 0).unwrap(), [raw, cow]);
+}
+
+/// A one-chunk save, a multi-chunk batch, and the single-chunk
+/// `with_entities` path eager saves use encode identically with comparators,
+/// hoppers and moving pistons across chunk borders.
+#[test]
+#[ignore = "daily"]
+fn save_bytes_match_single_batch_and_eager_paths_across_chunk_borders() {
+    use crate::game::machines::HopperState;
+    use horizon_client::{containers::BlockEntity, save};
+    use horizon_core::{geometry::Direction, nbt::Limits};
+    use horizon_mod_runtime::attachments::Attachments;
+    use horizon_world::level::MovingPiston;
+    use sha2::{Digest, Sha256};
+
+    super::super::native_entity_refs::tests::with_game(|game| {
+        game.world.game_time = 1234;
+        let registry = game.pack.assets.registry;
+        let comparator = registry.default_state("minecraft:comparator").unwrap().0;
+        let hopper = registry.default_state("minecraft:hopper").unwrap().0;
+        let barrel = registry.default_state("minecraft:barrel").unwrap().0;
+        let stone = registry.default_state("minecraft:stone").unwrap().0;
+        let stone_state = registry.default_state("minecraft:stone").unwrap();
+        let raw = |id: &str, p: (i32, i32, i32), key: &str, value: i32| {
+            Tag::compound([
+                ("id", Tag::String(id.into())),
+                ("x", Tag::Int(p.0)),
+                ("y", Tag::Int(p.1)),
+                ("z", Tag::Int(p.2)),
+                (key, Tag::Int(value)),
+                (
+                    "components",
+                    Tag::compound([(
+                        "minecraft:custom_data",
+                        Tag::compound([("mark", Tag::String("preserved".into()))]),
+                    )]),
+                ),
+            ])
+        };
+        let unknown = |p: (i32, i32, i32), mark: &str| {
+            Tag::compound([
+                ("id", Tag::String("example:kept".into())),
+                ("x", Tag::Int(p.0)),
+                ("y", Tag::Int(p.1)),
+                ("z", Tag::Int(p.2)),
+                ("mark", Tag::String(mark.into())),
+            ])
+        };
+        let set = |chunk: &mut Chunk, state: u32, (x, y, z): (i32, i32, i32)| {
+            assert_eq!((x >> 4, z >> 4), (chunk.x, chunk.z));
+            chunk.set(x & 15, y, z & 15, state);
+        };
+
+        let keys = [(0, 0), (1, 0), (0, 1), (1, 1)];
+        let mut chunks = Vec::new();
+        for &(cx, cz) in &keys {
+            let mut chunk = Chunk::empty(cx, cz);
+            chunk.lit = true;
+            match (cx, cz) {
+                (0, 0) => {
+                    for p in [(14, 64, 15), (15, 64, 15)] {
+                        set(&mut chunk, comparator, p);
+                    }
+                    set(&mut chunk, hopper, (15, 65, 15));
+                    set(&mut chunk, stone, (5, 64, 5));
+                    set(&mut chunk, stone, (5, 65, 5));
+                    let mut extras = ChunkExtras::default();
+                    extras
+                        .block_entities
+                        .push(raw("minecraft:comparator", (14, 64, 15), "OutputSignal", 1));
+                    extras
+                        .block_entities
+                        .push(raw("minecraft:comparator", (15, 64, 15), "OutputSignal", 2));
+                    extras
+                        .block_entities
+                        .push(unknown((2, 60, 2), "kept"));
+                    extras.block_entities.push(unknown((14, 66, 15), "piston replaced"));
+                    extras.block_entity_sources.push((
+                        (15, 65, 15),
+                        raw("minecraft:hopper", (15, 65, 15), "TransferCooldown", 30),
+                    ));
+                    chunk.saved = Some(Arc::new(extras));
+                }
+                (1, 0) => {
+                    for p in [(16, 64, 15), (17, 64, 15)] {
+                        set(&mut chunk, comparator, p);
+                    }
+                    for p in [(16, 65, 15), (17, 65, 15)] {
+                        set(&mut chunk, hopper, p);
+                    }
+                    let mut extras = ChunkExtras::default();
+                    extras
+                        .block_entities
+                        .push(raw("minecraft:comparator", (17, 64, 15), "OutputSignal", 4));
+                    extras.block_entities.push(unknown((1, 62, 2), "kept"));
+                    extras.block_entity_sources.push((
+                        (17, 65, 15),
+                        raw("minecraft:hopper", (17, 65, 15), "TransferCooldown", 31),
+                    ));
+                    extras.block_entity_sources.push((
+                        (16, 65, 15),
+                        raw("minecraft:hopper", (16, 65, 15), "TransferCooldown", 32),
+                    ));
+                    chunk.saved = Some(Arc::new(extras));
+                }
+                (0, 1) => {
+                    set(&mut chunk, comparator, (15, 64, 16));
+                    set(&mut chunk, hopper, (15, 65, 16));
+                    let mut extras = ChunkExtras::default();
+                    extras
+                        .block_entities
+                        .push(unknown((2, 61, 2), "before comparator"));
+                    extras.block_entity_sources.push((
+                        (15, 65, 16),
+                        raw("minecraft:hopper", (15, 65, 16), "TransferCooldown", 33),
+                    ));
+                    chunk.saved = Some(Arc::new(extras));
+                }
+                (1, 1) => {
+                    set(&mut chunk, comparator, (16, 64, 16));
+                    set(&mut chunk, hopper, (16, 65, 16));
+                    let mut extras = ChunkExtras::default();
+                    extras
+                        .block_entities
+                        .push(raw("minecraft:comparator", (16, 64, 16), "OutputSignal", 6));
+                    extras.block_entity_sources.push((
+                        (16, 65, 16),
+                        raw("minecraft:hopper", (16, 65, 16), "TransferCooldown", 34),
+                    ));
+                    chunk.saved = Some(Arc::new(extras));
+                }
+                _ => unreachable!(),
+            }
+            set(&mut chunk, barrel, (cx * 16 + 3, 63, cz * 16 + 3));
+            chunks.push(Arc::new(chunk));
+        }
+
+        let hopper_positions = [
+            (15, 65, 15),
+            (16, 65, 15),
+            (17, 65, 15),
+            (15, 65, 16),
+            (16, 65, 16),
+            (5, 65, 5),
+        ];
+        for &p in &hopper_positions {
+            game.world
+                .block_entities
+                .insert(p, BlockEntity::Chest(vec![None; 27]));
+        }
+        for (index, &(cx, cz)) in keys.iter().enumerate() {
+            let p = (cx * 16 + 3, 63, cz * 16 + 3);
+            game.world
+                .block_entities
+                .insert(p, BlockEntity::Chest(vec![None; 27]));
+            let saved = Tag::compound([(
+                "save_tick_test",
+                Tag::compound([(
+                    "counter",
+                    Tag::compound([("value", Tag::Int(index as i32 + 7))]),
+                )]),
+            )]);
+            let Tag::Compound(saved) = saved else {
+                unreachable!()
+            };
+            game.world
+                .block_entities
+                .restore_attachments(p, Attachments::from_nbt(saved));
+        }
+
+        let comparator_entries = [
+            ((14, 64, 15), 15),
+            ((15, 64, 15), 7),
+            ((16, 64, 15), 3),
+            ((17, 64, 15), 11),
+            ((15, 64, 16), 9),
+            ((16, 64, 16), 13),
+            ((5, 64, 5), 4),
+        ];
+        for &((x, y, z), output) in &comparator_entries {
+            game.block_ticks
+                .comparator_outputs
+                .insert(BlockPos::new(x, y, z), output);
+        }
+        for (index, &(x, y, z)) in hopper_positions.iter().enumerate() {
+            game.hoppers.insert(
+                (x, y, z),
+                HopperState::with_cooldown(index as i32 * 5 + 1),
+            );
+        }
+        let pistons = [
+            ((16, 66, 15), Direction::East, 1),
+            ((15, 66, 15), Direction::West, 2),
+            ((16, 66, 16), Direction::South, 3),
+            ((15, 66, 16), Direction::North, 4),
+            ((17, 66, 15), Direction::Up, 5),
+            ((14, 66, 15), Direction::Down, 6),
+        ];
+        for &((x, y, z), direction, id) in &pistons {
+            game.block_ticks.moving_pistons.push((
+                BlockPos::new(x, y, z),
+                MovingPiston {
+                    moved_state: stone_state,
+                    direction,
+                    extending: id % 2 == 0,
+                    source: id % 3 == 0,
+                    progress: 0.25 * id as f32,
+                    progress_o: 0.25 * id as f32,
+                    last_ticked: id,
+                    death_ticks: 0,
+                    id: id as u64,
+                },
+            ));
+        }
+
+        let encode = |chunk: &Chunk| -> Vec<u8> {
+            let root = save::encode(chunk, registry, world_biomes!(game));
+            horizon_core::nbt::write_named(&root, Limits::saved()).unwrap()
+        };
+        let single: Vec<Vec<u8>> = chunks
+            .iter()
+            .map(|chunk| {
+                let mut saved = horizon_client::save::chunks_with_revised_block_entities(
+                    [chunk],
+                    &game.world.block_entities,
+                    &game.world.block_names,
+                )
+                .pop()
+                .unwrap();
+                game.attach_save_data(&mut saved);
+                encode(&saved)
+            })
+            .collect();
+        let eager: Vec<Vec<u8>> = chunks
+            .iter()
+            .map(|chunk| {
+                let saved = game.with_entities([chunk]);
+                assert_eq!(saved.len(), 1);
+                encode(&saved[0])
+            })
+            .collect();
+        let batch = game.with_entities(&chunks);
+        assert_eq!(batch.len(), chunks.len());
+        let batched: Vec<Vec<u8>> = batch.iter().map(|chunk| encode(chunk)).collect();
+
+        for (index, key) in keys.iter().enumerate() {
+            assert_eq!(single[index], eager[index], "{key:?} single vs eager");
+            assert_eq!(single[index], batched[index], "{key:?} single vs batch");
+        }
+        let digest = |bytes: &[Vec<u8>]| {
+            let mut hasher = Sha256::new();
+            for chunk in bytes {
+                hasher.update(chunk);
+                hasher.update((chunk.len() as u64).to_le_bytes());
+            }
+            hasher
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        let single_hash = digest(&single);
+        assert_eq!(
+            single_hash, "c7a7ec3cfdbe914a91e8d2236a0d42705b112ee000c015e3e0fd1de4609c12e1",
+            "saved bytes hash"
+        );
+        assert_eq!(single_hash, digest(&eager), "eager saved bytes hash");
+        assert_eq!(single_hash, digest(&batched), "batch saved bytes hash");
+    });
+}

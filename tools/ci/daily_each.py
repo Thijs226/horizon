@@ -52,13 +52,16 @@ def build(package, dest):
     """`package`'s library tests as one program at `dest`; the exit status of the build."""
     built = subprocess.run(["cargo", "test", "--locked", "-p", package, "--lib", "--no-run",
                             "--message-format=json-render-diagnostics"],
+                           # Never a build without the daily tests, whatever the caller's environment says.
+                           env={**os.environ, "HORIZON_SKIP_DAILY_TESTS": "0"},
                            stdout=subprocess.PIPE, text=True, cwd=ROOT)
     if built.returncode:
         return built.returncode
     programs = []
     for line in built.stdout.splitlines():
         message = json.loads(line) if line.startswith("{") else {}
-        if message.get("executable") and message["target"]["name"] == package.replace("-", "_"):
+        if (message.get("reason") == "compiler-artifact" and message.get("executable")
+                and message.get("profile", {}).get("test")):
             programs.append(message["executable"])
     if len(programs) != 1:
         print(f"::error::expected one test program of {package}, found {len(programs)}")

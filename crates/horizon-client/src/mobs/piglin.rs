@@ -5525,6 +5525,7 @@ mod crossbow_tests {
             world_seed: 0,
             raid_at: false,
             custom_data: None,
+            scores: Default::default(),
         };
         let mut apple = piglin();
         hold_in_offhand(

@@ -1355,8 +1355,10 @@ impl Game<'_> {
             self.note_direct_entity(damage_type, direct);
         }
         let rules = self.world.health_rules;
+        let events_before = self.player.as_ref().map_or(0, |p| p.events.len());
+        let source_id = self.health_resources.damage.id(damage_type);
         if let Some(p) = self.player.as_mut()
-            && let Some(id) = self.health_resources.damage.id(damage_type)
+            && let Some(id) = source_id
         {
             // Creative damage is attempted and refused by Player.hurtServer, not here.
             if !spectator
@@ -1383,6 +1385,10 @@ impl Game<'_> {
                 }
             }
         }
+        let recorded = self.player.as_ref().is_some_and(|p| {
+            super::combat::hit_recorded(p.events.get(events_before..), source_id)
+        });
+        self.combat.finish_hit(damage_type, recorded);
         // The blast's `hurtServer` attempt reached `removeEntitiesOnShoulder`
         // (offset 48) before any refusal, peaceful scaling included.
         if outcome.shoulders_to_remove {
@@ -1414,7 +1420,6 @@ impl Game<'_> {
                 }
             }
         }
-        self.combat.forget_noted(outcome.canceled);
         if raised {
             let source = mod_api::entity::health::HurtSource {
                 damage_type,
@@ -1891,8 +1896,10 @@ impl Game<'_> {
                 if destroyed {
                     match self.refresh_entity_handle(entity, handle) {
                         Some(EntityHandle::Item(i)) => {
-                            let id = self.dropped[i].id;
-                            self.note_leave(id, mod_api::LeaveReason::Discarded, None);
+                            // The stack goes with it: without it mods' leave search
+                            // the list for the item.
+                            let (id, stack) = (self.dropped[i].id, self.dropped[i].stack.clone());
+                            self.note_leave(id, mod_api::LeaveReason::Discarded, Some(&stack));
                             self.dropped.remove(i);
                         }
                         Some(EntityHandle::Orb(i)) => {
@@ -1911,11 +1918,15 @@ impl Game<'_> {
                     &mut velocity,
                 );
                 let push = Vec3::new(velocity[0], velocity[1], velocity[2]);
+                // A destroyed item or orb is out of its list: looking for it would read
+                // the whole list, to find nothing to push.
+                if destroyed {
+                    continue;
+                }
                 let Some(handle) = self.refresh_entity_handle(entity, handle) else {
                     continue;
                 };
                 match handle {
-                    EntityHandle::Item(_) | EntityHandle::Orb(_) if destroyed => {}
                     EntityHandle::Cart(i) => {
                         self.carts.update(i, |cart| cart.push_from_explosion(push))
                     }

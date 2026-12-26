@@ -134,6 +134,7 @@ impl Game<'_> {
         let (stand_width, stand_height, _) = rider.dims_in_pose(mod_api::Pose::Standing);
         let (position, standing) = horizon_gameplay::vehicle_teleport::cart_dismount(
             cart,
+            self.minecart_improvements(),
             stand_width,
             stand_height,
             |pos| self.block_collision_shape(pos),
@@ -1053,6 +1054,10 @@ mod tests {
         game.set_allow_commands(true);
         assert!(game.run_command("summon minecraft:experience_orb 0.5 100 0.5 {NoGravity:1b}"));
         assert!(game.run_command("summon minecraft:arrow 2.5 100 0.5 {NoGravity:1b,inGround:1b}"));
+        assert!(game.run_command(
+            "summon minecraft:item 4.5 100 0.5 {NoGravity:1b,Item:{id:\"minecraft:stone\",count:1}}"
+        ));
+        assert!(game.run_command("rotate @e[type=minecraft:item,limit=1] 90 -45"));
         assert!(game.run_command("rotate @e[type=minecraft:experience_orb,limit=1] 90 -45"));
         assert!(game.run_command("rotate @e[type=minecraft:arrow,limit=1] 90 -45"));
         let orb_id = game.orbs.last().expect("the orb is in the level").id;
@@ -1078,6 +1083,15 @@ mod tests {
             horizon_client::entity_nbt::rotation(&arrow_tag),
             [90.0, -45.0]
         );
+        // `/execute at` and a relative turn read the same slots back.
+        let item_id = game.dropped.last().expect("the item is in the level").id;
+        for target in [
+            Target::Item(item_id),
+            Target::Orb(orb_id),
+            Target::Projectile(shot_id),
+        ] {
+            assert_eq!(game.target_rotation(target), [90.0, -45.0], "{target:?}");
+        }
     }
     /// `/rotate` is `Entity.forceSetRotation` on every entity: the remaining
     /// kinds take the turn in the slot their save reads `Rotation` from. A
@@ -1195,6 +1209,8 @@ mod tests {
             game.target_rotation(Target::Painting(painting)),
             [0.0, -45.0]
         );
+        // Facing 2 (north), as the save above has it (#28902).
+        assert_eq!(game.target_rotation(Target::Frame(frame)), [180.0, 0.0]);
         assert_eq!(game.target_rotation(Target::Dragon(dragon_id)), [90.0, 0.0]);
         // A relative turn under `at @s` keeps the turned angles, and the
         // rotation selector arguments match them.

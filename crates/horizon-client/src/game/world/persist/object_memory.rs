@@ -595,6 +595,9 @@ impl Game<'_> {
             own,
             &self.items().component_defaults,
         )?;
+        if let Tag::Compound(c) = &mut tag {
+            c.remove(&entity_nbt::EFFECTS_WITHOUT_MODIFIERS.into());
+        }
         self.resolve_loaded_profession(&mut m);
         if horizon_client::mobs::camel::is_camel(m.species()) {
             horizon_client::mobs::camel::finish_load(&mut m, self.world.game_time);
@@ -739,13 +742,7 @@ impl Game<'_> {
         let (kind, mut tag) = if let Some(object) = self.mob_object_slot(root) {
             (VehicleTreeKind::Mob, self.mob_object_nbt(object))
         } else if self.boat_object(root).is_some() {
-            let uuid = self.uuid_for(root);
-            let mut tag = self
-                .boat_object(root)?
-                .to_nbt(uuid, self.persist.raw.get(&root));
-            if let Some(index) = self.boats.iter().position(|boat| boat.id == root) {
-                self.write_boat_leash(&mut tag, index);
-            }
+            let mut tag = self.boat_object_nbt(root)?;
             self.save_portal_cooldown(root, &mut tag);
             (VehicleTreeKind::Boat, tag)
         } else if self.cart_object(root).is_some() {
@@ -761,23 +758,40 @@ impl Game<'_> {
         };
         let name = entity_nbt::kind(&tag)?;
         passenger_graph::take_passengers(&mut tag);
+        // The load of a mod's entity refuses the whole tree over a mob among its `Passengers`. One without a row is
+        // kept as its saved record: whoever rides it there is not in the level, and stays in both lists.
+        let mobs_apart = self.general_row(root).is_some();
+        let record = (!mobs_apart && crate::game::general::quarantined_kind(&name))
+            .then(|| self.persist.raw.get(&root)?.get("Passengers"))
+            .flatten();
+        let kept = match record {
+            Some(Tag::List(riders)) => riders.clone(),
+            _ => Vec::new(),
+        };
+        if mobs_apart {
+            passenger_graph::take_riders(&mut tag, entity_nbt::MOB_PASSENGERS);
+        }
         write_attachments(&mut tag, root, &self.entity_attachments);
-        let mut tags = Vec::new();
+        let (mut riders, mut mobs) = (Vec::new(), Vec::new());
         let mut passengers = Vec::new();
         for slot in self.ordered_passenger_slots(root) {
-            match slot {
+            let (rider, tree) = match slot {
                 PassengerSlot::Live(id) => {
-                    let (tag, state) = self.take_vehicle_tree_transfer(id)?;
-                    tags.push(tag);
-                    passengers.push(Some(state));
+                    let (tag, tree) = self.take_vehicle_tree_transfer(id)?;
+                    (tag, Some(tree))
                 }
-                PassengerSlot::Saved(tag) => {
-                    tags.push(tag);
-                    passengers.push(None);
-                }
-            }
+                PassengerSlot::Saved(tag) => (tag, None),
+            };
+            let kind = entity_nbt::kind(&rider);
+            let mob =
+                mobs_apart && kind.is_some_and(|kind| self.res.mob_types().contains_key(&kind));
+            if mob { &mut mobs } else { &mut riders }.push(rider);
+            passengers.push(TransferredPassenger { mob, tree });
         }
-        add_passengers(&mut tag, tags);
+        let own = kept.len();
+        add_passengers(&mut tag, kept);
+        add_passengers(&mut tag, riders);
+        add_riders(&mut tag, entity_nbt::MOB_PASSENGERS, mobs);
         Some((
             tag,
             TransferredVehicleTree {
@@ -785,6 +799,7 @@ impl Game<'_> {
                 kind,
                 name,
                 state: self.take_transferred_entity_state(root),
+                kept: own,
                 passengers,
             },
         ))
@@ -801,24 +816,36 @@ impl Game<'_> {
             );
             return None;
         }
-        let tags = match passenger_graph::take_passengers(&mut tag) {
+        let mob_count = tree.passengers.iter().filter(|p| p.mob).count();
+        let mut take = |key| match passenger_graph::take_riders(&mut tag, key) {
             Some(Tag::List(tags)) => tags,
             _ => Vec::new(),
         };
-        if tags.len() != tree.passengers.len() {
+        let mut riders = take("Passengers");
+        // Without one, whatever stands there stays in the tag.
+        let mobs = match mob_count {
+            0 => Vec::new(),
+            _ => take(entity_nbt::MOB_PASSENGERS),
+        };
+        if (riders.len() + mob_count, mobs.len())
+            != (tree.kept + tree.passengers.len(), mob_count)
+        {
             log::warn!(
                 "Horizon: transferred vehicle topology does not match its captured object state"
             );
             return None;
         }
-        let passengers = tags
-            .into_iter()
-            .zip(tree.passengers)
-            .map(|(tag, child)| match child {
-                Some(child) => self
-                    .prepare_vehicle_transfer(tag, child)
-                    .map(PreparedVehiclePassenger::Object),
-                None => Some(PreparedVehiclePassenger::Saved(tag)),
+        add_passengers(&mut tag, riders.drain(..tree.kept).collect());
+        let (mut riders, mut mobs) = (riders.into_iter(), mobs.into_iter());
+        let passengers = (tree.passengers.into_iter())
+            .map(|TransferredPassenger { mob, tree }| {
+                let tag = if mob { &mut mobs } else { &mut riders }.next()?;
+                match tree {
+                    Some(tree) => self
+                        .prepare_vehicle_transfer(tag, tree)
+                        .map(PreparedVehiclePassenger::Object),
+                    None => Some(PreparedVehiclePassenger::Saved(tag)),
+                }
             })
             .collect::<Option<Vec<_>>>()?;
         Some(PreparedVehicleTransfer {
@@ -948,9 +975,51 @@ impl Game<'_> {
         self.put_mob_passengers(tag, id);
     }
 
-    pub(super) fn mob_object_nbt(&mut self, object: MobObject) -> Tag {
-        let id = self.mob_at(object).id;
-        let uuid = self.uuid_for(id);
+    /// Turn references that depend on the other mob still being here into
+    /// the same UUIDs the save would write before the regions separate.
+    pub(in crate::game) fn keep_terminal_mob_references(&mut self) {
+        use horizon_client::mobs::{Who, warden::AngerManagement};
+        for object in self.mob_object_slots().collect::<Vec<_>>() {
+            self.prepare_mob_references(object);
+            let mob = self.mob_at(object);
+            let angry = mob.extra.angry_at.and_then(|who| match who {
+                Who::Mob(id) if id != 0 => self.persist.uuid_of(id),
+                Who::Player => self.angry_guest_uuid(mob.id),
+                _ => None,
+            });
+            let attacker = match mob.ai.last_hurt_by {
+                Some(Who::Mob(id)) if mob.ai.last_hurt_by_ref.is_none() => {
+                    self.saved_attacker(id, (mob.age as i32).wrapping_sub(mob.ai.last_hurt_by_time))
+                }
+                _ => None,
+            };
+            let suspects = mob.extra.warden.as_ref().map(|warden| {
+                let anger = &warden.anger;
+                let pairs = anger.suspects().iter().filter_map(|&who| {
+                    let uuid = match who {
+                        Who::Player => anger.player().or_else(|| self.save_who_uuid(who))?,
+                        Who::Mob(id) => self.persist.uuid_of(id)?,
+                    };
+                    Some((uuid, anger.anger_of(who)))
+                });
+                AngerManagement::from_saved(anger.unloaded().chain(pairs))
+            });
+            let mob = self.mob_at_mut(object);
+            if let Some(uuid) = angry {
+                mob.extra.angry_at_ref = Some(uuid);
+                mob.extra.angry_at = None;
+                mob.ai.target = None;
+            }
+            if let Some(uuid) = attacker {
+                mob.ai.last_hurt_by_ref = Some(uuid);
+            }
+            if let (Some(warden), Some(saved)) = (&mut mob.extra.warden, suspects) {
+                warden.anger = saved;
+            }
+        }
+    }
+
+    fn prepare_mob_references(&mut self, object: MobObject) {
         // A warden's anger names each suspect by UUID. A mob that has never been
         // loaded or saved has no UUID yet, so give it one, or the save would
         // drop the anger at it (`who_uuid` writes nothing for a mob the map does
@@ -1026,6 +1095,12 @@ impl Game<'_> {
         {
             self.uuid_for(attacker);
         }
+    }
+
+    pub(super) fn mob_object_nbt(&mut self, object: MobObject) -> Tag {
+        let id = self.mob_at(object).id;
+        let uuid = self.uuid_for(id);
+        self.prepare_mob_references(object);
         let mut tag = entity_nbt::mob_to_nbt(
             self.mob_at(object),
             uuid,
@@ -1069,7 +1144,7 @@ impl Game<'_> {
                 links.entry(vehicle).or_default().push(mob.id);
             }
         }
-        for (&vehicle, slots) in &self.persist.passenger_slots {
+        for (&vehicle, slots) in self.persist.passenger_slots.iter() {
             for slot in slots {
                 if let PassengerSlot::Live(id) = slot
                     && self.passenger_object_vehicle(*id) == Some(vehicle)

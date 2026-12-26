@@ -538,7 +538,7 @@ pub struct MaterialPipelines {
 
 /// The solid pipelines of a material with a depth pre-pass as they draw without it, testing
 /// and writing depth themselves: the same picture, drawn whichever way is faster
-/// (`prepass_tune`).
+/// (`tune`).
 pub struct PlainPipelines {
     pub solid: wgpu::RenderPipeline,
     /// The flat draws' solid and translucent, as `MaterialPipelines::flat`.

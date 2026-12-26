@@ -1154,7 +1154,7 @@ impl Game<'_> {
         match who {
             Some(who @ Who::Mob(_)) => self.save_who_uuid(who),
             Some(Who::Player) => self
-                .lan_acting_uuid
+                .current_sculk_player_uuid()
                 .map(horizon_client::lan::playerdata::uuid_ints),
             None => None,
         }
