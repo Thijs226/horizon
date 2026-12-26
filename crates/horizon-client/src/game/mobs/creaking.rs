@@ -204,11 +204,26 @@ impl Game<'_> {
                     target,
                     color,
                     duration,
-                } => self.particles.add(
-                    &ParticleOptions::trail(target, color, duration),
-                    at,
-                    [0.0; 3],
-                ),
+                } => {
+                    // `CreakingHeartBlockEntity.emitParticles`:
+                    // `ServerLevel.sendParticles` of one `TrailParticleOption`
+                    // with no spread and no speed, to every player within 32
+                    // blocks. The window is a guest of its server thread, so
+                    // the local add alone never reaches it.
+                    let options = ParticleOptions::trail(target, color, duration);
+                    self.particles.add(&options, at, [0.0; 3]);
+                    self.lan_send_particles(super::lan_particles::QueuedParticle {
+                        dimension: self.dim.id(),
+                        options: options.into(),
+                        state: None,
+                        at,
+                        spread: [0.0; 3],
+                        speed: [0.0; 3],
+                        count: 1,
+                        randomization: 0,
+                        force: false,
+                    });
+                }
                 HeartEvent::OutputChanged(at) => self.container_changed((at[0], at[1], at[2])),
                 HeartEvent::BlockGameEvent(event, at, state) => {
                     self.post_block_game_event(event, at, None, Some(state))

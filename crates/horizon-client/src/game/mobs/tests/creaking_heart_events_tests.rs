@@ -6,7 +6,9 @@
 //! (`CopperGolem.mobInteract`).
 use super::super::*;
 use horizon_client::chunk::Chunk;
+use horizon_client::mobs::creaking_heart::{GRAY, ORANGE};
 use horizon_client::mobs::{Species, Who};
+use horizon_client::particles::ParticleType;
 use horizon_core::position::ChunkPos;
 use std::sync::Arc;
 
@@ -492,5 +494,129 @@ fn a_heart_bound_creaking_ignores_an_evokers_fangs() {
             .iter()
             .any(|(event, ..)| *event == "minecraft:block_place"),
         "no resin spread: {events:?}"
+    );
+}
+
+/// Trail requests queued for the players (`ServerLevel.sendParticles`).
+fn queued_trails(game: &Game<'_>) -> Vec<horizon_client::particles::ParticleOptions> {
+    game.creatures
+        .lan_particles
+        .iter()
+        .filter(|q| q.options.ty == ParticleType::Trail)
+        .map(|q| (*q.options).clone())
+        .collect()
+}
+
+fn rgb_of(options: &horizon_client::particles::ParticleOptions) -> u32 {
+    let ch = |c: f32| ((c.clamp(0.0, 1.0) * 255.0).round() as u32) & 255;
+    (ch(options.color[0]) << 16) | (ch(options.color[1]) << 8) | ch(options.color[2])
+}
+
+fn in_heart_cell(p: [f64; 3], heart: [i32; 3]) -> bool {
+    (0..3).all(|i| p[i] >= f64::from(heart[i]) && p[i] < f64::from(heart[i]) + 1.0)
+}
+
+/// `Creaking.hurtServer` of a heart-bound protector asks the heart for
+/// `creakingHurt`, which `emitParticles` sends as 20 gray trails from the
+/// creaking towards the heart (`sendParticles`, count 1, no spread). The
+/// window is a guest of the server thread, so those packets are what the
+/// player sees (#29149).
+#[test]
+#[ignore = "daily"]
+fn melee_hit_sends_gray_trails_from_the_creaking_towards_its_heart() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    game.options.dedicated = Some(Vec::new());
+    let (id, at) = heart_with_a_creaking(&mut game);
+    let index = game
+        .mobs
+        .iter()
+        .position(|m| m.id == id)
+        .expect("the creaking");
+    game.creatures.lan_particles.clear();
+
+    let _ = game.hurt_by_player(index, 2.0, horizon_client::mobs::Damage::player(at));
+
+    let trails: Vec<_> = game
+        .creatures
+        .lan_particles
+        .iter()
+        .filter(|q| q.options.ty == ParticleType::Trail)
+        .collect();
+    assert_eq!(
+        trails.len(),
+        20,
+        "creakingHurt emits 20 trails: {:?}",
+        trails.len()
+    );
+    let bounds = game.mobs[index].bounds();
+    let (lo, hi) = (bounds.min_position(), bounds.max_position());
+    for q in &trails {
+        assert_eq!(q.count, 1, "one particle per sendParticles");
+        assert_eq!(q.spread, [0.0; 3]);
+        assert_eq!(q.speed, [0.0; 3]);
+        assert!(!q.force, "Minimal particles still hide heart trails");
+        assert_eq!(rgb_of(&q.options), GRAY, "hurt trails are gray");
+        let (target, duration) = q.options.trail.expect("TrailParticleOption");
+        assert!(
+            (10..=49).contains(&duration),
+            "duration nextInt(40)+10: {duration}"
+        );
+        assert!(
+            in_heart_cell(target, [0, 202, 0]),
+            "trail flies to the heart cell: {target:?}"
+        );
+        assert!(
+            q.at[0] >= lo.x && q.at[0] <= hi.x && q.at[1] >= lo.y && q.at[1] <= hi.y && q.at[2] >= lo.z && q.at[2] <= hi.z,
+            "trail starts in the creaking: {:?} not in {lo:?}..{hi:?}",
+            q.at
+        );
+    }
+
+    // The next heart ticks keep the emitter going: orange towards the
+    // creaking and gray towards the heart while emitter > 50.
+    game.creatures.lan_particles.clear();
+    game.tick_creaking_heart((0, 202, 0)).unwrap();
+    let later = queued_trails(&game);
+    assert_eq!(later.len(), 2, "emitter trails both ways: {later:?}");
+    let colors: Vec<_> = later.iter().map(rgb_of).collect();
+    assert!(
+        colors.contains(&ORANGE),
+        "heart to creaking is orange: {colors:?}"
+    );
+    assert!(
+        colors.contains(&GRAY),
+        "creaking to heart is gray: {colors:?}"
+    );
+}
+
+/// A creaking spawned by command is not bound to a heart, so a player hit
+/// never asks a heart for trails.
+#[test]
+#[ignore = "daily"]
+fn hitting_an_unbound_creaking_sends_no_heart_trails() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    game.options.dedicated = Some(Vec::new());
+    assert!(game.run_command("summon minecraft:creaking 4.5 200 4.5 {NoAI:1b}"));
+    let index = game
+        .mobs
+        .iter()
+        .position(|m| m.species() == Species::Creaking)
+        .expect("the summoned creaking");
+    assert!(
+        game.mobs[index].extra.home.is_none(),
+        "command-spawned creakings have no heart"
+    );
+    let at = {
+        let p = game.mobs[index].position;
+        [p.x, p.y, p.z]
+    };
+    game.creatures.lan_particles.clear();
+    let _ = game.hurt_by_player(index, 2.0, horizon_client::mobs::Damage::player(at));
+    assert!(
+        queued_trails(&game).is_empty(),
+        "unbound creaking trails: {:?}",
+        queued_trails(&game)
     );
 }
