@@ -277,6 +277,54 @@ pub struct LootBlockState {
     pub properties: crate::chunk::BlockProperties,
 }
 
+/// The fluid at a checked position, as `LocationPredicate.fluid` sees it:
+/// the fluid's registry id (`minecraft:water`, `minecraft:empty` where the
+/// loaded position is dry) and its `FluidState`'s properties.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LootFluid {
+    pub name: String,
+    pub properties: crate::chunk::BlockProperties,
+}
+
+/// Reads live level facts for a `location_check` at the checked position.
+/// Vanilla's `LocationCheck.test` calls `LocationPredicate.matches(level,
+/// x + offset, ...)`, which asks the level at `ORIGIN + offset`; a
+/// [`LootPlace`] only captures the origin's facts. A method returns `None`
+/// where the fact cannot be read (an unloaded position, a missing registry),
+/// so a predicate naming it fails instead of matching unconstrained.
+pub trait LocationSource: std::fmt::Debug {
+    fn dimension(&self) -> Option<&str> {
+        None
+    }
+    fn biome(&self, _pos: [i32; 3]) -> Option<String> {
+        None
+    }
+    fn block(&self, _pos: [i32; 3]) -> Option<LootBlockState> {
+        None
+    }
+    fn block_entity(&self, _pos: [i32; 3]) -> Option<Tag> {
+        None
+    }
+    fn block_entity_components(&self, _pos: [i32; 3]) -> Option<Tag> {
+        None
+    }
+    fn light(&self, _pos: [i32; 3]) -> Option<i32> {
+        None
+    }
+    fn can_see_sky(&self, _pos: [i32; 3]) -> Option<bool> {
+        None
+    }
+    fn fluid(&self, _pos: [i32; 3]) -> Option<LootFluid> {
+        None
+    }
+    fn structures(&self, _pos: [i32; 3]) -> Option<Vec<LootStructure>> {
+        None
+    }
+    fn smokey(&self, _pos: [i32; 3]) -> Option<bool> {
+        None
+    }
+}
+
 /// The level a loot roll is in, as a mod's own loot kinds see it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LootLevel {
@@ -585,7 +633,7 @@ pub struct LootDamage {
 }
 /// The parameters of `LivingEntity.dropFromLootTable`.
 #[derive(Clone, Debug, Default)]
-pub struct EntityLootParams {
+pub struct EntityLootParams<'a> {
     pub this: LootEntity,
     pub damage: Option<LootDamage>,
     /// `LAST_DAMAGE_PLAYER`: set when a player killed the entity.
@@ -597,6 +645,9 @@ pub struct EntityLootParams {
     /// `Enchantment.damageContext` sets it to the victim's position for the
     /// equipment-drop effects. None where the caller did not name one.
     pub origin: Option<[f64; 3]>,
+    /// Live level facts for a `location_check` at `ORIGIN + offset`; None
+    /// keeps the captured place's answer.
+    pub live: Option<&'a dyn LocationSource>,
 }
 /// The most a table's read of an enchantment level counts as. A mod can answer
 /// any level, and what it answers drives loops: a stack of that size splits one
@@ -2041,7 +2092,7 @@ impl LootData {
     /// with the level's, which no caller has at hand here.
     pub fn equipment_drop_chance(
         &self,
-        params: &EntityLootParams,
+        params: &EntityLootParams<'_>,
         chance: f32,
         random: &mut impl RandomSource,
     ) -> f32 {
@@ -2056,6 +2107,7 @@ impl LootData {
             player: None,
             luck: 0.0,
             origin,
+            live: params.live,
         };
         let mut c = Context {
             query: query::current_query(),
@@ -2068,6 +2120,7 @@ impl LootData {
             entity: Some(&damage_params),
             enchanted_level: None,
             origin,
+            live: params.live,
             enchant_level: 0,
             thrown: false,
         };
@@ -2133,7 +2186,7 @@ impl LootData {
         &self,
         table: &str,
         random: &mut R,
-        params: &EntityLootParams,
+        params: &EntityLootParams<'_>,
     ) -> Vec<LootStack> {
         self.roll_entity_with(table, random, params, None)
     }
@@ -2144,7 +2197,7 @@ impl LootData {
         &self,
         table: &str,
         random: &mut R,
-        params: &EntityLootParams,
+        params: &EntityLootParams<'_>,
         level: &mut EnchantedLevel<'_, R>,
     ) -> Vec<LootStack> {
         self.roll_entity_with(table, random, params, Some(level))
@@ -2153,7 +2206,7 @@ impl LootData {
         &'a self,
         table: &str,
         random: &mut R,
-        params: &'a EntityLootParams,
+        params: &'a EntityLootParams<'a>,
         enchanted_level: Option<&'a mut EnchantedLevel<'a, R>>,
     ) -> Vec<LootStack> {
         let Some(json) = self.tables.get(table) else {
@@ -2170,6 +2223,7 @@ impl LootData {
             entity: Some(params),
             enchanted_level,
             origin: params.origin,
+            live: params.live,
             enchant_level: 0,
             thrown: false,
         };
@@ -2208,6 +2262,7 @@ impl LootData {
             entity: None,
             enchanted_level: None,
             origin: None,
+            live: None,
             enchant_level: 0,
             thrown: false,
         };
@@ -2459,13 +2514,17 @@ struct Context<'a, 'r, R> {
     /// A fishing hook's `is_open_water` for `entity_properties` (None: no entity).
     open_water: Option<bool>,
     /// The entity, damage source and killer parameters.
-    entity: Option<&'a EntityLootParams>,
+    entity: Option<&'a EntityLootParams<'a>>,
     /// Asked for a death's enchantment levels; None for every other roll.
     enchanted_level: Option<&'a mut EnchantedLevel<'a, R>>,
     /// `LootContextParams.ORIGIN` of the roll when the parameters named
     /// one: the fallback `location_check` tests when no place was captured
     /// around the roll.
     origin: Option<[f64; 3]>,
+    /// Live level facts for a `location_check` at `ORIGIN + offset` (and for
+    /// fields the captured place did not carry). None keeps the captured
+    /// place's answer.
+    live: Option<&'a dyn LocationSource>,
     /// `LootContextParams.ENCHANTMENT_LEVEL`: the level of the enchantment
     /// whose effect this roll is evaluating (0 outside one), read by the
     /// `enchantment_level` number provider.
@@ -2494,6 +2553,21 @@ pub fn evaluate_location_check(
     place: Option<&LootPlace>,
     biome: Option<&str>,
     holder_set: &dyn Fn(&str, &Value) -> Vec<String>,
+) -> bool {
+    evaluate_location_check_with(c, place, biome, holder_set, None)
+}
+
+/// [`evaluate_location_check`] with a live level to read at `ORIGIN + offset`:
+/// at the origin, facts captured in `place` win (a broken block's state and
+/// block entity, the roll's biome), and fields the place did not capture fall
+/// back to `live`; at any other offset only `live` answers. Without `live`,
+/// fields at a nonzero offset fail, as before.
+pub fn evaluate_location_check_with(
+    c: &Value,
+    place: Option<&LootPlace>,
+    biome: Option<&str>,
+    holder_set: &dyn Fn(&str, &Value) -> Vec<String>,
+    live: Option<&dyn LocationSource>,
 ) -> bool {
     let origin = place.and_then(|p| p.origin);
     // An explicit biome (the fishing roll names one without a place) wins
@@ -2524,6 +2598,14 @@ pub fn evaluate_location_check(
             p[2] + offset[2] as f64,
         ]
     });
+    let pos = at.map(|p| {
+        [
+            p[0].floor() as i32,
+            p[1].floor() as i32,
+            p[2].floor() as i32,
+        ]
+    });
+    let at_origin = offset == [0, 0, 0];
     if let Some(position) = predicate.get("position").filter(|p| !p.is_null()) {
         let Some(at) = at else { return false };
         // `LocationPredicate.PositionPredicate.matches`.
@@ -2535,52 +2617,87 @@ pub fn evaluate_location_check(
         }
     }
     if let Some(dimension) = predicate.get("dimension").filter(|d| !d.is_null()) {
-        let Some(level) = place.and_then(|p| p.level.as_ref()) else {
-            return false;
-        };
         let Some(dimension) = dimension.as_str() else {
             return false;
         };
-        if !same_id(dimension, &level.dimension) {
+        let have: Option<&str> = if at_origin {
+            place
+                .and_then(|p| p.level.as_ref())
+                .map(|level| level.dimension.as_str())
+                .or_else(|| live.and_then(|l| l.dimension()))
+        } else {
+            live.and_then(|l| l.dimension())
+        };
+        let Some(have) = have else {
+            return false;
+        };
+        if !same_id(dimension, have) {
             return false;
         }
     }
     if let Some(biomes) = predicate.get("biomes").filter(|b| !b.is_null()) {
         // `LocationPredicate.biomes` reads `Level.getBiome` at the checked
-        // position; the roll captured the biome at the origin only, so a
-        // nonzero offset has no biome to compare and fails instead of
-        // reusing the origin's.
-        if offset != [0, 0, 0] {
-            return false;
-        }
-        let Some(biome) = biome else {
+        // position: the captured origin biome at the origin, else the live
+        // level's biome there.
+        let have: Option<String> = if at_origin {
+            biome
+                .map(str::to_owned)
+                .or_else(|| live.and_then(|l| pos.and_then(|p| l.biome(p))))
+        } else {
+            live.and_then(|l| pos.and_then(|p| l.biome(p)))
+        };
+        let Some(have) = have else {
             return false;
         };
         // `LocationPredicate.biomes`: a HolderSet, so a `#tag` (the loot
         // data's biome tags, packs included), an id or a list of ids.
         if !holder_set("worldgen/biome", biomes)
             .iter()
-            .any(|b| b == biome)
+            .any(|b| b == &have)
         {
             return false;
         }
     }
-    // Every remaining field is a fact of the block at the origin; the
-    // place carries no world to read at an offset from it.
-    let origin_only = place.filter(|_| offset == [0, 0, 0]);
     if let Some(block) = predicate.get("block").filter(|b| !b.is_null()) {
-        let Some(place) = origin_only else {
-            return false;
+        let (state, entity, components) = if at_origin {
+            match place.and_then(|p| p.block.as_ref()) {
+                Some(state) => (
+                    Some(state.clone()),
+                    place.and_then(|p| p.block_entity.clone()),
+                    place.and_then(|p| p.block_entity_components.clone()),
+                ),
+                None => (
+                    live.and_then(|l| pos.and_then(|p| l.block(p))),
+                    live.and_then(|l| pos.and_then(|p| l.block_entity(p))),
+                    live.and_then(|l| pos.and_then(|p| l.block_entity_components(p))),
+                ),
+            }
+        } else {
+            (
+                live.and_then(|l| pos.and_then(|p| l.block(p))),
+                live.and_then(|l| pos.and_then(|p| l.block_entity(p))),
+                live.and_then(|l| pos.and_then(|p| l.block_entity_components(p))),
+            )
         };
-        if !block_predicate_matches(block, place, holder_set) {
+        if !block_predicate_matches_at(
+            block,
+            state.as_ref(),
+            entity.as_ref(),
+            components.as_ref(),
+            holder_set,
+        ) {
             return false;
         }
     }
     if let Some(light) = predicate.get("light").filter(|l| !l.is_null()) {
-        let Some(place) = origin_only else {
-            return false;
+        let light_at = if at_origin {
+            place
+                .and_then(|p| p.light)
+                .or_else(|| live.and_then(|l| pos.and_then(|p| l.light(p))))
+        } else {
+            live.and_then(|l| pos.and_then(|p| l.light(p)))
         };
-        let Some(light_at) = place.light else {
+        let Some(light_at) = light_at else {
             return false;
         };
         if !int_bounds(&light["light"], light_at) {
@@ -2588,39 +2705,58 @@ pub fn evaluate_location_check(
         }
     }
     if let Some(fluid) = predicate.get("fluid").filter(|f| !f.is_null()) {
-        let Some(place) = origin_only else {
-            return false;
+        let live_fluid = live.and_then(|l| pos.and_then(|p| l.fluid(p)));
+        let (have, properties) = if at_origin {
+            match place.filter(|p| p.fluid_captured || p.fluid.is_some()) {
+                Some(place) => {
+                    let name = place
+                        .fluid
+                        .clone()
+                        .unwrap_or_else(|| "minecraft:empty".to_owned());
+                    let properties = live_fluid.filter(|f| f.name == name).map(|f| f.properties);
+                    (name, properties)
+                }
+                None => match live_fluid {
+                    Some(f) => (f.name, Some(f.properties)),
+                    None => return false,
+                },
+            }
+        } else {
+            match live_fluid {
+                Some(f) => (f.name, Some(f.properties)),
+                None => return false,
+            }
         };
-        // No fluid was captured at the origin: the predicate cannot be
-        // answered, and must not match as the empty fluid. A read is
-        // recorded by `fluid_captured`, by a recorded fluid, or both.
-        if !place.fluid_captured && place.fluid.is_none() {
-            return false;
-        }
-        // A FluidState's properties are not captured, so a `state`
-        // matcher cannot be answered.
-        if !fluid["state"].is_null() {
-            return false;
-        }
         // `FluidPredicate.matches` fails where the level is not loaded:
         // an uncaptured fluid is not the empty fluid, and only a captured
         // empty (`minecraft:empty` read at this block, recorded as such
         // or as no fluid with `fluid_captured`) matches an empty fluids
         // set.
-        let have = place.fluid.as_deref().unwrap_or("minecraft:empty");
         let fluids = &fluid["fluids"];
-        if !fluids.is_null() && !holder_set("fluid", fluids).iter().any(|f| f == have) {
+        if !fluids.is_null() && !holder_set("fluid", fluids).iter().any(|f| f == &have) {
             return false;
+        }
+        if let Some(state) = fluid.get("state").filter(|s| !s.is_null()) {
+            let Some(properties) = properties else {
+                return false;
+            };
+            if !state_properties_match(state, &properties) {
+                return false;
+            }
         }
     }
     if let Some(want) = predicate.get("can_see_sky").filter(|s| !s.is_null()) {
-        let Some(place) = origin_only else {
-            return false;
-        };
         let Some(want) = want.as_bool() else {
             return false;
         };
-        if place.can_see_sky != Some(want) {
+        let have = if at_origin {
+            place
+                .and_then(|p| p.can_see_sky)
+                .or_else(|| live.and_then(|l| pos.and_then(|p| l.can_see_sky(p))))
+        } else {
+            live.and_then(|l| pos.and_then(|p| l.can_see_sky(p)))
+        };
+        if have != Some(want) {
             return false;
         }
     }
@@ -2628,23 +2764,31 @@ pub fn evaluate_location_check(
     // origin's block (a lit campfire up to five blocks below, unless a
     // block whose collision crosses the smoke's post comes first).
     if let Some(want) = predicate.get("smokey").filter(|s| !s.is_null()) {
-        let Some(place) = origin_only else {
-            return false;
-        };
         let Some(want) = want.as_bool() else {
             return false;
         };
-        if place.smokey != Some(want) {
+        let have = if at_origin {
+            place
+                .and_then(|p| p.smokey)
+                .or_else(|| live.and_then(|l| pos.and_then(|p| l.smokey(p))))
+        } else {
+            live.and_then(|l| pos.and_then(|p| l.smokey(p)))
+        };
+        if have != Some(want) {
             return false;
         }
     }
     if let Some(structures) = predicate.get("structures").filter(|s| !s.is_null()) {
         // `LocationPredicate.structures`: `getStructureWithPieceAt` finds
         // a start of a named structure with a piece at the position.
-        let Some(place) = origin_only else {
-            return false;
+        let here = if at_origin {
+            place
+                .and_then(|p| p.structures.clone())
+                .or_else(|| live.and_then(|l| pos.and_then(|p| l.structures(p))))
+        } else {
+            live.and_then(|l| pos.and_then(|p| l.structures(p)))
         };
-        let Some(here) = place.structures.as_ref() else {
+        let Some(here) = here else {
             return false;
         };
         let wanted = holder_set("worldgen/structure", structures);
@@ -2666,7 +2810,25 @@ pub fn block_predicate_matches(
     place: &LootPlace,
     holder_set: &dyn Fn(&str, &Value) -> Vec<String>,
 ) -> bool {
-    let Some(state) = place.block.as_ref() else {
+    block_predicate_matches_at(
+        predicate,
+        place.block.as_ref(),
+        place.block_entity.as_ref(),
+        place.block_entity_components.as_ref(),
+        holder_set,
+    )
+}
+
+/// `BlockPredicate.matches` against the block state, block entity and
+/// collected components at one position.
+pub fn block_predicate_matches_at(
+    predicate: &Value,
+    state: Option<&LootBlockState>,
+    block_entity: Option<&Tag>,
+    block_entity_components: Option<&Tag>,
+    holder_set: &dyn Fn(&str, &Value) -> Vec<String>,
+) -> bool {
+    let Some(state) = state else {
         return false;
     };
     let blocks = &predicate["blocks"];
@@ -2677,27 +2839,15 @@ pub fn block_predicate_matches(
         let Some(properties) = predicate.get(key).and_then(Value::as_object) else {
             continue;
         };
-        for (name, want) in properties {
-            let Some(have) = state.properties.get(name) else {
-                return false;
-            };
-            let holds = match want {
-                Value::String(value) => have == value,
-                Value::Bool(value) => have == &value.to_string(),
-                Value::Number(value) => have == &value.to_string(),
-                Value::Object(bounds) => property_bounds(bounds, have),
-                _ => false,
-            };
-            if !holds {
-                return false;
-            }
+        if !state_properties_match_object(properties, &state.properties) {
+            return false;
         }
     }
     if let Some(nbt) = predicate.get("nbt").and_then(Value::as_str) {
         let Ok((pattern, _)) = horizon_core::nbt::parse_snbt(nbt) else {
             return false;
         };
-        if !horizon_core::nbt::compare_nbt(&pattern, place.block_entity.as_ref()) {
+        if !horizon_core::nbt::compare_nbt(&pattern, block_entity) {
             return false;
         }
     }
@@ -2709,7 +2859,7 @@ pub fn block_predicate_matches(
         .and_then(Value::as_object)
         .filter(|m| !m.is_empty())
     {
-        let Some(have) = place.block_entity_components.as_ref() else {
+        let Some(have) = block_entity_components else {
             return false;
         };
         for (id, want) in matchers {
@@ -2737,6 +2887,32 @@ pub fn block_predicate_matches(
         .get("predicates")
         .and_then(Value::as_object)
         .is_some_and(|p| !p.is_empty())
+}
+
+/// `StatePropertiesPredicate.matches` against a state's properties.
+fn state_properties_match(want: &Value, have: &crate::chunk::BlockProperties) -> bool {
+    let Some(properties) = want.as_object() else {
+        return false;
+    };
+    state_properties_match_object(properties, have)
+}
+
+fn state_properties_match_object(
+    properties: &serde_json::Map<String, Value>,
+    have: &crate::chunk::BlockProperties,
+) -> bool {
+    properties.iter().all(|(name, want)| {
+        let Some(have) = have.get(name) else {
+            return false;
+        };
+        match want {
+            Value::String(value) => have == value,
+            Value::Bool(value) => have == &value.to_string(),
+            Value::Number(value) => have == &value.to_string(),
+            Value::Object(bounds) => property_bounds(bounds, have),
+            _ => false,
+        }
+    })
 }
 
 impl<'a, R: RandomSource> Context<'a, '_, R> {
@@ -2812,7 +2988,8 @@ impl<'a, R: RandomSource> Context<'a, '_, R> {
     /// ORIGIN, which the captured place carries.
     fn entity_matches(&self, p: &Value, e: Option<&LootEntity>) -> bool {
         let place = current_native_loot_place();
-        self.data.entity_matches_at(p, e, place.as_deref())
+        self.data
+            .entity_matches_at_with(p, e, place.as_deref(), self.live)
     }
 
     /// `LocationCheck.test` / `LocationPredicate.matches`: the predicate at
@@ -2831,9 +3008,13 @@ impl<'a, R: RandomSource> Context<'a, '_, R> {
                 })
             })
         });
-        evaluate_location_check(c, place.as_deref(), self.biome, &|registry, value| {
-            self.data.holder_set(registry, value)
-        })
+        evaluate_location_check_with(
+            c,
+            place.as_deref(),
+            self.biome,
+            &|registry, value| self.data.holder_set(registry, value),
+            self.live,
+        )
     }
     /// A number provider. An unknown type gives 0, as in items.rs `number`
     /// (a data pack's typo yields nothing rather than a full roll).
@@ -7667,6 +7848,247 @@ mod location_check_fields_tests {
 }
 
 #[cfg(test)]
+mod location_check_live_tests {
+    use super::*;
+
+    #[derive(Debug, Default)]
+    struct FakeLive {
+        dimension: Option<String>,
+        biome: Option<String>,
+        block: Option<LootBlockState>,
+        block_entity: Option<Tag>,
+        block_entity_components: Option<Tag>,
+        light: Option<i32>,
+        can_see_sky: Option<bool>,
+        fluid: Option<LootFluid>,
+        structures: Option<Vec<LootStructure>>,
+        smokey: Option<bool>,
+    }
+    impl LocationSource for FakeLive {
+        fn dimension(&self) -> Option<&str> {
+            self.dimension.as_deref()
+        }
+        fn biome(&self, _: [i32; 3]) -> Option<String> {
+            self.biome.clone()
+        }
+        fn block(&self, _: [i32; 3]) -> Option<LootBlockState> {
+            self.block.clone()
+        }
+        fn block_entity(&self, _: [i32; 3]) -> Option<Tag> {
+            self.block_entity.clone()
+        }
+        fn block_entity_components(&self, _: [i32; 3]) -> Option<Tag> {
+            self.block_entity_components.clone()
+        }
+        fn light(&self, _: [i32; 3]) -> Option<i32> {
+            self.light
+        }
+        fn can_see_sky(&self, _: [i32; 3]) -> Option<bool> {
+            self.can_see_sky
+        }
+        fn fluid(&self, _: [i32; 3]) -> Option<LootFluid> {
+            self.fluid.clone()
+        }
+        fn structures(&self, _: [i32; 3]) -> Option<Vec<LootStructure>> {
+            self.structures.clone()
+        }
+        fn smokey(&self, _: [i32; 3]) -> Option<bool> {
+            self.smokey
+        }
+    }
+
+    fn holder_set(_registry: &str, value: &Value) -> Vec<String> {
+        match value {
+            Value::String(s) if s.starts_with('#') => Vec::new(),
+            Value::String(s) => vec![s.clone()],
+            Value::Array(a) => a
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn block(name: &str, properties: &[(&str, &str)]) -> LootBlockState {
+        LootBlockState {
+            name: name.to_owned(),
+            properties: properties
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        }
+    }
+
+    fn place() -> LootPlace {
+        LootPlace {
+            origin: Some([0.5, 64.0, 0.5]),
+            level: Some(LootLevel {
+                dimension: "minecraft:overworld".to_owned(),
+                ..LootLevel::default()
+            }),
+            ..LootPlace::default()
+        }
+    }
+
+    fn check(condition: Value, place: &LootPlace, live: Option<&dyn LocationSource>) -> bool {
+        evaluate_location_check_with(&condition, Some(place), None, &holder_set, live)
+    }
+
+    #[test]
+    fn offset_block_reads_the_live_level_and_inverted_follows_it() {
+        let condition = serde_json::json!({
+            "type": "minecraft:location_check",
+            "offsetY": -1,
+            "predicate": {"block": {"blocks": "minecraft:stone"}}
+        });
+        let stone = FakeLive {
+            block: Some(block("minecraft:stone", &[])),
+            ..FakeLive::default()
+        };
+        let dirt = FakeLive {
+            block: Some(block("minecraft:dirt", &[])),
+            ..FakeLive::default()
+        };
+        let p = place();
+        assert!(check(condition.clone(), &p, Some(&stone)));
+        assert!(!check(condition.clone(), &p, Some(&dirt)));
+        // Without a live level, an offset block check still fails.
+        assert!(!check(condition, &p, None));
+    }
+
+    #[test]
+    fn origin_captured_facts_win_over_the_live_level() {
+        let mut p = place();
+        p.block = Some(block("minecraft:stone", &[("axis", "x")]));
+        let live = FakeLive {
+            block: Some(block("minecraft:dirt", &[])),
+            ..FakeLive::default()
+        };
+        let stone = serde_json::json!({
+            "type": "minecraft:location_check",
+            "predicate": {"block": {"blocks": "minecraft:stone", "state": {"axis": "x"}}}
+        });
+        let dirt = serde_json::json!({
+            "type": "minecraft:location_check",
+            "predicate": {"block": {"blocks": "minecraft:dirt"}}
+        });
+        assert!(check(stone, &p, Some(&live)));
+        assert!(!check(dirt, &p, Some(&live)));
+    }
+
+    #[test]
+    fn origin_missing_captured_fields_fall_back_to_the_live_level() {
+        let p = place();
+        let live = FakeLive {
+            block: Some(block("minecraft:stone", &[])),
+            biome: Some("minecraft:plains".to_owned()),
+            light: Some(12),
+            can_see_sky: Some(true),
+            fluid: Some(LootFluid {
+                name: "minecraft:water".to_owned(),
+                properties: [("level".to_owned(), "8".to_owned())].into_iter().collect(),
+            }),
+            structures: Some(vec![LootStructure {
+                name: "minecraft:village_plains".to_owned(),
+                piece: true,
+            }]),
+            smokey: Some(true),
+            ..FakeLive::default()
+        };
+        for predicate in [
+            serde_json::json!({"block": {"blocks": "minecraft:stone"}}),
+            serde_json::json!({"biomes": "minecraft:plains"}),
+            serde_json::json!({"light": {"light": {"min": 10, "max": 14}}}),
+            serde_json::json!({"can_see_sky": true}),
+            serde_json::json!({"fluid": {"fluids": "minecraft:water", "state": {"level": "8"}}}),
+            serde_json::json!({"structures": "minecraft:village_plains"}),
+            serde_json::json!({"smokey": true}),
+        ] {
+            let condition =
+                serde_json::json!({"type": "minecraft:location_check", "predicate": predicate});
+            assert!(check(condition, &p, Some(&live)), "{predicate}");
+        }
+    }
+
+    #[test]
+    fn offset_biome_light_fluid_structures_and_smokey_read_the_live_level() {
+        let live = FakeLive {
+            biome: Some("minecraft:jungle".to_owned()),
+            light: Some(3),
+            can_see_sky: Some(false),
+            fluid: Some(LootFluid {
+                name: "minecraft:lava".to_owned(),
+                properties: [("level".to_owned(), "0".to_owned())].into_iter().collect(),
+            }),
+            structures: Some(vec![LootStructure {
+                name: "minecraft:desert_pyramid".to_owned(),
+                piece: true,
+            }]),
+            smokey: Some(false),
+            ..FakeLive::default()
+        };
+        let p = place();
+        for (predicate, expected) in [
+            (serde_json::json!({"biomes": "minecraft:jungle"}), true),
+            (serde_json::json!({"biomes": "minecraft:plains"}), false),
+            (serde_json::json!({"light": {"light": 3}}), true),
+            (serde_json::json!({"light": {"light": 4}}), false),
+            (serde_json::json!({"can_see_sky": false}), true),
+            (serde_json::json!({"can_see_sky": true}), false),
+            (
+                serde_json::json!({"fluid": {"fluids": "minecraft:lava", "state": {"level": "0"}}}),
+                true,
+            ),
+            (
+                serde_json::json!({"fluid": {"fluids": "minecraft:water"}}),
+                false,
+            ),
+            (
+                serde_json::json!({"structures": "minecraft:desert_pyramid"}),
+                true,
+            ),
+            (
+                serde_json::json!({"structures": "minecraft:village_plains"}),
+                false,
+            ),
+            (serde_json::json!({"smokey": false}), true),
+            (serde_json::json!({"smokey": true}), false),
+        ] {
+            let condition = serde_json::json!({
+                "type": "minecraft:location_check",
+                "offsetX": 1,
+                "offsetY": 2,
+                "offsetZ": -1,
+                "predicate": predicate
+            });
+            assert_eq!(check(condition, &p, Some(&live)), expected, "{predicate}");
+        }
+    }
+
+    #[test]
+    fn unloaded_live_positions_fail_every_field() {
+        let live = FakeLive::default();
+        let p = place();
+        for predicate in [
+            serde_json::json!({"block": {"blocks": "minecraft:stone"}}),
+            serde_json::json!({"biomes": "minecraft:plains"}),
+            serde_json::json!({"light": {"light": 0}}),
+            serde_json::json!({"fluid": {"fluids": "minecraft:empty"}}),
+            serde_json::json!({"structures": "minecraft:village_plains"}),
+            serde_json::json!({"smokey": false}),
+        ] {
+            let condition = serde_json::json!({
+                "type": "minecraft:location_check",
+                "offsetY": 1,
+                "predicate": predicate
+            });
+            assert!(!check(condition, &p, Some(&live)), "{predicate}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod enchanted_level_tests {
     use super::*;
     use horizon_core::random::LegacyRandom;
@@ -8141,6 +8563,18 @@ impl LootData {
         e: Option<&LootEntity>,
         place: Option<&LootPlace>,
     ) -> bool {
+        self.entity_matches_at_with(p, e, place, None)
+    }
+
+    /// [`Self::entity_matches_at`] with a live level for a `location`
+    /// sub-predicate at the entity's position.
+    pub fn entity_matches_at_with(
+        &self,
+        p: &Value,
+        e: Option<&LootEntity>,
+        place: Option<&LootPlace>,
+        live: Option<&dyn LocationSource>,
+    ) -> bool {
         let Some(e) = e else { return false };
         let Some(parts) = p.as_object() else {
             return true;
@@ -8241,9 +8675,13 @@ impl LootData {
                         here.structures = None;
                     }
                     let condition = serde_json::json!({"predicate": v});
-                    evaluate_location_check(&condition, Some(&here), None, &|registry, value| {
-                        data.holder_set(registry, value)
-                    })
+                    evaluate_location_check_with(
+                        &condition,
+                        Some(&here),
+                        None,
+                        &|registry, value| data.holder_set(registry, value),
+                        live,
+                    )
                 }
                 None => false,
             },

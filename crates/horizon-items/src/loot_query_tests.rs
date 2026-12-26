@@ -359,6 +359,7 @@ fn queried_ability_tags_use_prepared_item_sets() {
         interact_target: None,
         interact_actor: None,
         location: None,
+        live: None,
         keep_empty: false,
         dynamic: &[],
     };
@@ -616,6 +617,7 @@ fn pool_draws_base_rolls_before_bonus_rolls() {
         interact_target: None,
         interact_actor: None,
         location: None,
+        live: None,
         keep_empty: false,
         dynamic: &[],
     };
@@ -685,6 +687,7 @@ fn luck_context<'a>(
         interact_target: None,
         interact_actor: None,
         location: None,
+        live: None,
         keep_empty: false,
         dynamic: &[],
     }

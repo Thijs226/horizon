@@ -2252,6 +2252,9 @@ impl Game<'_> {
             recently_hit: false,
             mint: None,
         };
+        let seed = self.level.seed;
+        let mut sequences = std::mem::take(&mut self.rand_sequences);
+        let mut random = self.world.random.clone();
         let (dying, stacks) = armor_stand_dying_drops(
             stand,
             self.ui
@@ -2269,6 +2272,7 @@ impl Game<'_> {
                 if !loot.has_table(table) {
                     return Vec::new();
                 }
+                let live = crate::game::loot_location::live_location!(self);
                 let params = horizon_world::loot::EntityLootParams {
                     this: horizon_world::loot::LootEntity {
                         on_fire: stand.fire_ticks > 0,
@@ -2282,18 +2286,19 @@ impl Game<'_> {
                         ..horizon_world::loot::LootEntity::new("minecraft:armor_stand")
                     },
                     origin: Some([stand.position.x, stand.position.y, stand.position.z]),
+                    live: Some(&live),
                     ..Default::default()
                 };
                 match loot.random_sequence(table) {
-                    Some(sequence) => loot.roll_entity(
-                        table,
-                        self.rand_sequences.get(sequence, self.level.seed),
-                        &params,
-                    ),
-                    None => loot.roll_entity(table, &mut self.world.random, &params),
+                    Some(sequence) => {
+                        loot.roll_entity(table, sequences.get(sequence, seed), &params)
+                    }
+                    None => loot.roll_entity(table, &mut random, &params),
                 }
             },
         );
+        self.world.random = random;
+        self.rand_sequences = sequences;
         self.drop_death_items(
             &dying,
             stacks

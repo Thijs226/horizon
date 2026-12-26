@@ -1887,10 +1887,23 @@ impl Items {
         random: &mut R,
         keep_empty: bool,
     ) -> Vec<ItemStack> {
+        self.inline_loot_table_for_command_with_live(table, held, random, keep_empty, None)
+    }
+    /// [`Self::inline_loot_table_for_command`] with live level facts for a
+    /// `location_check` at `ORIGIN + offset`.
+    pub fn inline_loot_table_for_command_with_live<R: RandomSource>(
+        &self,
+        table: &Value,
+        held: Option<&ItemStack>,
+        random: &mut R,
+        keep_empty: bool,
+        live: Option<&dyn horizon_world::loot::LocationSource>,
+    ) -> Vec<ItemStack> {
         let empty = horizon_world::chunk::BlockProperties::new();
         let ctx = LootContext {
             held,
             keep_empty,
+            live,
             ..LootContext::new(self, "", &empty)
         };
         ctx.evaluate_root(table, random)
@@ -2039,6 +2052,7 @@ impl Items {
             this_entity: roll.breaker,
             block_levels: roll.levels.map(|_| &ask as &LootLevels<'_, R>),
             location: roll.location,
+            live: roll.live,
             keep_empty: roll.keep_empty,
             dynamic: roll.dynamic,
             ..LootContext::new(self, block, properties)
@@ -2068,12 +2082,28 @@ impl Items {
         random: &mut R,
         keep_empty: bool,
     ) -> Vec<ItemStack> {
+        self.loot_table_for_command_with_live(id, killed_by_player, held, random, keep_empty, None)
+    }
+    /// [`Self::loot_table_for_command`] with live level facts for a
+    /// `location_check` at `ORIGIN + offset`.
+    pub fn loot_table_for_command_with_live<R: RandomSource>(
+        &self,
+        id: &str,
+        killed_by_player: bool,
+        held: Option<&ItemStack>,
+        random: &mut R,
+        keep_empty: bool,
+        live: Option<&dyn horizon_world::loot::LocationSource>,
+    ) -> Vec<ItemStack> {
         self.table_raw(
             id,
             killed_by_player,
             held,
             false,
-            EntitySlots::default(),
+            EntitySlots {
+                live,
+                ..Default::default()
+            },
             random,
             keep_empty,
         )
@@ -2093,6 +2123,20 @@ impl Items {
         matcher: &dyn Fn(&Value, &horizon_world::loot::LootEntity) -> bool,
         random: &mut R,
     ) -> Vec<ItemStack> {
+        self.loot_table_with_target_live(id, killed_by_player, held, target, matcher, random, None)
+    }
+    /// [`Self::loot_table_with_target`] with live level facts for a
+    /// `location_check` at `ORIGIN + offset`.
+    pub fn loot_table_with_target_live<R: RandomSource>(
+        &self,
+        id: &str,
+        killed_by_player: bool,
+        held: Option<&ItemStack>,
+        target: &horizon_world::loot::LootEntity,
+        matcher: &dyn Fn(&Value, &horizon_world::loot::LootEntity) -> bool,
+        random: &mut R,
+        live: Option<&dyn horizon_world::loot::LocationSource>,
+    ) -> Vec<ItemStack> {
         self.table_raw(
             id,
             killed_by_player,
@@ -2100,6 +2144,7 @@ impl Items {
             true,
             EntitySlots {
                 this: Some((target, matcher)),
+                live,
                 ..Default::default()
             },
             random,
@@ -2125,6 +2170,28 @@ impl Items {
         matcher: &dyn Fn(&Value, &horizon_world::loot::LootEntity) -> bool,
         random: &mut R,
     ) -> Vec<ItemStack> {
+        self.loot_table_entity_interact_with_live(
+            id,
+            held,
+            target,
+            interacting,
+            matcher,
+            random,
+            None,
+        )
+    }
+    /// [`Self::loot_table_entity_interact`] with live level facts for a
+    /// `location_check` at `ORIGIN + offset`.
+    pub fn loot_table_entity_interact_with_live<R: RandomSource>(
+        &self,
+        id: &str,
+        held: Option<&ItemStack>,
+        target: Option<&horizon_world::loot::LootEntity>,
+        interacting: Option<&horizon_world::loot::LootEntity>,
+        matcher: &dyn Fn(&Value, &horizon_world::loot::LootEntity) -> bool,
+        random: &mut R,
+        live: Option<&dyn horizon_world::loot::LocationSource>,
+    ) -> Vec<ItemStack> {
         self.table_raw(
             id,
             false,
@@ -2135,6 +2202,7 @@ impl Items {
                 interacting: interacting.map(|entity| (entity, matcher)),
                 // No ORIGIN in ENTITY_INTERACT: `LocationCheck` fails.
                 location: Some(&|_| Some(false)),
+                live,
                 ..Default::default()
             },
             random,
@@ -2154,12 +2222,27 @@ impl Items {
         this_entity: bool,
         random: &mut R,
     ) -> Option<Vec<ItemStack>> {
+        self.roll_loot_table_with_live(id, held, this_entity, random, None)
+    }
+    /// [`Self::roll_loot_table`] with live level facts for a `location_check`
+    /// at `ORIGIN + offset`.
+    pub fn roll_loot_table_with_live<R: RandomSource>(
+        &self,
+        id: &str,
+        held: Option<&ItemStack>,
+        this_entity: bool,
+        random: &mut R,
+        live: Option<&dyn horizon_world::loot::LocationSource>,
+    ) -> Option<Vec<ItemStack>> {
         self.table_raw(
             id,
             false,
             held,
             this_entity,
-            EntitySlots::default(),
+            EntitySlots {
+                live,
+                ..Default::default()
+            },
             random,
             false,
         )
@@ -2185,6 +2268,7 @@ impl Items {
             interact_target: slots.target,
             interact_actor: slots.interacting,
             location: slots.location,
+            live: slots.live,
             keep_empty,
             ..LootContext::new(self, "", &empty)
         };
@@ -2224,6 +2308,19 @@ impl Items {
         let empty = horizon_world::chunk::BlockProperties::new();
         self.loot_table_from_block(id, killed_by_player, held, "", &empty, random)
     }
+    /// [`Self::loot_table_from`] with live level facts for a `location_check`
+    /// at `ORIGIN + offset`.
+    pub fn loot_table_from_with_live(
+        &self,
+        id: &str,
+        killed_by_player: bool,
+        held: Option<&ItemStack>,
+        random: &mut impl RandomSource,
+        live: Option<&dyn horizon_world::loot::LocationSource>,
+    ) -> Vec<ItemStack> {
+        let empty = horizon_world::chunk::BlockProperties::new();
+        self.loot_table_from_block_with_live(id, killed_by_player, held, "", &empty, random, live)
+    }
     /// `loot_table_from` with the clicked block bound, as
     /// `Block.dropFromBlockInteractLootTable` binds it: a
     /// `block_state_property` or `match_block` condition in the table sees
@@ -2237,12 +2334,35 @@ impl Items {
         properties: &horizon_world::chunk::BlockProperties,
         random: &mut impl RandomSource,
     ) -> Vec<ItemStack> {
+        self.loot_table_from_block_with_live(
+            id,
+            killed_by_player,
+            held,
+            block,
+            properties,
+            random,
+            None,
+        )
+    }
+    /// [`Self::loot_table_from_block`] with live level facts for a
+    /// `location_check` at `ORIGIN + offset`.
+    pub fn loot_table_from_block_with_live(
+        &self,
+        id: &str,
+        killed_by_player: bool,
+        held: Option<&ItemStack>,
+        block: &str,
+        properties: &horizon_world::chunk::BlockProperties,
+        random: &mut impl RandomSource,
+        live: Option<&dyn horizon_world::loot::LocationSource>,
+    ) -> Vec<ItemStack> {
         let Some(table) = self.loot.get(id) else {
             return vec![];
         };
         let ctx = LootContext {
             held,
             killed_by_player,
+            live,
             ..LootContext::new(self, block, properties)
         };
         ctx.evaluate_named_root(table, random, id)
@@ -2254,7 +2374,16 @@ impl Items {
         held: Option<&ItemStack>,
         random: &mut R,
     ) -> Vec<ItemStack> {
-        self.entity_drops_with(entity, killed_by_player, held, random, None, None, false)
+        self.entity_drops_with(
+            entity,
+            killed_by_player,
+            held,
+            random,
+            None,
+            None,
+            false,
+            None,
+        )
     }
     /// Command output retains emitted empty positions when replacing slots.
     pub fn entity_drops_for_command<R: RandomSource>(
@@ -2265,6 +2394,26 @@ impl Items {
         random: &mut R,
         keep_empty: bool,
     ) -> Vec<ItemStack> {
+        self.entity_drops_for_command_with_live(
+            entity,
+            killed_by_player,
+            held,
+            random,
+            keep_empty,
+            None,
+        )
+    }
+    /// [`Self::entity_drops_for_command`] with live level facts for a
+    /// `location_check` at `ORIGIN + offset`.
+    pub fn entity_drops_for_command_with_live<R: RandomSource>(
+        &self,
+        entity: &str,
+        killed_by_player: bool,
+        held: Option<&ItemStack>,
+        random: &mut R,
+        keep_empty: bool,
+        live: Option<&dyn horizon_world::loot::LocationSource>,
+    ) -> Vec<ItemStack> {
         self.entity_drops_with(
             entity,
             killed_by_player,
@@ -2273,6 +2422,7 @@ impl Items {
             None,
             None,
             keep_empty,
+            live,
         )
     }
     /// [`Self::entity_drops`] with `level` asked each time
@@ -2300,6 +2450,35 @@ impl Items {
             Some(&levels),
             None,
             keep_empty,
+            None,
+        )
+    }
+    /// [`Self::entity_drops_asked`] with live level facts for a
+    /// `location_check` at `ORIGIN + offset`.
+    pub fn entity_drops_asked_with_live<R: RandomSource>(
+        &self,
+        entity: &str,
+        killed_by_player: bool,
+        held: Option<&ItemStack>,
+        random: &mut R,
+        level: &mut horizon_world::loot::EnchantedLevel<'_, R>,
+        keep_empty: bool,
+        live: Option<&dyn horizon_world::loot::LocationSource>,
+    ) -> Vec<ItemStack> {
+        let level = std::cell::RefCell::new(level);
+        let levels = |random: &mut R, id: &str, read: u32| {
+            let read = read.min(i32::MAX as u32) as i32;
+            (level.borrow_mut())(random, id, read).max(0) as u32
+        };
+        self.entity_drops_with(
+            entity,
+            killed_by_player,
+            held,
+            random,
+            Some(&levels),
+            None,
+            keep_empty,
+            live,
         )
     }
     /// Command drops with a live entity predicate context.
@@ -2313,6 +2492,30 @@ impl Items {
         random: &mut R,
         keep_empty: bool,
     ) -> Vec<ItemStack> {
+        self.entity_drops_with_target_live(
+            entity,
+            killed_by_player,
+            held,
+            target,
+            matcher,
+            random,
+            keep_empty,
+            None,
+        )
+    }
+    /// [`Self::entity_drops_with_target`] with live level facts for a
+    /// `location_check` at `ORIGIN + offset`.
+    pub fn entity_drops_with_target_live<R: RandomSource>(
+        &self,
+        entity: &str,
+        killed_by_player: bool,
+        held: Option<&ItemStack>,
+        target: &horizon_world::loot::LootEntity,
+        matcher: &dyn Fn(&Value, &horizon_world::loot::LootEntity) -> bool,
+        random: &mut R,
+        keep_empty: bool,
+        live: Option<&dyn horizon_world::loot::LocationSource>,
+    ) -> Vec<ItemStack> {
         self.entity_drops_with(
             entity,
             killed_by_player,
@@ -2321,6 +2524,7 @@ impl Items {
             None,
             Some((target, matcher)),
             keep_empty,
+            live,
         )
     }
     /// Command drops with a live target and an answer at each enchanted-level read.
@@ -2348,6 +2552,37 @@ impl Items {
             Some(&levels),
             Some((target, matcher)),
             keep_empty,
+            None,
+        )
+    }
+    /// [`Self::entity_drops_asked_with_target`] with live level facts for a
+    /// `location_check` at `ORIGIN + offset`.
+    pub fn entity_drops_asked_with_target_live<R: RandomSource>(
+        &self,
+        entity: &str,
+        killed_by_player: bool,
+        held: Option<&ItemStack>,
+        target: &horizon_world::loot::LootEntity,
+        matcher: &dyn Fn(&Value, &horizon_world::loot::LootEntity) -> bool,
+        random: &mut R,
+        level: &mut horizon_world::loot::EnchantedLevel<'_, R>,
+        keep_empty: bool,
+        live: Option<&dyn horizon_world::loot::LocationSource>,
+    ) -> Vec<ItemStack> {
+        let level = std::cell::RefCell::new(level);
+        let levels = |random: &mut R, id: &str, read: u32| {
+            let read = read.min(i32::MAX as u32) as i32;
+            (level.borrow_mut())(random, id, read).max(0) as u32
+        };
+        self.entity_drops_with(
+            entity,
+            killed_by_player,
+            held,
+            random,
+            Some(&levels),
+            Some((target, matcher)),
+            keep_empty,
+            live,
         )
     }
     fn entity_drops_with<R: RandomSource>(
@@ -2359,6 +2594,7 @@ impl Items {
         levels: Option<&LootLevels<'_, R>>,
         target: Option<EntityTarget<'_>>,
         keep_empty: bool,
+        live: Option<&dyn horizon_world::loot::LocationSource>,
     ) -> Vec<ItemStack> {
         let name = entity.trim_start_matches("minecraft:");
         let Some(table) = self.loot.get(&format!("minecraft:entities/{name}")) else {
@@ -2371,6 +2607,7 @@ impl Items {
             entity_levels: levels,
             target,
             keep_empty,
+            live,
             ..LootContext::new(self, "", &empty)
         };
         ctx.evaluate_named_root(table, random, &format!("minecraft:entities/{name}"))
@@ -2503,6 +2740,10 @@ pub struct BlockLootRoll<'a> {
     /// Answers a `location_check` from the level, None for one it does not
     /// cover. The game's rolls bind it; a roll without a level has none.
     pub location: Option<&'a dyn Fn(&Value) -> Option<bool>>,
+    /// Live level facts for a `location_check` at `ORIGIN + offset` (and for
+    /// fields the captured place did not carry). At the origin the captured
+    /// place's facts win; elsewhere this answers.
+    pub live: Option<&'a dyn horizon_world::loot::LocationSource>,
     /// Retain emitted empty slots for command replacement output.
     pub keep_empty: bool,
     /// `LootContextParams.TOOL`; none is the empty stack.
@@ -2534,6 +2775,8 @@ struct EntitySlots<'a> {
     /// Bound only by `ENTITY_INTERACT`, which has no ORIGIN: answers
     /// false to every `location_check`, as vanilla's missing ORIGIN does.
     location: Option<&'a dyn Fn(&Value) -> Option<bool>>,
+    /// Live level facts for a `location_check` at `ORIGIN + offset`.
+    live: Option<&'a dyn horizon_world::loot::LocationSource>,
 }
 struct LootContext<'a, R> {
     query: std::rc::Rc<horizon_world::loot::query::LootQuery>,
@@ -2560,6 +2803,8 @@ struct LootContext<'a, R> {
     interact_actor: Option<EntityTarget<'a>>,
     /// [`BlockLootRoll::location`], or `ENTITY_INTERACT`'s missing ORIGIN.
     location: Option<&'a dyn Fn(&Value) -> Option<bool>>,
+    /// [`BlockLootRoll::live`]: live level facts for a `location_check`.
+    live: Option<&'a dyn horizon_world::loot::LocationSource>,
     /// Command replacement consumes the emitted list positions, including empty stacks.
     keep_empty: bool,
     /// [`BlockLootRoll::dynamic`]; other rolls have none.
@@ -2718,6 +2963,7 @@ impl<'a, R> LootContext<'a, R> {
             interact_target: None,
             interact_actor: None,
             location: None,
+            live: None,
             keep_empty: false,
             dynamic: &[],
         }
@@ -2965,19 +3211,27 @@ impl<R: RandomSource> LootContext<'_, R> {
                 .location
                 .and_then(|location| location(c))
                 .unwrap_or_else(|| {
+                    let place = horizon_world::loot::current_native_loot_place();
+                    if self.live.is_some() {
+                        return horizon_world::loot::evaluate_location_check_with(
+                            c,
+                            place.as_deref(),
+                            None,
+                            &|registry, value| self.items.holder_set(registry, value),
+                            self.live,
+                        );
+                    }
                     ["offsetX", "offsetY", "offsetZ"]
                         .iter()
                         .any(|axis| c[*axis].as_i64().is_some_and(|n| n != 0))
-                        || horizon_world::loot::current_native_loot_place()
-                            .as_deref()
-                            .is_none_or(|place| {
-                                horizon_world::loot::evaluate_location_check(
-                                    c,
-                                    Some(place),
-                                    None,
-                                    &|registry, value| self.items.holder_set(registry, value),
-                                )
-                            })
+                        || place.as_deref().is_none_or(|place| {
+                            horizon_world::loot::evaluate_location_check(
+                                c,
+                                Some(place),
+                                None,
+                                &|registry, value| self.items.holder_set(registry, value),
+                            )
+                        })
                 }),
             // A mod's own kind: the condition hook answers.
             k if !c.is_null() && k.contains(':') && !k.starts_with("minecraft:") => {
@@ -6246,6 +6500,96 @@ mod tests {
         );
     }
 
+    /// A block drop's `location_check` at an offset reads the live level
+    /// through `BlockLootRoll::live`: the block one below matches, `inverted`
+    /// follows it, and a captured origin block still wins at the origin.
+    #[test]
+    fn block_drops_read_the_live_level_at_an_offset() {
+        use horizon_world::loot::{
+            LocationSource, LootBlockState, LootPlace, with_native_loot_place,
+        };
+        #[derive(Debug)]
+        struct Live(&'static str);
+        impl LocationSource for Live {
+            fn block(&self, _: [i32; 3]) -> Option<LootBlockState> {
+                Some(LootBlockState {
+                    name: self.0.to_owned(),
+                    properties: Default::default(),
+                })
+            }
+        }
+        let registry = BlockRegistry::from_facts_json(
+            &br#"{"defaults":{"minecraft:stone":0,"minecraft:dirt":1},"states":[["stone",false,false,"","minecraft:stone"],["dirt",false,false,"","minecraft:dirt"]]}"#[..],
+        )
+        .unwrap();
+        let mut items = Items::for_tests(HashMap::new());
+        items.loot = Arc::new(
+            [(
+                "minecraft:blocks/stone".into(),
+                json!({"pools":[{"rolls":1,
+                    "condition":{"type":"minecraft:location_check","offsetY":-1,
+                        "predicate":{"block":{"blocks":"minecraft:stone"}}},
+                    "entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]}),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let place = LootPlace {
+            origin: Some([0.5, 64.0, 0.5]),
+            ..LootPlace::default()
+        };
+        let drops = |live: Option<&dyn LocationSource>, place: Option<LootPlace>| {
+            let mut random = LegacyRandom::new(1);
+            let roll = BlockLootRoll {
+                live,
+                ..BlockLootRoll::default()
+            };
+            match place {
+                Some(place) => with_native_loot_place(place, || {
+                    items.block_drops(&registry, BlockStateId(0), roll, &mut random, None)
+                }),
+                None => items.block_drops(&registry, BlockStateId(0), roll, &mut random, None),
+            }
+        };
+        let stone = Live("minecraft:stone");
+        let dirt = Live("minecraft:dirt");
+        assert_eq!(drops(Some(&stone), Some(place.clone())).len(), 1);
+        assert!(drops(Some(&dirt), Some(place.clone())).is_empty());
+        assert_eq!(
+            drops(None, Some(place.clone())).len(),
+            1,
+            "without a live level an offset check keeps the legacy answer"
+        );
+        // At the origin, the captured block wins over the live level.
+        let captured = LootPlace {
+            origin: Some([0.5, 64.0, 0.5]),
+            block: Some(LootBlockState {
+                name: "minecraft:dirt".to_owned(),
+                properties: Default::default(),
+            }),
+            ..LootPlace::default()
+        };
+        let origin_table = json!({"pools":[{"rolls":1,
+            "condition":{"type":"minecraft:location_check",
+                "predicate":{"block":{"blocks":"minecraft:dirt"}}},
+            "entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]});
+        let mut random = LegacyRandom::new(1);
+        let roll = BlockLootRoll {
+            live: Some(&stone),
+            ..BlockLootRoll::default()
+        };
+        let out = with_native_loot_place(captured, || {
+            items.roll_block_table(
+                &origin_table,
+                "minecraft:stone",
+                &Default::default(),
+                roll,
+                &mut random,
+            )
+        });
+        assert_eq!(out.len(), 1);
+    }
+
     /// `BlockLootSubProvider.createDoublePlantWithSeedDrops`: each pool of
     /// `tall_grass` is gated by a `location_check` for the other half, one
     /// block up or down. The captured place holds the broken half's origin
@@ -6321,6 +6665,7 @@ mod tests {
             interact_target: None,
             interact_actor: None,
             location: None,
+            live: None,
             keep_empty: false,
             dynamic: &[],
         }

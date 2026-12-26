@@ -1637,9 +1637,13 @@ impl Enchantments {
                     }),
                 };
                 let items = ctx.items;
-                horizon_world::loot::evaluate_location_check(c, place, None, &|registry, value| {
-                    location_holder_set(items, registry, value)
-                })
+                horizon_world::loot::evaluate_location_check_with(
+                    c,
+                    place,
+                    None,
+                    &|registry, value| location_holder_set(items, registry, value),
+                    ctx.live,
+                )
             }
             // `EnchantmentActiveCheck.test`: absent (every context but
             // `Enchantment.locationContext`, whose per-effect flag this
@@ -1724,6 +1728,10 @@ pub struct EffectContext<'a> {
     /// `location_check` tests the position alone, and a field it cannot
     /// answer fails, as a loot roll without a captured place does.
     pub place: Option<&'a horizon_world::loot::LootPlace>,
+    /// Live level facts for a `location_check` at `ORIGIN + offset` (and for
+    /// fields [`Self::place`] did not capture). At the origin the captured
+    /// place's facts win; elsewhere this answers.
+    pub live: Option<&'a dyn horizon_world::loot::LocationSource>,
     /// `LootContextParams.ENCHANTMENT_LEVEL`: the level of the enchantment
     /// whose effect is being evaluated, as the value-effect loops set it
     /// per effect. 0 outside one, where the level a caller passes to
@@ -3019,6 +3027,79 @@ pub mod tests {
             ..Default::default()
         };
         assert!(e.condition(&empty_fluid, 1, &in_place, &mut r));
+    }
+
+    /// `LocationCheck.test` with a live level: an offset block requirement
+    /// reads the block at `ORIGIN + offset`, `inverted` follows that answer,
+    /// and a captured origin block still wins at the origin.
+    #[test]
+    fn location_check_reads_the_live_level_at_an_offset() {
+        #[derive(Debug)]
+        struct Live {
+            block: &'static str,
+            biome: &'static str,
+        }
+        impl horizon_world::loot::LocationSource for Live {
+            fn biome(&self, _: [i32; 3]) -> Option<String> {
+                Some(self.biome.to_owned())
+            }
+            fn block(&self, _: [i32; 3]) -> Option<horizon_world::loot::LootBlockState> {
+                Some(horizon_world::loot::LootBlockState {
+                    name: self.block.to_owned(),
+                    properties: Default::default(),
+                })
+            }
+        }
+        let e = sample();
+        let mut r = LegacyRandom::new(1);
+        let stone = json!({"type":"minecraft:location_check","offsetY":-1,
+            "predicate":{"block":{"blocks":"minecraft:stone"}}});
+        let inverted = json!({"type":"minecraft:inverted","term":stone});
+        let live_stone = Live {
+            block: "minecraft:stone",
+            biome: "minecraft:plains",
+        };
+        let live_dirt = Live {
+            block: "minecraft:dirt",
+            biome: "minecraft:desert",
+        };
+        fn at(live: Option<&dyn horizon_world::loot::LocationSource>) -> EffectContext<'_> {
+            EffectContext {
+                origin: Some([0.5, 64.0, 0.5]),
+                live,
+                ..Default::default()
+            }
+        }
+        assert!(e.condition(&stone, 1, &at(Some(&live_stone)), &mut r));
+        assert!(!e.condition(&stone, 1, &at(Some(&live_dirt)), &mut r));
+        assert!(!e.condition(&inverted, 1, &at(Some(&live_stone)), &mut r));
+        assert!(e.condition(&inverted, 1, &at(Some(&live_dirt)), &mut r));
+        assert!(
+            !e.condition(&stone, 1, &at(None), &mut r),
+            "without a live level an offset check still fails"
+        );
+        let biome = json!({"type":"minecraft:location_check","offsetX":1,
+            "predicate":{"biomes":"minecraft:desert"}});
+        assert!(e.condition(&biome, 1, &at(Some(&live_dirt)), &mut r));
+        assert!(!e.condition(&biome, 1, &at(Some(&live_stone)), &mut r));
+        // A captured origin block wins over the live level at the origin.
+        let captured = horizon_world::loot::LootPlace {
+            origin: Some([0.5, 64.0, 0.5]),
+            block: Some(horizon_world::loot::LootBlockState {
+                name: "minecraft:stone".to_owned(),
+                properties: Default::default(),
+            }),
+            ..Default::default()
+        };
+        let origin_check = json!({"type":"minecraft:location_check",
+            "predicate":{"block":{"blocks":"minecraft:stone"}}});
+        let ctx = EffectContext {
+            origin: Some([0.5, 64.0, 0.5]),
+            place: Some(&captured),
+            live: Some(&live_dirt),
+            ..Default::default()
+        };
+        assert!(e.condition(&origin_check, 1, &ctx, &mut r));
     }
 
     /// A `damage_protection` effect gated on `location_check` fires only

@@ -50,16 +50,18 @@ fn fishing_loot(
     luck: f32,
     biome: Option<&str>,
     open_water: bool,
+    live: Option<&dyn horizon_world::loot::LocationSource>,
 ) -> Vec<horizon_world::loot::LootStack> {
     match loot.random_sequence(table) {
-        Some(sequence) => loot.roll(
+        Some(sequence) => loot.roll_with_live(
             table,
             sequences.get(sequence, world_seed),
             luck,
             biome,
             Some(open_water),
+            live,
         ),
-        None => loot.roll(table, level_random, luck, biome, Some(open_water)),
+        None => loot.roll_with_live(table, level_random, luck, biome, Some(open_water), live),
     }
 }
 
@@ -894,18 +896,25 @@ impl Game<'_> {
             let table = catch_loot_table(&loot, hook.medium.as_ref());
             let at = hook.position;
             let place = self.loot_place_at([at.x, at.y, at.z], None);
+            let seed = self.level.seed;
+            let mut sequences = std::mem::take(&mut self.rand_sequences);
+            let mut random = self.world.random.clone();
             let items = horizon_world::loot::with_native_loot_place(place, || {
+                let live = crate::game::loot_location::live_location!(self);
                 fishing_loot(
                     &loot,
                     table,
-                    &mut self.rand_sequences,
-                    &mut self.world.random,
-                    self.level.seed,
+                    &mut sequences,
+                    &mut random,
+                    seed,
                     luck,
                     biome.as_deref(),
                     hook.open_water,
+                    Some(&live),
                 )
             });
+            self.world.random = random;
+            self.rand_sequences = sequences;
             // An empty stack is no item, whatever it was, but still gives its orb.
             let (mut caught, emptied): (Vec<ItemStack>, Vec<ItemStack>) = items
                 .into_iter()
@@ -2819,6 +2828,7 @@ mod tests {
                 0.0,
                 None,
                 true,
+                None,
             );
             let drops = row["drops"].as_array().unwrap();
             let expected_items: Vec<_> = drops.iter().filter(|d| d.get("item").is_some()).collect();
@@ -3188,6 +3198,7 @@ mod tests {
                 0.0,
                 None,
                 true,
+                None,
             )
             .into_iter()
             .map(|stack| (stack.item, stack.count))

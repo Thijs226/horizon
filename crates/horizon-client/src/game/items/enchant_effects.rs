@@ -721,6 +721,7 @@ impl Game<'_> {
             .unwrap_or(0.0) as f32;
         let enchanted = match self.held().cloned() {
             Some(held) => {
+                let live = crate::game::loot_location::live_location!(self);
                 let ctx = EffectContext {
                     this: Some(target_kind),
                     attacker: Some("minecraft:player"),
@@ -730,15 +731,19 @@ impl Game<'_> {
                     // `Enchantment.modifyKnockback` -> `damageContext`:
                     // ORIGIN is the victim's position.
                     origin,
+                    live: Some(&live),
                     ..Default::default()
                 };
-                world_stations!(self).enchantments.modify_value(
+                let mut random = self.world.random.clone();
+                let value = world_stations!(self).enchantments.modify_value(
                     Some(&held),
                     "minecraft:knockback",
                     &ctx,
-                    &mut self.world.random,
+                    &mut random,
                     base,
-                )
+                );
+                self.world.random = random;
+                value
             }
             None => base,
         };
@@ -859,8 +864,10 @@ impl Game<'_> {
             .as_ref()
             .filter(|_| direct == "minecraft:player")
             .map(|p| (p.fall_distance, p.fall_flying || p.flying));
+        let live = crate::game::loot_location::live_location!(self);
         let ctx = EffectContext {
             place: Some(&place),
+            live: Some(&live),
             direct_motion,
             this: Some(&kind),
             attacker: attacker_kind.as_deref(),
@@ -986,102 +993,110 @@ impl Game<'_> {
                 .as_ref()
                 .map(|p| [p.position.x, p.position.y, p.position.z]),
         };
-        let ctx = EffectContext {
-            this: Some(&victim_kind),
-            attacker: Some(&attacker_kind),
-            direct_attacker: Some(direct),
-            is_direct: attacker_kind == direct,
-            damage_type: Some(damage_type),
-            items: Some(world_items!(self)),
-            origin,
-            ..Default::default()
-        };
-        let mut ignite = 0.0f32;
-        let mut mob_effects = Vec::new();
-        let mut hook_calls: Vec<(String, String, std::sync::Arc<horizon_core::nbt::Tag>, u32)> =
-            Vec::new();
-        for (id, level) in weapon.all_enchantments().iter() {
-            let Some(def) = world_stations!(self).enchantments.get(id) else {
-                continue;
+        let mut random = self.world.random.clone();
+        let (ignite, mob_effects, hook_calls) = {
+            let live = crate::game::loot_location::live_location!(self);
+            let ctx = EffectContext {
+                this: Some(&victim_kind),
+                attacker: Some(&attacker_kind),
+                direct_attacker: Some(direct),
+                is_direct: attacker_kind == direct,
+                damage_type: Some(damage_type),
+                items: Some(world_items!(self)),
+                origin,
+                live: Some(&live),
+                ..Default::default()
             };
-            for (effect_index, effect) in def.effects["minecraft:post_attack"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .enumerate()
-            {
-                if effect["enchanted"] != "attacker" || effect["affected"] != "victim" {
+            let mut ignite = 0.0f32;
+            let mut mob_effects = Vec::new();
+            let mut hook_calls: Vec<(String, String, std::sync::Arc<horizon_core::nbt::Tag>, u32)> =
+                Vec::new();
+            for (id, level) in weapon.all_enchantments().iter() {
+                let Some(def) = world_stations!(self).enchantments.get(id) else {
                     continue;
-                }
-                // An `all_of` holds its effects in order, under this entry's
-                // requirements: flatten it (depth-first) before filtering,
-                // so a wrapped ignite/apply_mob_effect still lands.
-                let mut leaves: Vec<Value> = Vec::new();
-                let mut pending = vec![effect["effect"].clone()];
-                while let Some(e) = pending.pop() {
-                    let is_all_of = e["type"].as_str().is_some_and(|t| {
-                        t.trim_start_matches("minecraft:") == "all_of"
-                            && (!t.contains(':') || t.starts_with("minecraft:"))
-                    });
-                    if is_all_of {
-                        let mut children: Vec<Value> = e["effects"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .cloned()
-                            .collect();
-                        children.reverse();
-                        pending.extend(children);
-                    } else {
-                        leaves.push(e);
-                    }
-                }
-                // Only the kinds this loop applies, in order; an entry with
-                // none (Channeling's summon/sound) draws no requirements.
-                let mut supported: Vec<(Value, String, bool)> = Vec::new();
-                for e in leaves {
-                    let kind_of = match e["type"].as_str() {
-                        Some(k) if k.contains(':') => k.to_owned(),
-                        Some(k) => format!("minecraft:{k}"),
-                        None => continue,
-                    };
-                    let own = !kind_of.starts_with("minecraft:");
-                    if !own
-                        && !matches!(&*kind_of, "minecraft:ignite" | "minecraft:apply_mob_effect")
-                    {
+                };
+                for (effect_index, effect) in def.effects["minecraft:post_attack"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                {
+                    if effect["enchanted"] != "attacker" || effect["affected"] != "victim" {
                         continue;
                     }
-                    supported.push((e, kind_of, own));
-                }
-                if supported.is_empty() {
-                    continue;
-                }
-                // The entry's requirements, once, against the world's
-                // enchantment tables (a world-only damage tag counts).
-                let mut random = self.world.random.clone();
-                let ok = effect.get("requirements").is_none_or(|r| {
-                    world_stations!(self)
-                        .enchantments
-                        .condition(r, *level, &ctx, &mut random)
-                });
-                self.world.random = random;
-                if !ok {
-                    continue;
-                }
-                for (e, kind_of, own) in supported {
-                    if own {
-                        if let Some(data) = def.native_post_attack.get(&effect_index) {
-                            hook_calls.push((id.to_string(), kind_of, data.clone(), *level));
+                    // An `all_of` holds its effects in order, under this entry's
+                    // requirements: flatten it (depth-first) before filtering,
+                    // so a wrapped ignite/apply_mob_effect still lands.
+                    let mut leaves: Vec<Value> = Vec::new();
+                    let mut pending = vec![effect["effect"].clone()];
+                    while let Some(e) = pending.pop() {
+                        let is_all_of = e["type"].as_str().is_some_and(|t| {
+                            t.trim_start_matches("minecraft:") == "all_of"
+                                && (!t.contains(':') || t.starts_with("minecraft:"))
+                        });
+                        if is_all_of {
+                            let mut children: Vec<Value> = e["effects"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .cloned()
+                                .collect();
+                            children.reverse();
+                            pending.extend(children);
+                        } else {
+                            leaves.push(e);
                         }
-                    } else if kind_of == "minecraft:ignite" {
-                        ignite = ignite
-                            .max(horizon_client::enchant::level_value(&e["duration"], *level));
-                    } else {
-                        mob_effects.push((e, *level));
+                    }
+                    // Only the kinds this loop applies, in order; an entry with
+                    // none (Channeling's summon/sound) draws no requirements.
+                    let mut supported: Vec<(Value, String, bool)> = Vec::new();
+                    for e in leaves {
+                        let kind_of = match e["type"].as_str() {
+                            Some(k) if k.contains(':') => k.to_owned(),
+                            Some(k) => format!("minecraft:{k}"),
+                            None => continue,
+                        };
+                        let own = !kind_of.starts_with("minecraft:");
+                        if !own
+                            && !matches!(
+                                &*kind_of,
+                                "minecraft:ignite" | "minecraft:apply_mob_effect"
+                            )
+                        {
+                            continue;
+                        }
+                        supported.push((e, kind_of, own));
+                    }
+                    if supported.is_empty() {
+                        continue;
+                    }
+                    // The entry's requirements, once, against the world's
+                    // enchantment tables (a world-only damage tag counts).
+                    let ok = effect.get("requirements").is_none_or(|r| {
+                        world_stations!(self)
+                            .enchantments
+                            .condition(r, *level, &ctx, &mut random)
+                    });
+                    if !ok {
+                        continue;
+                    }
+                    for (e, kind_of, own) in supported {
+                        if own {
+                            if let Some(data) = def.native_post_attack.get(&effect_index) {
+                                hook_calls.push((id.to_string(), kind_of, data.clone(), *level));
+                            }
+                        } else if kind_of == "minecraft:ignite" {
+                            ignite = ignite
+                                .max(horizon_client::enchant::level_value(&e["duration"], *level));
+                        } else {
+                            mob_effects.push((e, *level));
+                        }
                     }
                 }
             }
-        }
+            (ignite, mob_effects, hook_calls)
+        };
+        self.world.random = random;
         if ignite > 0.0 {
             match (victim, victim_index) {
                 (Who::Mob(_), Some(i)) => {
@@ -1173,35 +1188,39 @@ impl Game<'_> {
         ];
         // Vanilla's block-hit context supplies the projectile as `this`
         // and no attacker or direct-attacker at all.
-        let ctx = EffectContext {
-            this: Some(projectile),
-            items: Some(world_items!(self)),
-            origin: Some(at),
-            ..Default::default()
-        };
-        let mut run = Vec::new();
-        for (id, level) in weapon.all_enchantments().iter() {
-            let Some(def) = world_stations!(self).enchantments.get(id) else {
-                continue;
+        let mut random = self.world.random.clone();
+        let run = {
+            let live = crate::game::loot_location::live_location!(self);
+            let ctx = EffectContext {
+                this: Some(projectile),
+                items: Some(world_items!(self)),
+                origin: Some(at),
+                live: Some(&live),
+                ..Default::default()
             };
-            for effect in def.effects["minecraft:hit_block"]
-                .as_array()
-                .into_iter()
-                .flatten()
-            {
-                let ok = effect.get("requirements").is_none_or(|r| {
-                    world_stations!(self).enchantments.condition(
-                        r,
-                        *level,
-                        &ctx,
-                        &mut self.world.random,
-                    )
-                });
-                if ok {
-                    run.push((effect["effect"].clone(), *level));
+            let mut run = Vec::new();
+            for (id, level) in weapon.all_enchantments().iter() {
+                let Some(def) = world_stations!(self).enchantments.get(id) else {
+                    continue;
+                };
+                for effect in def.effects["minecraft:hit_block"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    let ok = effect.get("requirements").is_none_or(|r| {
+                        world_stations!(self)
+                            .enchantments
+                            .condition(r, *level, &ctx, &mut random)
+                    });
+                    if ok {
+                        run.push((effect["effect"].clone(), *level));
+                    }
                 }
             }
-        }
+            run
+        };
+        self.world.random = random;
         // `SummonEntityEffect` names the summoning player as the bolt's
         // cause, as Channeling's strike does.
         let cause = (owner == Some(Who::Player)).then_some(guest);
@@ -1320,8 +1339,10 @@ impl Game<'_> {
                     .map(|m| (m.fall_distance, m.extra.fall_flying))
             }
         });
+        let live = crate::game::loot_location::live_location!(self);
         let ctx = EffectContext {
             place: Some(&place),
+            live: Some(&live),
             direct_motion,
             this: Some(victim_kind),
             attacker: Some(attacker_kind),
@@ -1562,57 +1583,62 @@ impl Game<'_> {
         // EntityFlagsPredicate.isFlying: gliding or flying.
         let motion = (p.fall_distance, p.fall_flying || p.flying);
         let feet = [p.position.x, p.position.y, p.position.z];
-        let ctx = EffectContext {
-            this: Some(victim),
-            attacker,
-            direct_attacker: Some(direct),
-            is_direct: attacker.is_some_and(|a| a == direct),
-            items: Some(world_items!(self)),
-            direct_motion: Some(motion),
-            // `Enchantment.damageContext`: ORIGIN is the victim's position.
-            origin,
-            ..Default::default()
-        };
-        let mut bursts = Vec::new();
-        for (id, level) in held.all_enchantments().iter() {
-            let Some(def) = world_stations!(self).enchantments.get(id) else {
-                continue;
+        let mut random = self.world.random.clone();
+        let bursts = {
+            let live = crate::game::loot_location::live_location!(self);
+            let ctx = EffectContext {
+                this: Some(victim),
+                attacker,
+                direct_attacker: Some(direct),
+                is_direct: attacker.is_some_and(|a| a == direct),
+                items: Some(world_items!(self)),
+                direct_motion: Some(motion),
+                // `Enchantment.damageContext`: ORIGIN is the victim's position.
+                origin,
+                live: Some(&live),
+                ..Default::default()
             };
-            for effect in def.effects["minecraft:post_attack"]
-                .as_array()
-                .into_iter()
-                .flatten()
-            {
-                let e = &effect["effect"];
-                if effect["enchanted"] != "attacker"
-                    || effect["affected"] != "attacker"
-                    || e["type"] != "minecraft:explode"
-                    || e["block_interaction"] != "trigger"
-                {
+            let mut bursts = Vec::new();
+            for (id, level) in held.all_enchantments().iter() {
+                let Some(def) = world_stations!(self).enchantments.get(id) else {
                     continue;
-                }
-                let ok = effect.get("requirements").is_none_or(|r| {
-                    world_stations!(self).enchantments.condition(
-                        r,
-                        *level,
-                        &ctx,
-                        &mut self.world.random,
-                    )
-                });
-                if !ok {
-                    continue;
-                }
-                let radius = horizon_client::enchant::level_value(&e["radius"], *level).max(0.0);
-                // ExplosionDamageCalculator.getKnockbackMultiplier: 1 unless given.
-                let knockback = if e["knockback_multiplier"].is_null() {
-                    1.0
-                } else {
-                    horizon_client::enchant::level_value(&e["knockback_multiplier"], *level)
                 };
-                // ExplodeEffect.attribute_to_user: the wielder is the source.
-                bursts.push((radius, knockback, e["attribute_to_user"] == true));
+                for effect in def.effects["minecraft:post_attack"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    let e = &effect["effect"];
+                    if effect["enchanted"] != "attacker"
+                        || effect["affected"] != "attacker"
+                        || e["type"] != "minecraft:explode"
+                        || e["block_interaction"] != "trigger"
+                    {
+                        continue;
+                    }
+                    let ok = effect.get("requirements").is_none_or(|r| {
+                        world_stations!(self)
+                            .enchantments
+                            .condition(r, *level, &ctx, &mut random)
+                    });
+                    if !ok {
+                        continue;
+                    }
+                    let radius =
+                        horizon_client::enchant::level_value(&e["radius"], *level).max(0.0);
+                    // ExplosionDamageCalculator.getKnockbackMultiplier: 1 unless given.
+                    let knockback = if e["knockback_multiplier"].is_null() {
+                        1.0
+                    } else {
+                        horizon_client::enchant::level_value(&e["knockback_multiplier"], *level)
+                    };
+                    // ExplodeEffect.attribute_to_user: the wielder is the source.
+                    bursts.push((radius, knockback, e["attribute_to_user"] == true));
+                }
             }
-        }
+            bursts
+        };
+        self.world.random = random;
         let wielder = self.own_entity_id() as u32;
         for (radius, knockback, attributed) in bursts {
             let cause = super::wind::BurstCause {
@@ -1722,19 +1748,22 @@ impl Game<'_> {
                 }
             }
             for (effect, level) in effects {
-                let ctx = EffectContext {
-                    this: Some("minecraft:player"),
-                    items: Some(world_items!(self)),
-                    origin,
-                    ..Default::default()
-                };
                 let ok = effect.get("requirements").is_none_or(|r| {
-                    world_stations!(self).enchantments.condition(
-                        r,
-                        level,
-                        &ctx,
-                        &mut self.world.random,
-                    )
+                    let live = crate::game::loot_location::live_location!(self);
+                    let ctx = EffectContext {
+                        this: Some("minecraft:player"),
+                        items: Some(world_items!(self)),
+                        origin,
+                        live: Some(&live),
+                        ..Default::default()
+                    };
+                    let mut random = self.world.random.clone();
+                    let ok =
+                        world_stations!(self)
+                            .enchantments
+                            .condition(r, level, &ctx, &mut random);
+                    self.world.random = random;
+                    ok
                 });
                 if ok {
                     self.thorns_effect(&effect["effect"], level, slot, &mut hit);
@@ -1801,16 +1830,6 @@ impl Game<'_> {
             victim_mob.position.y,
             victim_mob.position.z,
         ];
-        let ctx = EffectContext {
-            this: Some(&kind),
-            attacker: Some(&attacker_kind),
-            direct_attacker: Some(&attacker_kind),
-            damage_type: Some(damage_type),
-            is_direct: true,
-            items: Some(world_items!(self)),
-            origin: Some(origin),
-            ..Default::default()
-        };
         let mut ignite = 0.0f32;
         let mut mob_effects = Vec::new();
         for (id, level) in held.all_enchantments().iter() {
@@ -1838,6 +1857,18 @@ impl Game<'_> {
                 }
                 let mut random = self.world.random.clone();
                 let ok = effect.get("requirements").is_none_or(|r| {
+                    let live = crate::game::loot_location::live_location!(self);
+                    let ctx = EffectContext {
+                        this: Some(&kind),
+                        attacker: Some(&attacker_kind),
+                        direct_attacker: Some(&attacker_kind),
+                        damage_type: Some(damage_type),
+                        is_direct: true,
+                        items: Some(world_items!(self)),
+                        origin: Some(origin),
+                        live: Some(&live),
+                        ..Default::default()
+                    };
                     self.res
                         .stations()
                         .enchantments
@@ -1939,23 +1970,26 @@ impl Game<'_> {
             }
             for (effect, level) in effects {
                 // Enchantment.damageContext: random_chance draws from the level's random.
-                let ctx = EffectContext {
-                    this: Some(&kind),
-                    attacker: attacker_kind.as_deref(),
-                    direct_attacker: direct,
-                    is_direct: direct.is_some() && direct == attacker_kind.as_deref(),
-                    damage_type,
-                    items: Some(world_items!(self)),
-                    origin,
-                    ..Default::default()
-                };
                 let ok = effect.get("requirements").is_none_or(|r| {
-                    world_stations!(self).enchantments.condition(
-                        r,
-                        level,
-                        &ctx,
-                        &mut self.world.random,
-                    )
+                    let live = crate::game::loot_location::live_location!(self);
+                    let ctx = EffectContext {
+                        this: Some(&kind),
+                        attacker: attacker_kind.as_deref(),
+                        direct_attacker: direct,
+                        is_direct: direct.is_some() && direct == attacker_kind.as_deref(),
+                        damage_type,
+                        items: Some(world_items!(self)),
+                        origin,
+                        live: Some(&live),
+                        ..Default::default()
+                    };
+                    let mut random = self.world.random.clone();
+                    let ok =
+                        world_stations!(self)
+                            .enchantments
+                            .condition(r, level, &ctx, &mut random);
+                    self.world.random = random;
+                    ok
                 });
                 if ok
                     && effect["affected"] == "attacker"

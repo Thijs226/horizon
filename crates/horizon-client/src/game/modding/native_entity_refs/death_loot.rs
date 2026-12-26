@@ -160,6 +160,7 @@ impl Game<'_> {
             player: credited_player,
             luck: credited_luck,
             origin: Some(origin),
+            live: None,
         };
 
         let effective_seed = seed.filter(|&s| s != 0).unwrap_or(saved_seed);
@@ -197,18 +198,28 @@ impl Game<'_> {
                 )
             }
             None => {
-                let mut rolls = drops::PlainRolls {
-                    sequences: &mut self.rand_sequences,
-                    level_random: &mut self.world.random,
+                let mut sequences = std::mem::take(&mut self.rand_sequences);
+                let mut random = self.world.random.clone();
+                let live = crate::game::loot_location::live_location!(self);
+                let params = EntityLootParams {
+                    live: Some(&live),
+                    ..params.clone()
                 };
-                drops::roll_entity_table(
+                let mut rolls = drops::PlainRolls {
+                    sequences: &mut sequences,
+                    level_random: &mut random,
+                };
+                let rolled = drops::roll_entity_table(
                     &loot,
                     world_seed,
                     &table_id,
                     &params,
                     &mut rolls,
                     effective_seed,
-                )
+                );
+                self.world.random = random;
+                self.rand_sequences = sequences;
+                rolled
             }
         });
 

@@ -1964,6 +1964,7 @@ impl Game<'_> {
                 .player
                 .as_ref()
                 .map(|p| self.loot_place_at([p.position.x, p.position.y, p.position.z], None));
+            let live = crate::game::loot_location::live_location!(self);
             let mut table = Vec::new();
             let e = &self.stations().enchantments;
             let mut random = horizon_core::random::LegacyRandom::new(0);
@@ -1974,6 +1975,7 @@ impl Game<'_> {
                     this: Some("minecraft:player"),
                     origin: place.as_ref().and_then(|p| p.origin),
                     place: place.as_ref(),
+                    live: Some(&live),
                     ..Default::default()
                 };
                 let mut total = 0.0f32;

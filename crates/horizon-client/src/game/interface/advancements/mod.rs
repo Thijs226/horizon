@@ -2186,22 +2186,34 @@ impl Game<'_> {
             self.res.item_defaults(),
         );
         let items = world_items!(self);
-        let random = &mut self.world.random;
-        match data {
+        let mut random = self.world.random.clone();
+        let drops = match data {
             Some(data) => {
                 let matcher = |p: &Value, e: &horizon_world::loot::LootEntity| {
                     data.entity_matches(p, Some(e))
                 };
                 horizon_world::loot::with_native_loot_place(place, || {
-                    items.loot_table_with_target(table, false, None, &this, &matcher, random)
+                    let live = crate::game::loot_location::live_location!(self);
+                    items.loot_table_with_target_live(
+                        table,
+                        false,
+                        None,
+                        &this,
+                        &matcher,
+                        &mut random,
+                        Some(&live),
+                    )
                 })
             }
             None => horizon_world::loot::with_native_loot_place(place, || {
+                let live = crate::game::loot_location::live_location!(self);
                 items
-                    .roll_loot_table(table, None, true, random)
+                    .roll_loot_table_with_live(table, None, true, &mut random, Some(&live))
                     .unwrap_or_default()
             }),
-        }
+        };
+        self.world.random = random;
+        drops
     }
     /// `InventoryChangeTrigger`, checked when the inventory changes.
     pub(super) fn check_inventory_trigger(&mut self) {

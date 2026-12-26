@@ -295,22 +295,32 @@ impl Game<'_> {
         });
         let vehicle = self.vehicle_loot_entity(m.extra.mount);
         let kind = crate::game::native_hooks::mob_kind(m);
-        let death = drops::Death {
-            loot: &loot,
-            damage,
-            player: player_uuid.is_some().then(player),
-            player_killed,
-            luck: 0.0,
-            vehicle,
-            mob_drops: self
-                .ui
-                .rules
-                .bool_at(horizon_client::gamerules::vanilla::MOB_DROPS),
-            world_seed: self.level.seed,
-            raid_at: self.raid_at_mob(m),
-            custom_data: Some(self.mob_custom_data(m)),
-            scores: self.known_scores(crate::game::commands::Target::Mob(m.id)),
-        };
+        let mob_drops = self
+            .ui
+            .rules
+            .bool_at(horizon_client::gamerules::vanilla::MOB_DROPS);
+        let world_seed = self.level.seed;
+        let raid_at = self.raid_at_mob(m);
+        let custom_data = Some(self.mob_custom_data(m));
+        let scores = self.known_scores(crate::game::commands::Target::Mob(m.id));
+        macro_rules! death_with {
+            ($live:expr) => {
+                drops::Death {
+                    loot: &loot,
+                    damage: damage.clone(),
+                    player: player_uuid.is_some().then(|| player()),
+                    player_killed,
+                    luck: 0.0,
+                    vehicle: vehicle.clone(),
+                    mob_drops,
+                    world_seed,
+                    raid_at,
+                    custom_data: custom_data.clone(),
+                    scores: scores.clone(),
+                    live: $live,
+                }
+            };
+        }
         let raider = horizon_client::mobs::raider::is_raider(m.species());
         let to_stack = |stack: &horizon_world::loot::LootStack| {
             if raider && stack.item == horizon_client::mobs::raider::BANNER {
@@ -333,51 +343,102 @@ impl Game<'_> {
             .filter(|_| mod_api::__private::listened(mod_api::HookId::EnchantedEntityLoot))
             .zip(self.effect_living_ref(Some(m.id as i32)));
         let (items, skulls) = horizon_world::loot::with_native_loot_place(place, || {
-            let rolled = match enchanted_loot {
-                Some((source, entity)) => {
-                    let mut rolls =
-                        crate::game::loot_rolls::ListenedRolls::new(self, entity, source);
-                    drops::roll_death(m, &death, &mut rolls)
-                }
-                None => {
+            let chance_hook = hurt.is_some()
+                && mod_api::__private::listened(mod_api::HookId::GetEquipmentDropChance);
+            if let Some((source, entity)) = enchanted_loot {
+                let death = death_with!(None);
+                let mut rolls = crate::game::loot_rolls::ListenedRolls::new(self, entity, source);
+                let rolled = drops::roll_death(m, &death, &mut rolls);
+                let Some(hurt) = &hurt else {
+                    return drops::finish_death(m, &death, rolled, None);
+                };
+                let id = m.id;
+                let mut choose = |choice: drops::EquipmentChoice<'_>| {
+                    let stack = match choice.stack {
+                        drops::Drop::Item(stack) => to_stack(stack),
+                        drops::Drop::Stack(stack) => stack.clone(),
+                        _ => return choice.chance,
+                    };
+                    let mut chance = choice.chance;
+                    let Ok(stack) = stack.try_into_api() else {
+                        return chance;
+                    };
+                    self.native_get_equipment_drop_chance(
+                        mod_api::__private::GetEquipmentDropChanceCall {
+                            entity: id,
+                            kind: &kind,
+                            slot: EquipmentSlot::ALL[choice.slot],
+                            source: hurt,
+                            recently_hit: player_killed,
+                            stack: &stack,
+                            original_chance: choice.original,
+                            preserved: choice.preserved,
+                            chance: &mut chance,
+                        },
+                    );
+                    chance
+                };
+                return drops::finish_death(m, &death, rolled, Some(&mut choose));
+            }
+            let mut sequences = std::mem::take(&mut self.rand_sequences);
+            let mut random = self.world.random.clone();
+            if chance_hook {
+                let rolled = {
+                    let live = crate::game::loot_location::live_location!(self);
+                    let death = death_with!(Some(&live));
                     let mut rolls = drops::PlainRolls {
-                        sequences: &mut self.rand_sequences,
-                        level_random: &mut self.world.random,
+                        sequences: &mut sequences,
+                        level_random: &mut random,
                     };
                     drops::roll_death(m, &death, &mut rolls)
-                }
-            };
-            let Some(hurt) = &hurt else {
-                return drops::finish_death(m, &death, rolled, None);
-            };
-            // GetEquipmentDropChanceEvent, asked for each slot just before its roll.
-            let id = m.id;
-            let mut choose = |choice: drops::EquipmentChoice<'_>| {
-                let stack = match choice.stack {
-                    drops::Drop::Item(stack) => to_stack(stack),
-                    drops::Drop::Stack(stack) => stack.clone(),
-                    _ => return choice.chance,
                 };
-                let mut chance = choice.chance;
-                let Ok(stack) = stack.try_into_api() else {
-                    return chance;
+                self.world.random = random;
+                self.rand_sequences = sequences;
+                let death = death_with!(None);
+                let Some(hurt) = &hurt else {
+                    return drops::finish_death(m, &death, rolled, None);
                 };
-                self.native_get_equipment_drop_chance(
-                    mod_api::__private::GetEquipmentDropChanceCall {
-                        entity: id,
-                        kind: &kind,
-                        slot: EquipmentSlot::ALL[choice.slot],
-                        source: hurt,
-                        recently_hit: player_killed,
-                        stack: &stack,
-                        original_chance: choice.original,
-                        preserved: choice.preserved,
-                        chance: &mut chance,
-                    },
-                );
-                chance
+                let id = m.id;
+                let mut choose = |choice: drops::EquipmentChoice<'_>| {
+                    let stack = match choice.stack {
+                        drops::Drop::Item(stack) => to_stack(stack),
+                        drops::Drop::Stack(stack) => stack.clone(),
+                        _ => return choice.chance,
+                    };
+                    let mut chance = choice.chance;
+                    let Ok(stack) = stack.try_into_api() else {
+                        return chance;
+                    };
+                    self.native_get_equipment_drop_chance(
+                        mod_api::__private::GetEquipmentDropChanceCall {
+                            entity: id,
+                            kind: &kind,
+                            slot: EquipmentSlot::ALL[choice.slot],
+                            source: hurt,
+                            recently_hit: player_killed,
+                            stack: &stack,
+                            original_chance: choice.original,
+                            preserved: choice.preserved,
+                            chance: &mut chance,
+                        },
+                    );
+                    chance
+                };
+                return drops::finish_death(m, &death, rolled, Some(&mut choose));
+            }
+            let live = crate::game::loot_location::live_location!(self);
+            let death = death_with!(Some(&live));
+            let rolled = {
+                let mut rolls = drops::PlainRolls {
+                    sequences: &mut sequences,
+                    level_random: &mut random,
+                };
+                drops::roll_death(m, &death, &mut rolls)
             };
-            drops::finish_death(m, &death, rolled, Some(&mut choose))
+            let result = drops::finish_death(m, &death, rolled, None);
+            self.world.random = random;
+            self.rand_sequences = sequences;
+            result
         });
         if skulls && let Some(Who::Mob(id)) = m.last_damage.and_then(|(d, _)| d.attacker) {
             // Creeper.droppedSkulls: one head per charged explosion.
@@ -408,7 +469,7 @@ impl Game<'_> {
                 other => rest.push(other),
             }
         }
-        let table = drops::death_loot_table(m, death.mob_drops).filter(|t| loot.has_table(t));
+        let table = drops::death_loot_table(m, mob_drops).filter(|t| loot.has_table(t));
         let context = LootDrops::from(mod_api::__private::built::LootDrops {
             damage_source: hurt,
             weapon: weapon.as_ref(),

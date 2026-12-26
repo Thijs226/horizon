@@ -268,12 +268,6 @@ impl Game<'_> {
             _ => None,
         };
         let place = self.loot_place_at(origin, block_entity);
-        let context = horizon_world::loot::ContainerLootContext {
-            biome: Some(&biome),
-            luck,
-            entity: entity.as_ref(),
-            place: Some(&place),
-        };
         let Some(mut slots) = (match target {
             LootTarget::Block(key) => {
                 let mod_slots = self.mod_container_slots_at(key);
@@ -297,16 +291,45 @@ impl Game<'_> {
         };
         let mut random = self.world.random.clone();
         let mut sequences = std::mem::take(&mut self.rand_sequences);
-        fill_with_random(
-            &pending,
-            &mut slots,
-            &loot,
-            &mut random,
-            &mut sequences,
-            self.level.seed,
-            context,
-            |items| self.container_fill_hook(&table, target, origin, player, items),
-        );
+        let listened = mod_api::__private::listened(mod_api::HookId::ContainerLootFilled);
+        if listened {
+            let context = horizon_world::loot::ContainerLootContext {
+                biome: Some(&biome),
+                luck,
+                entity: entity.as_ref(),
+                place: Some(&place),
+                live: None,
+            };
+            fill_with_random(
+                &pending,
+                &mut slots,
+                &loot,
+                &mut random,
+                &mut sequences,
+                self.level.seed,
+                context,
+                |items| self.container_fill_hook(&table, target, origin, player, items),
+            );
+        } else {
+            let live = crate::game::loot_location::live_location!(self);
+            let context = horizon_world::loot::ContainerLootContext {
+                biome: Some(&biome),
+                luck,
+                entity: entity.as_ref(),
+                place: Some(&place),
+                live: Some(&live),
+            };
+            fill_with_random(
+                &pending,
+                &mut slots,
+                &loot,
+                &mut random,
+                &mut sequences,
+                self.level.seed,
+                context,
+                |_| {},
+            );
+        }
         self.world.random = random;
         self.rand_sequences = sequences;
         if let Some(mint) = super::provenance_mint::MintHost::new(self.lan.as_ref(), self.dim) {

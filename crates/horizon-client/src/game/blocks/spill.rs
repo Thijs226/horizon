@@ -4,7 +4,7 @@
 //! moment vanilla draws them. The item entities they make are added to the
 //! world as soon as the behaviour returns, within the same tick.
 use super::api_values::TryIntoApi;
-use super::{Game, GameLevel, commands::terrain_cmds::loot_location_block};
+use super::{Game, GameLevel};
 use horizon_client::{
     block_entity_item, block_entity_nbt,
     containers::{Banner, BlockEntity},
@@ -1391,21 +1391,22 @@ impl Game<'_> {
             return drops;
         }
         let (items, registry) = (world_items!(self), self.pack.assets.registry);
-        let chunks = &self.world.chunks;
-        let location = |condition: &serde_json::Value| {
-            loot_location_block(condition, pos, chunks, registry, items)
-        };
+        let mut random = self.world.random.clone();
+        let mut sequences = std::mem::take(&mut self.rand_sequences);
+        let live = crate::game::loot_location::live_location!(self);
         let roll = BlockLootRoll {
-            location: Some(&location),
+            live: Some(&live),
             ..roll
         };
         let mut drops = items.block_drops(
             registry,
             state,
             roll,
-            &mut self.world.random,
-            Some((&mut self.rand_sequences, self.level.seed)),
+            &mut random,
+            Some((&mut sequences, self.level.seed)),
         );
+        self.world.random = random;
+        self.rand_sequences = sequences;
         self.search_drop_maps(&mut drops, origin, keep_empty);
         drops
     }

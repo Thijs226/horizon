@@ -42,6 +42,20 @@ impl LootData {
         biome: Option<&str>,
         open_water: Option<bool>,
     ) -> Vec<LootStack> {
+        self.roll_with_live(table, random, luck, biome, open_water, None)
+    }
+
+    /// [`Self::roll`] with live level facts for a `location_check` at
+    /// `ORIGIN + offset`.
+    pub fn roll_with_live<R: RandomSource + Clone>(
+        &self,
+        table: &str,
+        random: &mut R,
+        luck: f32,
+        biome: Option<&str>,
+        open_water: Option<bool>,
+        live: Option<&dyn LocationSource>,
+    ) -> Vec<LootStack> {
         let Some(json) = self.tables.get(table) else {
             return Vec::new();
         };
@@ -56,6 +70,7 @@ impl LootData {
             entity: None,
             enchanted_level: None,
             origin: None,
+            live,
             enchant_level: 0,
             thrown: false,
         };
@@ -82,6 +97,7 @@ impl LootData {
             entity: None,
             enchanted_level: None,
             origin: None,
+            live: None,
             enchant_level: 0,
             thrown: false,
         };

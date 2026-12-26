@@ -279,6 +279,7 @@ fn container_context_supplies_luck_and_this_entity() {
                     entity,
                     biome: None,
                     place: None,
+                    live: None,
                 },
             )
             .unwrap();

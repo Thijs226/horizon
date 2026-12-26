@@ -670,21 +670,34 @@ impl Game<'_> {
             self.native_entity_target(entity)?;
         }
         let place = self.loot_place_at(origin, None);
+        let seed = self.level.seed;
+        let mut sequences = std::mem::take(&mut self.rand_sequences);
+        let mut random = self.world.random.clone();
         let mut drops = horizon_world::loot::with_native_loot_place(place, || {
+            let live = crate::game::loot_location::live_location!(self);
             let this_entity = entity.is_some();
             match world_items!(self).loot_sequence(table) {
                 Some(sequence) => {
-                    let random = self.rand_sequences.get(&sequence, self.level.seed);
-                    world_items!(self).roll_loot_table(table, tool, this_entity, random)
+                    let random = sequences.get(&sequence, seed);
+                    world_items!(self).roll_loot_table_with_live(
+                        table,
+                        tool,
+                        this_entity,
+                        random,
+                        Some(&live),
+                    )
                 }
-                None => world_items!(self).roll_loot_table(
+                None => world_items!(self).roll_loot_table_with_live(
                     table,
                     tool,
                     this_entity,
-                    &mut self.world.random,
+                    &mut random,
+                    Some(&live),
                 ),
             }
         })?;
+        self.world.random = random;
+        self.rand_sequences = sequences;
         self.search_drop_maps(&mut drops, Some(origin), false);
         Some(drops)
     }

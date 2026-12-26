@@ -11,6 +11,8 @@ pub struct ContainerLootContext<'a> {
     pub luck: f32,
     pub entity: Option<&'a LootEntity>,
     pub place: Option<&'a LootPlace>,
+    /// Live level facts for a `location_check` at `ORIGIN + offset`.
+    pub live: Option<&'a dyn LocationSource>,
 }
 
 impl LootData {
@@ -66,6 +68,7 @@ impl LootData {
         let entity = context.entity.map(|this| EntityLootParams {
             this: this.clone(),
             origin,
+            live: context.live,
             ..Default::default()
         });
         let mut c = Context {
@@ -79,6 +82,7 @@ impl LootData {
             entity: entity.as_ref(),
             enchanted_level: None,
             origin,
+            live: context.live,
             enchant_level: 0,
             thrown: false,
         };

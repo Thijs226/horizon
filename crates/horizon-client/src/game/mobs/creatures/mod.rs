@@ -2631,27 +2631,42 @@ impl Game<'_> {
             .map(|m| self.mob_loot_entity(m));
         let origin = this.as_ref().and_then(|this| this.position).unwrap_or(at);
         let place = self.loot_place_at(origin, None);
-        let stacks = horizon_world::loot::with_native_loot_place(place, || match (loot, this) {
-            (Some(loot), Some(this)) if loot.has_table(table) => {
-                let params = EntityLootParams {
-                    origin: this.position,
-                    this,
-                    ..EntityLootParams::default()
-                };
-                let seed = self.level.seed;
-                // LootContext.Builder.create: the level's random with no sequence.
-                let rolled = match loot.random_sequence(table) {
-                    Some(id) => loot.roll_entity(table, self.rand_sequences.get(id, seed), &params),
-                    None => loot.roll_entity(table, &mut self.world.random, &params),
-                };
-                rolled
-                    .iter()
-                    .filter(|s| !s.is_empty())
-                    .map(from_loot)
-                    .collect()
+        let seed = self.level.seed;
+        let mut sequences = std::mem::take(&mut self.rand_sequences);
+        let mut random = self.world.random.clone();
+        let stacks = horizon_world::loot::with_native_loot_place(place, || {
+            let live = crate::game::loot_location::live_location!(self);
+            match (loot, this) {
+                (Some(loot), Some(this)) if loot.has_table(table) => {
+                    let params = EntityLootParams {
+                        origin: this.position,
+                        this,
+                        live: Some(&live),
+                        ..EntityLootParams::default()
+                    };
+                    // LootContext.Builder.create: the level's random with no sequence.
+                    let rolled = match loot.random_sequence(table) {
+                        Some(id) => loot.roll_entity(table, sequences.get(id, seed), &params),
+                        None => loot.roll_entity(table, &mut random, &params),
+                    };
+                    rolled
+                        .iter()
+                        .filter(|s| !s.is_empty())
+                        .map(from_loot)
+                        .collect()
+                }
+                _ => world_items!(self).loot_table_for_command_with_live(
+                    table,
+                    false,
+                    None,
+                    &mut random,
+                    false,
+                    Some(&live),
+                ),
             }
-            _ => world_items!(self).loot_table(table, false, None, &mut self.world.random),
         });
+        self.world.random = random;
+        self.rand_sequences = sequences;
         let dropped = !stacks.is_empty();
         for d in stacks {
             // The ItemEntity constructor's motion, from the entity's own
@@ -8683,14 +8698,19 @@ impl Game<'_> {
                 let color = horizon_client::mobs::render::DYE_NAMES[m.extra.color as usize & 15];
                 drops_table = format!("minecraft:shearing/sheep/{color}");
                 let place = shear_place.unwrap_or_default();
+                let mut random = self.world.random.clone();
                 let stacks = horizon_world::loot::with_native_loot_place(place, || {
-                    world_items!(self).loot_table(
+                    let live = crate::game::loot_location::live_location!(self);
+                    world_items!(self).loot_table_for_command_with_live(
                         &drops_table,
                         false,
                         None,
-                        &mut self.world.random,
+                        &mut random,
+                        false,
+                        Some(&live),
                     )
                 });
+                self.world.random = random;
                 drops.extend(stacks.into_iter().map(|s| (s.item.to_string(), s.count)));
                 wool = true;
                 let ctx = self.who_context(Some(horizon_client::mobs::Who::Player), None);
