@@ -157,6 +157,8 @@ pub(super) mod tests {
     const BESIDE: Column = (1, 0);
     /// Two blocks inside `BESIDE`: the first hole or torch of a test.
     const NEAR: Cell = (17, 0, 8);
+    /// An edit outside the light reach of `WAITING`, but still in the fixture.
+    const FAR: Cell = (33, 10, 8);
     const ROOF: i32 = 10;
 
     struct Unused;
@@ -246,6 +248,14 @@ pub(super) mod tests {
             let snapshot = self.streaming.light_snapshots.remove(&key).unwrap();
             self.streaming
                 .apply_lit(&mut self.world, key.0, key.1, light, None, snapshot);
+        }
+
+        /// What `complete_commit` does when a fresh full-light job already superseded this one.
+        pub(in crate::streaming) fn discard(&mut self, key: Column) {
+            assert!(self.world.dirty_light.contains(&key));
+            self.streaming.lighting.remove(&key);
+            self.streaming.light_snapshots.remove(&key);
+            self.streaming.prune_light_log();
         }
 
         /// A block changes in a tick, and the next update lights the edit.
@@ -358,5 +368,30 @@ pub(super) mod tests {
         assert!(level.world.chunks[&WAITING].lit, "never lit");
         level.settle();
         level.assert_light_follows_blocks();
+    }
+
+    /// An edit outside a job's reach lets its result land, while one beside an unlit column makes
+    /// the result stale. Both paths leave the light equal to a full relight and release the edit log.
+    #[test]
+    fn accepted_and_discarded_light_jobs_leave_no_replay_log() {
+        let mut accepted = Level::new(&[], None);
+        let job = accepted.hand_out(WAITING);
+        accepted.edit(FAR, AIR);
+        assert!(!accepted.world.dirty_light.contains(&WAITING));
+        accepted.land(job);
+        accepted.settle();
+        accepted.assert_light_follows_blocks();
+        assert!(accepted.streaming.light_log.is_empty());
+
+        let hole = (NEAR.0, ROOF, NEAR.2);
+        let mut discarded = Level::new(&[(hole, AIR)], Some(WAITING));
+        let _job = discarded.hand_out(WAITING);
+        discarded.edit(hole, STONE);
+        discarded.world.dirty_light.insert(WAITING);
+        assert!(discarded.world.dirty_light.contains(&WAITING));
+        discarded.discard(WAITING);
+        assert!(discarded.streaming.light_log.is_empty());
+        discarded.settle();
+        discarded.assert_light_follows_blocks();
     }
 }
