@@ -187,6 +187,7 @@ fn runs_at(id: &str, ctx: &Context) -> Runs {
         {
             Runs::Here
         }
+        id if id.starts_with("test.") => Runs::Here,
         _ => Runs::Server,
     }
 }

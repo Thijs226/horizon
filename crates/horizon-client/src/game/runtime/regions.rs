@@ -7256,6 +7256,13 @@ pub(super) mod tests {
             region_of_two_far_players(|a, spare, shared, spares| {
                 let world = tempfile::tempdir().unwrap();
                 a.world_root = world.path().to_path_buf();
+                let generated = world.path().join("generated/minecraft/structures");
+                std::fs::create_dir_all(&generated).unwrap();
+                std::fs::copy(
+                    a.options.resources.join("data/minecraft/structure/empty.nbt"),
+                    generated.join("empty.nbt"),
+                )
+                .unwrap();
                 spares.give(spare);
                 a.streaming.paused = true;
                 a.ensure_datapacks();
@@ -7333,6 +7340,13 @@ pub(super) mod tests {
             region_of_two_far_players(|a, spare, shared, spares| {
                 let world = tempfile::tempdir().unwrap();
                 a.world_root = world.path().to_path_buf();
+                let generated = world.path().join("generated/minecraft/structures");
+                std::fs::create_dir_all(&generated).unwrap();
+                std::fs::copy(
+                    a.options.resources.join("data/minecraft/structure/empty.nbt"),
+                    generated.join("empty.nbt"),
+                )
+                .unwrap();
                 spares.give(spare);
                 a.streaming.paused = true;
                 let mut born = a.region_topology().born.into_iter().next().unwrap();
