@@ -6291,6 +6291,9 @@ impl Hub {
         dig_started: &mut bool,
     ) -> bool {
         let mut credits = Vec::new();
+        // A click's trailing hand uses follow a preceding use (#29184), never a non-use hold
+        // (a passage crossing, an attack or a sleep command) that holds the rest of the turn.
+        let mut after_use = false;
         // ServerGamePacketListenerImpl.tickPlayer ran between the last
         // tick's packets and these: resetPosition, and the moves it counted.
         if begin {
@@ -6351,10 +6354,16 @@ impl Hub {
                     && matches!(
                         self.guests[i].inbox.front(),
                         Some(InboxItem::Packet(
-                            S::PlayerAction(play::PlayerAction { action: 0, .. })
-                                | S::UseItemOn(_)
-                                | S::UseItem(_)
-                                | S::Interact(_),
+                            S::PlayerAction(play::PlayerAction { action: 0, .. }),
+                            _
+                        ))
+                    ))
+                && !(after_use
+                    && !*dig_started
+                    && matches!(
+                        self.guests[i].inbox.front(),
+                        Some(InboxItem::Packet(
+                            S::UseItemOn(_) | S::UseItem(_) | S::Interact(_),
                             _
                         ))
                     ))
@@ -6538,6 +6547,7 @@ impl Hub {
                     if p.channel == horizon_protocol::passage_sync::CROSS_CHANNEL =>
                 {
                     *held = self.passage_leg(i, p, ctx, events);
+                    after_use = false;
                 }
                 // handleAcceptPlayerLoad: markClientLoaded.
                 S::PlayerLoaded(_) => {
@@ -6655,6 +6665,7 @@ impl Hub {
                     if !self.anticheat_attack(i, p.id, events) {
                         events.push(HostEvent::Packet(conn, Box::new(S::Attack(p))));
                         *held = self.move_queued(i);
+                        after_use = false;
                     } else {
                         self.record_rejected_attack(i, p.id);
                     }
@@ -6827,6 +6838,7 @@ impl Hub {
                     0 => {
                         events.push(HostEvent::Packet(conn, Box::new(S::PlayerCommand(p))));
                         *held = true;
+                        after_use = false;
                     }
                     _ => {}
                 },
@@ -6881,6 +6893,7 @@ impl Hub {
                         }
                     });
                     *held = *held || self.move_queued(i);
+                    after_use = true;
                 }
                 // handleSetCarriedItem is the game's. For the prediction's record: a main-hand use
                 // stops on the client where the new slot holds another item, in the tick being
@@ -6920,12 +6933,14 @@ impl Hub {
                     });
                     events.push(HostEvent::Packet(conn, Box::new(S::UseItemOn(p))));
                     *held = *held || self.move_queued(i);
+                    after_use = true;
                 }
                 // handleInteract is the game's too, like handleAttack above: a move queued
                 // behind it waits for the next tick.
                 S::Interact(p) => {
                     events.push(HostEvent::Packet(conn, Box::new(S::Interact(p))));
                     *held = *held || self.move_queued(i);
+                    after_use = true;
                 }
                 // ContainerInput's codec (ByIdMap, OutOfBoundsStrategy.ZERO) reads an
                 // unknown click type as PICKUP.

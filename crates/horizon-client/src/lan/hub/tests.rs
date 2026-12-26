@@ -3383,6 +3383,92 @@ fn every_use_of_a_click_goes_before_the_move_behind_it() {
     );
 }
 
+/// `passage_leg` holds a guest's remaining packets so nothing overtakes the game's crossing
+/// decision; a use behind the crossing must wait for the next drain, not run in the same pass.
+#[test]
+fn a_passage_hold_keeps_trailing_uses_for_the_next_tick() {
+    use horizon_client::lan::guest::InboxItem;
+    use horizon_protocol::packets::configuration::CustomPayload;
+    use horizon_protocol::passage_sync;
+
+    let (mut hub, _rx) = hub_with_a_guest();
+    hub.guests.update(0, |g| {
+        g.load_timeout = 0;
+        g.credits_pending = false;
+    });
+    assert!(hub.guests[0].client_loaded());
+    let from = hub.guests[0].position;
+    let data = passage_sync::encode_cross(&passage_sync::Cross { id: 1, from });
+    let use_on = S::UseItemOn(play::UseItemOn {
+        hand: 0,
+        pos: [0; 3],
+        face: 1,
+        cursor: [0.5, 1.0, 0.5],
+        inside: false,
+        world_border: false,
+        sequence: 1,
+    });
+    let use_item = S::UseItem(play::UseItem {
+        hand: 1,
+        sequence: 2,
+        yaw: 0.0,
+        pitch: 0.0,
+    });
+    hub.guests.update(0, |g| {
+        g.inbox
+            .push_back(InboxItem::uncredited(S::CustomPayload(CustomPayload {
+                channel: passage_sync::CROSS_CHANNEL.into(),
+                data,
+            })));
+        g.inbox.push_back(InboxItem::uncredited(use_on));
+        g.inbox.push_back(InboxItem::uncredited(use_item));
+    });
+
+    let drain = |hub: &mut Hub, world: &mut World| -> Vec<S> {
+        let mut next_entity = 2;
+        let border = crate::worldborder::WorldBorder::default();
+        let mut ctx = make_ctx(world, &mut next_entity, &border);
+        hub.drain_packets(&mut ctx)
+            .into_iter()
+            .filter_map(|e| match e {
+                HostEvent::Packet(_, p) => Some(*p),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    let first = drain(&mut hub, &mut world);
+    assert!(
+        first.iter().any(|p| matches!(p, S::CustomPayload(_))),
+        "the crossing itself was not handed to the game: {first:?}"
+    );
+    assert!(
+        !first
+            .iter()
+            .any(|p| matches!(p, S::UseItemOn(_) | S::UseItem(_))),
+        "a use behind the passage crossing overtook it in the same pass: {first:?}"
+    );
+    assert!(
+        matches!(
+            hub.guests[0].inbox.iter().collect::<Vec<_>>()[..],
+            [
+                InboxItem::Packet(S::UseItemOn(_), _),
+                InboxItem::Packet(S::UseItem(_), _)
+            ]
+        ),
+        "the trailing uses were not kept in the inbox in order for next tick"
+    );
+
+    let second = drain(&mut hub, &mut world);
+    let on_at = second.iter().position(|p| matches!(p, S::UseItemOn(_)));
+    let item_at = second.iter().position(|p| matches!(p, S::UseItem(_)));
+    assert!(
+        matches!((on_at, item_at), (Some(a), Some(b)) if a < b),
+        "the deferred uses were not handled on the next drain: {second:?}"
+    );
+}
+
 /// #8423: a RELEASE_USE_ITEM shoots from the player's position and known
 /// movement of the last move the server handled; the move the client sent
 /// after it waits for the next tick, as vanilla handles the two in order.
