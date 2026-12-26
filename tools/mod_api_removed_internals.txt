@@ -1012,3 +1012,6 @@ horizon_client::game::native_panel_recipes::Shown::fluid_inputs  #29091
 horizon_client::game::native_panel_recipes::Shown::fluid_outputs  #29091
 horizon_client::game::native_panel_recipes::Shown::slots  #29091
 horizon_client::game::initial_spawn::Game<'_>::spawn_area_missing  kind=method  #29248
+# The projectile tick is split at waiting armor stands; the whole-batch helpers are test-only now.
+horizon_client::game::creatures::Game<'_>::tick_projectiles_now  kind=method  #29308
+horizon_client::game::entity_sections::Game<'_>::tick_projectiles  kind=method  #29308
