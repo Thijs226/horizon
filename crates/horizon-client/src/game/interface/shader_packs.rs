@@ -161,7 +161,7 @@ fn shape_on_disk(settings: &horizon_client::settings::Settings, picked: &str) ->
     let own = horizon_shader_api::package::is_pack(&path);
     // Read once, for the frame and ray tracing alike; a pack refused before is neither.
     let manifest = (owned && own && outcome(&path) != Some(false))
-        .then(|| horizon_shader_api::Pack::read_manifest(&path).ok())
+        .then(|| horizon_shader_api::Pack::cached_manifest(&path).ok())
         .flatten();
     let linear = (manifest.as_ref()).filter(|_| active).map(|m| m.blend);
     PickedPack {
@@ -178,7 +178,7 @@ fn shape_on_disk(settings: &horizon_client::settings::Settings, picked: &str) ->
 /// draw terrain, or one of Horizon's own with a `[shadow]` pass.
 fn pack_draws_flat(path: &std::path::Path) -> bool {
     !horizon_shader_api::package::is_pack(path)
-        || horizon_shader_api::Pack::read_manifest(path).is_ok_and(|m| m.shadow.is_some())
+        || horizon_shader_api::Pack::cached_manifest(path).is_ok_and(|m| m.shadow.is_some())
 }
 
 /// Whether the pack at `path` reads the solid quads as vertices, not their compact records: a
@@ -230,7 +230,7 @@ pub(super) fn picks_material_pack(settings: &horizon_client::settings::Settings)
 /// reload it requests. A fresh process starts without it; native demand comes from its API.
 fn pack_material_maps(path: &std::path::Path, native_identity: bool, classic_demand: bool) -> bool {
     if native_identity || horizon_shader_api::package::is_pack(path) {
-        horizon_shader_api::Pack::read_manifest(path)
+        horizon_shader_api::Pack::cached_manifest(path)
             .is_ok_and(|m| super::native_shaders::needs_material_maps(&m))
     } else {
         classic_demand
@@ -884,7 +884,6 @@ impl Game<'_> {
         }
         let native = (dev_pack().is_none() && selected.starts_with("horizon:"))
             || horizon_shader_api::package::is_pack(&path);
-        let name = selected.clone();
         let dimension = match self.dim {
             Dim::Overworld | Dim::Extra(_) => 0,
             Dim::Nether => -1,
@@ -897,7 +896,7 @@ impl Game<'_> {
             && renderer.shader_pack_dimension() != Some(dimension)
             && !refused(&path, fingerprint(&path))
         {
-            let name = name.as_str();
+            let name = selected.as_str();
             let started = std::time::Instant::now();
             // A pack is not the game's own code: one that makes the shader compiler (or our
             // translation of it) panic is turned off instead of crashing every world load (#3525).
@@ -1909,7 +1908,9 @@ mod rendered_item_tests {
 #[cfg(test)]
 mod native_pack_tests {
     use super::{active_pack, pack_draws_flat, pack_reads_vertices, picked_pack_shape};
+    use crate::game::native_shaders::fingerprint;
     use horizon_client::mod_list::{Installed, ModList, NativePage};
+    use horizon_client::settings::Settings;
 
     /// With no pick neither the frame's key nor the shape looks at the disk (`follow_frame`
     /// asks every frame), so neither depends on whether `shaderpacks/` is there.
@@ -1924,8 +1925,7 @@ mod native_pack_tests {
 
     #[test]
     fn unknown_pack_is_optimistic_but_refusal_owner_and_presence_override_it() {
-        use crate::game::native_shaders::{fingerprint, remember};
-        use horizon_client::settings::Settings;
+        use crate::game::native_shaders::remember;
         use horizon_shader_api::Blend;
         let mut settings = Settings::default();
         settings.horizon.hdr = horizon_client_render::graphics::HdrMode::On;
@@ -2000,8 +2000,7 @@ mod native_pack_tests {
     /// refused one, nor while the mod that owns it is off.
     #[test]
     fn a_picked_pack_with_ray_tracing_asks_the_device_for_ray_queries() {
-        use crate::game::native_shaders::{fingerprint, remember};
-        use horizon_client::settings::Settings;
+        use crate::game::native_shaders::remember;
         let root = std::env::temp_dir().join(format!("horizon-rt-pick-{}", std::process::id()));
         let manifest = |name: &str, extra: &str| {
             let dir = root.join(name);
@@ -2057,8 +2056,7 @@ mod native_pack_tests {
     /// made again. A pack that never ran, or one whose manifest is refused, asks as no pack.
     #[test]
     fn a_stage_that_fails_keeps_the_running_packs_frame() {
-        use crate::game::native_shaders::{fingerprint, remember_look};
-        use horizon_client::settings::Settings;
+        use crate::game::native_shaders::remember_look;
         use horizon_client_render::graphics::HdrMode;
         let root = std::env::temp_dir().join(format!("horizon-kept-frame-{}", std::process::id()));
         let path = root.join("kept");

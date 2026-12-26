@@ -457,6 +457,8 @@ pub struct Font {
     region: (u32, u32),
     metrics_only: bool,
     cache: RefCell<Cache>,
+    /// A metrics font that nothing has measured with yet: its sets are still to be read.
+    unread: std::cell::Cell<bool>,
     pages: RefCell<Option<Box<PageFonts>>>,
     /// Set anew for each font and each `reset_cache` (see `epoch`).
     generation: std::cell::Cell<u64>,
@@ -903,7 +905,6 @@ fn load_bitmap(
         }
         return out;
     }
-    let rows: Vec<Vec<char>> = row_strs.iter().map(|r| r.chars().collect()).collect();
     let scale = height / cell_h as f32;
     let origin = in_atlas.map_or((0, 0), |rect| {
         (
@@ -916,7 +917,8 @@ fn load_bitmap(
         .saturating_mul(4);
     let chunk_cols = (SHEET_CHUNK_RAW_BYTES / cell_bytes.max(1)).clamp(1, SHEET_CHUNK_MAX_CELLS);
     let mut sheet_info: Option<Arc<SheetInfo>> = None;
-    for (r, row) in rows.iter().enumerate() {
+    for (r, text) in row_strs.into_iter().enumerate() {
+        let row: Vec<_> = text.chars().collect();
         // Horizontal cell chunks per row: large cells stay single-cell strips so
         // cold lookups never decompress a whole row, while smaller cells batch up
         // to `SHEET_CHUNK_MAX_CELLS` (<= `SHEET_CHUNK_RAW_BYTES`) for LZ4 ratio.
@@ -1456,7 +1458,6 @@ impl Font {
     }
     /// Resolve provider files against the game's resources when an overlay lacks them.
     /// Definitions remain the overlay's so pack filters still hide lower definitions.
-    #[allow(clippy::too_many_arguments)]
     pub fn load_over(
         source: &ResourceSource,
         defaults: &ResourceSource,
@@ -1504,7 +1505,6 @@ impl Font {
         };
         Self::load_with(source, &HashMap::new(), &[], (1, 1), (0, 0), white, true)
     }
-    #[allow(clippy::too_many_arguments)]
     fn load_with(
         source: &ResourceSource,
         sprites: &HashMap<String, Rect>,
@@ -1544,23 +1544,38 @@ impl Font {
                 // `Font.random`: `RandomSource.create()`.
                 random: crate::random_source::create(),
             }),
+            unread: std::cell::Cell::new(metrics_only),
             pages: RefCell::new(None),
             generation: std::cell::Cell::new(next_generation()),
             uniform: false,
             japanese: false,
         };
-        // FontManager.prepare: every font definition of the resources.
-        let mut ids = font_ids(source);
+        // A server's region games each have a metrics font, and most never measure
+        // any text: theirs is read on first use.
+        if !metrics_only {
+            font.load_sets(pixels);
+        }
+        font
+    }
+    /// `FontManager.prepare`: every font definition of the resources.
+    fn load_sets(&self, pixels: &[u8]) {
+        let mut ids = font_ids(&self.source);
         ids.sort_by_key(|id| id != DEFAULT);
         let sets = ids
             .into_iter()
             .map(|id| {
-                let set = font.load_set(&id, pixels);
+                let set = self.load_set(&id, pixels);
                 (id, set)
             })
             .collect();
-        font.cache.borrow_mut().sets = sets;
-        font
+        self.cache.borrow_mut().sets = sets;
+    }
+    /// The cache with the font's sets in it.
+    fn loaded(&self) -> std::cell::RefMut<'_, Cache> {
+        if self.unread.replace(false) {
+            self.load_sets(&[]);
+        }
+        self.cache.borrow_mut()
     }
     /// `FontManager`: a font's providers with references expanded.
     fn load_set(&self, id: &str, pixels: &[u8]) -> FontSet {
@@ -1707,7 +1722,7 @@ impl Font {
     ) -> Option<T> {
         let mut pages = self.pages.borrow_mut();
         let pages = pages.as_mut()?;
-        let mut cache = self.cache.borrow_mut();
+        let mut cache = self.loaded();
         if !pages.sets.contains_key(id) && cache.sets.iter().any(|(key, _)| key == id) {
             // The shared HUD atlas may hold a cropped or animated sprite.
             // Read the original provider image on first use.
@@ -1773,7 +1788,7 @@ impl Font {
     }
     /// The first active provider's glyph, else the missing glyph.
     fn glyph_of(&self, id: &str, c: char) -> Glyph {
-        let mut cache = self.cache.borrow_mut();
+        let mut cache = self.loaded();
         let Cache {
             sets,
             region,
@@ -1810,7 +1825,7 @@ impl Font {
         if !fishy_advance(any.advance) {
             return any;
         }
-        let mut cache = self.cache.borrow_mut();
+        let mut cache = self.loaded();
         let Cache {
             sets,
             region,
@@ -1983,7 +1998,7 @@ impl Font {
     fn pick_obfuscated(&self, id: &str, advance: f32) -> Option<char> {
         use horizon_core::random::RandomSource;
         let width = advance.ceil() as i32;
-        let mut cache = self.cache.borrow_mut();
+        let mut cache = self.loaded();
         let Cache {
             sets,
             unihex,
@@ -2195,33 +2210,86 @@ impl Font {
     /// goes on in the style at the break. Lines keep their codes for drawing.
     pub fn split_formatted(&self, t: &Text, max_width: f32) -> Vec<Text> {
         let max_width = max_width.max(1.0);
-        let mut parts: Vec<(Vec<char>, Span)> = t
+        struct Part<'a> {
+            text: &'a str,
+            start: usize,
+            chars: usize,
+            span: Span,
+        }
+        let mut parts: Vec<Part> = t
             .spans
             .iter()
             .filter(|s| !s.text.is_empty())
-            .map(|s| (s.text.chars().collect(), s.with_text(String::new())))
+            .map(|s| Part {
+                text: &s.text,
+                start: 0,
+                chars: s.text.chars().count(),
+                span: s.with_text(String::new()),
+            })
             .collect();
-        let mut flat: Vec<char> = parts.iter().flat_map(|p| p.0.iter().copied()).collect();
+        let mut head = 0;
         let mut out = Vec::new();
         let mut force_new_line = false;
         // One LineBreakFinder per line, over the parts left.
         while let Some((at, split_style)) = Self::line_break(
-            parts.iter().map(|(cs, s)| (&s.style, cs.iter().copied())),
+            parts[head..]
+                .iter()
+                .map(|p| (&p.span.style, p.text[p.start..].chars())),
             max_width,
             |c, style| self.advance(c, style),
         ) {
-            let tail = flat[at];
+            // Consume the `at` characters before the break into this line.
+            let mut line = Vec::new();
+            let mut remaining = at;
+            let mut landed_at_boundary = false;
+            while remaining > 0 {
+                let part = &mut parts[head];
+                if remaining >= part.chars {
+                    line.push(part.span.with_text(&part.text[part.start..]));
+                    remaining -= part.chars;
+                    head += 1;
+                    landed_at_boundary = true;
+                } else {
+                    let prefix = part.text[part.start..]
+                        .char_indices()
+                        .nth(remaining)
+                        .map_or(part.text.len() - part.start, |(byte, _)| byte);
+                    line.push(
+                        part.span
+                            .with_text(&part.text[part.start..part.start + prefix]),
+                    );
+                    part.start += prefix;
+                    part.chars -= remaining;
+                    remaining = 0;
+                    landed_at_boundary = false;
+                }
+            }
+            let tail = parts[head].text[parts[head].start..]
+                .chars()
+                .next()
+                .expect("line break points at a character");
             let new_line = tail == '\n';
             let skip = usize::from(new_line || tail == ' ');
             force_new_line = new_line;
-            out.push(split_at(&mut parts, at, skip, &split_style));
-            flat.drain(..at + skip);
+            if skip == 1 {
+                let part = &mut parts[head];
+                part.start += tail.len_utf8();
+                part.chars -= 1;
+                if part.chars == 0 {
+                    head += 1;
+                } else {
+                    part.span.style = split_style;
+                }
+            } else if !landed_at_boundary {
+                parts[head].span.style = split_style;
+            }
+            out.push(Text::from_spans(line));
         }
-        if !parts.is_empty() {
+        if head < parts.len() {
             out.push(Text::from_spans(
-                parts
-                    .into_iter()
-                    .map(|(text, span)| span.with_text(text.into_iter().collect::<String>()))
+                parts[head..]
+                    .iter()
+                    .map(|p| p.span.with_text(&p.text[p.start..]))
                     .collect(),
             ));
         } else if force_new_line {
@@ -2448,46 +2516,6 @@ fn slice_range(
         spans.push(span.with_text(span.text[lo..hi].to_string()));
     }
     Text::from_spans(spans)
-}
-
-/// `StringSplitter.FlatComponents.splitAt`: the parts before `at` as a line,
-/// `skip` characters dropped, and the part it ends in restyled as `style`.
-fn split_at(parts: &mut Vec<(Vec<char>, Span)>, at: usize, skip: usize, style: &Style) -> Text {
-    let mut line = Vec::new();
-    let mut push = |text: &[char], span: &Span| {
-        line.push(span.with_text(text.iter().collect::<String>()));
-    };
-    // Each part done is removed, so the one at hand is always the first.
-    let (mut position, mut in_skip) = (at, false);
-    while let Some((text, part_style)) = parts.first() {
-        let size = text.len();
-        if !in_skip {
-            if position > size {
-                push(text, part_style);
-                parts.remove(0);
-                position -= size;
-                continue;
-            }
-            if position > 0 {
-                push(&text[..position], part_style);
-            }
-            position += skip;
-            in_skip = true;
-        }
-        if position <= size {
-            if position == size {
-                parts.remove(0);
-            } else {
-                let mut span = part_style.clone();
-                span.style = style.clone();
-                parts[0] = (text[position..].to_vec(), span);
-            }
-            break;
-        }
-        parts.remove(0);
-        position -= size;
-    }
-    Text::from_spans(line)
 }
 
 #[cfg(test)]

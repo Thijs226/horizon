@@ -343,6 +343,9 @@ pub const RAID_LOSS: u8 = 4;
 /// Villager state beyond `Extra`'s scratch fields.
 #[derive(Clone, Debug, Default)]
 pub struct Ext {
+    /// POI records removed while their positions were still remembered. A new
+    /// record at the same position starts with all its tickets available.
+    pub released_pois: Vec<[i32; 3]>,
     /// The raid `getRaidAt` finds where the villager stands (`RAID_NONE`
     /// ... `RAID_LOSS`), set by the game every tick.
     pub raid: u8,
@@ -403,7 +406,7 @@ pub fn ext(m: &Mob) -> Option<&Ext> {
     m.extra.villager.as_deref()
 }
 pub fn ext_mut(m: &mut Mob) -> &mut Ext {
-    m.extra.villager.get_or_insert_with(Box::default)
+    m.extra.villager.get_or_insert_default()
 }
 /// Slot of a `GlobalPos` memory in `Ext::memory_dimensions`.
 fn memory_dimension_slot(key: &str) -> Option<usize> {
@@ -940,8 +943,8 @@ pub fn meet(
     let mine = requested_items(&mobs[a], table);
     let wanted: Vec<&str> = theirs
         .iter()
+        .filter(|item| !mine.contains(item))
         .map(String::as_str)
-        .filter(|i| !mine.iter().any(|item| item == *i))
         .collect();
     if !wanted.is_empty()
         && let Some(s) =
@@ -1137,7 +1140,21 @@ pub fn write_nbt(m: &Mob, map: &mut horizon_core::nbt::Compound) {
         // LivingEntity.addAdditionalSaveData omits an absent modeled position.
         map.remove(&"sleeping_pos".into());
     }
+    // Horizon rebuilds tickets from memories. Keep the exceptions across
+    // chunk unloads, where a replaced POI can still be remembered.
+    map.remove(&"horizon:released_pois".into());
     let Some(e) = ext(m) else { return };
+    if !e.released_pois.is_empty() {
+        map.insert(
+            "horizon:released_pois".into(),
+            Tag::List(
+                e.released_pois
+                    .iter()
+                    .map(|p| Tag::IntArray(p.to_vec()))
+                    .collect(),
+            ),
+        );
+    }
     map.insert(
         "FoodLevel".into(),
         Tag::Byte(e.food_level.clamp(-128, 127) as i8),
@@ -1303,6 +1320,16 @@ pub fn read_nbt(m: &mut Mob, tag: &horizon_core::nbt::Tag) {
     );
     let e = ext_mut(m);
     e.memory_dimensions = dimensions;
+    e.released_pois.clear();
+    if let Some(Tag::List(entries)) = tag.get("horizon:released_pois") {
+        for entry in entries.iter().take(4) {
+            if let Tag::IntArray(p) = entry
+                && p.len() == 3
+            {
+                e.released_pois.push([p[0], p[1], p[2]]);
+            }
+        }
+    }
     // `Villager.readAdditionalSaveData`: finalized iff `VillagerDataFinalized`
     // is true or `VillagerData` decoded from the save.
     e.data_finalized = crate::mobs::villager::professions::save::has_decoded_villager_data(tag)
@@ -1389,6 +1416,7 @@ fn brain_seed(id: u32, game_time: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use horizon_core::nbt::Tag;
 
     // 26.3 VillagerProfession.bootstrap, PoiTypes.bootstrap and TradeSets.
     #[test]
@@ -1448,44 +1476,6 @@ mod tests {
         assert_eq!(profession(255).id.as_str(), "none");
         assert_eq!(profession_index("other:farmer"), None);
         assert_eq!(profession_table().trade_key("other:farmer", 2), None);
-    }
-
-    /// Added after the H138 baseline: `add_item` delegates to
-    /// `add_to_container` with the eight villager slots, with the same
-    /// inventories and remainders in the same order.
-    #[test]
-    fn add_item_is_add_to_container_with_eight_slots() {
-        let st = |id: &str, n: u32| ItemStack::new(id, n);
-        let sequences: [&[(&str, u32, u32)]; 3] = [
-            &[
-                ("minecraft:stone", 40, 64),
-                ("minecraft:stone", 40, 64),
-                ("minecraft:dirt", 1, 64),
-            ],
-            &[
-                ("minecraft:ender_pearl", 10, 16),
-                ("minecraft:ender_pearl", 10, 16),
-            ],
-            &[("minecraft:stone", 64, 64); 10],
-        ];
-        for seq in sequences {
-            let mut ext = Ext::default();
-            let mut vec = Vec::new();
-            for &(id, n, max) in seq {
-                let a = ext
-                    .add_item(st(id, n), max)
-                    .map(|s| (s.item.to_string(), s.count));
-                let b = add_to_container(&mut vec, st(id, n), max, INVENTORY_SLOTS)
-                    .map(|s| (s.item.to_string(), s.count));
-                assert_eq!(a, b);
-                let counts = |v: &[ItemStack]| {
-                    v.iter()
-                        .map(|s| (s.item.to_string(), s.count))
-                        .collect::<Vec<_>>()
-                };
-                assert_eq!(counts(&ext.inventory), counts(&vec));
-            }
-        }
     }
 
     /// Added after the H138 baseline: eight kinds fill the eight slots; a
@@ -1568,6 +1558,7 @@ mod tests {
             waterlogged: false,
             random_offset: false,
             outline_offset: false,
+            spawn_terrain_particles: true,
             legacy_solid: full,
             sturdy_full: 0,
             classes: Arc::from([]),
@@ -1589,7 +1580,8 @@ mod tests {
                 states: vec![
                     flat_state("minecraft:air", false),
                     flat_state("minecraft:grass_block", true),
-                ],
+                ]
+                .into(),
                 air: BlockStateId(0),
                 woods: Default::default(),
                 sign_texts: Default::default(),
@@ -1756,7 +1748,6 @@ mod tests {
 
     #[test]
     fn villager_memory_nbt_shape() {
-        use horizon_core::nbt::Tag;
         let m = memory_fixture();
         let mut entries = Vec::new();
         write_memories(&m, &mut entries);
@@ -1795,7 +1786,6 @@ mod tests {
     /// an int is narrowed (`(byte)(value & 255)`), so 300 is 44 and 200 -56.
     #[test]
     fn a_villagers_food_level_is_narrowed_to_a_byte() {
-        use horizon_core::nbt::Tag;
         for (saved, expected) in [
             (Tag::Int(300), 44),
             (Tag::Int(200), -56),
@@ -1809,7 +1799,6 @@ mod tests {
 
     #[test]
     fn villager_memory_round_trip() {
-        use horizon_core::nbt::Tag;
         let m = memory_fixture();
         let mut entries = Vec::new();
         write_memories(&m, &mut entries);
@@ -1861,9 +1850,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn own_random_brain_tick_keeps_the_entity_random_sequence() {
-        use horizon_core::geometry::Vec3;
-        use horizon_core::random::LegacyRandom;
-        use std::sync::Arc;
         let ran = crate::mobs::world::with_test_world(&[], |w, types| {
             let make = || {
                 Mob::new(
@@ -1898,7 +1884,6 @@ mod tests {
 
     fn villager() -> Mob {
         use crate::mobs::{Anim, Brain, Flags, MobType, Part, Species};
-        use std::sync::Arc;
         let kind = Arc::new(MobType {
             shadow: None,
             id: "minecraft:villager".into(),
@@ -1929,6 +1914,8 @@ mod tests {
             water_slowdown: 0.8,
             air_speed: 0.02,
             baby_scale: 0.5,
+            always_baby: false,
+            experience_multiplier: 1.0,
             head_rot_speed: 10.0,
             max_head_x_rot: 40.0,
             max_head_y_rot: 75.0,
@@ -1945,14 +1932,14 @@ mod tests {
             tempt: Arc::default(),
             passenger_attachments: Vec::new(),
         });
-        Mob::new(1, kind, horizon_core::geometry::Vec3::ZERO, 0.0)
+        Mob::new(1, kind, Vec3::ZERO, 0.0)
     }
     #[test]
     fn waking_faces_the_bed_and_resets_pitch_without_moving_the_chosen_position() {
         let mut m = villager();
         m.yaw = -25.0;
         m.head_pitch = 23.0;
-        let stand = horizon_core::geometry::Vec3::new(3.5, 200.0, 6.5);
+        let stand = Vec3::new(3.5, 200.0, 6.5);
         set_wake_pose(&mut m, [2, 200, 6], stand, None);
         // Fresh official 26.3 occupied-bed interaction.
         assert_eq!(m.yaw, 89.99999);
@@ -1980,19 +1967,18 @@ mod tests {
         let mut map = horizon_core::nbt::Compound::new();
         write_nbt(&m, &mut map);
         let mut loaded = villager();
-        read_nbt(&mut loaded, &horizon_core::nbt::Tag::Compound(map));
+        read_nbt(&mut loaded, &Tag::Compound(map));
         assert!(sleeping(&loaded));
         assert_eq!(sleeping_pos(&loaded), Some([3, 64, -7]));
         let mut awake = villager();
         let mut map = horizon_core::nbt::Compound::new();
         write_nbt(&awake, &mut map);
         assert!(!map.contains_key(&"sleeping_pos".into()));
-        read_nbt(&mut awake, &horizon_core::nbt::Tag::Compound(map));
+        read_nbt(&mut awake, &Tag::Compound(map));
         assert!(!sleeping(&awake));
     }
     #[test]
     fn saved_sleeping_position_follows_live_state_over_stale_input() {
-        use horizon_core::nbt::Tag;
         for asleep in [false, true] {
             let mut m = villager();
             if asleep {
@@ -2235,7 +2221,7 @@ mod tests {
         let mut patched = stack("minecraft:stick", 50);
         patched.data_mut().set_other(
             "minecraft:villager_food",
-            Some(horizon_core::nbt::Tag::compound(vec![(
+            Some(Tag::compound(vec![(
                 "nutrition",
                 horizon_core::nbt::Tag::Int(0),
             )])),
@@ -2272,7 +2258,6 @@ mod tests {
 
     #[test]
     fn villager_data_finalized_matches_vanilla_load_and_save() {
-        use horizon_core::nbt::Tag;
         let finalized_byte = |m: &Mob| {
             crate::entity_nbt::mob_to_nbt(m, [1, 2, 3, 4], None, None, |_| None)
                 .get("VillagerDataFinalized")

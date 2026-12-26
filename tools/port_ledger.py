@@ -57,10 +57,14 @@ import argparse
 import bisect
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
+import functools
+import gc
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import pickle
 import re
 import shutil
 import subprocess
@@ -452,13 +456,18 @@ def java_supertypes(header):
     return names
 
 
+class ParseFailure(list):
+    """An input parser could not read its file, so its empty result must not be cached."""
+
+
 def parse_java(path_and_root):
     path, root = path_and_root
     rel = os.path.relpath(path, root).replace(os.sep, "/")
     try:
         text = Path(path).read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return []
+        # `parsed` treats this marker as a transient read failure and deliberately leaves the content key uncached.
+        return ParseFailure()
     code, strings = blank_java(text)
     starts = line_starts(text)
     package = (re.search(r"^\s*package\s+([\w.]+)\s*;", code, re.M) or [None, ""])[1].replace(".", "/")
@@ -769,8 +778,37 @@ def default_jars():
 # ---- Rust ---------------------------------------------------------------------------------------------
 
 
+def rust_path(path, root=None):
+    """Keep ledger paths as UTF-8 strings; round-trip Git's bytes for POSIX file access."""
+    if os.name != "nt":
+        path = os.fsdecode(path.encode("utf-8", errors="surrogateescape"))
+    return (ROOT if root is None else Path(root)) / path
+
+
+RUST_PATH_TYPE = re.compile(r"([A-Za-z_]\w*)\s*(?:<[^<>]*>)?$")
+RUST_RECEIVER = re.compile(r"([A-Za-z_]\w*(?:\s*\.\s*[a-z_]\w*)*)$")
+
+
+def receiver_text(body, end, generics=False):
+    """The end of `body[:end]` that the two patterns above can match, and the character before it.
+
+    Searching the whole body for a pattern that must end at `end` retries at every earlier name, which made one
+    long function cost the square of its length."""
+    while end and body[end - 1].isspace():
+        end -= 1
+    start = end
+    if generics and start and body[start - 1] == ">":
+        start -= 1
+        while start and body[start - 1] not in "<>":
+            start -= 1
+        start = max(0, start - 1)
+    while start and (body[start - 1] in "._" or body[start - 1].isalnum() or body[start - 1].isspace()):
+        start -= 1
+    return body[max(0, start - 1):end]
+
+
 def parse_rust(path):
-    text = (ROOT / path).read_text(encoding="utf-8", errors="replace")
+    text = rust_path(path).read_text(encoding="utf-8", errors="replace")
     code, comments, strings = blank_rust(text)
     starts = line_starts(text)
     lines_raw = text.split("\n")
@@ -910,13 +948,13 @@ def parse_rust(path):
         typed = []
         for m in RUST_METHOD_CALL.finditer(body):
             sep, name = m.group(1), m.group(2)
-            before = body[:m.start()].rstrip()
             if sep == "::":
-                tm = re.search(r"([A-Za-z_]\w*)\s*(?:<[^<>]*>)?$", before)
+                tm = RUST_PATH_TYPE.search(receiver_text(body, m.start(), generics=True))
                 if tm and (tm.group(1)[0].isupper()):
                     typed.append([[tm.group(1)], name])
                 continue
-            rm = re.search(r"([A-Za-z_]\w*(?:\s*\.\s*[a-z_]\w*)*)$", before)
+            before = receiver_text(body, m.start())
+            rm = RUST_RECEIVER.search(before)
             if not rm:
                 continue
             start = rm.start()
@@ -1010,8 +1048,9 @@ def parse_rust(path):
 
 
 def rust_files():
-    out = subprocess.run(["git", "ls-files", "crates/*.rs", "launcher/*.rs"], cwd=ROOT, capture_output=True, text=True).stdout
-    return [f for f in out.split() if f.endswith(".rs")]
+    out = subprocess.run(["git", "ls-files", "-z", "crates/*.rs", "launcher/*.rs"],
+                         cwd=ROOT, capture_output=True, encoding="utf-8", errors="surrogateescape").stdout
+    return [f for f in out.split("\0") if f.endswith(".rs")]
 
 
 # ---- Build --------------------------------------------------------------------------------------------
@@ -1028,6 +1067,7 @@ class Vanilla:
     """The decompiled classes: simple-name lookup (with `Outer.Inner`), supertypes, methods."""
 
     def __init__(self, classes):
+        self.lineages = {}
         self.classes = {c["path"]: c for c in classes}
         self.by_simple = defaultdict(set)
         for c in classes:
@@ -1084,6 +1124,13 @@ class Vanilla:
     def lineage(self, path, limit=None):
         """The class and all its supertypes, nearest first. No depth cap unless one is given: a method
         deep in the hierarchy is still inherited, so stale detection must not stop before it."""
+        if limit is None:
+            if path not in self.lineages:
+                self.lineages[path] = self.walk_lineage(path, None)
+            return self.lineages[path]
+        return self.walk_lineage(path, limit)
+
+    def walk_lineage(self, path, limit):
         out, todo, seen = [], [path], set()
         while todo and (limit is None or len(out) < limit):
             p = todo.pop(0)
@@ -1186,6 +1233,10 @@ def harness_coverage(van, methods, fns, edges, known):
             seen |= frontier
         return seen
 
+    ported_by = defaultdict(list)  # fn -> (place in `known`, vanilla method)
+    for at, (k, fids) in enumerate(known.items()):
+        for f in fids:
+            ported_by[f].append((at, k))
     covered = defaultdict(list)
     for path in sorted((ROOT / "tools").glob("test_*_parity.py")):
         text = path.read_text(encoding="utf-8", errors="replace")
@@ -1198,30 +1249,122 @@ def harness_coverage(van, methods, fns, edges, known):
         rfns = rust_reach([f for n in fixtures for f in fixture_fns[n]])
         words = set(re.findall(r"\b[A-Z]\w+", text + "".join(oracles[n].read_text(encoding="utf-8", errors="replace") for n in names)))
         harness_name = path.stem.removeprefix("test_").removesuffix("_parity")
-        for k, fids in known.items():
-            if not fids & rfns:
-                continue
+        for _, k in sorted({at for f in rfns for at in ported_by.get(f, ())}):
             simple = methods[k]["class"].rsplit("/", 1)[-1] if k in methods else ""
             if k in vkeys or simple.split("$")[0] in words:
                 covered[k].append(harness_name)
     return dict(covered)
 
 
+def file_digest(path):
+    try:
+        with open(path, "rb") as f:
+            return hashlib.file_digest(f, "sha256").hexdigest()
+    except OSError:
+        return None
+
+
+def parser_digest():
+    """What a parsed result depends on besides its input: this script, the class reader and the Python version."""
+    here = Path(__file__).resolve()
+    return [*(file_digest(here.with_name(name)) for name in (here.name, "class_index.py", "modified_utf8.py")), sys.version]
+
+
+def parsed_dir():
+    """Where `build` keeps what it parsed out of each input file, so that only changed files are parsed again."""
+    return Path(os.environ.get("PORT_LEDGER_PARSED") or OUT / "parsed")
+
+
+def parsed(kind, items, key, parse):
+    """`parse(missing)`'s results for `items`, in order, the unchanged ones from the last build.
+
+    `key(item)` holds everything an item's result depends on. The store keeps this build's items only."""
+    inputs = [(key(item), item) for item in items]
+    store = parsed_dir() / f"{kind}.pickle"
+    version, known = parser_digest(), {}
+    try:
+        with open(store, "rb") as f:
+            stored, entries = pickle.load(f)
+        if stored == version:
+            known = entries
+    except Exception:
+        pass  # no store, or a damaged one (which can raise nearly anything): parse everything
+    missing = [(k, item) for k, item in inputs if k not in known]
+    failed = set()
+    values = {}
+    if missing:
+        for (k, _), value in zip(missing, parse([item for _, item in missing])):
+            if isinstance(value, ParseFailure):
+                # A transient read failure must be retried on the next build, even when the file's content key is
+                # unchanged. Callers receive the parser's empty result shape while this build continues.
+                failed.add(k)
+                values[k] = []
+            else:
+                known[k] = value
+                values[k] = value
+    results = {k: values[k] if k in values else known[k] for k, _ in inputs}
+    if missing or len(results) != len(known):
+        # A file saved since its key was taken may have been parsed with its new content: not kept under the old key.
+        changed = {k for k, item in missing if key(item) != k}
+        # Written before `build` links the results, which changes them in place. Failed reads are omitted so they retry.
+        write_store(store, (version, {k: v for k, v in results.items() if k not in changed and k not in failed}))
+    return list(results.values())
+
+
+def write_store(store, content):
+    """Replaces the store, or leaves it: a build doesn't need it (Windows refuses while another build reads it)."""
+    written = None
+    try:
+        store.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=store.parent, delete=False) as f:
+            written = f.name
+            pickle.dump(content, f, pickle.HIGHEST_PROTOCOL)
+        os.replace(written, store)
+    except OSError as error:
+        print(f"Could not keep the parsed files for the next build: {error}", file=sys.stderr)
+        if written:
+            Path(written).unlink(missing_ok=True)
+
+
 def build(sources, jars, jobs):
+    """Builds and writes the ledger. The millions of objects it links all live until the end, so Python's cycle
+    collector only walks them again and again (40% of a build): it is off meanwhile."""
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        return link(sources, jars, jobs)
+    finally:
+        if collecting:
+            gc.enable()
+
+
+def link(sources, jars, jobs):
     if not sources and not jars:
         sys.exit("No vanilla code: run `python3 tools/lab.py decompile`, or pass --sources DIR / --jar JAR.")
-    src_classes = []
-    with ProcessPoolExecutor(max_workers=jobs) as pool:
-        if sources:
-            for chunk in pool.map(parse_java, java_files(sources), chunksize=64):
-                src_classes.extend(chunk)
-        bc_classes = []
-        seen_bc = set()
+
+    def each(parse, chunksize):
+        """Parses a few items here, and more in a pool: starting one takes longer than a few files."""
+        def run(items):
+            if len(items) <= 2 * chunksize:
+                return [parse(item) for item in items]
+            with ProcessPoolExecutor(max_workers=jobs) as pool:
+                return list(pool.map(parse, items, chunksize=chunksize))
+        return run
+
+    java = parsed("java", java_files(sources), lambda item: (*item, file_digest(item[0])), each(parse_java, 64))
+    src_classes = [c for chunk in java for c in chunk]
+
+    def read_jars(_):
+        classes, seen = [], set()
         for jar in jars:
-            entries = [e for e in jar_entries(jar) if e[0] not in seen_bc]
-            seen_bc.update(e[0] for e in entries)
-            bc_classes += [c for c in pool.map(parse_class_bytes, entries, chunksize=64) if c]
-        rust = list(pool.map(parse_rust, rust_files(), chunksize=8))
+            entries = [e for e in jar_entries(jar) if e[0] not in seen]
+            seen.update(e[0] for e in entries)
+            classes += [c for c in each(parse_class_bytes, 64)(entries) if c]
+        return [classes]
+
+    bc_classes = parsed("jar", [jars] if jars else [], lambda jars: tuple(map(file_digest, jars)), read_jars)
+    bc_classes = bc_classes[0] if bc_classes else []
+    rust = parsed("rust", rust_files(), lambda path: (path, file_digest(rust_path(path))), each(parse_rust, 8))
     if bc_classes:
         # The jar decides what exists and what calls what; the sources add files and lines.
         src_by_path = {c["path"]: c for c in src_classes}
@@ -1240,6 +1383,12 @@ def build(sources, jars, jobs):
         classes = src_classes
     van = Vanilla(classes)
     aliases = registry_aliases(sources, van)
+
+    @functools.cache
+    def source_text(file):
+        """A vanilla source file's text, from the first folder that has it."""
+        source = next((Path(s) / file for s in sources if (Path(s) / file).is_file()), None)
+        return source and source.read_text(encoding="utf-8", errors="replace")
 
     # Vanilla methods: one entry per class and name (overloads merged), with resolved callees.
     methods = {}
@@ -1360,10 +1509,8 @@ def build(sources, jars, jobs):
                     if not decl:
                         cls = van.classes[cp]
                         field = any(member in van.classes[p].get("declared_fields", ()) for p in van.lineage(cp))
-                        source = next((Path(s) / cls["file"] for s in sources if (Path(s) / cls["file"]).is_file()), None)
-                        if not field and source is not None and member[0].islower():
-                            field = bool(re.search(r"\b" + re.escape(member) + r"\b",
-                                                   source.read_text(encoding="utf-8", errors="replace")))
+                        if not field and member[0].islower() and (source := source_text(cls["file"])) is not None:
+                            field = bool(re.search(r"\b" + re.escape(member) + r"\b", source))
                         if not field:
                             stale.append({"what": "method", "cite": f"{short(cp)}.{member}", "file": f["file"], "line": line})
                         continue
@@ -1615,6 +1762,12 @@ def build(sources, jars, jobs):
             fn_at[(fn["file"], fn.get("owner") or "", fn["name"])].append(fn["id"])
             fn_at[(fn["file"], "*", fn["name"])].append(fn["id"])
     mapped, skipped, absent, map_homes, map_problems = {}, {}, {}, defaultdict(list), []
+    by_basename = defaultdict(list)
+    for cp in van.classes:
+        by_basename[cp.rsplit("/", 1)[-1]].append(cp)
+    keys_of_class = defaultdict(list)
+    for k, m in methods.items():
+        keys_of_class[m["class"]].append(k)
 
     def map_keys(name):
         """The vanilla keys a map row names: Class.method, Outer.Inner.method, a class, or a full path#method."""
@@ -1626,7 +1779,9 @@ def build(sources, jars, jobs):
         else:
             cls_q, meth = name, None
         q = cls_q.replace(".", "$")
-        cands = [p for p in van.classes if p.endswith("/" + q) or p.rsplit("/", 1)[-1] == q]
+        cands = by_basename.get(q.rsplit("/", 1)[-1], ())
+        if "/" in q:
+            cands = [p for p in cands if p.endswith("/" + q)]
         if len(cands) != 1:
             return [], ("no class " if not cands else "ambiguous class ") + cls_q
         cp = cands[0]
@@ -1666,7 +1821,7 @@ def build(sources, jars, jobs):
         verdict = row["verdict"]
         if verdict == "home":
             files_ = [f.strip() for f in row["where"].split(",") if f.strip()]
-            bad = [f for f in files_ if not (ROOT / f).is_file()]
+            bad = [f for f in files_ if not rust_path(f).is_file()]
             if bad:
                 map_problems.append({**row, "problem": "no file " + ", ".join(bad)})
             map_homes[cp] += [f for f in files_ if f not in bad]
@@ -1674,8 +1829,8 @@ def build(sources, jars, jobs):
         if verdict != "missing" and not (verdict.startswith("skip:") and verdict[5:] in SKIP_REASONS):
             map_problems.append({**row, "problem": f"a class row takes skip:<reason>, missing or home, not {verdict}"})
             continue
-        for k, m in methods.items():
-            if m["class"] == cp and k not in ported and k not in mapped and k not in absent and k not in skipped:
+        for k in keys_of_class.get(cp, ()):
+            if k not in ported and k not in mapped and k not in absent and k not in skipped:
                 (absent if verdict == "missing" else skipped)[k] = (
                     {"note": row["note"], "src": row["src"]} if verdict == "missing"
                     else {"reason": verdict[5:], "note": row["note"], "src": row["src"]})
@@ -1812,6 +1967,7 @@ def build(sources, jars, jobs):
 
     harness = harness_coverage(van, methods, fns, edges, known)
 
+    @functools.cache
     def reach(fid, depth=5):
         """Names of the fns `fid` reaches within `depth` calls, and of the calls left unresolved."""
         seen, frontier = {fid}, {fid}
@@ -2721,25 +2877,27 @@ def changed_ranges(base):
     mb = subprocess.run(["git", "merge-base", base, "HEAD"], cwd=ROOT, capture_output=True, text=True)
     if mb.returncode:
         sys.exit(f"No merge base with {base}: {mb.stderr.strip()}")
-    diff = subprocess.run(["git", "diff", "-U0", mb.stdout.strip(), "--", "crates", "launcher"],
-                          cwd=ROOT, capture_output=True, text=True).stdout
+    diff = subprocess.run(
+        ["git", "-c", "core.quotePath=false", "diff", "-U0", mb.stdout.strip(), "--", "crates", "launcher"],
+        cwd=ROOT, capture_output=True, encoding="utf-8", errors="replace",
+    ).stdout
     ranges, path = defaultdict(list), None
-    for line in diff.splitlines():
+    for line in diff.split("\n"):
         if line.startswith("+++ "):
-            path = line[6:] if line.startswith("+++ b/") else None
+            path = line[6:].removesuffix("\t") if line.startswith("+++ b/") else None
         elif line.startswith("@@") and path and path.endswith(".rs"):
             m = re.search(r"\+(\d+)(?:,(\d+))?", line)
             start, n = int(m.group(1)), int(m.group(2) or 1)
             ranges[path].append((start, start + max(n, 1) - 1))
     # A brand-new, untracked source file is uncommitted work too: cover the whole file so cmd_check
     # sees every fn in it. Keep the same crates/launcher scope as the diff above.
-    new = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "*.rs"],
-                         cwd=ROOT, capture_output=True, text=True).stdout
-    for path in new.splitlines():
+    new = subprocess.run(["git", "ls-files", "-z", "--others", "--exclude-standard", "*.rs"],
+                         cwd=ROOT, capture_output=True, encoding="utf-8", errors="surrogateescape").stdout
+    for path in new.split("\0"):
         if not path.endswith(".rs") or not (path.startswith("crates/") or path.startswith("launcher/")):
             continue
         try:
-            count = len((ROOT / path).read_text(encoding="utf-8").splitlines())
+            count = len(rust_path(path).read_text(encoding="utf-8").splitlines())
         except OSError:
             continue
         ranges[path].append((1, max(count, 1)))
@@ -2752,7 +2910,8 @@ def build_at(rev, led):
     tree = tmp / "tree"
     subprocess.run(["git", "worktree", "add", "--detach", "--quiet", str(tree), rev], cwd=ROOT, check=True)
     try:
-        env = dict(os.environ, PORT_LEDGER_ROOT=str(tree), PORT_LEDGER_OUT=str(tree / ".local" / "port-ledger"))
+        env = dict(os.environ, PORT_LEDGER_ROOT=str(tree), PORT_LEDGER_OUT=str(tree / ".local" / "port-ledger"),
+                   PORT_LEDGER_PARSED=str(parsed_dir().resolve()))
         cmd = [sys.executable, str(Path(__file__).resolve()), "build"]
         for src in led["sources"]:
             cmd += ["--sources", src]
@@ -2767,7 +2926,7 @@ def build_at(rev, led):
 def cmd_check(led, base, compare, as_json):
     mb, ranges = changed_ranges(base)
     changed = {p for p in ranges}
-    newest = max(((ROOT / p).stat().st_mtime for p in changed if (ROOT / p).exists()), default=0)
+    newest = max((p.stat().st_mtime for p in map(rust_path, changed) if p.exists()), default=0)
     if newest > LEDGER.stat().st_mtime:
         print("The ledger is older than your changes; rebuilding...", file=sys.stderr)
         led = build(led["sources"], led.get("jars", []), os.cpu_count())
@@ -2928,7 +3087,7 @@ def _parse_rust_decls_at(root_and_path):
     target type and trait name for `impl Trait for Type` blocks so either owner spelling matches.
     """
     root_str, rel_path = root_and_path
-    text = (Path(root_str) / rel_path).read_text(encoding="utf-8", errors="replace")
+    text = rust_path(rel_path, root_str).read_text(encoding="utf-8", errors="replace")
     code, _, _ = blank_rust(text)
     decls = set()
     scopes = []
@@ -3022,7 +3181,7 @@ def check_port_map_rust(paths=None, baseline_path=None, jobs=None):
             parsed_rows.append((src_file, n, vanilla, verdict, where))
             if verdict in ("port", "inline"):
                 file_, sep, rest = where.partition("::")
-                if sep and file_ and rest and (ROOT / file_).is_file():
+                if sep and file_ and rest and rust_path(file_).is_file():
                     files_needed.add(file_)
 
     decls_by_file = {}
@@ -3065,7 +3224,7 @@ def check_port_map_rust(paths=None, baseline_path=None, jobs=None):
             if not files_:
                 record(src_file, n, vanilla, where, "empty home file list")
                 continue
-            bad = [f for f in files_ if not (ROOT / f).is_file()]
+            bad = [f for f in files_ if not rust_path(f).is_file()]
             if bad:
                 record(src_file, n, vanilla, where, "missing file " + ", ".join(bad))
             continue
@@ -3079,7 +3238,7 @@ def check_port_map_rust(paths=None, baseline_path=None, jobs=None):
         if not fname:
             record(src_file, n, vanilla, where, f"malformed where {where!r}")
             continue
-        if not (ROOT / file_).is_file():
+        if not rust_path(file_).is_file():
             record(src_file, n, vanilla, where, f"missing file {file_}")
             continue
         decls = decls_by_file.get(file_, set())

@@ -1,0 +1,8 @@
+horizon-client game::native_hooks::client_chunk_hooks_tests::a_resent_column_and_a_kept_level_end_a_ghost_block lib daily resources
+horizon-client game::remote::ghost_block_tests::a_ghost_needs_a_loaded_position_a_known_state_and_a_server lib daily resources
+horizon-client game::remote::ghost_block_tests::a_ghost_sign_or_banner_over_a_real_one_is_blank lib daily resources
+horizon-client game::remote::ghost_block_tests::a_piston_the_server_moves_ends_the_ghosts_it_writes_over lib daily resources
+horizon-client game::remote::ghost_block_tests::a_server_write_or_the_players_own_change_ends_a_ghost lib daily resources
+horizon-client game::remote::ghost_block_tests::collision_raycasts_and_reads_see_the_servers_block_under_a_ghost lib daily resources
+horizon-client game::viewed_worlds::switch::tests::a_travel_ends_the_ghost_blocks_of_the_level_left lib daily resources
+horizon-client-render streaming::mesh_job::tests::ghost_blocks_are_meshed_with_light_in_the_holes_they_open lib daily resources

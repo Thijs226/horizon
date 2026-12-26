@@ -49,6 +49,20 @@ pub trait RecipesHost {
     fn recipe_ingredient(&self, json: &str) -> Result<Option<Ingredient>, RecipeJsonError>;
     /// Side: both.
     /// Published asset/data read: available in Setup, Reloading and World.
+    /// A fluid ingredient from recipe-file JSON text: a fluid, a `#tag`, a list
+    /// of them, or the standard shapes (`neoforge:compound`,
+    /// `neoforge:intersection`, `neoforge:difference`), resolved against the
+    /// current fluid registry and published fluid tags (including after
+    /// reload). Invalid JSON is refused with `RecipeJsonError::InvalidJson`;
+    /// unsupported or empty shapes, missing tags, unknown fluids, and calls
+    /// outside a world return `Ok(None)`.
+    #[access(PublishedResources)]
+    fn recipe_fluid_ingredient(
+        &self,
+        json: &str,
+    ) -> Result<Option<FluidIngredient>, RecipeJsonError>;
+    /// Side: both.
+    /// Published asset/data read: available in Setup, Reloading and World.
     /// A stack from recipe-file `result` JSON text: `id` (a bare one as
     /// `minecraft:`), `count` (1 by default, up to 99) and `components`. None
     /// without an `id`, for an item the game doesn't know or a count outside
@@ -76,7 +90,7 @@ pub trait RecipesHost {
 pub trait RecipesClientHost {
     /// Side: client.
     /// Shows the panel beside container screens with these items (at most
-    /// 8192), as the game's own slots in pages, with a search box; the
+    /// 65536), as the game's own slots in pages, with a search box; the
     /// player's clicks, searches and keys over items come back as
     /// `panel_event`. The panel is the last mod's to show one; empty
     /// items and no recipe page take yours away.
@@ -159,15 +173,18 @@ pub trait RecipesClientHost {
     fn recipe_book_ids(&mut self, recipe_id: &str) -> Arc<[i32]>;
     /// Side: client.
     /// Shows these recipes in mod `mod_id`'s panel (`panel_items`) instead of
-    /// its items, as many as fit a page, under `title` and a back button,
-    /// with a row of `tabs` between them (each an icon; `tab` is the
-    /// selected one). The game lays each one out (`RecipeView`) with its own
-    /// slots, arrow, flame, fluid wells and action button, and pages them to
-    /// the panel's height. At most 256 recipes and 16 tabs; no recipes shows
-    /// the items again. The same title and tab again keep the page the player
-    /// turned to. The player's clicks on a slot, an action button, the back
-    /// button, a tab and the page arrows come back as `panel_event`
-    /// (`SlotClicked`, `Action`, `Back`, `Tab`, `Page`).
+    /// its items, as many as fit a page, under `title` (cut to 256 bytes) and a
+    /// back button, with a row of `tabs` between them (each an icon; `tab` is
+    /// the selected one). The game lays each one out (`RecipeView`) with its
+    /// own slots, arrow, flame, fluid wells and action button, and pages them to
+    /// the panel's height. At most 4096 recipes and 64 tabs; no recipes shows
+    /// the items again. `RecipeWell` units are cut to 32 bytes, `RecipeView`
+    /// notes to 1024 bytes, sprite names over 256 bytes fall back to the plain
+    /// tint, and tooltips keep at most 32 lines and 8 KiB per well; stacks are
+    /// resolved for the shown page only. The same title and tab again keep the
+    /// page the player turned to. The player's clicks on a slot, an action
+    /// button, the back button, a tab and the page arrows come back as
+    /// `panel_event` (`SlotClicked`, `Action`, `Back`, `Tab`, `Page`).
     #[access(WorldOnly)]
     fn panel_recipes(
         &mut self,

@@ -17,7 +17,7 @@ The context is an owned `LootContext`, including entity equipment and deferred e
 Conversion runs only after the subscription guard. Writeback validates the entire candidate before replacing
 the engine roll; an invalid candidate leaves the roll unchanged. Intermediate counts can be non-positive:
 these values are not occupied inventory stacks. A function that asks for a map's structure search (`map`/`exploration`) changes nothing there: the
-items engine has no level to search. In the items engine's context the `entity`, `damage`, `player` and
+items engine takes a search only from `minecraft:exploration_map`. In the items engine's context the `entity`, `damage`, `player` and
 `biome` fields are `None` and `luck` is 0; in the main loot engine's context the `tool` and `block` fields
 are `None`.
 
@@ -30,7 +30,7 @@ mob's death loot; on other rolls `place` is `None`.
 `queried_table_id` reports the caller's first supplied id, or
 `neoforge:unknown_loot_table` until the root and every nested table finish.
 Only the root then sets its id (an unnamed root sets the fallback), before the
-future global modifier pass (arismoko/horizon#1270). Nested tables share all parameters and
+[global modifier pass](global-loot-modifiers.md). Nested tables share all parameters and
 never write the id. Consequently `neoforge:loot_table_id` inside a table normally
 matches the fallback, rather than the root's name.
 

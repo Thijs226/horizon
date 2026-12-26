@@ -205,6 +205,17 @@ pub trait ScreensClientHost {
     #[access(WorldOnly)]
     fn open_inventory(&mut self) -> bool;
     /// Side: client.
+    /// Opens the pause menu over any screen (`setScreen(new PauseScreen(true))`;
+    /// Escape opens it only over the game): the pointer is freed, and in
+    /// single-player the world pauses. Replaces any other screen, including a
+    /// mod's own, and closes a container and a sign or book editor as Escape
+    /// does, the server told. `screen_opening` hears the change as it does Escape.
+    /// True when the pause menu is open after the call; false with no local
+    /// player, on the death screen and the credits, or when `screen_opening`
+    /// kept the current screen.
+    #[access(WorldOnly)]
+    fn open_pause_screen(&mut self) -> bool;
+    /// Side: client.
     /// The sign the sign editor is on, its block position and side; None when
     /// no sign editor is open or outside a world.
     #[access(ClientSetup)]
@@ -213,6 +224,20 @@ pub trait ScreensClientHost {
     /// None when no such editor is active or a modal prompt covers it.
     #[access(ClientSetup)]
     fn editor_overlay(&self) -> Option<EditorOverlayView>;
+    /// Side: client.
+    /// Replaces the four lines of the open sign editor, top to bottom, as a
+    /// player clearing each line and typing the new one would: each character
+    /// is typed in turn, one that signs do not take (a control character, `§`)
+    /// is skipped, and so is one that would make the line wider than the sign
+    /// allows, while a later, narrower one may still fit. The line with the
+    /// cursor stays the same, with the cursor at its end and nothing selected.
+    /// Nothing is sent until the editor closes, which sends the lines as usual.
+    /// The `screen_char_typed_pre` hook does not fire for these characters.
+    /// False, with nothing changed, when no sign editor is open, when something
+    /// covers it (a modal prompt, a book, a loading screen or its preview), or
+    /// when a line is longer than 384 UTF-16 units, the most the server takes.
+    #[access(WorldOnly)]
+    fn set_sign_editor_lines(&mut self, lines: [String; 4]) -> bool;
     /// Side: client.
     /// The mod whose own screen is open, if one is (Escape, or another screen
     /// replacing it, closes it).

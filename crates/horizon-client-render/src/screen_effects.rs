@@ -8,7 +8,7 @@
 use crate::{
     effects::EffectInstance,
     hud::{Rect, TextureFlags},
-    hud_layout::GuiDraw,
+    hud_layout::{GuiDraw, IDENTITY, pose_apply},
 };
 use std::collections::HashMap;
 
@@ -18,6 +18,32 @@ pub enum Blend {
     Alpha,
     /// `RenderPipelines.VIGNETTE`: `dst * (1 - src)`.
     Vignette,
+    /// `GuiPipeline.NAUSEA_OVERLAY` (`BlendFunction.ADDITIVE`): `dst + src`.
+    Nausea,
+}
+impl Blend {
+    /// Every blend, in discriminant order (the renderer's pipeline order).
+    pub const ALL: [Self; 3] = [Self::Alpha, Self::Vignette, Self::Nausea];
+    /// The pipeline's blend state. Vignette and Nausea leave the frame's alpha as it was.
+    pub fn state(self) -> wgpu::BlendState {
+        let color = |src_factor, dst_factor| wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor,
+                dst_factor,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        match self {
+            Self::Alpha => wgpu::BlendState::ALPHA_BLENDING,
+            Self::Vignette => color(wgpu::BlendFactor::Zero, wgpu::BlendFactor::OneMinusSrc),
+            Self::Nausea => color(wgpu::BlendFactor::One, wgpu::BlendFactor::One),
+        }
+    }
 }
 /// One clip-space vertex of a screen quad.
 #[repr(C)]
@@ -47,6 +73,9 @@ pub struct ScreenQuad {
     pub blend: Blend,
     /// How the sprite is sampled: [`SAMPLE_BLUR`] and [`SAMPLE_CLAMP`].
     pub sampling: u32,
+    /// The underwater overlay (`ScreenEffectRenderer.renderWater`), which a resource pack's
+    /// `core/position_tex_color` draws in its place (`gfx::core_water`).
+    pub water: bool,
 }
 /// What `block_screen_effect_draw` draws with: quads in camera space (`+x` right, `+y` up, the
 /// camera at the origin looking down `-z`), under `GameRenderer.render3dHud`'s projection.
@@ -90,6 +119,7 @@ impl CameraQuads {
             }),
             blend: Blend::Alpha,
             sampling,
+            water: false,
         });
         true
     }
@@ -120,7 +150,7 @@ pub struct ScreenInputs<'a> {
     /// vanilla's place).
     pub fire_lower: f32,
     /// `Hud.extractCameraOverlays` draws: the full-screen blits become
-    /// screen quads (the spyglass, its fills and the nausea swirl do not).
+    /// screen quads (the spyglass and its fills do not).
     pub gui_overlays: &'a [GuiDraw],
     /// What mods drew in `block_screen_effect_draw` before the block overlay, the water
     /// overlay and the fire overlay, in that order, each shown or not.
@@ -234,6 +264,7 @@ impl ScreenEffects {
             }),
             blend: Blend::Alpha,
             sampling,
+            water: false,
         };
         let full = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
         // ScreenEffectRenderer.submitBlockSprite: u1/v1 at (-1, -1), colour 0xFF191919.
@@ -256,13 +287,16 @@ impl ScreenEffects {
         {
             let (u, v) = (-yaw / 64.0, pitch / 64.0);
             let uv = [[u + 4.0, v + 4.0], [u, v + 4.0], [u, v], [u + 4.0, v]];
-            out.push(hand_quad(
-                full,
-                uv,
-                rect,
-                [brightness, brightness, brightness, 0.1],
-                texture_sampling("misc/underwater"),
-            ));
+            out.push(ScreenQuad {
+                water: true,
+                ..hand_quad(
+                    full,
+                    uv,
+                    rect,
+                    [brightness, brightness, brightness, 0.1],
+                    texture_sampling("misc/underwater"),
+                )
+            });
         }
         out.extend_from_slice(input.custom[2]);
         if input.on_fire
@@ -301,23 +335,36 @@ impl ScreenEffects {
             }),
             blend,
             sampling,
+            water: false,
         };
+        // `GuiGraphicsExtractor.pose()`: the nausea swirl is scaled about the centre.
+        let mut poses = Vec::new();
         for d in input.gui_overlays {
             match d {
+                GuiDraw::Push(ops) => {
+                    let mut pose = poses.last().copied().unwrap_or(IDENTITY);
+                    for op in ops {
+                        pose_apply(&mut pose, *op);
+                    }
+                    poses.push(pose);
+                }
+                GuiDraw::Pop => {
+                    poses.pop();
+                }
                 GuiDraw::Blit {
                     texture,
                     blend,
                     x: 0,
                     y: 0,
+                    w,
+                    h,
                     color,
                     ..
-                } if *blend != crate::hud_layout::Blend::Nausea
-                    && texture != "misc/spyglass_scope" =>
-                {
-                    let blend = if *blend == crate::hud_layout::Blend::Vignette {
-                        Blend::Vignette
-                    } else {
-                        Blend::Alpha
+                } if texture != "misc/spyglass_scope" => {
+                    let blend = match blend {
+                        crate::hud_layout::Blend::Vignette => Blend::Vignette,
+                        crate::hud_layout::Blend::Nausea => Blend::Nausea,
+                        _ => Blend::Alpha,
                     };
                     // The vignette darkens by texture × colour: black (in
                     // daylight its brightness fades to 0 within half a
@@ -326,7 +373,22 @@ impl ScreenEffects {
                         continue;
                     }
                     if let Some(rect) = sprite(texture) {
-                        out.push(gui(rect, rgba(*color), blend, texture_sampling(texture)));
+                        let mut quad = gui(rect, rgba(*color), blend, texture_sampling(texture));
+                        if let Some(m) = poses.last().filter(|&&m| m != IDENTITY) {
+                            // The blit covers the GUI: move its corners in GUI
+                            // pixels, then back to clip space.
+                            let (w, h) = (*w as f32, *h as f32);
+                            for (v, [x, y]) in quad.vertices.iter_mut().zip([
+                                [0.0, 0.0],
+                                [w, 0.0],
+                                [w, h],
+                                [0.0, h],
+                            ]) {
+                                v.pos[0] = (m[0] * x + m[2] * y + m[4]) / w * 2.0 - 1.0;
+                                v.pos[1] = 1.0 - (m[1] * x + m[3] * y + m[5]) / h * 2.0;
+                            }
+                        }
+                        out.push(quad);
                     }
                 }
                 GuiDraw::AtlasSprite {
@@ -433,6 +495,41 @@ mod tests {
                 ..input
             };
             assert_eq!(e.build(&input).len(), drawn, "{brightness} {warning}");
+        }
+    }
+    #[test]
+    fn nausea_swirl_is_added_scaled_about_the_centre() {
+        let rect = Rect {
+            u0: 0.0,
+            v0: 0.0,
+            u1: 1.0,
+            v1: 1.0,
+            w: 256,
+            h: 256,
+        };
+        let sprites: HashMap<_, _> = [("misc/nausea".to_owned(), rect)].into();
+        let flags = HashMap::new();
+        // `Hud.extractConfusionOverlay` at strength 0.5: size 1.5, colour (0.1, 0.2, 0.1).
+        let overlays = crate::hud_overlays::confusion_overlay(320, 240, 0.5);
+        let input = ScreenInputs {
+            sprites: &sprites,
+            flags: &flags,
+            aspect: 1.6,
+            partial: 0.0,
+            block_overlay: None,
+            water: None,
+            on_fire: false,
+            fire_lower: 0.0,
+            gui_overlays: &overlays,
+            custom: [&[]; 3],
+        };
+        let quads = ScreenEffects::default().build(&input);
+        assert_eq!(quads.len(), 1);
+        assert_eq!(quads[0].blend, Blend::Nausea);
+        let corners = [[-1.5, 1.5], [1.5, 1.5], [1.5, -1.5], [-1.5, -1.5]];
+        for (v, [x, y]) in quads[0].vertices.iter().zip(corners) {
+            assert!((v.pos[0] - x).abs() < 1e-6 && (v.pos[1] - y).abs() < 1e-6);
+            assert_eq!(v.color, rgba(0xFF19_3319));
         }
     }
     #[test]

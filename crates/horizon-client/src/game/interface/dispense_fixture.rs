@@ -78,7 +78,9 @@ fn event_sound(
     let (id, pos, data) = (parts.next()?, parts.next()?, parts.next()?);
     let sound = match id {
         "1501" => "minecraft:block.lava.extinguish".to_owned(),
-        "1500" if data.parse::<i32>().ok()? > 0 => "minecraft:block.composter.fill_success".to_owned(),
+        "1500" if data.parse::<i32>().ok()? > 0 => {
+            "minecraft:block.composter.fill_success".to_owned()
+        }
         "1500" => "minecraft:block.composter.fill".to_owned(),
         "1505" => "minecraft:item.bone_meal.use".to_owned(),
         "1009" => match data.parse::<i32>().ok()? {
@@ -1200,7 +1202,7 @@ impl Game<'_> {
             return;
         };
         let chunk = Arc::make_mut(chunk);
-        let saved = Arc::make_mut(chunk.saved.get_or_insert_with(Default::default));
+        let saved = Arc::make_mut(chunk.saved.get_or_insert_default());
         let at = |t: &Tag| {
             t.get("x") == Some(&Tag::Int(p.0))
                 && t.get("y") == Some(&Tag::Int(p.1))
@@ -1646,6 +1648,7 @@ impl Game<'_> {
                 } => "minecraft:spectral_arrow",
                 ProjectileKind::Arrow { .. } => "minecraft:arrow",
                 ProjectileKind::Snowball => "minecraft:snowball",
+                ProjectileKind::IceBall => "minecraft:ice_ball",
                 ProjectileKind::Egg => "minecraft:egg",
                 ProjectileKind::SmallFireball => "minecraft:small_fireball",
                 ProjectileKind::WindCharge => "minecraft:wind_charge",

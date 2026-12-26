@@ -77,6 +77,9 @@ fn on_stack<T: Send>(stack: usize, f: impl FnOnce() -> T + Send) -> Result<T, St
 /// it already): a shader nested up to the limit parses whatever stack the caller has, and one
 /// nested deeper is refused with a diagnostic rather than overflowing it. Where the thread
 /// cannot be started, the shader is refused too.
+///
+/// GLSL's `inverse` comes out as functions of ours (`own_inverse`): Metal and DirectX 12 have
+/// none, and naga refuses to write a shader that calls it for either.
 pub fn parse_glsl(options: &Options, source: &str) -> Result<Module, ParseErrors> {
     parse_on(GLSL_PARSE_STACK, options, source)
 }
@@ -85,6 +88,11 @@ fn parse_on(stack: usize, options: &Options, source: &str) -> Result<Module, Par
     on_stack(stack, || {
         let mut module =
             Frontend::default().parse_with_nesting_limit(options, source, GLSL_NESTING_LIMIT)?;
+        if calls_inverse(&module)
+            && let Some(own) = own_inverse(options, source)
+        {
+            module = own;
+        }
         order_functions_for_validation(&mut module);
         Ok(module)
     })
@@ -96,6 +104,55 @@ fn parse_on(stack: usize, options: &Options, source: &str) -> Result<Module, Par
             }],
         })
     })
+}
+
+/// Whether a function of `module` calls GLSL's built-in `inverse`. Read from the parsed module,
+/// not the text: a pack's own `mat4 inverse(mat4 m)` is a plain call there, and a comment or a
+/// branch the preprocessor dropped is not there at all. A function nothing calls counts, as
+/// naga's backends write those too (a pack's include often brings such helpers).
+fn calls_inverse(module: &Module) -> bool {
+    let inverts = |function: &naga::Function| {
+        function.expressions.iter().any(|(_, expression)| {
+            matches!(
+                expression,
+                naga::Expression::Math {
+                    fun: naga::MathFunction::Inverse,
+                    ..
+                }
+            )
+        })
+    };
+    module.functions.iter().any(|(_, f)| inverts(f))
+        || module.entry_points.iter().any(|e| inverts(&e.function))
+}
+
+/// `source` parsed again with `inverse` naming the functions shader packs' programs get
+/// (`translate::rewrite::INVERSE`), which are plain arithmetic and so run on every backend.
+///
+/// They are GLSL text, so the call is redirected in the text too, by a `#define` after the last
+/// `#version` or `#extension` line, which have to come first. The caller has already parsed the
+/// source as it was written: its errors name its author's own lines, not ones moved down by
+/// ours, and `None` (a source that takes ours badly, one with a `hz_inverse` of its own, say)
+/// leaves the caller that first module, which Vulkan and OpenGL can still draw with.
+fn own_inverse(options: &Options, source: &str) -> Option<Module> {
+    let mut at = 0;
+    let mut end = 0;
+    for line in source.split_inclusive('\n') {
+        end += line.len();
+        let directive = line.trim_start().strip_prefix('#').map(str::trim_start);
+        if directive.is_some_and(|d| d.starts_with("version") || d.starts_with("extension")) {
+            at = end;
+        }
+    }
+    let (head, body) = source.split_at(at);
+    let ours = format!(
+        "{head}\n{}#define inverse hz_inverse\n{body}",
+        crate::translate::rewrite::INVERSE
+    );
+    let module = Frontend::default()
+        .parse_with_nesting_limit(options, &ours, GLSL_NESTING_LIMIT)
+        .ok()?;
+    (!calls_inverse(&module)).then_some(module)
 }
 
 /// Naga's GLSL frontend appends forward-declared prototypes into `module.functions`
@@ -276,6 +333,63 @@ mod tests {
         format!("#version 450\nlayout(location = 0) out vec4 color;\nvoid main() {{ {body} }}\n")
     }
 
+    /// The fragment stage `source` as Metal and as DirectX 12 get it from naga.
+    fn metal_and_dx12(source: &str) -> (String, String) {
+        use naga::back::{hlsl, msl};
+        let module = parse_glsl(&Options::from(naga::ShaderStage::Fragment), source).unwrap();
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap();
+        let options = msl::Options {
+            fake_missing_bindings: true,
+            ..Default::default()
+        };
+        let (metal, _) = msl::write_string(&module, &info, &options, &Default::default())
+            .expect("Metal takes the shader");
+        let options = hlsl::Options {
+            fake_missing_bindings: true,
+            ..Default::default()
+        };
+        let mut dx12 = String::new();
+        hlsl::Writer::new(&mut dx12, &options, &Default::default())
+            .write(&module, &info, None)
+            .expect("DirectX 12 takes the shader");
+        (metal, dx12)
+    }
+
+    /// Every square matrix's `inverse` reaches the two backends that have none, also from a
+    /// helper nothing calls and with an `#extension` line before the code.
+    #[test]
+    fn inverse_reaches_metal_and_dx12() {
+        metal_and_dx12(
+            "#version 450\n#extension GL_ARB_gpu_shader5 : enable\n\
+             layout(location = 0) in vec4 v;\nlayout(location = 0) out vec4 color;\n\
+             mat4 unused(mat4 m) { return inverse(m); }\n\
+             void main() {\n\
+                 vec2 a = inverse(mat2(v.xy, v.zw)) * v.xy;\n\
+                 vec3 b = inverse(mat3(v.xyz, v.yzw, v.zwx)) * v.xyz;\n\
+                 color = vec4(a, b.xy) + inverse(mat4(v, v.yzwx, v.zwxy, v.wxyz)) * v;\n\
+             }\n",
+        );
+    }
+
+    /// A shader that brings its own `inverse` keeps it.
+    #[test]
+    fn a_shader_s_own_inverse_is_kept() {
+        let (metal, _) = metal_and_dx12(
+            "#version 450\nlayout(location = 0) out vec4 color;\n\
+             mat4 inverse(mat4 m) { return m * 7.0; }\n\
+             void main() { color = inverse(mat4(1.0))[0]; }\n",
+        );
+        assert!(
+            metal.contains("7.0") && !metal.contains("hz_inverse"),
+            "{metal}"
+        );
+    }
+
     /// Without a thread to parse on, the shader is refused, not parsed on the caller's stack.
     #[test]
     #[cfg(target_pointer_width = "64")]
@@ -300,12 +414,10 @@ mod tests {
         let options = Options::from(naga::ShaderStage::Fragment);
         let source = fragment("color = vec4(1.0);");
         let outer = on_glsl_stack(|| {
-            let thread = std::thread::current().id();
             // A stack no thread could have: only a parse on this thread succeeds.
-            let module = parse_on(1 << 60, &options, &source);
-            (thread == std::thread::current().id(), module.is_ok())
+            parse_on(1 << 60, &options, &source).is_ok()
         });
-        assert_eq!(outer, Ok((true, true)));
+        assert_eq!(outer, Ok(true));
     }
 
     /// A thread `spawn_on_glsl_stack` starts is on the stack: work there runs inline.

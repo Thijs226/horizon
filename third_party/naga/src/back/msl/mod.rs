@@ -478,13 +478,18 @@ impl Options {
             crate::Binding::BuiltIn(mut built_in) => {
                 match built_in {
                     crate::BuiltIn::Position { ref mut invariant } => {
-                        if *invariant && self.lang_version < (2, 1) {
-                            return Err(Error::UnsupportedAttribute("invariant".to_string()));
-                        }
-
                         // The 'invariant' attribute may only appear on vertex
                         // shader outputs, not fragment shader inputs.
-                        if !matches!(mode, LocationMode::VertexOutput) {
+                        //
+                        // Metal has it since MSL 2.1. Horizon patch: an older version leaves it
+                        // out rather than refuse the shader. WGSL has no way to ask whether it is
+                        // there, so a shader that wants two pipelines to agree on a position
+                        // could not run at all on the Macs wgpu-hal holds to MSL 2.0. There
+                        // wgpu-hal's `preserveInvariance` compile option alone asks for the
+                        // agreement.
+                        if !matches!(mode, LocationMode::VertexOutput)
+                            || self.lang_version < (2, 1)
+                        {
                             *invariant = false;
                         }
                     }

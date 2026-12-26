@@ -49,6 +49,13 @@ impl ClientSession for Game<'_> {
         );
         self.native_client_tab_list()
     }
+    fn client_sidebar(&self) -> Option<ClientSidebar> {
+        mod_api::__private::check_access(
+            "client_sidebar",
+            mod_api::__private::LoadAccess::ClientSetup,
+        );
+        self.native_client_sidebar()
+    }
     fn client_waypoints(&self) -> Option<ClientWaypoints> {
         mod_api::__private::check_access(
             "client_waypoints",
@@ -76,6 +83,13 @@ impl ClientSession for Game<'_> {
             mod_api::__private::LoadAccess::ClientSetup,
         );
         self.native_client_fishing_hook()
+    }
+    fn client_player_skins(&self) -> Option<ClientPlayerSkins> {
+        mod_api::__private::check_access(
+            "client_player_skins",
+            mod_api::__private::LoadAccess::ClientSetup,
+        );
+        self.native_client_player_skins()
     }
     fn client_lectern(&self, pos: BlockPos) -> Option<ClientLectern> {
         mod_api::__private::check_access(

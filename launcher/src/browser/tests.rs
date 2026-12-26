@@ -25,6 +25,7 @@ fn version(id: &str, games: &[&str], loaders: &[&str]) -> Version {
         required: Vec::new(),
         optional: Vec::new(),
         dependencies: Vec::new(),
+        pinned: Vec::new(),
         blocked: None,
     }
 }
@@ -252,6 +253,18 @@ fn modrinth_search_asks_for_what_runs() {
         modrinth::facets(&all_server),
         r#"[["project_type:mod"],["categories:neoforge","categories:fabric","categories:forge","categories:quilt"],["server_side!=unsupported"]]"#
     );
+}
+
+#[test]
+fn a_hash_names_one_project() {
+    let named = |text| SourceId::Modrinth.named(text);
+    assert_eq!(named("#pvc-plus"), Some("pvc-plus"));
+    assert_eq!(named("  # oKsOeGEg "), Some("oKsOeGEg"));
+    for text in ["", "#", " #  ", "pvc-plus", "pvc #plus"] {
+        assert_eq!(named(text), None, "{text:?}");
+    }
+    // The registry has no unlisted projects: `#` is text like any other there.
+    assert_eq!(SourceId::Horizon.named("#pvc-plus"), None);
 }
 
 #[test]

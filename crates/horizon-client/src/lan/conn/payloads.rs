@@ -2,13 +2,16 @@
 use super::*;
 
 impl PlayConn {
-    pub(super) fn payload_tick(&mut self, now: Instant) -> Option<Vec<u8>> {
-        if self
-            .payload_transport
-            .connection
-            .as_ref()
-            .is_some_and(|connection| connection.payloads_pending())
-        {
+    /// Hand over what waits for its receiving turn, as far as it may go now. Returns whether
+    /// something still waits: what the player sends next has to go behind it.
+    pub(super) fn resume_payloads(&mut self) -> bool {
+        let Some(connection) = self.payload_transport.connection.as_ref() else {
+            for fence in self.fences.drain(..) {
+                self.payload_sender.send(fence);
+            }
+            return false;
+        };
+        if connection.payloads_pending() {
             let endpoint = crate::raw_payloads::Endpoint::server(self.payload_sender.clone());
             crate::raw_payloads::dispatch_pending(
                 &endpoint,
@@ -18,7 +21,49 @@ impl PlayConn {
                     conn: Some(self.conn),
                 },
             );
+            if connection.payloads_pending() {
+                return true;
+            }
         }
+        if !self.fences.is_empty() {
+            connection.lift_main_limit(false);
+            for fence in self.fences.drain(..) {
+                self.payload_sender.send(fence);
+            }
+        }
+        false
+    }
+    /// Echo an export fence once every packet received before it is with the game. The export
+    /// grants the tick that runs them only after the echo.
+    pub(super) fn fence(&mut self, body: Vec<u8>) {
+        self.fences.push(body);
+        if let Some(connection) = self.payload_transport.connection.as_ref() {
+            connection.lift_main_limit(true);
+        }
+        self.resume_payloads();
+    }
+    /// Hand a decoded event to the game, behind a mod's payload that waits so it doesn't run
+    /// before it. Its room in the game's queue is taken first either way.
+    pub(super) fn forward(&mut self, event: NetEvent) -> io_pool::Verdict {
+        let mut packet = match self.shared.events.prepare(event) {
+            Ok(packet) => packet,
+            Err(err) => return self.refused(err),
+        };
+        if self.resume_payloads()
+            && let Some(connection) = self.payload_transport.connection.as_ref()
+        {
+            match connection.queue_packet(packet) {
+                Some(back) => packet = back,
+                None => return io_pool::Verdict::Go,
+            }
+        }
+        match packet.publish() {
+            Ok(()) => io_pool::Verdict::Go,
+            Err(err) => self.refused(err),
+        }
+    }
+    pub(super) fn payload_tick(&mut self, now: Instant) -> Option<Vec<u8>> {
+        self.resume_payloads();
         // ServerCommonPacketListenerImpl.keepConnectionAlive: `!isSingleplayerOwner()` comes
         // first, so the integrated server's own player is never sent a keep-alive.
         if self.payload_transport.closed()
@@ -70,7 +115,7 @@ impl PlayerSender {
         // including geometric journal growth (records are at most 256 bytes). This is
         // retained-memory accounting, not a packet count or application-body cap.
         let cost = io_pool::charge(bytes.capacity()).saturating_add(512);
-        if !self.reserve(cost) {
+        if !outbox.pending.reserve_payload(cost) {
             return Err(PayloadSendError::Backpressure);
         }
         Ok(PreparedPayload {
@@ -140,7 +185,7 @@ impl PlayerSender {
         total_cost = total_cost.saturating_add(close_cost);
         packets.push((close_delimiter, close_cost));
 
-        if !self.reserve(total_cost) {
+        if !outbox.pending.reserve_payload(total_cost) {
             return Err(PayloadSendError::Backpressure);
         }
         Ok(PreparedBundle {
@@ -195,8 +240,10 @@ impl PreparedPayload {
 }
 impl Drop for PreparedPayload {
     fn drop(&mut self) {
-        if self.bytes.is_some() {
-            self.sender.pending.fetch_sub(self.cost, Ordering::Relaxed);
+        if self.bytes.is_some()
+            && let To::Pool(outbox, _) = &self.sender.to
+        {
+            outbox.pending.refund_payload(self.cost);
         }
     }
 }
@@ -244,10 +291,10 @@ impl PreparedBundle {
 }
 impl Drop for PreparedBundle {
     fn drop(&mut self) {
-        if self.packets.is_some() {
-            self.sender
-                .pending
-                .fetch_sub(self.total_cost, Ordering::Relaxed);
+        if self.packets.is_some()
+            && let To::Pool(outbox, _) = &self.sender.to
+        {
+            outbox.pending.refund_payload(self.total_cost);
         }
     }
 }

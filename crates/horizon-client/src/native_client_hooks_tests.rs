@@ -109,7 +109,7 @@ pub(crate) fn install() {
                     || (CANCEL_CARRIED.get()
                         && event.direction == mod_api::StackedOnOtherDirection::CarriedOnOther);
             },
-            living_heal: |context, _, amount, cancel| {
+            living_heal: |context, _, _, amount, cancel| {
                 if context.setting("rules_mod", "stack").is_some() {
                     *cancel = true;
                     *amount += 1.0;
@@ -172,13 +172,13 @@ pub(crate) fn install() {
                     LAST_JUMP_VELOCITY.set(Some(velocity));
                 }
             },
-            living_jump_power: |context, _, _, power| {
+            living_jump_power: |context, _, _, _, power| {
                 *power += context.setting("rules_mod", "stack").map_or(0.0, |_| 1.0);
             },
-            living_speed: |context, _, _, speed| {
+            living_speed: |context, _, _, _, speed| {
                 *speed += context.setting("rules_mod", "stack").map_or(0.0, |_| 2.0);
             },
-            living_flying_speed: |context, _, _, speed| {
+            living_flying_speed: |context, _, _, _, speed| {
                 *speed += context.setting("rules_mod", "stack").map_or(0.0, |_| 3.0);
             },
             can_swim_in_fluid_listened: || false,
@@ -208,6 +208,15 @@ pub(crate) fn install() {
             },
             player_stays_on_ground_surface: |context, _, staying| {
                 *staying |= context.setting("rules_mod", "stack").is_some();
+            },
+            powder_snow_walkable: |context, entity, pos, can_walk| match context
+                .setting("rules_mod", "snow")
+                .as_deref()
+            {
+                Some("walk") => *can_walk = true,
+                Some("sink") => *can_walk = false,
+                Some("edge") => *can_walk = entity.id() == u32::MAX && pos.x == 20,
+                _ => {}
             },
             ender_entity_teleport: |context, _, _, _, target, cancel| {
                 if context.setting("rules_mod", "stack").is_some() {

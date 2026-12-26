@@ -20,9 +20,11 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import urllib.parse
 
 ROOT = Path(__file__).resolve().parents[2]
 TITLE = "CI: self-hosted runners are not taking jobs"
+AUTHOR = "github-actions[bot]"
 GUIDE = "https://github.com/horizon-rust/horizon/blob/main/docs/operations.md#self-hosted-runners-are-offline"
 
 # What stops while no runner with this label takes jobs, and what the Team does meanwhile. A job asks for a set of
@@ -35,8 +37,8 @@ EFFECTS = [
                        "requests can't merge.",
      "An organisation owner sets `SELF_HOSTED_CI` to `off` (or `light`), then the authors push again or a Team "
      "member re-runs the checks. Forks' pull requests see no repository variable: they wait for the runners."),
-    ("horizon-parity-main", "parity-main doesn't run, so no newer commit of main is green for the Nightly: Nightlies "
-                            "keep shipping the last green commit or nothing.",
+    ("horizon-parity-main", "The nightly parity-main, a second look at the vanilla harnesses, doesn't run. Nightlies "
+                            "go on: they wait for hosted parity.",
      "Nothing to do on GitHub: the harnesses need the maintainer's Minecraft. Merge on `verify` as usual; label "
      "risky pull requests `needs-proof`."),
     ("horizon-nightly", "A job still asks for the old Mac Nightly runner (the Nightly's macOS builds run on GitHub's "
@@ -57,14 +59,16 @@ def parse_time(text):
 
 
 def waiting_jobs(jobs, now, hours):
-    """The jobs queued for a self-hosted runner for at least `hours`, in pools where no job runs at all (a busy
-    pool works through its queue; an idle one with jobs waiting is offline): [{name, labels, waited_h, url}]."""
+    """Return old queued self-hosted jobs with no running job that covers their required labels."""
     hosted = [job for job in jobs if "self-hosted" in (job.get("labels") or [])]
-    running = {pool(job["labels"]) for job in hosted if job.get("status") == "in_progress"}
+    running = [{label.casefold() for label in job["labels"]} for job in hosted if job.get("status") == "in_progress"]
     out = []
     for job in hosted:
+        if job.get("status") != "queued" or not job.get("created_at"):
+            continue
         labels = job["labels"]
-        if job.get("status") != "queued" or pool(labels) in running or not job.get("created_at"):
+        required = {label.casefold() for label in labels}
+        if any(required <= active for active in running):
             continue
         waited = (now - parse_time(job["created_at"])).total_seconds() / 3600
         if waited >= hours:
@@ -113,24 +117,35 @@ def gh(*arguments):
     return subprocess.run(["gh", *arguments], cwd=ROOT, check=True, capture_output=True, text=True).stdout
 
 
-def all_jobs(repo, since):
-    jobs = []
+def all_jobs(repo):
+    # A rerun keeps the workflow's original creation date, possibly weeks old.
+    # Limit the query by active status, not creation date; waiting_jobs uses
+    # each current job's own timestamp. Collect both lists before reading jobs
+    # so a run moving from queued to in_progress is queried and counted once.
+    run_ids = {}
     for status in ("queued", "in_progress"):
         pages = json.loads(gh("api", "--paginate", "--slurp",
-                              f"repos/{repo}/actions/runs?status={status}&per_page=100&created=%3E%3D{since}"))
+                              f"repos/{repo}/actions/runs?status={status}&per_page=100"))
         for page in pages:
             for run in page["workflow_runs"]:
-                job_pages = json.loads(gh("api", "--paginate", "--slurp",
-                                          f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100"))
-                for job_page in job_pages:
-                    jobs += job_page["jobs"]
+                run_ids[run["id"]] = None
+    jobs = []
+    for run_id in run_ids:
+        job_pages = json.loads(gh("api", "--paginate", "--slurp",
+                                  f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"))
+        for job_page in job_pages:
+            jobs += job_page["jobs"]
     return jobs
 
 
 def open_issue(repo):
-    listed = json.loads(gh("issue", "list", "--repo", repo, "--state", "open", "--search", f'"{TITLE}" in:title',
-                           "--json", "number,title") or "[]")
-    return next((issue["number"] for issue in listed if issue["title"] == TITLE), None)
+    # Only the workflow bot's own incident: another contributor may use the same title.
+    creator = urllib.parse.quote(AUTHOR, safe="")
+    pages = json.loads(gh("api", "--paginate", "--slurp",
+                          f"repos/{repo}/issues?state=open&creator={creator}&per_page=100"))
+    return next((issue["number"] for page in pages for issue in page
+                 if issue.get("title") == TITLE and issue.get("state") == "open"
+                 and "pull_request" not in issue and (issue.get("user") or {}).get("login") == AUTHOR), None)
 
 
 def main():
@@ -140,8 +155,7 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="print what it would do, change nothing")
     args = parser.parse_args()
     now = dt.datetime.now(dt.timezone.utc)
-    since = (now - dt.timedelta(days=2)).strftime("%Y-%m-%d")
-    waiting = waiting_jobs(all_jobs(args.repo, since), now, args.hours)
+    waiting = waiting_jobs(all_jobs(args.repo), now, args.hours)
     issue = open_issue(args.repo)
     action, text = plan(waiting, issue, now)
     print(f"{len(waiting)} job(s) waiting over {args.hours:g} h for a self-hosted runner; issue: {issue}; "

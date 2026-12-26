@@ -1,6 +1,7 @@
 use super::*;
 use crate::{font::Font, hud::Rect};
 use std::collections::HashMap;
+use winit::keyboard::KeyCode as K;
 
 /// The Chat option's default: no restriction.
 fn full() -> ChatAbilities {
@@ -19,7 +20,6 @@ fn a_multi_line_message_is_one_marked_log_line() {
 
 #[test]
 fn accepted_suggestions_report_utf16_ranges_and_tab_cycles() {
-    use winit::keyboard::KeyCode as K;
     let font = font();
     let m = Measure(&font);
     let registries = Registries {
@@ -66,7 +66,6 @@ fn accepted_suggestions_report_utf16_ranges_and_tab_cycles() {
 
 #[test]
 fn clicked_suggestion_reports_the_actual_length_limited_input() {
-    use winit::keyboard::KeyCode as K;
     let font = font();
     let m = Measure(&font);
     let registries = Registries {
@@ -1673,7 +1672,6 @@ fn shown(screen: &ChatScreen) -> Vec<&str> {
 /// those starting with the typed word, compared as typed.
 #[test]
 fn mods_chat_suggestions_join_the_players_in_vanillas_order() {
-    use winit::keyboard::KeyCode as K;
     let font = font();
     let m = Measure(&font);
     let registries = Registries {
@@ -1712,7 +1710,6 @@ fn mods_chat_suggestions_join_the_players_in_vanillas_order() {
 /// cursor). It is shown whether or not it starts with that word.
 #[test]
 fn a_mods_chat_suggestion_replaces_the_word_before_the_cursor() {
-    use winit::keyboard::KeyCode as K;
     let font = font();
     let m = Measure(&font);
     let registries = Registries::default();
@@ -1746,7 +1743,6 @@ fn a_mods_chat_suggestion_replaces_the_word_before_the_cursor() {
 /// opens on does; an answer for text that has since changed joins nothing.
 #[test]
 fn chat_suggestions_leave_commands_blank_text_and_stale_answers_alone() {
-    use winit::keyboard::KeyCode as K;
     let font = font();
     let m = Measure(&font);
     let registries = Registries {
@@ -1795,7 +1791,6 @@ fn chat_suggestions_leave_commands_blank_text_and_stale_answers_alone() {
 /// names for the same word.
 #[test]
 fn after_a_completion_mods_are_asked_at_the_lists_cursor() {
-    use winit::keyboard::KeyCode as K;
     let font = font();
     let m = Measure(&font);
     let registries = Registries {
@@ -2181,4 +2176,45 @@ fn an_overlong_prompt_is_clipped_with_an_ellipsis_at_the_chat_width() {
     assert_eq!(text, format!("{}...", "a".repeat(kept)));
     let width: f32 = text.chars().map(|c| font.advance(c, &plain)).sum();
     assert!(width <= max_width, "{width} within {max_width}");
+}
+
+/// Lines a mod keeps across a change of server must not act on the next one.
+#[test]
+fn kept_lines_lose_the_clicks_that_act_on_a_server() {
+    let font = font();
+    let tag = std::sync::Arc::new(horizon_core::nbt::Tag::String("minecraft:quests".into()));
+    let url = ClickEvent::OpenUrl("https://example.com".into());
+    let copy = ClickEvent::CopyToClipboard("copied".into());
+    let clicks = [
+        (ClickEvent::RunCommand("/pay x 1000".into()), None),
+        (ClickEvent::SuggestCommand("/pay x 1000".into()), None),
+        (ClickEvent::ShowDialog(tag), None),
+        (
+            ClickEvent::Custom {
+                id: "a:b".into(),
+                payload: None,
+            },
+            None,
+        ),
+        (url.clone(), Some(url)),
+        (copy.clone(), Some(copy)),
+    ];
+    for (click, kept) in clicks {
+        let mut chat = Chat::default();
+        let hover = std::sync::Arc::new(Text::literal("hover"));
+        let line = Text::literal("press").with_style(&Style {
+            click: Some(click.clone()),
+            hover: Some(hover),
+            ..Style::default()
+        });
+        chat.add_message(&font, line, None, ChatSource::Server, 0, true);
+        assert_eq!(chat.click_at(&font, 360, 6.0, 315.0), Some(click));
+        chat.retire_server_clicks();
+        assert_eq!(chat.click_at(&font, 360, 6.0, 315.0), kept);
+        // Laid out again from the kept message, as a resize does.
+        chat.rewrap(&font);
+        assert_eq!(chat.click_at(&font, 360, 6.0, 315.0), kept);
+        assert_eq!(chat.recent_lines(1), ["press"]);
+        assert!(chat.hover_at(&font, 360, 6.0, 315.0).is_some());
+    }
 }

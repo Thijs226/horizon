@@ -144,11 +144,16 @@ struct Candidate {
 /// The entities a stab may hit (`PiercingWeapon.canHitEntity`): the player
 /// the mob sees and the other living mobs near it, but not one sharing its
 /// root vehicle (`Entity.isPassengerOfSameVehicle`: the mount it sits on,
-/// every vehicle above that, and every rider on the stack).
+/// every vehicle above that, and every rider on the stack), and not one
+/// `isInvulnerableToPiercingWeapon` (the `Invulnerable` flag or its window):
+/// vanilla excludes those entirely, with no knockback and no stabbed memory.
 fn candidates(m: &Mob, w: &MobWorld) -> Vec<Candidate> {
     let root = root_vehicle(w, m.id, m.extra.mount);
     let mut out = Vec::new();
-    if let Some(p) = w.selected_player().filter(|p| p.alive && !p.spectator) {
+    if let Some(p) = w
+        .selected_player()
+        .filter(|p| p.alive && !p.spectator && !p.entity_invulnerable)
+    {
         // `isPassengerOfSameVehicle` binds the player target too: a player
         // on the attacker's stack (its own root vehicle equals the
         // attacker's) is not hittable. The player's root comes from the
@@ -174,7 +179,7 @@ fn candidates(m: &Mob, w: &MobWorld) -> Vec<Candidate> {
     let r = 6.0;
     let area = m.bounds().inflate(Vec3::new(r, r, r));
     for s in w.others_near(area) {
-        if s.id == m.id || !s.alive || root_vehicle(w, s.id, s.vehicle) == root {
+        if s.id == m.id || !s.alive || s.invulnerable || root_vehicle(w, s.id, s.vehicle) == root {
             continue;
         }
         out.push(Candidate {
@@ -393,6 +398,7 @@ fn stab_attack(
                     target: id,
                     amount: damage,
                     source,
+                    motion: None,
                 });
                 // `EnchantmentHelper.doPostAttackEffects` of the attacker
                 // weapon (Fire Aspect, Bane of Arthropods): the game runs
@@ -1130,7 +1136,9 @@ mod tests {
     };
     use crate::mobs::MobEvent;
     use crate::mobs::Species;
+    use crate::mobs::world::with_test_world;
     use horizon_core::geometry::Vec3;
+    use std::sync::Arc;
 
     fn spear_zombie() -> Mob {
         let mut m = Mob::new(1, crate::mobs::sensor_scan_tests::kind(), Vec3::ZERO, 0.0);
@@ -1180,10 +1188,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_stabs_knockback_counts_the_attack_knockback_attribute() {
-        use super::stab_attack;
-        use crate::mobs::{MobEvent, Who, gear, world::with_test_world};
-        use horizon_core::geometry::Vec3;
-        use std::sync::Arc;
+        use crate::mobs::{Who, gear};
         let mut powers: Vec<f64> = Vec::new();
         let ran = with_test_world(&[], |w, types| {
             let mut m = Mob::new(
@@ -1227,11 +1232,8 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_stab_reads_the_stacks_damage_type_component() {
-        use super::stab_attack;
-        use crate::mobs::{DamageKind, MobEvent, Who, world::with_test_world};
-        use horizon_core::geometry::Vec3;
+        use crate::mobs::{DamageKind, Who};
         use horizon_core::nbt::Tag;
-        use std::sync::Arc;
         let mut out: Vec<String> = Vec::new();
         let ran = with_test_world(&[], |w, types| {
             let mut spear = crate::items::ItemStack::new("minecraft:iron_spear", 1);
@@ -1306,10 +1308,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_stab_of_the_player_ignites_only_if_the_hit_lands() {
-        use super::stab_attack;
-        use crate::mobs::{MobEvent, Who, gear, world::with_test_world};
-        use horizon_core::geometry::Vec3;
-        use std::sync::Arc;
+        use crate::mobs::{Who, gear};
         let mut ignites: Vec<String> = Vec::new();
         let ran = with_test_world(&[], |w, types| {
             let mut m = Mob::new(
@@ -1355,10 +1354,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_stab_plays_the_attackers_attack_sound() {
-        use super::stab_attack;
-        use crate::mobs::{MobEvent, Who, world::with_test_world};
-        use horizon_core::geometry::Vec3;
-        use std::sync::Arc;
+        use crate::mobs::Who;
         let mut heard: Vec<Vec<&'static str>> = Vec::new();
         let ran = with_test_world(&[], |w, types| {
             for (kind, silent, who, deals_damage) in [
@@ -1430,7 +1426,7 @@ mod tests {
         let at = |id: u32, species: Species, pos: Vec3| {
             let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
             kind.species = species;
-            Mob::new(id, std::sync::Arc::new(kind), pos, 0.0)
+            Mob::new(id, Arc::new(kind), pos, 0.0)
         };
         let mut rider = at(1, Species::Zombie, Vec3::ZERO);
         rider.extra.mount = Some(2);
@@ -1576,7 +1572,7 @@ mod tests {
         let target = |immune: bool| {
             let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
             kind.flags.cannot_be_dismounted_by_item_usage = immune;
-            let mut m = Mob::new(2, std::sync::Arc::new(kind), Vec3::ZERO, 0.0);
+            let mut m = Mob::new(2, Arc::new(kind), Vec3::ZERO, 0.0);
             m.extra.mount = Some(99);
             m.seen(None, &items)
         };
@@ -1644,5 +1640,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `PiercingWeapon.canHitEntity`: a mob's stab candidates exclude a mob
+    /// invulnerable to a piercing weapon and a player it covers, entirely.
+    #[test]
+    #[ignore = "daily"]
+    fn stab_candidates_skip_invulnerable_targets() {
+        let items = crate::items::Items::empty();
+        let kind = crate::mobs::sensor_scan_tests::kind;
+        let mut invulnerable = Mob::new(2, kind(), Vec3::new(1.0, 0.0, 0.0), 0.0);
+        invulnerable.invulnerable_flag = true;
+        let bystander = Mob::new(3, kind(), Vec3::new(-1.0, 0.0, 0.0), 0.0);
+        let others = vec![
+            invulnerable.seen(None, &items),
+            bystander.seen(None, &items),
+        ];
+        let attacker = spear_zombie();
+        let whos = |w: &crate::mobs::MobWorld<'_>| {
+            candidates(&attacker, w)
+                .into_iter()
+                .map(|c| c.who)
+                .collect::<Vec<Who>>()
+        };
+        assert!(crate::mobs::world::with_test_world(&others, |w, _types| {
+            assert_eq!(whos(w), [Who::Mob(3)], "the flagged mob is no candidate");
+            let mut player = crate::mobs::world::test_player(Vec3::ZERO);
+            player.entity_invulnerable = true;
+            let mut covered = w.clone();
+            covered.player = Some(player);
+            assert_eq!(
+                whos(&covered),
+                [Who::Mob(3)],
+                "a covered player is no candidate"
+            );
+            let mut covered = w.clone();
+            covered.player = Some(crate::mobs::world::test_player(Vec3::ZERO));
+            assert_eq!(
+                whos(&covered),
+                [Who::Player, Who::Mob(3)],
+                "an uncovered player is a candidate"
+            );
+        }));
     }
 }

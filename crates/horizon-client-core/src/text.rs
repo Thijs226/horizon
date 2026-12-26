@@ -152,6 +152,39 @@ impl Style {
             self.font.clone_from(&base.font);
         }
     }
+    /// The bytes of the strings this style owns, which every clone of it copies. What it shares
+    /// (hovers, dialogs, payloads, profiles) is not counted.
+    pub(crate) fn owned_bytes(&self) -> usize {
+        let click = match &self.click {
+            Some(
+                ClickEvent::OpenUrl(s)
+                | ClickEvent::SuggestCommand(s)
+                | ClickEvent::RunCommand(s)
+                | ClickEvent::CopyToClipboard(s)
+                | ClickEvent::OpenFile(s)
+                | ClickEvent::Profiler(s)
+                | ClickEvent::Custom { id: s, .. },
+            ) => s.len(),
+            Some(ClickEvent::ChangePage(_) | ClickEvent::ShowDialog(_)) | None => 0,
+        };
+        let object = match &self.inline_object {
+            Some(InlineObject::Player { fallback, .. }) => fallback.len(),
+            Some(InlineObject::Atlas {
+                atlas,
+                sprite,
+                fallback,
+            }) => atlas.len() + sprite.len() + fallback.len(),
+            None => 0,
+        };
+        let strings = [&self.insertion, &self.font];
+        click
+            + object
+            + strings
+                .into_iter()
+                .flatten()
+                .map(String::len)
+                .sum::<usize>()
+    }
     pub fn is_bold(&self) -> bool {
         self.bold == Some(true)
     }
@@ -321,6 +354,21 @@ impl std::ops::Deref for Text {
     type Target = RenderedText;
     fn deref(&self) -> &RenderedText {
         &self.rendered
+    }
+}
+impl Text {
+    /// Equal as drawn and as a component: the same spans from the same source tree and the same
+    /// provenance. `==` compares only what is drawn.
+    pub(crate) fn same_tree(&self, other: &Self) -> bool {
+        self.rendered.spans == other.rendered.spans
+            // A span's `==` leaves its origin out.
+            && (self.rendered.spans.iter().map(|s| s.origin))
+                .eq(other.rendered.spans.iter().map(|s| s.origin))
+            && std::sync::Arc::ptr_eq(&self.origins, &other.origins)
+            && match (&self.source, &other.source) {
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+                (a, b) => a.is_none() && b.is_none(),
+            }
     }
 }
 impl PartialEq for Text {
@@ -1146,7 +1194,7 @@ fn style_json_with(
                 ClickEvent::CopyToClipboard(value) => {
                     json!({ "action": "copy_to_clipboard", "value": value })
                 }
-                ClickEvent::RunCommand(command) => {
+                ClickEvent::RunCommand(command) | ClickEvent::Profiler(command) => {
                     json!({ "action": "run_command", "command": command })
                 }
                 // ClickEvent.ShowDialog.CODEC: the dialog the server sent it with.
@@ -1161,9 +1209,6 @@ fn style_json_with(
                         event["payload"] = horizon_core::json_nbt::tag_to_json(payload).ok()?;
                     }
                     event
-                }
-                ClickEvent::Profiler(command) => {
-                    json!({ "action": "run_command", "command": command })
                 }
                 ClickEvent::OpenFile(path) => json!({ "action": "open_file", "path": path }),
             })

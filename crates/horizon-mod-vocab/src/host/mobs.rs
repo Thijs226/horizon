@@ -37,7 +37,7 @@ pub trait MobsBackend {
     /// Side: server.
     /// `EnderDragonFight.aliveCrystals`: the crystals the last scan found
     /// (every 100 ticks). None for a stale handle, a client, or a dragon
-    /// outside the End or whose fight is not loaded.
+    /// that is not the End fight's own or whose fight is not loaded.
     #[access(WorldOnly)]
     fn dragon_alive_crystals(&self, dragon: DragonRef) -> Option<i32>;
     /// Side: server.
@@ -122,7 +122,8 @@ pub trait MobsBackend {
     fn mob_target(&self, mob: MobRef) -> Option<LivingRef>;
     /// Side: server.
     /// `Mob.isAggressive`, the synced mob flag (the dragon's reaches its
-    /// clients as `DATA_MOB_FLAGS_ID`).
+    /// clients as `DATA_MOB_FLAGS_ID`). A panda answers from its gene instead,
+    /// whatever its flag says.
     #[access(WorldOnly)]
     fn mob_is_aggressive(&self, mob: MobRef) -> Option<bool>;
     /// Side: server.

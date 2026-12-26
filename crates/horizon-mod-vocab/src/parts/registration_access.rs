@@ -15,7 +15,7 @@ pub enum RegistrationKeyKind {
     EntityType,
     GameEvent,
     Particle,
-    GameRule,
+    GameRule(horizon_mod_runtime::registry_keys::GameRuleKind),
 }
 
 // no wire: process-local callbacks and an API-owned activity counter.
@@ -37,9 +37,12 @@ pub struct RegistrationAccess {
 #[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) fn registration_membership(kind: RegistrationKeyKind, slot: u32) -> Option<bool> {
     #[cfg(test)]
-    if let Some(result) =
-        with_registering_keys(|keys| keys.map(|keys| names(keys, kind).id(slot).is_some()))
-    {
+    if let Some(result) = with_registering_keys(|keys| {
+        keys.map(|keys| match kind {
+            RegistrationKeyKind::GameRule(rule_kind) => keys.is_game_rule(slot, rule_kind),
+            _ => names(keys, kind).id(slot).is_some(),
+        })
+    }) {
         return Some(result);
     }
     let access = &crate::dispatch_scope::backend()?.registration;
@@ -99,15 +102,15 @@ pub fn install_input(input: super::installation::InstalledInput) {
     installed.hook_bits = installed.keys.hooks.iter().map(Option::is_some).collect();
     installed.tag_hook_bits = vec![false; HOOK_COUNT];
     for (_, part) in &installed.tags.blocks {
-        for hook in part.part.block_subscribed().iter().flatten() {
-            installed.hook_bits[*hook as usize] = true;
-            installed.tag_hook_bits[*hook as usize] = true;
+        for hook in super::shared::heard(part.part.block_subscribed()) {
+            installed.hook_bits[hook as usize] = true;
+            installed.tag_hook_bits[hook as usize] = true;
         }
     }
     for (_, part) in &installed.tags.items {
-        for hook in part.part.item_subscribed().iter().flatten() {
-            installed.hook_bits[*hook as usize] = true;
-            installed.tag_hook_bits[*hook as usize] = true;
+        for hook in super::shared::heard(part.part.item_subscribed()) {
+            installed.hook_bits[hook as usize] = true;
+            installed.tag_hook_bits[hook as usize] = true;
         }
     }
     #[cfg(any(test, feature = "testing"))]
@@ -146,7 +149,7 @@ fn names(
         RegistrationKeyKind::EntityType => &keys.entity_types,
         RegistrationKeyKind::GameEvent => &keys.game_events,
         RegistrationKeyKind::Particle => &keys.particles,
-        RegistrationKeyKind::GameRule => &keys.game_rules,
+        RegistrationKeyKind::GameRule(_) => &keys.game_rules,
     }
 }
 

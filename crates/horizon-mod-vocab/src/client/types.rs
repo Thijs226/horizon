@@ -17,6 +17,7 @@ pub enum ToastKind {
     /// A toast without one of the above families, including now-playing music.
     Other,
     /// A toast a mod added with `ToastsClientHost::add_toast`.
+    #[wire(since = 3, absent = Self::Other)]
     Mod,
 }
 
@@ -309,6 +310,7 @@ pub struct ClientGuiOptions {
     /// Opacity of the background behind text, 0 to 1.
     pub text_background_opacity: f32,
     /// Whether the text background opacity option applies only to chat (`backgroundForChatOnly`).
+    #[wire(since = 3, absent = true)]
     pub background_for_chat_only: bool,
     /// Menu background blur radius.
     pub menu_blur: i32,
@@ -888,6 +890,7 @@ pub enum ScreenOpening {
     /// `Opening.setNewScreen(..)`: another vanilla screen opens instead, if
     /// it can open in the current context; otherwise a warning naming the mod
     /// is logged and the screen that was about to open does.
+    #[wire(since = 3)]
     Vanilla(ScreenTarget),
 }
 
@@ -1170,6 +1173,63 @@ pub struct Minimap {
     pub round: bool,
 }
 
+/// A marker a mod puts on the minimap (`minimap_markers`).
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct MinimapMarker {
+    /// World position `[x, z]` in blocks; y is not projected.
+    pub at: [f64; 2],
+    /// Dimension id (`minecraft:overworld`); `None` is the player's. Others hide.
+    pub dimension: Option<String>,
+    /// Atlas sprite, as `MapDecoration::sprite`; unknown left out, `None` a dot.
+    pub sprite: Option<String>,
+    /// Tint or dot colour as `0xRRGGBB`.
+    pub rgb: u32,
+    /// Short label beside the icon; empty draws none.
+    pub label: String,
+    /// Clamp to the rim when off the map, instead of hiding.
+    pub clamp_to_edge: bool,
+}
+
+impl MinimapMarker {
+    /// A marker at world `[x, z]`, shown in every dimension as a white dot.
+    pub fn new(at: [f64; 2]) -> Self {
+        Self {
+            at,
+            dimension: None,
+            sprite: None,
+            rgb: 0xFF_FFFF,
+            label: String::new(),
+            clamp_to_edge: false,
+        }
+    }
+}
+
+/// Keep the payload sent to the next listener bounded, including across
+/// the Wasm boundary. A collector can only append to earlier contributions.
+pub(crate) fn limit_minimap_markers(
+    _: &str,
+    previous: &[MinimapMarker],
+    markers: &mut Vec<MinimapMarker>,
+) {
+    let mut kept: Vec<_> = previous.iter().take(256).cloned().collect();
+    for mut marker in markers.drain(..).take(1024).skip(previous.len()) {
+        if kept.len() == 256 {
+            break;
+        }
+        if !marker.at.iter().all(|v| v.is_finite())
+            || marker.dimension.as_ref().is_some_and(|id| id.len() > 256)
+            || marker.sprite.as_ref().is_some_and(|id| id.len() > 256)
+        {
+            continue;
+        }
+        marker.label = marker.label.chars().take(24).collect();
+        kept.push(marker);
+    }
+    *markers = kept;
+}
+
 /// An item the panel shows (`panel_items`): its id
 /// (`minecraft:diamond`), a count (1 draws none) and its components beyond
 /// the item's own, in vanilla's item syntax, or "".
@@ -1236,19 +1296,22 @@ pub enum PanelEvent {
         /// The item the pointer was on.
         stack: Stack,
     },
-    /// A click on a slot or extra well of a recipe the panel shows: the
-    /// recipe's index in `panel_recipes`' list, the slot's index in it
-    /// (kept `slots`, then kept `results`, then kept `extra_inputs`, then
-    /// kept `extra_outputs`), and the stack it showed then (`Some` for item
+    /// A click on a slot, extra well, or fluid well of a recipe the panel
+    /// shows: the recipe's index in `panel_recipes`' list, the slot's index
+    /// in it (kept `slots`, then kept `results`, then kept `extra_inputs`,
+    /// then kept `extra_outputs`, then kept `fluid_inputs`, then kept
+    /// `fluid_outputs`), and the stack it showed then (`Some` for item
     /// slots, results, and resolved `WellIcon::Item` extra wells; `None`
-    /// for non-item extra wells).
+    /// for non-item extra wells and fluid wells).
     SlotClicked {
         /// The recipe's index in the panel's list.
         recipe: u32,
         /// The slot's index in the recipe; kept `slots`, then kept `results`,
-        /// then kept `extra_inputs`, then kept `extra_outputs`.
+        /// then kept `extra_inputs`, then kept `extra_outputs`, then kept
+        /// `fluid_inputs`, then kept `fluid_outputs`.
         slot: u32,
-        /// The stack the slot showed then, or `None` for non-item extra wells.
+        /// The stack the slot showed then, or `None` for non-item extra wells
+        /// and fluid wells.
         stack: Option<Stack>,
         /// Whether it was a right click.
         right: bool,
@@ -1262,6 +1325,23 @@ pub enum PanelEvent {
     Back,
     /// The player picked the tab at this index.
     Tab(u32),
+    /// A physical key (`key.keyboard.r`) went down
+    /// while the pointer was on a fluid well of a recipe the panel shows:
+    /// a plain fluid input or output, or an extra well with `WellIcon::Fluid`.
+    #[wire(since = 6)]
+    KeyOverFluid {
+        /// The key's name, such as `key.keyboard.r`.
+        key: String,
+        /// The recipe's index in the panel's list.
+        recipe: u32,
+        /// The slot's index in the recipe; kept `slots`, then kept `results`,
+        /// then kept `extra_inputs`, then kept `extra_outputs`, then kept
+        /// `fluid_inputs`, then kept `fluid_outputs`. Extra wells keep their
+        /// existing indices.
+        slot: u32,
+        /// The fluid the well showed then.
+        fluid: FluidStack,
+    },
 }
 
 pub use super::recipe_view::{RecipeLayout, RecipeResult, RecipeView, RecipeWell, WellIcon};
@@ -1390,6 +1470,87 @@ pub enum CrosshairTarget {
         /// The hit point in blocks.
         point: [f64; 3],
     },
+}
+
+/// A read-only snapshot of a living entity as this client holds it, from
+/// `ClientHost::client_living_snapshot`: the local player, or an entity the
+/// server tracks to this window. It is a plain value taken at call time, with
+/// no write methods and no conversion into a `LivingRef`, so holding one can
+/// never change the entity; it goes stale harmlessly as the entity changes.
+///
+/// Every field but `entity` is its own `Option`, filled only from state the
+/// client already holds for rendering. `None` means unknown here: the server
+/// never sent it, or the question does not apply to this kind. It never means
+/// zero, empty or false, so a tooltip hides the line instead of printing a
+/// wrong one. A synced zero, an empty equipment slot inside `Some`, and a
+/// synced adult `baby: Some(false)` stay distinct from unknown.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct ClientLivingSnapshot {
+    /// The entity this snapshot was taken of, as passed to the read.
+    pub entity: EntityRef,
+    /// The entity's type (`Entity.getType`), when the client can name it.
+    pub kind: Option<EntityTypeKey>,
+    /// Current health (`LivingEntity.getHealth`) as synced to this client.
+    /// The server leaves out a health of 1, so an entity whose other data
+    /// arrived without one has 1.
+    pub health: Option<f32>,
+    /// Maximum health (`LivingEntity.getMaxHealth`) as this client holds it.
+    /// The server leaves out one it never touched, so once the entity's data
+    /// or attributes have arrived an unsent maximum is its type's default.
+    pub max_health: Option<f32>,
+    /// Absorption (`LivingEntity.getAbsorptionAmount`) as synced to this client,
+    /// which happens for the local player alone.
+    pub absorption: Option<f32>,
+    /// Whether the entity is alive (`LivingEntity.isAlive`): a dying entity
+    /// mid death animation is not, and still answers while tracked.
+    pub alive: Option<bool>,
+    /// Whether the entity is a baby (`LivingEntity.isBaby`). `None` for a
+    /// kind that cannot be a baby and for armor stands and the dragon.
+    pub baby: Option<bool>,
+    /// Whether a tamable kind is tamed (`TamableAnimal.isTame`,
+    /// `AbstractHorse.isTamed`). `None` for a kind that cannot be tamed, so a
+    /// tooltip never prints wild for a wolf whose state was not synced. The
+    /// owner is never part of the snapshot.
+    pub tamed: Option<bool>,
+    /// Whether a tamable animal is in its sitting pose
+    /// (`TamableAnimal.isInSittingPose`). `None` for horses, camels and every
+    /// kind that is not a tamable animal.
+    pub sitting: Option<bool>,
+    /// The eight equipment slots in `EquipmentSlot` order
+    /// (`LivingEntity.getItemBySlot` for each), when the client holds
+    /// equipment state for the entity. A slot inside `Some` is `None` when
+    /// known empty or unsupported for the kind; the whole field is `None`
+    /// when the client holds no equipment state, as for the dragon.
+    pub equipment: Option<[Option<ItemStack>; 8]>,
+    /// The active effects (`LivingEntity.getActiveEffects`) the client holds,
+    /// in their stored order. `Some` with an empty list only when the client
+    /// knows the entity has none, as for the local player. For a tracked
+    /// entity the server sends effects only in some cases (to its riders), so
+    /// an empty held list reads `None`, unknown, never known-none. Armor
+    /// stands and the dragon keep no effects and read `None`.
+    pub effects: Option<Vec<ActiveEffect>>,
+}
+
+impl ClientLivingSnapshot {
+    /// A snapshot of `entity` of type `kind` with every field unknown; the
+    /// game fills in what this client holds before handing it to a mod.
+    pub fn new(entity: EntityRef, kind: Option<EntityTypeKey>) -> Self {
+        Self {
+            entity,
+            kind,
+            health: None,
+            max_health: None,
+            absorption: None,
+            alive: None,
+            baby: None,
+            tamed: None,
+            sitting: None,
+            equipment: None,
+            effects: None,
+        }
+    }
 }
 
 /// A custom boss bar (vanilla's `CustomBossEvent`, the `/bossbar` ones) of an
@@ -1565,4 +1726,82 @@ pub struct ClientTargeting {
     /// Prefer this client-level entity for the crosshair and attacks; None restores the ray.
     /// Stale, self, unsupported, out-of-reach or occluded targets cannot be attacked.
     pub entity: Option<EntityRef>,
+}
+
+/// The synced entity flags of an entity this client is shown, from
+/// `ClientHost::client_entity_flags`: only what the server has sent this client
+/// (`Entity.DATA_SHARED_FLAGS_ID`), so an invisibility effect the server did not
+/// sync reads as visible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct ClientEntityFlags {
+    /// The synced `FLAG_INVISIBLE` bit of `Entity.DATA_SHARED_FLAGS_ID`, and only that: it says
+    /// nothing of how the client draws the entity (an invisible teammate still renders
+    /// translucent) and nothing of an invisibility effect the server did not sync.
+    pub invisible: bool,
+    /// The synced `FLAG_GLOWING` bit of `Entity.DATA_SHARED_FLAGS_ID`, and only that: a
+    /// spectator's glowing highlight of players does not set it, and the outline's colour and
+    /// whether it is drawn are the client's.
+    pub glowing: bool,
+}
+
+impl ClientEntityFlags {
+    /// The flags from their two values.
+    pub fn new(invisible: bool, glowing: bool) -> Self {
+        Self { invisible, glowing }
+    }
+}
+
+#[cfg(test)]
+mod panel_event_wire_tests {
+    use super::PanelEvent;
+    use crate::wire::{Put, Reader, Wire, WireError, Writer, REVISION};
+    use crate::{FluidKey, FluidStack};
+
+    fn bytes<T: Put + ?Sized>(value: &T, revision: u32) -> Result<Vec<u8>, WireError> {
+        let mut out = Writer::for_revision(revision);
+        out.put(value);
+        match out.error() {
+            Some(error) => Err(error),
+            None => Ok(out.into_bytes()),
+        }
+    }
+
+    fn read<T: Wire>(bytes: &[u8], revision: u32) -> Result<T, WireError> {
+        let mut input = Reader::for_revision(bytes, revision);
+        let value = input.take()?;
+        assert!(input.rest().is_empty());
+        Ok(value)
+    }
+
+    fn sample_fluid() -> FluidStack {
+        let _ = crate::__private::resolve_fluids(&["minecraft:water"], &["minecraft:water"]);
+        FluidStack::new(FluidKey::from_slot(0).expect("fluid slot 0"), 250)
+    }
+
+    #[test]
+    fn key_over_fluid_round_trips_at_revision_6_and_is_refused_earlier() {
+        let event = PanelEvent::KeyOverFluid {
+            key: "key.keyboard.r".into(),
+            recipe: 2,
+            slot: 7,
+            fluid: sample_fluid(),
+        };
+        let now = bytes(&event, REVISION).expect("revision 6 writes KeyOverFluid");
+        assert_eq!(read::<PanelEvent>(&now, REVISION).unwrap(), event);
+
+        assert_eq!(
+            bytes(&event, 5),
+            Err(WireError::Newer("PanelEvent::KeyOverFluid"))
+        );
+        // Tag 8 is the ninth case: at revision 5 the enum had eight cases, so
+        // the new tag is refused rather than read as another event.
+        let mut old = 8u32.to_le_bytes().to_vec();
+        old.extend_from_slice(&now[4..]);
+        assert!(
+            matches!(read::<PanelEvent>(&old, 5), Err(WireError::Tag(_))),
+            "older readers must not misread KeyOverFluid"
+        );
+    }
 }

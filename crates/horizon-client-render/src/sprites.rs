@@ -422,17 +422,25 @@ pub fn set_texture_budget(mib: u32) {
     };
     TEXTURE_BUDGET.store(bytes, std::sync::atomic::Ordering::Relaxed);
 }
-/// Whether resource loads read the resource packs' LabPBR maps (`set_labpbr_maps`).
-static LABPBR_MAPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether each split-screen seat's resource loads read the resource packs' LabPBR maps
+/// (`set_labpbr_maps`). The sprite loader is shared by all games, but each renderer has its own
+/// shader-pack material state, so this must not be a single process-wide flag.
+static LABPBR_MAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Whether resource loads from now on read the resource packs' LabPBR maps beside their block
 /// textures. Native material stages and terrain shader packs read them; without a pack they cost
 /// neither loading time nor video memory.
 pub fn set_labpbr_maps(on: bool) {
-    LABPBR_MAPS.store(on, std::sync::atomic::Ordering::Relaxed);
+    let bit = 1u32.checked_shl(horizon_hooks::seat() as u32).unwrap_or(0);
+    if on {
+        LABPBR_MAPS.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        LABPBR_MAPS.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 /// Whether resource loads read the LabPBR maps (`set_labpbr_maps`).
 pub fn labpbr_maps() -> bool {
-    LABPBR_MAPS.load(std::sync::atomic::Ordering::Relaxed)
+    let bit = 1u32.checked_shl(horizon_hooks::seat() as u32).unwrap_or(0);
+    LABPBR_MAPS.load(std::sync::atomic::Ordering::Relaxed) & bit != 0
 }
 /// The LabPBR maps' budget in bytes from the `pbrBudgetMiB` setting (0 follows the block
 /// textures' budget), for resources loaded from now on.
@@ -2037,7 +2045,6 @@ mod tests {
                 (SPRITE_SIZE, Arc::clone(&native), 1),
                 (8, Arc::clone(&smaller), 0),
             ],
-            pbr: BTreeMap::new(),
             animations: vec![
                 test_frames(0, pixels.clone(), metadata),
                 test_frames(1, smaller.as_ref().clone(), metadata),
@@ -2266,7 +2273,6 @@ mod tests {
     fn textures_without_labpbr_maps_keep_none() {
         let mut sprites = Sprites {
             native: vec![(SPRITE_SIZE, Arc::new(vec![vec![0; 16 * 16 * 4]]), 0)],
-            pbr: BTreeMap::new(),
             ..Default::default()
         };
         sprites.finish();
@@ -2912,6 +2918,7 @@ mod tests {
 #[cfg(test)]
 mod png_size_tests {
     use crate::hud::{claimed_size_png, grey_png};
+    use horizon_assets::resource_source::Resource;
 
     /// A block texture whose header claims more pixels than a full atlas is refused from its
     /// header, as an undecodable one is, before memory for its pixels is reserved.
@@ -2939,7 +2946,7 @@ mod png_size_tests {
         let files = mcmeta.map(|text| {
             (
                 format!("{path}.mcmeta"),
-                horizon_assets::resource_source::Resource::bytes(text.as_bytes().to_vec()),
+                Resource::bytes(text.as_bytes().to_vec()),
             )
         });
         let source = super::ResourceSource::indexed(files.into_iter().collect());
@@ -3019,8 +3026,6 @@ mod png_size_tests {
 
     #[test]
     fn prefetch_accounts_for_split_scratch_before_decoding_an_animation() {
-        use horizon_assets::resource_source::Resource;
-
         let path = "assets/demo/textures/block/strip.png";
         let image = pattern(16, 32);
         let mut sprites = super::Sprites::new(super::ResourceSource::indexed(
@@ -3048,8 +3053,6 @@ mod png_size_tests {
 
     #[test]
     fn saturated_prefetch_keeps_insert_order_and_cannot_bypass_native_budget() {
-        use horizon_assets::resource_source::Resource;
-
         let mut files = std::collections::BTreeMap::new();
         let ids = [
             "demo:block/a",
@@ -3169,7 +3172,7 @@ mod png_size_tests {
             if let Some(text) = mcmeta {
                 files.push((
                     format!("{path}.mcmeta"),
-                    horizon_assets::resource_source::Resource::bytes(text.as_bytes().to_vec()),
+                    Resource::bytes(text.as_bytes().to_vec()),
                 ));
             }
             let source = super::ResourceSource::indexed(files.into_iter().collect());
@@ -3280,7 +3283,7 @@ mod png_size_tests {
         let sheet = pattern(32, 32);
         let path = "assets/minecraft/textures/block/test.png";
         let large = "assets/minecraft/textures/block/large.png";
-        let bytes = |b: Vec<u8>| horizon_assets::resource_source::Resource::bytes(b);
+        let bytes = |b: Vec<u8>| Resource::bytes(b);
         let mcmeta = r#"{"animation":{"width":16,"height":16}}"#;
         let source = super::ResourceSource::indexed(
             [
@@ -3380,7 +3383,7 @@ mod png_size_tests {
         let source = super::ResourceSource::indexed(
             [(
                 path.to_owned(),
-                horizon_assets::resource_source::Resource::bytes(claimed_size_png(16_385, 16_384)),
+                Resource::bytes(claimed_size_png(16_385, 16_384)),
             )]
             .into_iter()
             .collect(),
@@ -3429,7 +3432,6 @@ mod png_size_tests {
     /// registers its synthetic white layer instead of reusing those pixels.
     #[test]
     fn insert_flat_never_reuses_a_resource_texture_under_its_name() {
-        use horizon_assets::resource_source::Resource;
         let name = crate::fluid_render::FLAT_SPRITE;
         let path = crate::atlas_sources::texture_resource(name, "textures");
         let mut sprites = super::Sprites::new(super::ResourceSource::indexed(

@@ -174,6 +174,10 @@ impl Game<'_> {
                 // The server already knows about this translation, but not any walking
                 // the client hasn't reported, or a local obstruction the server didn't see.
                 remote.position_sender.displace_baseline(delta);
+                // And the base a relative teleport counts from after a client mod's move.
+                if let Some(base) = remote.local_position_base.as_mut() {
+                    *base = base.add_vector(delta);
+                }
                 if moved.subtract(delta).length_squared() > 1.0e-12 {
                     remote.position_sender.request_position();
                 }
@@ -191,7 +195,7 @@ impl Game<'_> {
         Ok(())
     }
 
-    fn with_displacement_motion<R>(
+    pub(super) fn with_displacement_motion<R>(
         &mut self,
         f: impl FnOnce(&mut MotionWorld<'_, '_, '_>) -> R,
     ) -> R {
@@ -384,7 +388,6 @@ impl Game<'_> {
         use horizon_world::{
             collision_context::{CollisionContext, EntityContextKind},
             collision_exclusions::Excluding,
-            entity_move::MoverType,
             ground_support::{GroundState, find_supporting_block},
         };
         let acting = self.lan_acting == Some(conn);
@@ -450,7 +453,7 @@ impl Game<'_> {
                 .and_then(|m| m.attribute("minecraft:step_height").ok())
                 .map_or(0.6, |v| v as f32);
             let mut entities = Vec::new();
-            self.guest_entity_collisions(&mut entities);
+            self.guest_entity_collisions(&mut entities, &mut Vec::new());
             let context = CollisionContext::position(start.y)
                 .with_descending(guest.sneaking)
                 .with_entity_kind(EntityContextKind::Player);
@@ -712,7 +715,7 @@ impl Game<'_> {
         match t {
             Target::Mob(id) => Some(self.mobs.iter().find(|m| m.id == id)?.head_yaw),
             Target::Stand(id) => Some(self.armor_stands.iter().find(|a| a.id == id)?.head_yaw),
-            Target::Dragon(id) => Some(self.dragon.as_ref().filter(|d| d.id == id)?.head_yaw),
+            Target::Dragon(id) => Some(self.dragon.get(id)?.head_yaw),
             _ => Some(0.0),
         }
     }
@@ -727,7 +730,7 @@ impl Game<'_> {
         match t {
             Target::Mob(id) => Some(self.mobs.iter().find(|m| m.id == id)?.body_yaw),
             Target::Stand(id) => Some(self.armor_stands.iter().find(|a| a.id == id)?.body_yaw),
-            Target::Dragon(id) => Some(self.dragon.as_ref().filter(|d| d.id == id)?.body_yaw),
+            Target::Dragon(id) => Some(self.dragon.get(id)?.body_yaw),
             _ => None,
         }
     }
@@ -769,7 +772,7 @@ impl Game<'_> {
                 true
             }
             Some(Target::Dragon(id)) => {
-                let Some(dragon) = self.dragon.as_mut().filter(|d| d.id == id) else {
+                let Some(dragon) = self.dragon.get_mut(id) else {
                     return false;
                 };
                 dragon.head_yaw = yaw;
@@ -825,7 +828,7 @@ impl Game<'_> {
                 Ok(true)
             }
             Some(Target::Dragon(id)) => {
-                let Some(dragon) = self.dragon.as_mut().filter(|d| d.id == id) else {
+                let Some(dragon) = self.dragon.get_mut(id) else {
                     return Ok(false);
                 };
                 dragon.body_yaw = yaw;
@@ -932,7 +935,11 @@ impl Game<'_> {
     }
     /// Changes a player's velocity with `change` and sends their client the
     /// result: the acting player's record (`Target::Player`) or a guest's.
-    fn native_player_motion(&mut self, target: Target, change: impl FnOnce(Vec3) -> Vec3) -> bool {
+    pub(super) fn native_player_motion(
+        &mut self,
+        target: Target,
+        change: impl FnOnce(Vec3) -> Vec3,
+    ) -> bool {
         let conn = match target {
             Target::Player => self.lan_acting,
             Target::Guest(conn) => Some(conn),
@@ -1064,12 +1071,15 @@ fn shift_memories(mem: &mut horizon_client::mobs::villager_brain::Memories, offs
 
 #[cfg(test)]
 mod tests {
+    use super::super::native_entity_refs::tests::with_game;
+    use horizon_client::mobs::Mob;
+    use horizon_core::geometry::Vec3;
+
     #[test]
     #[ignore = "daily"]
     fn physical_move_adds_to_outstanding_player_walk_and_stops_at_a_wall() {
         use super::super::native_entity_refs::tests::with_client_game;
         use horizon_client::{lan::guest::InboxItem, save::WorldPreset, title::WorldOptions};
-        use horizon_core::geometry::Vec3;
         use horizon_protocol::packets::{Empty, configuration::CustomPayload, play};
         use std::time::{Duration, Instant};
 
@@ -1349,10 +1359,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn moves_and_pushes_a_live_mob() {
-        use super::super::native_entity_refs::tests::with_game;
-        use horizon_client::mobs::Mob;
-        use horizon_core::geometry::Vec3;
-
         with_game(|game| {
             let kind = game
                 .res
@@ -1447,9 +1453,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_move_by_takes_the_riders_the_leash_knot_and_what_the_mob_remembers() {
-        use super::super::native_entity_refs::tests::with_game;
-        use horizon_client::mobs::{Mob, leash::Holder};
-        use horizon_core::geometry::Vec3;
+        use horizon_client::mobs::leash::Holder;
 
         with_game(|game| {
             let kind =
@@ -1605,10 +1609,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn entity_displace_moves_entities_with_collision_no_physics_and_piston_limit() {
-        use super::super::native_entity_refs::tests::with_game;
         use horizon_client::entities::{ArmorStand, Painting};
-        use horizon_client::mobs::Mob;
-        use horizon_core::geometry::Vec3;
         use mod_api::MoveCause;
 
         with_game(|game| {
@@ -1922,10 +1923,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn entity_set_body_yaw_targets_living_owners_and_respects_overrides() {
-        use super::super::native_entity_refs::tests::with_game;
-        use horizon_client::mobs::Mob;
-        use horizon_core::geometry::Vec3;
-
         with_game(|game| {
             let zombie_kind = game
                 .res

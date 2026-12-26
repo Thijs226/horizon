@@ -19,19 +19,32 @@ use horizon_protocol::packets::{
     play::{self, Clientbound as C, DialogHolder},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::Write,
     time::{Duration, Instant},
 };
 
 /// A `/fetchprofile` lookup in flight: what it resolves, the message ids it
 /// answers with (`commands.fetchprofile.<kind>.success|failure`), the
-/// argument they show, and the source to answer.
+/// argument they show, and who asked.
 pub(in crate::game) struct ProfileFetch {
     key: NameOrId,
     kind: &'static str,
     argument: Text,
+    asker: Asker,
+}
+
+/// Who asked for something a later tick answers, when no command runs that would carry the lines.
+struct Asker {
     source: Option<super::execute::Source>,
+    /// The player who typed it, if one did: here or, when a region gave the command to this game, there.
+    conn: Option<u32>,
+    /// It was typed on the dedicated server's console: the lines go to its
+    /// log, not to a player's chat.
+    console: bool,
+    /// It came over RCON (`RconConsoleSource`): its buffer is cleared per
+    /// command, so later lines are lost, as vanilla loses them.
+    rcon: bool,
 }
 
 /// A running `/perf` recording (`ActiveMetricsRecorder`): it ends by
@@ -41,24 +54,16 @@ pub(in crate::game) struct ProfileFetch {
 pub(in crate::game) struct PerfRecording {
     started: Instant,
     ticks: u64,
-    source: super::execute::Source,
-    /// The recording was started from the dedicated server's console:
-    /// its lines go to the console log, wherever they are told at the
-    /// tick's end, not to a player's chat.
-    console: bool,
-    /// Started over RCON (`RconConsoleSource`): its buffer is cleared
-    /// per command, so the tick-end lines are lost, as vanilla loses
-    /// them — the recording and its report still happen.
-    rcon: bool,
+    /// Who its lines go to: `PerfCommand`'s captured consumers. The recording and its report happen
+    /// whoever hears of them.
+    asker: Asker,
     kill: bool,
 }
 
 /// A `/perf start` waiting for its tick (`willStartRecordingMetrics`):
-/// the source that asked, and whether it was the console or RCON.
+/// who asked for it.
 pub(in crate::game) struct PerfStart {
-    source: super::execute::Source,
-    console: bool,
-    rcon: bool,
+    asker: Asker,
 }
 
 /// `PerfCommand.saveResults`' two failures: allocating the report name
@@ -112,35 +117,8 @@ fn head_fallback(profile: &Tag) -> String {
     }
 }
 #[cfg(test)]
-mod fetchprofile_tests {
-    use super::*;
-    #[test]
-    fn unsigned_profile_without_properties_omits_them() {
-        let profile = ResolvedProfile {
-            id: 0x0000_0001_0000_0002_0000_0003_0000_0004,
-            name: "Steve".into(),
-            properties: Vec::new(),
-        };
-        let tag = encode_profile(&profile);
-        assert_eq!(snbt::to_snbt(&tag), "{id:[I;1,2,3,4],name:\"Steve\"}");
-    }
-    #[test]
-    fn properties_keep_the_signature_only_when_signed() {
-        let profile = ResolvedProfile {
-            id: 1,
-            name: "Alex".into(),
-            properties: vec![
-                ("textures".into(), "v".into(), Some("s".into())),
-                ("other".into(), "w".into(), None),
-            ],
-        };
-        let tag = encode_profile(&profile);
-        assert_eq!(
-            snbt::to_snbt(&tag),
-            "{id:[I;0,0,0,1],name:\"Alex\",properties:[{name:\"textures\",signature:\"s\",value:\"v\"},{name:\"other\",value:\"w\"}]}"
-        );
-    }
-}
+#[path = "extra/fetchprofile_tests.rs"]
+mod fetchprofile_tests;
 /// Server-side player and server state these commands keep.
 #[derive(Default)]
 pub(in crate::game) struct CommandExtras {
@@ -163,7 +141,7 @@ pub(in crate::game) struct CommandExtras {
     /// `debugCommandProfilerDelayStart`: the profiler starts with the next tick.
     pub profiler_delay: bool,
     /// `/fetchprofile name|id` lookups still running.
-    pub profile_fetches: Vec<ProfileFetch>,
+    pub profile_fetches: VecDeque<ProfileFetch>,
     /// The `/jfr start` recording: when it started and the tick count then.
     pub jfr: Option<(Instant, u64, String)>,
     /// `/perf start` (`MinecraftServer.willStartRecordingMetrics`): the
@@ -177,7 +155,8 @@ pub(in crate::game) struct CommandExtras {
     pub waypoint_icons: HashMap<Target, Icon>,
     /// `/datapack disable vanilla` took the built-in pack out of the selection.
     pub vanilla_disabled: bool,
-    /// The waypoint manager's tracked transmitters (None until first used).
+    /// The tracked transmitters of every level (None until first used), but a hosted
+    /// world's players: `LanHost::waypoints` tracks those.
     pub waypoints: Option<Vec<Target>>,
     /// Entities whose waypoint transmit range changed since they last ticked.
     pub waypoint_dirty: Vec<Target>,
@@ -187,13 +166,17 @@ pub(in crate::game) struct CommandExtras {
     /// The `CommandResultCallback` results of the outermost source, when a
     /// harness records them.
     pub results: Option<Vec<(bool, i32)>>,
+    /// Puts the acting player's own `/msg` and `/teammsg` lines into `chat_capture` instead of sending them. Only
+    /// the command harness sets this, to record what vanilla's oracle records; a real player must get them as chat
+    /// packets, or they lose their chat type (a pack's decoration, "Only Show Secure Chat", the chat visibility).
+    pub record_own_chat: bool,
     /// How many of `adv.announced` a command's own `broadcastChanges` had
     /// made: the harness records those with the command, and leaves what
     /// `run_command`'s check after it earns for the next tick, as vanilla
     /// does for a command that calls no `broadcastChanges` (`/loot give`).
     pub broadcast_announced: usize,
     /// The running `/pregen` task.
-    pub pregen: Option<super::pregen::PregenTask>,
+    pub pregen: Option<super::pregen::PregenState>,
 }
 
 fn num(n: impl std::fmt::Display) -> Text {
@@ -301,18 +284,19 @@ impl Game<'_> {
             self.cmds.perf = Some(PerfRecording {
                 started: Instant::now(),
                 ticks: self.ticks,
-                source: start.source,
-                console: start.console,
-                rcon: start.rcon,
+                asker: start.asker,
                 kill: false,
             });
         }
         // `ActiveMetricsRecorder.endTick`: the recording ends here, at
         // the tick's end — its ten seconds (`PROFILING_MAX_DURATION_SECONDS`)
         // run out, or `/perf stop` set the kill switch (`end()`).
-        if self.cmds.perf.as_ref().is_some_and(|rec| {
-            rec.kill || rec.started.elapsed() >= Duration::from_secs(10)
-        }) {
+        if self
+            .cmds
+            .perf
+            .as_ref()
+            .is_some_and(|rec| rec.kill || rec.started.elapsed() >= Duration::from_secs(10))
+        {
             self.finish_perf_recording();
         }
         self.tick_profile_fetches();
@@ -356,11 +340,6 @@ impl Game<'_> {
 
     /// A living entity's `waypoint_transmit_range` (`isTransmittingWaypoint`).
     fn transmit_range(&mut self, t: Target) -> f64 {
-        if matches!(t, Target::Guest(_)) {
-            return self
-                .for_player(t, |g| g.transmit_range(Target::Player))
-                .unwrap_or(0.0);
-        }
         if t == Target::Player {
             return self
                 .player
@@ -382,35 +361,57 @@ impl Game<'_> {
             None => 0.0,
         }
     }
-    /// `ServerWaypointManager.transmitters()`: the tracked set. The player
-    /// joins tracked when transmitting; a changed range takes effect when the
-    /// entity next ticks (`LivingEntity.onAttributeUpdated`), and
-    /// `/waypoint modify` re-tracks its waypoint whatever its range.
+    /// The tracked set but a host's players: a player with no host joins tracked
+    /// when transmitting; a changed range takes effect when the entity next ticks
+    /// (`LivingEntity.onAttributeUpdated`), and `/waypoint modify` re-tracks its
+    /// waypoint whatever its range.
     fn refresh_waypoint_transmitters(&mut self) {
         let mut tracked = self.cmds.waypoints.take().unwrap_or_else(|| {
-            if self.transmit_range(Target::Player) > 0.0 {
-                vec![self.waypoint_target(Target::Player)]
+            if self.lan.is_none() && self.transmit_range(Target::Player) > 0.0 {
+                vec![Target::Player]
             } else {
                 Vec::new()
             }
         });
-        tracked.retain(|t| self.target_position(*t).is_some());
+        // An entity of another level has no position here, but is still tracked there.
+        tracked.retain(|t| {
+            self.target_position(*t).is_some() || self.resident_target_dimension(*t).is_some()
+        });
         self.cmds.waypoints = Some(tracked);
     }
 
+    /// `ServerWaypointManager.transmitters()` of the level in place.
     fn waypoint_transmitters(&mut self) -> Vec<Target> {
         self.refresh_waypoint_transmitters();
-        self.cmds
-            .waypoints
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .copied()
-            .map(|t| match t {
-                Target::Guest(conn) if self.lan_acting == Some(conn) => Target::Player,
-                _ => t,
-            })
-            .collect()
+        let mut found = Vec::new();
+        let level = self.dim.id();
+        if let Some(host) = self.lan.as_ref()
+            && let Some(manager) = host.waypoints.get(level)
+        {
+            found.extend(
+                host.hub
+                    .online_players()
+                    .filter(|g| g.dimension == level && manager.tracks(g.uuid))
+                    .map(|g| match self.lan_acting {
+                        Some(conn) if conn == g.conn => Target::Player,
+                        _ => Target::Guest(g.conn),
+                    }),
+            );
+        }
+        // With no host the player is in the level the command came from.
+        let player_here = self.lan.is_none()
+            && self
+                .command_source
+                .is_none_or(|s| s.origin_dimension == self.dim);
+        let tracked = self.cmds.waypoints.as_deref().unwrap_or_default();
+        found.extend(tracked.iter().copied().filter(|t| {
+            if t.is_player() {
+                player_here
+            } else {
+                self.target_position(*t).is_some()
+            }
+        }));
+        found
     }
     /// The waypoint part of a living entity's tick: dirty transmit ranges
     /// track or untrack it.
@@ -421,6 +422,9 @@ impl Game<'_> {
         }
         self.refresh_waypoint_transmitters();
         for t in dirty {
+            if t.is_player() && self.lan.is_some() {
+                continue;
+            }
             let on = self.transmit_range(t) > 0.0;
             if let Some(tracked) = self.cmds.waypoints.as_mut() {
                 tracked.retain(|x| *x != t);
@@ -484,16 +488,11 @@ impl Game<'_> {
                 };
                 // getFeedbackDisplayName().copy().withStyle(color): the
                 // waypoint colour replaces the team colour of the name.
-                let name = match (
-                    *t,
-                    self.score
-                        .board
-                        .players_team(super::super::chat::PLAYER_NAME),
-                ) {
+                let name = match (*t, self.score.board.players_team(self.acting_player_name())) {
                     (Target::Player, Some(team)) => {
                         let mut n = Text::empty();
                         n.push(horizon_client::scoreboard::comp_text(&team.prefix));
-                        n.push(super::super::chat::PLAYER_NAME);
+                        n.push(self.acting_player_name());
                         n.push(horizon_client::scoreboard::comp_text(&team.suffix));
                         n
                     }
@@ -559,13 +558,19 @@ impl Game<'_> {
             // icon when saving the guest, not into whichever compound is here now.
             if let Some(host) = self.lan.as_mut() {
                 host.hub.update_guest(conn, |g| g.waypoint_icon = icon);
+                if let Some(g) = host.hub.guest(conn) {
+                    host.waypoints
+                        .entry(g.dimension.to_string())
+                        .or_default()
+                        .retrack(g.uuid);
+                }
             }
-        } else {
-            if t == Target::Player {
-                Self::save_waypoint_icon(&icon, &mut self.level.player_extra);
-            }
-            self.cmds.waypoint_icons.insert(t, icon);
+            return;
         }
+        if t == Target::Player {
+            Self::save_waypoint_icon(&icon, &mut self.level.player_extra);
+        }
+        self.cmds.waypoint_icons.insert(t, icon);
         self.refresh_waypoint_transmitters();
         if let Some(tracked) = self.cmds.waypoints.as_mut() {
             tracked.retain(|x| *x != t);
@@ -799,10 +804,8 @@ impl Game<'_> {
         // reaches a guest. For a named target this is only a fallback: when
         // the selector already found a real player of that name, a fake
         // sharing the name is a different identity and is not kicked too.
-        let named_hit = selector
-            .as_ref()
-            .is_some_and(|s| s.player_name.is_some())
-            && !targets.is_empty();
+        let named_hit =
+            selector.as_ref().is_some_and(|s| s.player_name.is_some()) && !targets.is_empty();
         if let (Some(s), false) = (&selector, named_hit) {
             targets.extend(
                 self.lan
@@ -893,11 +896,11 @@ impl Game<'_> {
                 Some(Arg::Str(s)) => s.clone(),
                 _ => String::new(),
             };
-            self.cmds.profile_fetches.push(ProfileFetch {
+            self.cmds.profile_fetches.push_back(ProfileFetch {
                 key: NameOrId::Name(name.clone()),
                 kind: "name",
                 argument: Text::literal(name),
-                source: self.command_source,
+                asker: self.asker(self.command_source),
             });
             return Ok(1);
         }
@@ -908,11 +911,11 @@ impl Game<'_> {
             }
             .unwrap_or_default();
             // `Component.translationArg(id)`: the UUID's string form.
-            self.cmds.profile_fetches.push(ProfileFetch {
+            self.cmds.profile_fetches.push_back(ProfileFetch {
                 key: NameOrId::Id(id),
                 kind: "id",
                 argument: Text::literal(horizon_protocol::crypto::uuid_string(id)),
-                source: self.command_source,
+                asker: self.asker(self.command_source),
             });
             return Ok(1);
         }
@@ -1003,25 +1006,24 @@ impl Game<'_> {
             .any(|f| matches!(resolver.state_for_game(&f.key), Resolve::Pending))
     }
     fn tick_profile_fetches(&mut self) {
-        let fetches = std::mem::take(&mut self.cmds.profile_fetches);
-        for fetch in fetches {
+        // Check each lookup once per tick. Unfinished lookups go back into the same allocation.
+        for _ in 0..self.cmds.profile_fetches.len() {
+            let fetch = self.cmds.profile_fetches.pop_front().unwrap();
             let state = self.skin_profiles.borrow_mut().state_for_game(&fetch.key);
             match state {
-                Resolve::Pending => self.cmds.profile_fetches.push(fetch),
+                Resolve::Pending => self.cmds.profile_fetches.push_back(fetch),
                 Resolve::Done(result) => {
-                    let outer = std::mem::replace(&mut self.command_source, fetch.source);
-                    match result {
-                        Some(profile) => self.report_resolved_profile(
+                    self.answer_later(fetch.asker, |game| match result {
+                        Some(profile) => game.report_resolved_profile(
                             &format!("commands.fetchprofile.{}.success", fetch.kind),
                             fetch.argument,
                             encode_profile(&profile),
                         ),
-                        None => self.command_failure(Text::translate(
+                        None => game.command_failure(Text::translate(
                             &format!("commands.fetchprofile.{}.failure", fetch.kind),
                             &[fetch.argument],
                         )),
-                    }
-                    self.command_source = outer;
+                    });
                 }
             }
         }
@@ -1233,9 +1235,7 @@ impl Game<'_> {
                 }
             };
             self.cmds.perf_delay = Some(PerfStart {
-                source,
-                console: self.console_broadcast.is_some(),
-                rcon: self.rcon_source,
+                asker: self.asker(Some(source)),
             });
             self.feedback(Text::translate("commands.perf.started", &[]));
             return Ok(0);
@@ -1262,82 +1262,104 @@ impl Game<'_> {
         };
         let seconds = rec.started.elapsed().as_nanos() as f64 / 1.0e9;
         let ticks = self.ticks.saturating_sub(rec.ticks) as f64;
-        let outer_source = self.command_source.replace(rec.source);
-        let outer_capture = self.chat_capture.take();
-        self.chat_capture = Some(Vec::new());
-        // A console source accepts success whatever `send_command_feedback`
-        // says (`console_line_telling` marks it for the command's run);
-        // at the tick's end the mark has to be set again to gather its lines.
-        let outer_console = rec
-            .console
-            .then(|| self.console_broadcast.replace(true))
-            .flatten();
-        self.feedback(Text::translate(
-            "commands.perf.stopped",
-            &[
-                Text::literal(horizon_core::java_number::format_fixed(seconds, 2)),
-                num(ticks as i64),
-                Text::literal(horizon_core::java_number::format_fixed(
-                    ticks / seconds,
-                    2,
+        self.answer_later(rec.asker, |game| {
+            game.feedback(Text::translate(
+                "commands.perf.stopped",
+                &[
+                    Text::literal(horizon_core::java_number::format_fixed(seconds, 2)),
+                    num(ticks as i64),
+                    Text::literal(horizon_core::java_number::format_fixed(ticks / seconds, 2)),
+                ],
+            ));
+            match game.save_perf_report(seconds, ticks) {
+                Ok(name) => game.feedback(Text::translate(
+                    "commands.perf.reportSaved",
+                    &[Text::literal(name)],
                 )),
-            ],
-        ));
-        match self.save_perf_report(seconds, ticks) {
-            Ok(name) => self.feedback(Text::translate(
-                "commands.perf.reportSaved",
-                &[Text::literal(name)],
-            )),
-            Err(PerfReportError::NameAllocation) => {
-                self.command_failure(Text::translate("commands.perf.reportFailed", &[]))
+                Err(PerfReportError::NameAllocation) => {
+                    game.command_failure(Text::translate("commands.perf.reportFailed", &[]))
+                }
+                Err(PerfReportError::Write(e)) => {
+                    log::error!("Horizon: could not save the perf report: {e}");
+                }
             }
-            Err(PerfReportError::Write(e)) => {
-                log::error!("Horizon: could not save the perf report: {e}");
-            }
-        }
-        let lines = self.chat_capture.take().unwrap_or_default();
-        self.chat_capture = outer_capture;
-        self.command_source = outer_source;
-        if rec.console {
-            self.console_broadcast = outer_console;
-        }
-        self.deliver_perf_lines(&rec, lines);
+        });
     }
 
-    /// The tick-end finish lines on the starting source's channel: see
-    /// [`finish_perf_recording`](Self::finish_perf_recording).
-    fn deliver_perf_lines(&mut self, rec: &PerfRecording, lines: Vec<Text>) {
-        use horizon_protocol::packets::play::{Clientbound as C, SystemChat};
+    /// Takes over what `from`, a region's game about to be recycled, still owes an answer for: its profile
+    /// lookups and its performance recording.
+    pub(in crate::game) fn take_pending_answers(&mut self, from: &mut Game<'_>) {
+        (self.cmds.profile_fetches).append(&mut from.cmds.profile_fetches);
+        if self.cmds.perf.is_none() && self.cmds.perf_delay.is_none() {
+            self.cmds.perf = from.cmds.perf.take();
+            self.cmds.perf_delay = from.cmds.perf_delay.take();
+        } else {
+            // One recording a game: the other one ends here, and its asker hears of it.
+            from.finish_perf_recording();
+        }
+    }
 
-        if rec.rcon {
-            // `RconConsoleSource` clears its buffer per command: the
-            // tick-end lines were told to it after its command ended,
-            // and are lost — the finish and its report still happened.
+    /// Who runs the command in place, from `source`, for an answer in a later tick ([`Self::answer_later`]).
+    fn asker(&self, source: Option<super::execute::Source>) -> Asker {
+        let conn = match source.and_then(|s| s.entity) {
+            Some(Target::Guest(conn)) => Some(conn),
+            _ => {
+                (self.regions.remote_source.as_ref()).map_or(self.lan_acting, |remote| remote.conn)
+            }
+        };
+        Asker {
+            source,
+            conn,
+            console: self.console_broadcast.is_some(),
+            rcon: self.rcon_source,
+        }
+    }
+
+    /// Delivers what `say` tells at a tick's end to whoever asked for it: the lines are gathered under the asking
+    /// source, and go to the console's log, to the player's connection wherever on the server they are by now, or
+    /// to this game's own chat (an outer capture first).
+    fn answer_later(&mut self, asker: Asker, say: impl FnOnce(&mut Self)) {
+        use horizon_protocol::packets::play::SystemChat;
+
+        let outer_source = std::mem::replace(&mut self.command_source, asker.source);
+        let outer_capture = self.chat_capture.replace(Vec::new());
+        // A console source accepts success whatever `send_command_feedback`
+        // says (`console_line_telling` marks it for the command's run);
+        // now the mark has to be set again to gather its lines.
+        let outer_console = self.console_broadcast;
+        if asker.console {
+            self.console_broadcast = Some(true);
+        }
+        say(self);
+        let lines = std::mem::replace(&mut self.chat_capture, outer_capture).unwrap_or_default();
+        self.command_source = outer_source;
+        self.console_broadcast = outer_console;
+        if asker.rcon {
             return;
         }
-        if rec.console {
+        if asker.console {
             // `console_run_line` logs a console command's captured lines
-            // the same way; at the tick's end no command owns the capture.
+            // the same way; now no command owns the capture.
             for line in &lines {
-                crate::game::dedicated::log(
-                    "INFO",
-                    &format!("System chat: {}", line.plain()),
-                );
+                crate::game::dedicated::log("INFO", &format!("System chat: {}", line.plain()));
             }
             return;
         }
-        if let Some(Target::Guest(conn)) = rec.source.entity
-            && self.lan_acting != Some(conn)
+        if let Some(conn) = asker.conn.filter(|&conn| self.lan_acting != Some(conn))
             && let Some(host) = &self.lan
         {
+            // A region may hold them.
+            let away = (host.hub.lan.shared)
+                .roster_far(|c| host.hub.guest(c).is_some(), |e| e.conn == conn);
             for line in &lines {
-                host.hub.send_to(
-                    conn,
-                    &C::SystemChat(SystemChat {
-                        content: horizon_client::lan::data::component_nbt(&line.component()),
-                        overlay: false,
-                    }),
-                );
+                let packet = C::SystemChat(SystemChat {
+                    content: horizon_client::lan::data::component_nbt(&line.component()),
+                    overlay: false,
+                });
+                match &away {
+                    Some(player) => player.sender.send(packet.encode()),
+                    None => host.hub.send_to(conn, &packet),
+                }
             }
             return;
         }
@@ -1366,11 +1388,7 @@ impl Game<'_> {
             .join("debug")
             .join("profiling");
         std::fs::create_dir_all(&dir).map_err(|_| PerfReportError::NameAllocation)?;
-        let base = format!(
-            "{}-{}-{VERSION_ID}",
-            filename_date_time(),
-            self.level.name
-        );
+        let base = format!("{}-{}-{VERSION_ID}", filename_date_time(), self.level.name);
         let name = crate::title::world_folder::available_file_name(&base, ".zip", |f| {
             dir.join(f).exists()
         })
@@ -1390,17 +1408,21 @@ impl Game<'_> {
             let options = zip::write::SimpleFileOptions::default();
             zip.start_file("system.txt", options)
                 .map_err(|e| e.to_string())?;
-            zip.write_all(system.as_bytes()).map_err(|e| e.to_string())?;
+            zip.write_all(system.as_bytes())
+                .map_err(|e| e.to_string())?;
             zip.start_file("metrics.json", options)
                 .map_err(|e| e.to_string())?;
-            zip.write_all(timing.as_bytes()).map_err(|e| e.to_string())?;
+            zip.write_all(timing.as_bytes())
+                .map_err(|e| e.to_string())?;
             Ok(())
         };
         let mut zip = zip::ZipWriter::new(
-            std::fs::File::create(dir.join(&name)).map_err(|e| PerfReportError::Write(e.to_string()))?,
+            std::fs::File::create(dir.join(&name))
+                .map_err(|e| PerfReportError::Write(e.to_string()))?,
         );
         write(&mut zip).map_err(PerfReportError::Write)?;
-        zip.finish().map_err(|e| PerfReportError::Write(e.to_string()))?;
+        zip.finish()
+            .map_err(|e| PerfReportError::Write(e.to_string()))?;
         Ok(name)
     }
 
@@ -1532,109 +1554,8 @@ impl Game<'_> {
 }
 
 #[cfg(test)]
-mod waypoint_icon_save_tests {
-    use super::*;
-    use crate::save::Level;
-
-    fn icon(style: &str, color: Option<i32>) -> Icon {
-        Icon {
-            style: Identifier::parse(style).unwrap(),
-            color,
-        }
-    }
-
-    #[test]
-    fn an_icon_set_by_waypoint_modify_survives_a_save_and_a_load() {
-        let mut level = Level::default();
-        Game::save_waypoint_icon(
-            &icon("minecraft:bowtie", Some(0x00FF_0000)),
-            &mut level.player_extra,
-        );
-        // The player's file: `locator_bar_icon` is `{style, color}`.
-        let saved = level.player_tag();
-        assert_eq!(
-            saved.get("locator_bar_icon"),
-            Some(&Tag::compound([
-                ("style", Tag::String("minecraft:bowtie".into())),
-                ("color", Tag::Int(0x00FF_0000)),
-            ]))
-        );
-        // Loaded again: the same icon.
-        assert_eq!(
-            Game::waypoint_icon_from_saved(Some(&saved)),
-            Some(icon("minecraft:bowtie", Some(0x00FF_0000)))
-        );
-    }
-
-    #[test]
-    fn a_style_alone_or_a_colour_alone_is_data_and_is_saved() {
-        let mut only_style = None;
-        Game::save_waypoint_icon(&icon("minecraft:bowtie", None), &mut only_style);
-        let tag = only_style.unwrap();
-        assert_eq!(
-            tag.get("locator_bar_icon"),
-            Some(&Tag::compound([(
-                "style",
-                Tag::String("minecraft:bowtie".into())
-            )]))
-        );
-        let mut only_color = None;
-        Game::save_waypoint_icon(&icon("minecraft:default", Some(7)), &mut only_color);
-        assert_eq!(
-            Game::waypoint_icon_from_saved(only_color.as_ref()),
-            Some(icon("minecraft:default", Some(7)))
-        );
-    }
-
-    #[test]
-    fn a_player_with_no_icon_saves_no_key_and_a_reset_takes_it_out() {
-        let mut level = Level::default();
-        assert!(level.player_tag().get("locator_bar_icon").is_none());
-        // The default icon on a player with no file writes nothing, not even a file.
-        Game::save_waypoint_icon(&Icon::default(), &mut level.player_extra);
-        assert!(level.player_extra.is_none());
-        Game::save_waypoint_icon(&icon("minecraft:default", Some(1)), &mut level.player_extra);
-        assert!(level.player_tag().get("locator_bar_icon").is_some());
-        // `/waypoint modify ... reset` leaves the default icon: the key goes.
-        Game::save_waypoint_icon(&Icon::default(), &mut level.player_extra);
-        assert!(level.player_tag().get("locator_bar_icon").is_none());
-    }
-
-    #[test]
-    fn a_save_without_the_key_or_with_a_broken_one_loads_the_default_icon() {
-        assert_eq!(Game::waypoint_icon_from_saved(None), None);
-        let none = Tag::compound([("Health", Tag::Float(20f32.to_bits()))]);
-        assert_eq!(Game::waypoint_icon_from_saved(Some(&none)), None);
-        // `style` is required by the codec.
-        let no_style =
-            Tag::compound([("locator_bar_icon", Tag::compound([("color", Tag::Int(5))]))]);
-        assert_eq!(Game::waypoint_icon_from_saved(Some(&no_style)), None);
-        // Invalid saved style text fails decode so loading falls back to the default icon.
-        for bad_style in ["minecraft:UPPER", "..:default", "bad style"] {
-            let bad = Tag::compound([(
-                "locator_bar_icon",
-                Tag::compound([
-                    ("style", Tag::String(bad_style.into())),
-                    ("color", Tag::Int(5)),
-                ]),
-            )]);
-            assert_eq!(
-                Game::waypoint_icon_from_saved(Some(&bad)),
-                None,
-                "invalid saved style {bad_style:?} should fall back to default"
-            );
-        }
-        // Unqualified saved style normalizes to the default namespace.
-        let unqualified = Tag::compound([(
-            "locator_bar_icon",
-            Tag::compound([("style", Tag::String("bowtie".into()))]),
-        )]);
-        assert_eq!(
-            Game::waypoint_icon_from_saved(Some(&unqualified)),
-            Some(icon("minecraft:bowtie", None))
-        );
-    }
-}
+#[path = "extra/waypoint_icon_save_tests.rs"]
+mod waypoint_icon_save_tests;
 
 #[cfg(test)]
 #[path = "spectate_tests.rs"]
@@ -1646,3 +1567,7 @@ mod perf_command_tests;
 
 #[cfg(test)]
 mod kick_selector_tests;
+
+#[cfg(test)]
+#[path = "waypoint_list_tests.rs"]
+mod waypoint_list_tests;

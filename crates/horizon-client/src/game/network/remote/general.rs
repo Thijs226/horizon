@@ -27,6 +27,8 @@ pub(in crate::game) struct RemoteGeneralEntity {
     pub previous_pitch: f32,
     pub velocity: [f64; 3],
     pub on_ground: bool,
+    /// The server's per-instance crosshair-pickable override; `None` uses the type's value.
+    pub pickable: Option<bool>,
     /// True once the initial `replace = true` attachment snapshot has arrived.
     pub ready: bool,
 }
@@ -112,6 +114,7 @@ impl RemoteGeneralEntities {
                 previous_pitch: spawn.pitch,
                 velocity: spawn.velocity,
                 on_ground: false,
+                pickable: None,
                 ready,
             },
         );
@@ -125,6 +128,13 @@ impl RemoteGeneralEntities {
         };
         row.velocity = velocity;
         true
+    }
+
+    /// Update the row's crosshair-pickable override from `SetEntityData`.
+    pub(in crate::game) fn set_pickable(&mut self, id: i32, pickable: bool) {
+        if let Some(row) = self.rows.get_mut(&id) {
+            row.pickable = Some(pickable);
+        }
     }
 
     /// Update the row's `on_ground` flag from a move/sync/teleport packet.
@@ -196,11 +206,13 @@ impl Game<'_> {
                 let position = spawn.position;
                 let kind = spawn.kind.clone();
                 let occupied = r.entities.contains_key(&id);
-                if !r.general_entities.spawn(spawn, occupied) {
+                if r.uuid_taken(id, uuid) || !r.general_entities.spawn(spawn, occupied) {
                     return;
                 }
                 r.lerps.remove(&id);
                 r.stepped.remove(&id);
+                r.glowing.remove(&id);
+                r.entity_uuids.insert(uuid, id);
                 r.entities.insert(
                     id,
                     Tracked {
@@ -353,8 +365,23 @@ mod tests {
                 }))
                 .unwrap();
                 game.end.step_remote_eyes();
-                assert_eq!(game.end.eye_motions().next().unwrap().1.x, 0.5);
+                assert_eq!(game.end.eye_motions().next().unwrap().2.x, 0.5);
                 assert!(!game.remote.as_ref().unwrap().general_entities.contains(7));
+                // The eye now owns UUID 8. A general spawn cannot claim it,
+                // but the replaced row's UUID 7 is available again.
+                let mut next = spawn_msg(8, "testmod:widget", position);
+                let send = |game: &mut Game<'_>, row| {
+                    game.remote_general_entity(
+                        &general_entity::encode(&Message::Spawn(row)).unwrap(),
+                    );
+                };
+                send(game, next.clone());
+                let remote = game.remote.as_ref().unwrap();
+                assert!(!remote.general_entities.contains(8));
+                assert_eq!(remote.entity_id_by_uuid(8), Some(7));
+                next.uuid = 7;
+                send(game, next);
+                assert!(game.remote.as_ref().unwrap().general_entities.contains(8));
             });
         });
     }

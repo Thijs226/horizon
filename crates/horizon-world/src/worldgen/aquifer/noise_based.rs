@@ -1,5 +1,5 @@
 //! Stateful 26.4 underground fluid and pressure selection.
-use super::{AquiferField, AquiferSamplers, FluidPicker, FluidStatus};
+use super::{AquiferField, AquiferSamplers, FluidPicker, FluidStatus, SurfaceLevels};
 use crate::registry::{BlockRegistry, BlockStateId};
 use horizon_core::{
     density::{SampleError, SamplerContext},
@@ -126,8 +126,8 @@ impl std::error::Error for AquiferError {}
 /// The 12 grid cells around one anchor, in vanilla's `x, y, z` loop order.
 #[derive(Clone, Copy)]
 struct Cells {
-    /// The cell's index in the grid's caches.
-    index: [u32; 12],
+    /// The cell's index in the grid's caches (padded to 16 so `& 15` slot indexing is branch-free).
+    index: [u32; 16],
     x: [i32; 12],
     y: [i32; 12],
     z: [i32; 12],
@@ -159,6 +159,8 @@ pub struct NoiseBasedAquifer<P, F, B> {
     surface_size: [i32; 2],
     surfaces: Vec<i32>,
     surface_extra: FxHashMap<i64, i32>,
+    /// `surface_extra` across chunks: see [`Self::share_surfaces`].
+    shared_surfaces: Option<std::sync::Arc<SurfaceLevels>>,
     /// The anchor `cells` holds, once all 12 of its cells are in the grid.
     anchor: Option<[i32; 3]>,
     /// The column `cells.horizontal` was computed for.
@@ -170,6 +172,7 @@ pub struct NoiseBasedAquifer<P, F, B> {
     fluid_bands: Vec<Option<FluidBand>>,
     skip_above_y: i32,
     schedule: bool,
+    dispatch: horizon_simd::closest::ClosestDispatch,
 }
 impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquifer<P, F, B> {
     /// The positional factory is the caller's aquifer factory, not the world's
@@ -237,6 +240,7 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
             surface_size: [0; 2],
             surfaces: Vec::new(),
             surface_extra: FxHashMap::default(),
+            shared_surfaces: None,
             // The common sea-to-lava sweep spans about ten 12-block bands.
             // A single-column query has no adjacent columns to reuse them.
             bands: if volume.sizes()[0] == 1 && volume.sizes()[2] == 1 {
@@ -247,7 +251,7 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
             anchor: None,
             column: [0; 2],
             cells: Cells {
-                index: [0; 12],
+                index: [0; 16],
                 x: [0; 12],
                 y: [0; 12],
                 z: [0; 12],
@@ -256,6 +260,7 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
             fluid_bands: Vec::new(),
             skip_above_y: 0,
             schedule: false,
+            dispatch: horizon_simd::closest::ClosestDispatch::detect(),
         };
         let max_surface = result
             .max_surface_level(
@@ -270,6 +275,12 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
         let skip_grid = max_surface.wrapping_add(12).div_euclid(12).wrapping_add(1);
         result.skip_above_y = skip_grid.wrapping_mul(12).wrapping_add(11).wrapping_sub(1);
         Ok(result)
+    }
+    /// Takes the levels of columns outside this aquifer's own grid from `levels` and leaves the
+    /// ones it computes there. Only for a chunk whose context has no world fields.
+    pub fn share_surfaces(mut self, levels: Option<std::sync::Arc<SurfaceLevels>>) -> Self {
+        self.shared_surfaces = levels;
+        self
     }
     /// Read-only diagnostic state; enumeration never populates a cache.
     pub fn cached_cells(&self) -> impl Iterator<Item = (i64, Option<FluidStatus>)> + '_ {
@@ -348,9 +359,19 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
         if let Some(level) = self.surface_extra.get(&key) {
             return Ok(*level);
         }
-        let level = self
-            .sample(AquiferField::SurfaceLevel, context, [sx, 0, sz])?
-            .floor() as i32;
+        let shared = self.shared_surfaces.as_ref().and_then(|s| s.get(qx, qz));
+        let level = match shared {
+            Some(level) => level,
+            None => {
+                let level = self
+                    .sample(AquiferField::SurfaceLevel, context, [sx, 0, sz])?
+                    .floor() as i32;
+                if let Some(shared) = &self.shared_surfaces {
+                    shared.insert(qx, qz, level);
+                }
+                level
+            }
+        };
         self.surface_extra.insert(key, level);
         Ok(level)
     }
@@ -510,13 +531,16 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
         Ok(())
     }
     /// Recomputes every cell's horizontal distance to `column`.
+    #[inline]
     fn measure_column(&mut self) {
         let [x, z] = self.column;
-        for i in 0..12 {
-            let ax = self.cells.x[i].wrapping_sub(x);
-            let az = self.cells.z[i].wrapping_sub(z);
-            self.cells.horizontal[i] = ax.wrapping_mul(ax).wrapping_add(az.wrapping_mul(az));
-        }
+        self.dispatch.horizontal_sq_12_i32(
+            &self.cells.x,
+            &self.cells.z,
+            x,
+            z,
+            &mut self.cells.horizontal,
+        );
     }
     #[inline(always)]
     fn status(
@@ -807,33 +831,15 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
     /// their grid indices, closest first.
     #[inline(always)]
     fn closest(&self, y: i32) -> ([i32; 4], [usize; 4]) {
-        let mut distances = [i32::MAX; 4];
-        let mut indices = [0usize; 4];
-        for i in 0..12 {
-            let ay = self.cells.y[i].wrapping_sub(y);
-            let distance = self.cells.horizontal[i].wrapping_add(ay.wrapping_mul(ay));
-            let index = self.cells.index[i] as usize;
-            // Equal distances insert before existing entries, as in vanilla.
-            if distance <= distances[0] {
-                distances = [distance, distances[0], distances[1], distances[2]];
-                indices = [index, indices[0], indices[1], indices[2]];
-            } else if distance <= distances[1] {
-                distances[3] = distances[2];
-                distances[2] = distances[1];
-                distances[1] = distance;
-                indices[3] = indices[2];
-                indices[2] = indices[1];
-                indices[1] = index;
-            } else if distance <= distances[2] {
-                distances[3] = distances[2];
-                distances[2] = distance;
-                indices[3] = indices[2];
-                indices[2] = index;
-            } else if distance <= distances[3] {
-                distances[3] = distance;
-                indices[3] = index;
-            }
-        }
+        let (distances, slots) =
+            self.dispatch
+                .closest4_12_i32(&self.cells.y, &self.cells.horizontal, y);
+        let indices = [
+            self.cells.index[(slots[0] & 15) as usize] as usize,
+            self.cells.index[(slots[1] & 15) as usize] as usize,
+            self.cells.index[(slots[2] & 15) as usize] as usize,
+            self.cells.index[(slots[3] & 15) as usize] as usize,
+        ];
         (distances, indices)
     }
     /// The block's substance from its 4 closest cells.
@@ -911,7 +917,7 @@ mod tests {
     use std::sync::Arc;
 
     /// States as `(name, level)`; each name's first state is its default.
-    fn registry(states: &[(&str, &str)]) -> BlockRegistry {
+    pub(super) fn registry(states: &[(&str, &str)]) -> BlockRegistry {
         let mut defaults = Vec::new();
         for (id, (name, _)) in states.iter().enumerate() {
             if !defaults.iter().any(|(n, _)| n == name) {
@@ -938,7 +944,7 @@ mod tests {
         ]))
         .unwrap()
     }
-    const STATES: [(&str, &str); 10] = [
+    pub(super) const STATES: [(&str, &str); 10] = [
         ("minecraft:stone", ""),
         ("minecraft:water", "0"),
         ("minecraft:water", "3"),
@@ -1022,7 +1028,7 @@ mod tests {
         h ^= h >> 13;
         h >> 8
     }
-    fn samplers() -> AquiferSamplers {
+    pub(super) fn samplers() -> AquiferSamplers {
         let pattern =
             |salt, base, span| Arc::new(Pattern { salt, base, span }) as Arc<dyn DensitySampler>;
         // AquiferField::ALL order: barrier, floodedness, spread, lava,
@@ -1438,3 +1444,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "noise_based_tests.rs"]
+mod tie_tests;

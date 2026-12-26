@@ -23,22 +23,39 @@ pub enum Signature {
 /// `SHA1withRSA` over the property's value bytes, the signature base64
 /// decoded. No signature is unsigned; a signature no key vouches for —
 /// including while the keys are pending or missing, when the set is empty —
-/// is invalid, never signed on presence alone.
+/// is invalid, never signed on presence alone. The answer is remembered while `keys` stay the
+/// same: a frame asks for every mannequin in the level, and RSA costs far more than the rest.
 pub fn verify_property(value: &str, signature: Option<&str>, keys: &[RsaPublicKey]) -> Signature {
     let Some(signature) = signature else {
         return Signature::Unsigned;
     };
-    let Some(signature) = base64_decode(signature) else {
+    if keys.is_empty() {
         return Signature::Invalid;
-    };
-    if keys
-        .iter()
-        .any(|k| k.verify(SignatureHash::Sha1, value.as_bytes(), &signature))
-    {
-        Signature::Signed
-    } else {
-        Signature::Invalid
     }
+    let key = (value.to_owned(), signature.to_owned());
+    let known = VERIFIED.with_borrow_mut(|(by, known)| {
+        if by != keys {
+            *by = keys.to_vec();
+            *known = SkinMemo::default();
+        }
+        known.get(&key).copied()
+    });
+    if let Some(known) = known {
+        return known;
+    }
+    let state = match base64_decode(signature) {
+        Some(signature)
+            if keys
+                .iter()
+                .any(|k| k.verify(SignatureHash::Sha1, value.as_bytes(), &signature)) =>
+        {
+            Signature::Signed
+        }
+        _ => Signature::Invalid,
+    };
+    let bytes = key.0.capacity() + key.1.capacity();
+    VERIFIED.with_borrow_mut(|(_, known)| known.remember(key, state, bytes));
+    state
 }
 
 static PROPERTY_KEYS: std::sync::OnceLock<Vec<RsaPublicKey>> = std::sync::OnceLock::new();
@@ -207,6 +224,11 @@ thread_local! {
         std::cell::RefCell::default();
     static LOCATIONS: std::cell::RefCell<SkinMemo<(String, String), String>> =
         std::cell::RefCell::default();
+    /// What `verify_property` answered for a `(value, signature)`, and the keys it asked.
+    static VERIFIED: std::cell::RefCell<(
+        Vec<RsaPublicKey>,
+        SkinMemo<(String, String), Signature>,
+    )> = std::cell::RefCell::default();
 }
 
 /// [`unpack`] with [`texture_uris`], remembered by the payload. A frame resolves every drawn
@@ -360,9 +382,8 @@ pub fn services_profile_textures(profile: &serde_json::Value) -> Textures {
 /// the same `properties` list, held as a compound. A name-only profile (a
 /// string tag) has no properties and no skin URL.
 pub fn profile_skin_url_nbt(profile: &horizon_core::nbt::Tag) -> Option<String> {
-    let properties = match profile.get("properties")? {
-        horizon_core::nbt::Tag::List(list) => list,
-        _ => return None,
+    let horizon_core::nbt::Tag::List(properties) = profile.get("properties")? else {
+        return None;
     };
     let value = properties.iter().find_map(|p| {
         let name = nbt_text(p.get("name"))?;
@@ -1355,7 +1376,6 @@ pub fn process_skin(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
 
 /// The first answer of `processors` of the skin's 64×64 length; one that panics is asked no more.
 fn processed(processors: &[Processor], width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
-    use std::sync::atomic::Ordering;
     processors.iter().find_map(|p| {
         if p.failed.load(Ordering::Relaxed) {
             return None;
@@ -2920,9 +2940,7 @@ mod tests {
     }
 
     #[test]
-    fn sha1_and_base64() {
-        let hex: String = sha1(b"abc").iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(hex, "a9993e364706816aba3e25717850c26c9cd0d89d");
+    fn base64_and_texture_hash() {
         assert_eq!(base64_decode("aGk=").unwrap(), b"hi");
         assert_eq!(base64_decode("aGk").unwrap(), b"hi");
         assert!(base64_decode("a").is_none());
@@ -3004,7 +3022,7 @@ mod tests {
     #[test]
     fn a_textures_signature_verifies_against_the_property_keys() {
         use base64::Engine;
-        use horizon_protocol::rsa::{RsaPrivateKey, SignatureHash};
+        use horizon_protocol::rsa::RsaPrivateKey;
         let key = RsaPrivateKey::generate(1024).unwrap();
         let value = super::pack(&super::Textures {
             skin: Some("https://textures.minecraft.net/texture/skin1".into()),
@@ -3057,13 +3075,50 @@ mod tests {
         );
     }
 
+    /// The remembered answer belongs to the keys that gave it: other keys judge the same
+    /// property afresh, both ways.
+    #[test]
+    fn a_remembered_signature_does_not_outlive_its_keys() {
+        use base64::Engine;
+        use horizon_protocol::rsa::RsaPrivateKey;
+        let key = RsaPrivateKey::generate(1024).unwrap();
+        let other = RsaPrivateKey::generate(1024).unwrap();
+        let signature = base64::engine::general_purpose::STANDARD
+            .encode(key.sign(SignatureHash::Sha1, b"value").unwrap());
+        let key_again = key.public.clone();
+        for (keys, expected) in [
+            (vec![], super::Signature::Invalid),
+            (vec![key.public.clone()], super::Signature::Signed),
+            (vec![other.public.clone()], super::Signature::Invalid),
+            (vec![other.public, key.public], super::Signature::Signed),
+        ] {
+            for _ in 0..2 {
+                assert_eq!(
+                    super::verify_property("value", Some(&signature), &keys),
+                    expected
+                );
+            }
+        }
+        // A repeated question is answered from memory, without asking RSA again: plant an
+        // answer the check never gives for a signed property, and it comes back.
+        let keys = [key_again];
+        let ask = || super::verify_property("value", Some(&signature), &keys);
+        assert_eq!(ask(), super::Signature::Signed);
+        super::VERIFIED.with_borrow_mut(|(_, known)| {
+            let asked = ("value".to_owned(), signature.clone());
+            assert_eq!(known.get(&asked), Some(&super::Signature::Signed));
+            known.remember(asked, super::Signature::Unsigned, 0);
+        });
+        assert_eq!(ask(), super::Signature::Unsigned);
+    }
+
     /// A remote profile whose `textures` signature the property keys do not
     /// vouch for resolves to the default skin under a secure lookup, while
     /// the same payload validly signed resolves whole.
     #[test]
     fn a_forged_textures_signature_resolves_to_the_default_skin() {
         use base64::Engine;
-        use horizon_protocol::rsa::{RsaPrivateKey, SignatureHash};
+        use horizon_protocol::rsa::RsaPrivateKey;
         let key = RsaPrivateKey::generate(1024).unwrap();
         let other = RsaPrivateKey::generate(1024).unwrap();
         let value = super::pack(&super::Textures {
@@ -3235,7 +3290,6 @@ mod tests {
     #[ignore = "daily"]
     fn a_failed_download_is_retried_after_the_wait() {
         use std::io::{BufRead, BufReader, Write};
-        use std::sync::atomic::{AtomicUsize, Ordering};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let body = png([1, 2, 3, 4]);
@@ -3595,8 +3649,6 @@ mod download_bound_tests {
 #[cfg(test)]
 mod processor_tests {
     use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Answer(Option<usize>);
     impl mod_api::SkinProcessor for Answer {

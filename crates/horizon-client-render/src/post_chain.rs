@@ -969,7 +969,6 @@ impl PostEffects {
     }
 
     /// A pass over the resources' own GLSL (`PostChain.createPass`).
-    #[allow(clippy::too_many_arguments)]
     fn translated_pass(
         root: &ResourceSource,
         device: &wgpu::Device,
@@ -1287,7 +1286,6 @@ impl PostEffects {
     /// depth buffer, for a pass that reads the depth of `minecraft:main` (it must
     /// allow `TEXTURE_BINDING`; without it that depth reads as 1). Returns whether
     /// any chain ran.
-    #[allow(clippy::too_many_arguments)]
     pub fn apply(
         &mut self,
         device: &wgpu::Device,
@@ -1555,7 +1553,6 @@ impl PostEffects {
         pass.draw(0..3, 0..1);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_chain(
         &mut self,
         device: &wgpu::Device,
@@ -1634,7 +1631,6 @@ impl PostEffects {
                 encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("Post effect depth clear"),
                     timestamp_writes: timing.as_deref_mut().and_then(|t| t.writes("Post clear")),
-                    color_attachments: &[],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view,
                         depth_ops: Some(wgpu::Operations {
@@ -1726,7 +1722,6 @@ impl PostEffects {
     }
 
     /// `PostPass.addToFrame`'s execution for a translated pass.
-    #[allow(clippy::too_many_arguments)]
     fn draw_translated(
         &self,
         device: &wgpu::Device,
@@ -1813,7 +1808,6 @@ impl PostEffects {
     }
 
     /// `PostPass.addToFrame`'s execution: one fullscreen triangle.
-    #[allow(clippy::too_many_arguments)]
     fn run_pass(
         &mut self,
         device: &wgpu::Device,
@@ -2485,8 +2479,6 @@ mod tests {
         );
         let mut encoder = device.create_command_encoder(&Default::default());
         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: None,
-            color_attachments: &[],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &depth_view,
                 depth_ops: Some(wgpu::Operations {
@@ -2569,7 +2561,7 @@ mod tests {
             return;
         };
         let json = INVERT_THEN_BLIT
-            .replacen("minecraft:core/screenquad", "minecraft:core/quad", 1)
+            .replacen("minecraft:core/screentriangle", "minecraft:core/quad", 1)
             .replace("minecraft:post/invert", "minecraft:post/mod_tint")
             .replace("[1.0, 0.0, 0.5, 1.0]", "[1, 1, 1, 1]");
         let root = scratch("mod_first", &json);

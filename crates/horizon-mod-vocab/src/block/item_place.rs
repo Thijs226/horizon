@@ -16,6 +16,34 @@ use crate::{
 };
 use std::{fmt::Debug, marker::PhantomData};
 
+/// A stack's place in a mod's own storage: [`ItemPlace::Mod`]'s parts, where only such a place is
+/// asked for (`InventorySlot::place`).
+// no wire: only native inventory slots answer it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct ModPlace {
+    /// The place provider's registered name.
+    pub provider: &'static str,
+    /// The provider's own key for the place.
+    pub key: u64,
+}
+
+impl ModPlace {
+    /// The place `key` of the provider registered as `provider`.
+    pub fn new(provider: &'static str, key: u64) -> Self {
+        Self { provider, key }
+    }
+}
+
+impl From<ModPlace> for ItemPlace {
+    fn from(place: ModPlace) -> Self {
+        Self::Mod {
+            provider: place.provider,
+            key: place.key,
+        }
+    }
+}
+
 /// Where a stack lives.
 // no wire: preserves stable explicit variant tags (Equipment is 9) and interns Mod.provider into a bounded static string.
 #[non_exhaustive]
@@ -315,16 +343,36 @@ pub struct ItemCapabilityKey<T: ?Sized + 'static> {
     /// Asked only when neither a provider nor the game answered: another key's answer, adapted
     /// to this one (the 32-bit and 64-bit item energy keys' views of each other).
     pub(crate) fallback: Option<fn(&mut dyn ServerHost, &ItemPlace) -> Option<Capability<T>>>,
+    /// For a key made with [`Self::extension`]: how its providers cross between native and wasm
+    /// mods.
+    pub(crate) crossing: Option<crate::parts::ItemCrossing<T>>,
     pub(crate) handler: PhantomData<fn() -> Box<T>>,
 }
 
+impl<T: ?Sized + crate::Extension> ItemCapabilityKey<T> {
+    /// A mod's own item capability whose handler trait is marked `#[mod_api::extension]`,
+    /// answered across native and wasm mods as
+    /// [`CapabilityKey::extension`](crate::CapabilityKey::extension) is.
+    pub const fn extension(name: &'static str) -> Self {
+        Self {
+            name,
+            default: None,
+            fallback: None,
+            crossing: Some(crate::parts::ItemCrossing::item()),
+            handler: PhantomData,
+        }
+    }
+}
+
 impl<T: ?Sized + 'static> ItemCapabilityKey<T> {
-    /// A mod's own item capability, answered only by the parts registered for it.
+    /// A mod's own item capability, answered only by the parts registered for it, for mods of
+    /// their own target and wasm group ([`Self::extension`] for one answered across them).
     pub const fn new(name: &'static str) -> Self {
         Self {
             name,
             default: None,
             fallback: None,
+            crossing: None,
             handler: PhantomData,
         }
     }
@@ -334,8 +382,11 @@ impl<T: ?Sized + 'static> ItemCapabilityKey<T> {
     /// on the client alike) when it needs no place, stack or transaction, as NeoForge's
     /// `ItemCapability` registration is by item. It answers for the type: a provider may still
     /// give nothing for one stack. A game default that reads the stack itself ([`ITEM_ITEMS`]'s
-    /// container slots) is not counted. An item energy key counts its 32-bit or 64-bit twin's
-    /// coverage too, as its lookup falls back to the twin.
+    /// bundle contents) is not counted. Vanilla shulker box items are counted by type, as
+    /// buckets are for [`ITEM_FLUIDS`](crate::ITEM_FLUIDS), and a declared `item_container`
+    /// by its registration, without evaluating its slot callback. [`ITEM_STORAGE`](crate::ITEM_STORAGE)
+    /// counts [`ITEM_ITEMS`]' coverage too, as its default wraps those slots. An item energy key counts its 32-bit
+    /// or 64-bit twin's coverage too, as its lookup falls back to the twin.
     pub fn covers(&self, host: &dyn crate::Host, item: crate::ItemKey) -> bool {
         item_capability_covers(host, self.name, item)
             || crate::item::long_energy_capability::energy_twin(self.name)
@@ -350,13 +401,28 @@ fn item_capability_covers(host: &dyn crate::Host, name: &str, item: crate::ItemK
         .is_some()
         || crate::content::registry_keys::item_id(item).is_some_and(|id| {
             crate::parts::installation::builtin_item_capability_registered(name, id)
+                // A declared `item_container` answers ITEM_ITEMS by type, and so
+                // ITEM_STORAGE through its default; its dynamic slot callback is
+                // not evaluated to ask.
+                || ((name == ITEM_ITEMS.name || name == crate::ITEM_STORAGE.name)
+                    && crate::parts::DefaultCapabilitiesCapabilityProviders::item_container_provider(
+                        host.capability_providers(),
+                        id,
+                        &mut 0,
+                    )
+                    .is_some())
         })
+        // ITEM_STORAGE's default wraps ITEM_ITEMS, so a slot-only provider answers
+        // by kind too.
+        || crate::item::storage::item_default_source(name)
+            .is_some_and(|source| item_capability_covers(host, source, item))
 }
 
 /// Items held by an item, as NeoForge 26.3's `Capabilities.Item.ITEM`: a handler for the item at
 /// one place, whose changes rewrite the item there with an [`exchange`](ItemPlace::exchange) of
 /// one, so from a stack of more than one the changed item splits off. The game answers it for an item with `item_container`
-/// slots, kept in its `minecraft:container`, or `minecraft:bundle_contents`.
+/// slots, kept in its `minecraft:container`, for a vanilla shulker box item (27 slots in that
+/// same component), or `minecraft:bundle_contents`.
 pub const ITEM_ITEMS: ItemCapabilityKey<dyn ResourceHandler<ItemResource>> = ItemCapabilityKey {
     name: "horizon:item_items",
     default: Some(|host, place, stack| {
@@ -368,8 +434,36 @@ pub const ITEM_ITEMS: ItemCapabilityKey<dyn ResourceHandler<ItemResource>> = Ite
         }
     }),
     fallback: None,
+    crossing: None,
     handler: PhantomData,
 };
+
+/// Vanilla shulker box item ids: the uncoloured box and its sixteen colours.
+const SHULKER_BOX_IDS: [&str; 17] = [
+    "minecraft:shulker_box",
+    "minecraft:white_shulker_box",
+    "minecraft:orange_shulker_box",
+    "minecraft:magenta_shulker_box",
+    "minecraft:light_blue_shulker_box",
+    "minecraft:yellow_shulker_box",
+    "minecraft:lime_shulker_box",
+    "minecraft:pink_shulker_box",
+    "minecraft:gray_shulker_box",
+    "minecraft:light_gray_shulker_box",
+    "minecraft:cyan_shulker_box",
+    "minecraft:purple_shulker_box",
+    "minecraft:blue_shulker_box",
+    "minecraft:brown_shulker_box",
+    "minecraft:green_shulker_box",
+    "minecraft:red_shulker_box",
+    "minecraft:black_shulker_box",
+];
+
+/// Type-only coverage for the game's [`ITEM_ITEMS`] default on vanilla shulker box items.
+/// A mod item whose id merely ends in `shulker_box` is not one of them.
+pub(crate) fn builtin_item_items(item: &str) -> bool {
+    SHULKER_BOX_IDS.contains(&item)
+}
 
 /// The game's own [`ITEM_ITEMS`] for the item at `.0`, over the `item_container` helpers.
 struct GameItemItems(ItemPlace);
@@ -386,10 +480,14 @@ impl GameItemItems {
         &self,
         host: &mut dyn ServerHost,
         tx: &Transaction,
+        held: &ItemStack,
         changed: &ItemStack,
         moved: u32,
     ) -> u32 {
-        match self.0.exchange(host, tx, &ItemResource::of(changed), 1) {
+        match self
+            .0
+            .exchange_expected(host, tx, &ItemResource::of(changed), 1, Some(held))
+        {
             1 => moved,
             _ => 0,
         }
@@ -428,15 +526,17 @@ impl ResourceHandler<ItemResource> for GameItemItems {
         let Some(offer) = resource.to_stack(amount) else {
             return 0;
         };
-        let Some((went, changed)) = self.0.stack(host).and_then(|held| {
-            backend_of(&*host)
-                .and_then(|backend| backend.item_container_insert_slot(&held, index, &offer))
-        }) else {
+        let Some(held) = self.0.stack(host) else {
+            return 0;
+        };
+        let Some((went, changed)) = backend_of(&*host)
+            .and_then(|backend| backend.item_container_insert_slot(&held, index, &offer))
+        else {
             return 0;
         };
         match went {
             0 => 0,
-            went => self.rewrite(host, tx, &changed, went.min(amount)),
+            went => self.rewrite(host, tx, &held, &changed, went.min(amount)),
         }
     }
     fn extract(
@@ -447,19 +547,18 @@ impl ResourceHandler<ItemResource> for GameItemItems {
         resource: &ItemResource,
         amount: u32,
     ) -> u32 {
-        if !self
-            .slot(host, index)
-            .is_some_and(|held| resource.matches(&held))
-        {
-            return 0;
-        }
-        let Some((Some(out), changed)) = self.0.stack(host).and_then(|held| {
-            backend_of(&*host)
-                .and_then(|backend| backend.item_container_extract(&held, index, amount))
-        }) else {
+        let Some(held) = self.0.stack(host) else {
             return 0;
         };
-        self.rewrite(host, tx, &changed, out.count().min(amount))
+        let Some((Some(out), changed)) = backend_of(&*host)
+            .and_then(|backend| backend.item_container_extract(&held, index, amount))
+        else {
+            return 0;
+        };
+        if !resource.matches(&out) {
+            return 0;
+        }
+        self.rewrite(host, tx, &held, &changed, out.count().min(amount))
     }
 }
 
@@ -616,9 +715,23 @@ impl ItemPlace {
         resource: &ItemResource,
         amount: u32,
     ) -> u32 {
-        let _ = tx;
+        self.exchange_expected(host, tx, resource, amount, None)
+    }
+
+    // A provider can change the place between computing a container edit and applying it.
+    fn exchange_expected(
+        &self,
+        host: &mut dyn ServerHost,
+        _tx: &Transaction,
+        resource: &ItemResource,
+        amount: u32,
+        expected: Option<&ItemStack>,
+    ) -> u32 {
         let swap = |host: &mut dyn ServerHost, tx: &Transaction| {
             let old = self.resource(host).ok_or(())?;
+            if expected.is_some_and(|stack| !old.matches(stack)) {
+                return Err(());
+            }
             let out = self.extract(host, tx, &old, amount);
             match out == amount && self.insert(host, tx, resource, out) == out {
                 true => Ok(out),
@@ -797,7 +910,13 @@ impl ItemPlace {
             }
             ItemPlace::Nested { parent, slot } => {
                 let handler = parent.capability(host, &ITEM_ITEMS).ok_or(())?;
-                through(handler, host, tx, *slot, spills)
+                let moved = through(handler, host, tx, *slot, spills)?;
+                if moved > 0
+                    && let Some(backend) = backend_mut_of(host)
+                {
+                    backend.notice_place_write(self, tx);
+                }
+                Ok(moved)
             }
             // The game's own write spreads; a strict one goes through the entity's handler.
             ItemPlace::EntitySlot { entity, slot } if !spills => {
@@ -849,6 +968,11 @@ impl ItemPlace {
                 if moved > amount {
                     warn_broken(Some(owner), self);
                     return Err(());
+                }
+                if moved > 0
+                    && let Some(backend) = backend_mut_of(host)
+                {
+                    backend.notice_place_write(self, tx);
                 }
                 Ok(moved)
             }
@@ -966,7 +1090,7 @@ impl ItemPlace {
                         .then(|| table.item_provider(key.name, stack.item(), index))
                         .flatten()
                 },
-                crate::ItemProviderOf::get::<T>,
+                |provider| provider.get::<T>(key.crossing.as_ref()),
                 |provider, host| provider.provide(host, self),
                 |host| {
                     game = key.default.and_then(|default| default(host, self, &stack));

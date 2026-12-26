@@ -1,3 +1,4 @@
+mod anticheat_clock_tests;
 mod anticheat_lag_alerts_tests;
 mod anticheat_stream_tests;
 mod block_send_bench;
@@ -16,9 +17,12 @@ mod gravity_floating_tests;
 mod ground_claim_tests;
 mod heard_packet_tests;
 mod impulse_grace_tests;
+mod insta_mine_drain_tests;
+mod joined_tests;
 mod lag_credit_tests;
 mod latency_tick_tests;
 mod leave_line_tests;
+mod live_distance_tests;
 mod live_player_limit_tests;
 mod main_hand_tests;
 mod may_fly_float_tests;
@@ -31,9 +35,11 @@ mod pending_move_tests;
 mod player_override_respawn_tests;
 mod pong_tests;
 mod provenance_tests;
+mod region_player_tests;
 mod shadow_score_tests;
 mod skin_outer_layer_tests;
 mod sound_tests;
+mod tab_sync_tests;
 mod terrain_send_bench;
 mod terrain_view_tests;
 mod timer_stall_tests;
@@ -43,6 +49,31 @@ use super::*;
 use crate::fast_hash::FxHashSet;
 use crate::lan::{Body, Holding, Joined, PlayerSender, flush_all};
 use std::sync::{Arc, atomic::Ordering};
+
+fn make_ctx<'a>(
+    world: &'a mut World,
+    next_entity: &'a mut u32,
+    border: &'a crate::worldborder::WorldBorder,
+) -> TickCtx<'a> {
+    TickCtx {
+        sea_level: 63,
+        world,
+        entities: &[],
+        next_entity,
+        spawn: [0.5, 64.0, 0.5],
+        spawn_angle: [0.0; 2],
+        spawn_dimension: "minecraft:overworld",
+        difficulty: 2,
+        difficulty_locked: false,
+        clock_rate: 1.0,
+        tick_rate: 20.0,
+        tick_frozen: false,
+        tick_steps: Default::default(),
+        collision: None,
+        border,
+        streaming: None,
+    }
+}
 
 pub(crate) fn add_broadcast_test_guest(
     hub: &mut Hub,
@@ -218,6 +249,64 @@ fn light_broadcast_reaches_direct_holders_once_in_order() {
     assert!(second_rx.try_recv().is_err());
 }
 
+/// On a level with a chunk alias each player holds a chunk at their own alias of it: a block, light
+/// or bulk change reaches them all, whether it was logged at the stored position (a random tick) or
+/// at another player's alias (a placed block).
+#[test]
+fn changes_reach_players_holding_the_chunk_at_another_alias() {
+    use horizon_protocol::ids::play::clientbound::{
+        BLOCK_UPDATE, LEVEL_CHUNK_WITH_LIGHT, LIGHT_UPDATE,
+    };
+    let (mut hub, first) = hub_with_a_guest();
+    let second = add_broadcast_test_guest(&mut hub, 2);
+    let alias = horizon_core::chunk_alias::LevelAlias::new(Some(Arc::new(
+        horizon_core::chunk_alias::RepeatX(64),
+    )));
+    hub.level_alias = alias.clone();
+    // One beside the stored chunk, one a period east of it.
+    for (i, lap) in [(0, 0), (1, 1)] {
+        hub.guests.update(i, |g| {
+            g.position = [f64::from(lap * 1024) + 5.5, 64.0, 5.5];
+            g.sent_chunks.insert((lap * 64, 0));
+        });
+    }
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    world.set_alias(alias);
+    let mut chunk = Chunk::empty(0, 0);
+    chunk.lit = true;
+    world.chunks.insert((0, 0), Arc::new(chunk));
+    let ids = |rx: &std::sync::mpsc::Receiver<crate::lan::Out>| {
+        let mut ids = Vec::new();
+        while let Ok(out) = rx.try_recv() {
+            if let crate::lan::Out::Packet(body) = out {
+                ids.push(horizon_protocol::buf::Reader::new(&body).varint().unwrap());
+            }
+        }
+        ids
+    };
+    for x in [1, 1025] {
+        world.block_log = Some(vec![(x, 64, 3)]);
+        hub.broadcast_block_changes(&mut world);
+        for rx in [&first, &second] {
+            assert_eq!(ids(rx), [BLOCK_UPDATE], "a block changed at {x}");
+        }
+    }
+    world.light_log = Some(
+        [((0, 0), crate::section_mask::SectionMask::single(2))]
+            .into_iter()
+            .collect(),
+    );
+    hub.broadcast_light_changes(&mut world);
+    for rx in [&first, &second] {
+        assert_eq!(ids(rx), [LIGHT_UPDATE]);
+    }
+    world.bulk_log.insert((0, 0));
+    hub.broadcast_block_changes(&mut world);
+    for rx in [&first, &second] {
+        assert_eq!(ids(rx), [LEVEL_CHUNK_WITH_LIGHT]);
+    }
+}
+
 /// Queued one-shot fields wait out a change nobody sees, go in one built tag to
 /// every viewer, and are not sent again; a column sent whole doesn't lose them.
 #[test]
@@ -377,6 +466,22 @@ fn a_glide_ended_this_tick_reaches_its_client_a_tick_later() {
     );
 }
 
+fn guest_motion() -> Option<crate::motion::PlayerMotion> {
+    let root = std::env::var_os("HORIZON_TEST_RESOURCES")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../.local/horizon-client")
+                .join(horizon_core::VANILLA_VERSION)
+        });
+    if !root.join("movement-properties.nbt").exists() {
+        return None;
+    }
+    let assets = crate::assets::Assets::load(&root).unwrap();
+    let resources = crate::motion::MotionResources::load(&root, &assets).unwrap();
+    Some(crate::motion::PlayerMotion::new(&resources, horizon_core::geometry::Vec3::ZERO).unwrap())
+}
+
 /// A mod-held pose (`EntityRef::set_pose` with `hold`) outranks the glide-end delay in
 /// `own_pose`: landing from a glide while held publishes the held pose (what the watchers
 /// already see), not one tick of `FallFlying`, and the glide-end marker is still consumed.
@@ -402,20 +507,9 @@ fn a_held_pose_outranks_the_glide_end_pose_for_its_owner() {
         }
         sent
     }
-    let root = std::env::var_os("HORIZON_TEST_RESOURCES")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../.local/horizon-client")
-                .join(horizon_core::VANILLA_VERSION)
-        });
-    if !root.join("movement-properties.nbt").exists() {
+    let Some(mut body) = guest_motion() else {
         return;
-    }
-    let assets = crate::assets::Assets::load(&root).unwrap();
-    let resources = crate::motion::MotionResources::load(&root, &assets).unwrap();
-    let mut body =
-        crate::motion::PlayerMotion::new(&resources, horizon_core::geometry::Vec3::ZERO).unwrap();
+    };
     body.set_held_pose(Pose::Crouching, true).unwrap();
     let (mut hub, rx) = hub_with_a_guest();
     hub.guests.update(0, |g| g.motion = Some(Box::new(body)));
@@ -612,24 +706,7 @@ fn self_pose_wire_lifecycle_preserves_existing_publishers() {
     let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
     let mut next_entity = 2;
     let border = crate::worldborder::WorldBorder::default();
-    let ctx = TickCtx {
-        sea_level: 63,
-        world: &mut world,
-        entities: &[],
-        next_entity: &mut next_entity,
-        spawn: [0.5, 64.0, 0.5],
-        spawn_angle: [0.0; 2],
-        spawn_dimension: "minecraft:overworld",
-        difficulty: 2,
-        difficulty_locked: false,
-        clock_rate: 1.0,
-        tick_rate: 20.0,
-        tick_frozen: false,
-        tick_steps: Default::default(),
-        collision: None,
-        border: &border,
-        streaming: None,
-    };
+    let ctx = make_ctx(&mut world, &mut next_entity, &border);
     hub.change_level(0, [100.5, 49.0, 0.5], 0.0, None, false, 0, &ctx);
     assert_eq!(drain(&rx).1, [3]);
     assert_eq!(hub.guests[0].sent_pose, Pose::Crouching);
@@ -652,6 +729,45 @@ fn self_pose_wire_lifecycle_preserves_existing_publishers() {
     );
     hub.sync_player_state(0);
     assert!(drain(&rx).0.is_empty());
+}
+
+#[test]
+fn refused_creative_edit_sends_the_authoritative_inventory() {
+    use horizon_protocol::{
+        buf::Reader,
+        item::{Component, Stack, component},
+        registry::Ids,
+    };
+    let mut sync = SyncData::empty();
+    sync.builtin.registries.insert(
+        "minecraft:item".into(),
+        Ids::from_names(vec!["minecraft:air".into(), "minecraft:stone".into()]),
+    );
+    sync.builtin.registries.insert(
+        "minecraft:data_component_type".into(),
+        Ids::from_names(component::NAMES.iter().map(|n| n.to_string()).collect()),
+    );
+    let (mut hub, rx) = hub_with_sync(sync);
+    hub.guests.update(0, |g| {
+        g.game_mode = crate::lan::guest::CREATIVE;
+        g.set_menu_slot(36, Some(crate::items::ItemStack::new("minecraft:stone", 4)));
+    });
+    let mut edit = Stack::new(1, 1);
+    edit.added
+        .push((component::ENCHANTABLE, Component::Raw(vec![0])));
+    assert!(hub.stack_from_network(0, &edit).is_none());
+    let crate::lan::Out::Packet(body) = rx.try_recv().unwrap() else {
+        panic!("expected inventory correction")
+    };
+    let mut r = Reader::new(&body);
+    let play::Clientbound::ContainerSetContent(packet) =
+        play::Clientbound::decode(r.varint().unwrap(), r.rest()).unwrap()
+    else {
+        panic!("expected server slots")
+    };
+    assert_eq!(packet.container, 0);
+    assert_eq!(packet.items[36], Some(Stack::new(1, 4)));
+    assert_eq!(hub.guests[0].menu_slot(36).unwrap().count, 4);
 }
 
 /// A hub with one placed guest, the speed effect registered, and what the
@@ -680,9 +796,9 @@ fn spawn_info_carries_the_previous_game_mode() {
 fn modprofile_guest_tree_survives_refresh_with_permissions() {
     for level in 0..=4 {
         let mut sync = SyncData::empty();
-        sync.commands = Some(crate::lan::commands::CommandTree {
-            root: serde_json::json!({"type":"root","children":{}}),
-        });
+        sync.commands = Some(crate::lan::commands::CommandTree::from_report(
+            serde_json::json!({"type":"root","children":{}}),
+        ));
         let (mut hub, rx) = hub_with_sync(sync);
         hub.guests.update(0, |guest| guest.permission = level);
         for refresh in [false, true] {
@@ -740,9 +856,9 @@ fn modprofile_guest_tree_survives_refresh_with_permissions() {
 #[test]
 fn registered_bool_rule_reaches_guest_commands() {
     let mut sync = SyncData::empty();
-    sync.commands = Some(crate::lan::commands::CommandTree {
-        root: serde_json::json!({"type":"root","children":{"gamerule":{"type":"literal","permissions":{"permission":{"level":"gamemasters"}}}}}),
-    });
+    sync.commands = Some(crate::lan::commands::CommandTree::from_report(
+        serde_json::json!({"type":"root","children":{"gamerule":{"type":"literal","permissions":{"permission":{"level":"gamemasters"}}}}}),
+    ));
     sync.builtin.registries.insert(
         "minecraft:command_argument_type".into(),
         horizon_protocol::registry::Ids::from_names(
@@ -800,12 +916,12 @@ fn registered_bool_rule_reaches_guest_commands() {
 #[test]
 fn guest_rule_tree_comes_from_session_registry() {
     let mut sync = SyncData::empty();
-    sync.commands = Some(crate::lan::commands::CommandTree {
-        root: serde_json::json!({"type":"root", "children": {
+    sync.commands = Some(crate::lan::commands::CommandTree::from_report(
+        serde_json::json!({"type":"root", "children": {
             "gamerule": {"type":"literal", "permissions":{"permission":{"level":"gamemasters"}},
                 "children":{"stale_rule":{"type":"literal"}}}
         }}),
-    });
+    ));
     sync.builtin.registries.insert(
         "minecraft:command_argument_type".into(),
         horizon_protocol::registry::Ids::from_names(
@@ -931,6 +1047,96 @@ fn guest_rule_tree_comes_from_session_registry() {
     assert!(Arc::ptr_eq(&registry, &hub.rule_registry));
 }
 
+/// A display score reaches only the viewer's client: the objective comes once per slot, then the
+/// display slot and score; a removal is a reset. Uuid 1 is Bob, uuid 2 is Alice.
+#[test]
+fn a_display_score_reaches_that_viewer_only() {
+    let (mut hub, bob) = hub_with_a_guest();
+    let alice = add_alice(&mut hub);
+    sent(&alice);
+    sent(&bob);
+    assert!(hub.set_display_score(2, 0, 1, Some(5), None));
+    let got = sent(&alice);
+    assert!(
+        matches!(&got[0], play::Clientbound::SetObjective(o) if o.method == 0 && o.name == "horizon slot 0")
+    );
+    assert!(
+        matches!(&got[1], play::Clientbound::SetDisplayObjective(d) if d.slot == 0 && d.objective == "horizon slot 0")
+    );
+    assert!(
+        matches!(&got[2], play::Clientbound::SetScore(s) if s.score == 5 && s.objective == "horizon slot 0")
+    );
+    assert_eq!(got.len(), 3);
+    assert!(sent(&bob).is_empty(), "the target's own client is not told");
+    // The objective is made once per slot, but every score reselects the display slot.
+    assert!(hub.set_display_score(2, 0, 1, Some(6), None));
+    let got = sent(&alice);
+    assert!(
+        matches!(&got[0], play::Clientbound::SetDisplayObjective(d) if d.slot == 0 && d.objective == "horizon slot 0")
+    );
+    assert!(
+        matches!(&got[1], play::Clientbound::SetScore(s) if s.score == 6 && s.objective == "horizon slot 0")
+    );
+    assert_eq!(got.len(), 2);
+    // The last score out takes the objective with it and gives the slot back to the world's.
+    assert!(hub.set_display_score(2, 0, 1, None, Some("world".into())));
+    let got = sent(&alice);
+    assert!(
+        matches!(&got[0], play::Clientbound::ResetScore(r) if r.objective.as_deref() == Some("horizon slot 0"))
+    );
+    assert!(
+        matches!(&got[1], play::Clientbound::SetObjective(o) if o.method == 1 && o.name == "horizon slot 0")
+    );
+    assert!(
+        matches!(&got[2], play::Clientbound::SetDisplayObjective(d) if d.slot == 0 && d.objective == "world")
+    );
+    // Only the Tab list and below-name slots; a player who is not on is refused.
+    assert!(!hub.set_display_score(2, 1, 1, Some(1), None));
+    assert!(!hub.set_display_score(2, 0, 7, Some(1), None));
+    // A rejoined client starts without the objective, so it is made again.
+    let index = hub.guests.iter().position(|g| g.uuid == 2).unwrap();
+    hub.remove_guest(index, "left");
+    let alice = add_alice(&mut hub);
+    sent(&alice);
+    assert!(hub.set_display_score(2, 0, 1, Some(7), None));
+    assert_eq!(sent(&alice).len(), 3);
+}
+
+/// The objective-creation state travels with the guest to another hub, so the receiving hub does
+/// not recreate an objective the client holds; a fresh connection does get it again.
+#[test]
+fn a_handed_off_display_objective_is_remade_only_after_a_reconnect() {
+    let (mut hub, _bob) = hub_with_a_guest();
+    let alice = add_alice(&mut hub);
+    assert!(hub.set_display_score(2, 0, 1, Some(5), None));
+    sent(&alice);
+    let (mut other, _other_bob) = hub_with_a_guest();
+    other.guests.extend(hub.lend_guest(2));
+    assert!(other.set_display_score(2, 0, 1, Some(6), None));
+    let got = sent(&alice);
+    assert!(
+        !got.iter()
+            .any(|p| matches!(p, play::Clientbound::SetObjective(_)))
+    );
+    assert!(
+        matches!(&got[0], play::Clientbound::SetDisplayObjective(d) if d.slot == 0 && d.objective == "horizon slot 0")
+    );
+    assert!(
+        matches!(&got[1], play::Clientbound::SetScore(s) if s.score == 6 && s.objective == "horizon slot 0")
+    );
+    assert_eq!(got.len(), 2);
+    let index = other.guests.iter().position(|g| g.uuid == 2).unwrap();
+    other.remove_guest(index, "left");
+    let alice = add_alice(&mut other);
+    sent(&alice);
+    assert!(other.set_display_score(2, 0, 1, Some(7), None));
+    let got = sent(&alice);
+    assert!(
+        matches!(&got[0], play::Clientbound::SetObjective(o) if o.method == 0 && o.name == "horizon slot 0")
+    );
+    assert_eq!(got.len(), 3);
+}
+
 /// Every packet the guest was sent, decoded.
 fn sent(rx: &std::sync::mpsc::Receiver<crate::lan::Out>) -> Vec<play::Clientbound> {
     rx.try_iter()
@@ -946,7 +1152,7 @@ fn sent(rx: &std::sync::mpsc::Receiver<crate::lan::Out>) -> Vec<play::Clientboun
 }
 
 /// A second placed guest, Alice (uuid 2), whose receiver is returned.
-fn add_alice(hub: &mut Hub) -> std::sync::mpsc::Receiver<crate::lan::Out> {
+pub(in crate::lan) fn add_alice(hub: &mut Hub) -> std::sync::mpsc::Receiver<crate::lan::Out> {
     let (tx, rx) = std::sync::mpsc::channel();
     let mut alice = Guest::new(
         crate::lan::Joined {
@@ -993,6 +1199,8 @@ fn a_list_name_replaces_the_tab_list_name_and_goes_back() {
     let (mut hub, bob) = hub_with_a_guest();
     let alice = add_alice(&mut hub);
     hub.nicknames.insert(1, "Bobby".into());
+    hub.publish_roster();
+    hub.sync_tab_lists();
     let names = |rx: &std::sync::mpsc::Receiver<crate::lan::Out>| {
         sent(rx)
             .into_iter()
@@ -1020,7 +1228,9 @@ fn a_list_name_replaces_the_tab_list_name_and_goes_back() {
         assert_eq!(names(rx), [(1, Some(Some(bobby_tag.clone())))]);
     }
     // A viewer Bob is hidden from gets nothing; Bob's own client still does.
-    hub.hidden.insert(1, 3);
+    hub.set_hidden(1, Some(3));
+    hub.sync_tab_lists();
+    let _ = (sent(&bob), sent(&alice));
     hub.set_list_name(1, Some(red.clone()));
     assert_eq!(names(&bob), [(1, Some(Some(red_tag)))]);
     assert!(names(&alice).is_empty(), "no entry, no update");
@@ -1168,24 +1378,7 @@ fn a_second_join_with_the_same_profile_replaces_the_participating_ghost() {
     let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
     let mut next_entity = 2;
     let border = crate::worldborder::WorldBorder::default();
-    let mut ctx = TickCtx {
-        sea_level: 63,
-        world: &mut world,
-        entities: &[],
-        next_entity: &mut next_entity,
-        spawn: [0.5, 64.0, 0.5],
-        spawn_angle: [0.0; 2],
-        spawn_dimension: "minecraft:overworld",
-        difficulty: 2,
-        difficulty_locked: false,
-        clock_rate: 1.0,
-        tick_rate: 20.0,
-        tick_frozen: false,
-        tick_steps: Default::default(),
-        collision: None,
-        border: &border,
-        streaming: None,
-    };
+    let mut ctx = make_ctx(&mut world, &mut next_entity, &border);
     let events = hub.poll(&mut ctx);
     let rows: Vec<u32> = hub
         .guests
@@ -1341,22 +1534,8 @@ fn entity_events_reach_tracking_players_and_self() {
     let mut next_entity = 39;
     let entities = [near, untracked];
     let mut ctx = TickCtx {
-        sea_level: 63,
-        world: &mut world,
         entities: &entities,
-        next_entity: &mut next_entity,
-        spawn: [0.5, 64.0, 0.5],
-        spawn_angle: [0.0; 2],
-        spawn_dimension: "minecraft:overworld",
-        difficulty: 2,
-        difficulty_locked: false,
-        clock_rate: 1.0,
-        tick_rate: 20.0,
-        tick_frozen: false,
-        tick_steps: Default::default(),
-        collision: None,
-        border: &border,
-        streaming: None,
+        ..make_ctx(&mut world, &mut next_entity, &border)
     };
     hub.track_entities(&mut ctx);
     assert!(hub.guests[0].tracker.is_tracking(37));
@@ -1430,24 +1609,7 @@ fn wake_up_animation_reaches_trackers_and_self_only() {
     let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
     let border = crate::worldborder::WorldBorder::default();
     let mut next_entity = 100;
-    let mut ctx = TickCtx {
-        sea_level: 63,
-        world: &mut world,
-        entities: &[],
-        next_entity: &mut next_entity,
-        spawn: [0.5, 64.0, 0.5],
-        spawn_angle: [0.0; 2],
-        spawn_dimension: "minecraft:overworld",
-        difficulty: 2,
-        difficulty_locked: false,
-        clock_rate: 1.0,
-        tick_rate: 20.0,
-        tick_frozen: false,
-        tick_steps: Default::default(),
-        collision: None,
-        border: &border,
-        streaming: None,
-    };
+    let mut ctx = make_ctx(&mut world, &mut next_entity, &border);
     hub.track_entities(&mut ctx);
     assert!(
         hub.guests[1].tracker.is_tracking(own),
@@ -1518,30 +1680,50 @@ fn a_level_nobody_watches_keeps_no_fresh_entity_backlog() {
     let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
     let border = crate::worldborder::WorldBorder::default();
     let mut next_entity = 51;
-    let mut ctx = TickCtx {
-        sea_level: 63,
-        world: &mut world,
-        entities: &[],
-        next_entity: &mut next_entity,
-        spawn: [0.5, 64.0, 0.5],
-        spawn_angle: [0.0; 2],
-        spawn_dimension: "minecraft:overworld",
-        difficulty: 2,
-        difficulty_locked: false,
-        clock_rate: 1.0,
-        tick_rate: 20.0,
-        tick_frozen: false,
-        tick_steps: Default::default(),
-        collision: None,
-        border: &border,
-        streaming: None,
-    };
+    let mut ctx = make_ctx(&mut world, &mut next_entity, &border);
     for tick in 0..100 {
         hub.note_fresh_joined(std::slice::from_ref(&arrow));
         let held: usize = hub.fresh_joined.values().map(Vec::len).sum();
         assert!(held <= 1, "tick {tick}: {held} copies of the arrow kept");
         let _ = hub.tick_level(&mut ctx);
     }
+}
+
+/// A crowd goes and its viewer leaves before the tracker's wait for its room is over: the
+/// level runs no tracker tick from then on, and the room still goes.
+#[test]
+fn a_level_nobody_watches_gives_back_a_crowds_room() {
+    use crate::lan::entity::{KEPT_ROOM, ROOM_WAIT};
+
+    let (mut hub, _rx) = hub_with_a_guest();
+    let crowd: Vec<EntityState> = (0..KEPT_ROOM as i32 + 100)
+        .map(|n| EntityState {
+            id: 50 + n,
+            uuid: 50 + n as u128,
+            kind: "minecraft:arrow".into(),
+            position: [0.5, 64.0, 0.5],
+            ..EntityState::default()
+        })
+        .collect();
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    let border = crate::worldborder::WorldBorder::default();
+    let mut next_entity = 50 + crowd.len() as u32;
+    let mut ctx = make_ctx(&mut world, &mut next_entity, &border);
+    ctx.entities = &crowd;
+    let _ = hub.tick_level(&mut ctx);
+    ctx.entities = &crowd[..1];
+    let _ = hub.tick_level(&mut ctx);
+    let room = |hub: &Hub| hub.entities["minecraft:overworld"].room();
+    assert!(room(&hub) > KEPT_ROOM);
+
+    hub.guests
+        .update(0, |g| g.dimension = "minecraft:the_nether".into());
+    ctx.entities = &[];
+    for _ in 0..ROOM_WAIT {
+        let _ = hub.tick_level(&mut ctx);
+    }
+    assert!(room(&hub) < 10, "{} slots kept", room(&hub));
+    assert!(hub.tracks(50), "the entity still there stays tracked");
 }
 
 /// The blocks the guest was sent as `ClientboundBlockUpdatePacket`s, in order, with the
@@ -1587,24 +1769,7 @@ fn tick_packet(hub: &mut Hub, world: &mut World, packet: S) {
         .push_back(horizon_client::lan::guest::InboxItem::uncredited(packet));
     let mut next_entity = 2;
     let border = crate::worldborder::WorldBorder::default();
-    let mut ctx = TickCtx {
-        sea_level: 63,
-        world,
-        entities: &[],
-        next_entity: &mut next_entity,
-        spawn: [0.5, 64.0, 0.5],
-        spawn_angle: [0.0; 2],
-        spawn_dimension: "minecraft:overworld",
-        difficulty: 2,
-        difficulty_locked: false,
-        clock_rate: 1.0,
-        tick_rate: 20.0,
-        tick_frozen: false,
-        tick_steps: Default::default(),
-        collision: None,
-        border: &border,
-        streaming: None,
-    };
+    let mut ctx = make_ctx(world, &mut next_entity, &border);
     let _ = hub.drain_packets(&mut ctx);
 }
 
@@ -1658,24 +1823,7 @@ fn a_shared_flag_cleared_after_a_level_change_reaches_the_player() {
     let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
     let mut next_entity = 2;
     let border = crate::worldborder::WorldBorder::default();
-    let ctx = TickCtx {
-        sea_level: 63,
-        world: &mut world,
-        entities: &[],
-        next_entity: &mut next_entity,
-        spawn: [0.5, 64.0, 0.5],
-        spawn_angle: [0.0; 2],
-        spawn_dimension: "minecraft:overworld",
-        difficulty: 2,
-        difficulty_locked: false,
-        clock_rate: 1.0,
-        tick_rate: 20.0,
-        tick_frozen: false,
-        tick_steps: Default::default(),
-        collision: None,
-        border: &border,
-        streaming: None,
-    };
+    let ctx = make_ctx(&mut world, &mut next_entity, &border);
     hub.change_level(0, [100.5, 49.0, 0.5], 0.0, None, false, 0, &ctx);
     let _ = shared_flags_sent(&rx);
     hub.guests.update(0, |g| g.sneaking = false);
@@ -1723,23 +1871,12 @@ fn a_delayed_credits_respawn_republishes_data_and_starts_fresh_grace() {
     hub.begin_credits_respawn(0, at);
     hub.ticks += 400;
     let landed = hub.ticks;
+    let mut world = floor_at(0);
+    let mut next_entity = 2;
+    let border = crate::worldborder::WorldBorder::default();
     let ctx = TickCtx {
-        sea_level: 63,
-        world: &mut floor_at(0),
-        entities: &[],
-        next_entity: &mut 2,
         spawn: at,
-        spawn_angle: [0.0; 2],
-        spawn_dimension: "minecraft:overworld",
-        difficulty: 2,
-        difficulty_locked: false,
-        clock_rate: 1.0,
-        tick_rate: 20.0,
-        tick_frozen: false,
-        tick_steps: Default::default(),
-        collision: None,
-        border: &crate::worldborder::WorldBorder::default(),
-        streaming: None,
+        ..make_ctx(&mut world, &mut next_entity, &border)
     };
     hub.respawn(0, at, None, &ctx);
     hub.sync_player_state(0);
@@ -1774,23 +1911,12 @@ fn a_level_change_during_staged_credits_sends_keep_one_respawn() {
 
     hub.set_dimension("minecraft:the_nether");
     let dest = [10.5, 64.0, 20.5];
+    let mut world = floor_at(0);
+    let mut next_entity = 2;
+    let border = crate::worldborder::WorldBorder::default();
     let ctx = TickCtx {
-        sea_level: 63,
-        world: &mut floor_at(0),
-        entities: &[],
-        next_entity: &mut 2,
         spawn: dest,
-        spawn_angle: [0.0; 2],
-        spawn_dimension: "minecraft:overworld",
-        difficulty: 2,
-        difficulty_locked: false,
-        clock_rate: 1.0,
-        tick_rate: 20.0,
-        tick_frozen: false,
-        tick_steps: Default::default(),
-        collision: None,
-        border: &crate::worldborder::WorldBorder::default(),
-        streaming: None,
+        ..make_ctx(&mut world, &mut next_entity, &border)
     };
     hub.change_level(0, dest, 90.0, Some(15.0), false, 0, &ctx);
 
@@ -1835,24 +1961,7 @@ fn a_menu_kept_open_by_its_part_closes_on_level_change_and_respawn() {
         .insert(k, crate::containers::BlockEntity::Chest(vec![None; 27]));
     let mut next_entity = 2;
     let border = crate::worldborder::WorldBorder::default();
-    let ctx = TickCtx {
-        sea_level: 63,
-        world: &mut world,
-        entities: &[],
-        next_entity: &mut next_entity,
-        spawn: [0.5, 64.0, 0.5],
-        spawn_angle: [0.0; 2],
-        spawn_dimension: "minecraft:overworld",
-        difficulty: 2,
-        difficulty_locked: false,
-        clock_rate: 1.0,
-        tick_rate: 20.0,
-        tick_frozen: false,
-        tick_steps: Default::default(),
-        collision: None,
-        border: &border,
-        streaming: None,
-    };
+    let ctx = make_ctx(&mut world, &mut next_entity, &border);
     let open = |hub: &mut Hub| {
         hub.guests.update(0, |g| {
             g.menu = Some(super::super::menu::Menu {
@@ -2081,11 +2190,10 @@ fn held_network_guests_keep_level_updates_without_including_fake_actors() {
         param: 1.0,
     });
     hub.broadcast_level(&packet);
-    hub.broadcast_watching(&packet);
     hub.broadcast(&packet);
     assert_eq!(
         rx.try_iter().count(),
-        2,
+        1,
         "held guests watch but are not placed online players"
     );
     assert_eq!(fake_rx.try_iter().count(), 0);
@@ -2131,6 +2239,7 @@ fn fake_is_not_advertised_in_player_latency_updates() {
     fake.kind = super::super::guest::GuestKind::Fake;
     fake.placed = true;
     hub.guests.push(fake);
+    hub.publish_roster();
     assert_eq!(hub.online_count(), 1);
     let reply = hub.list_reply(false);
     let Some(Tag::List(args)) = reply.get("with") else {
@@ -2142,24 +2251,7 @@ fn fake_is_not_advertised_in_player_latency_updates() {
     let mut world = crate::world::World::new(horizon_world::registry::BlockStateId(0), 0);
     let mut next_entity = 100;
     let border = crate::worldborder::WorldBorder::default();
-    let mut ctx = TickCtx {
-        sea_level: 63,
-        world: &mut world,
-        entities: &[],
-        next_entity: &mut next_entity,
-        spawn: [0.5, 64.0, 0.5],
-        spawn_angle: [0.0; 2],
-        spawn_dimension: "minecraft:overworld",
-        difficulty: 2,
-        difficulty_locked: false,
-        clock_rate: 1.0,
-        tick_rate: 20.0,
-        tick_frozen: false,
-        tick_steps: Default::default(),
-        collision: None,
-        border: &border,
-        streaming: None,
-    };
+    let mut ctx = make_ctx(&mut world, &mut next_entity, &border);
     hub.track_entities(&mut ctx);
     assert!(!hub.guests[0].tracker.is_tracking(2));
     assert!(hub.guests[1].tracker.ids().is_empty());
@@ -2299,24 +2391,7 @@ fn a_players_body_and_saddle_reach_the_players_who_see_them() {
     let mut world = crate::world::World::new(horizon_world::registry::BlockStateId(0), 0);
     let mut next_entity = 100;
     let border = crate::worldborder::WorldBorder::default();
-    let mut ctx = TickCtx {
-        sea_level: 63,
-        world: &mut world,
-        entities: &[],
-        next_entity: &mut next_entity,
-        spawn: [0.5, 64.0, 0.5],
-        spawn_angle: [0.0; 2],
-        spawn_dimension: "minecraft:overworld",
-        difficulty: 2,
-        difficulty_locked: false,
-        clock_rate: 1.0,
-        tick_rate: 20.0,
-        tick_frozen: false,
-        tick_steps: Default::default(),
-        collision: None,
-        border: &border,
-        streaming: None,
-    };
+    let mut ctx = make_ctx(&mut world, &mut next_entity, &border);
     hub.track_entities(&mut ctx);
     assert!(hub.guests[0].tracker.is_tracking(2));
     let mut slots = None;
@@ -2416,22 +2491,8 @@ fn a_named_effect_particle_is_sent_only_to_horizon_clients() {
     let mut track = |hub: &mut Hub, state: EntityState| {
         let entities = [state];
         hub.track_entities(&mut TickCtx {
-            sea_level: 63,
-            world: &mut world,
             entities: &entities,
-            next_entity: &mut next_entity,
-            spawn: [0.5, 64.0, 0.5],
-            spawn_angle: [0.0; 2],
-            spawn_dimension: "minecraft:overworld",
-            difficulty: 2,
-            difficulty_locked: false,
-            clock_rate: 1.0,
-            tick_rate: 20.0,
-            tick_frozen: false,
-            tick_steps: Default::default(),
-            collision: None,
-            border: &border,
-            streaming: None,
+            ..make_ctx(&mut world, &mut next_entity, &border)
         });
     };
 
@@ -2489,6 +2550,10 @@ fn a_named_effect_particle_is_sent_only_to_horizon_clients() {
 #[test]
 fn a_new_chat_session_waits_behind_chat_the_mods_hold() {
     let (mut hub, rx) = hub_with_a_guest();
+    hub.guests.update(0, |g| g.placed = true);
+    hub.publish_roster();
+    hub.sync_tab_lists();
+    let _ = sent(&rx);
     let update = || play::PlayerInfoUpdate {
         actions: 2,
         entries: vec![play::PlayerInfo {
@@ -2669,24 +2734,7 @@ fn a_guests_riding_jump_reaches_the_game() {
     let mut world = crate::world::World::new(horizon_world::registry::BlockStateId(0), 0);
     let mut next_entity = 100;
     let border = crate::worldborder::WorldBorder::default();
-    let mut ctx = TickCtx {
-        sea_level: 63,
-        world: &mut world,
-        entities: &[],
-        next_entity: &mut next_entity,
-        spawn: [0.5, 64.0, 0.5],
-        spawn_angle: [0.0; 2],
-        spawn_dimension: "minecraft:overworld",
-        difficulty: 2,
-        difficulty_locked: false,
-        clock_rate: 1.0,
-        tick_rate: 20.0,
-        tick_frozen: false,
-        tick_steps: Default::default(),
-        collision: None,
-        border: &border,
-        streaming: None,
-    };
+    let mut ctx = make_ctx(&mut world, &mut next_entity, &border);
     for action in [3, 4] {
         hub.guests.inbox_mut(0).unwrap().push_back(
             horizon_client::lan::guest::InboxItem::uncredited(S::PlayerCommand(
@@ -2742,20 +2790,9 @@ fn sent_frozen(rx: &std::sync::mpsc::Receiver<crate::lan::Out>) -> Vec<i32> {
 
 #[test]
 fn a_guests_frozen_ticks_go_to_its_client() {
-    let root = std::env::var_os("HORIZON_TEST_RESOURCES")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../.local/horizon-client")
-                .join(horizon_core::VANILLA_VERSION)
-        });
-    if !root.join("movement-properties.nbt").exists() {
+    let Some(mut body) = guest_motion() else {
         return;
-    }
-    let assets = crate::assets::Assets::load(&root).unwrap();
-    let resources = crate::motion::MotionResources::load(&root, &assets).unwrap();
-    let mut body =
-        crate::motion::PlayerMotion::new(&resources, horizon_core::geometry::Vec3::ZERO).unwrap();
+    };
     body.ticks_frozen = 140;
     let (mut hub, rx) = hub_with_a_guest();
     {
@@ -2770,6 +2807,81 @@ fn a_guests_frozen_ticks_go_to_its_client() {
         .update(0, |g| g.motion.as_mut().unwrap().ticks_frozen = 0);
     hub.sync_player_state(0);
     assert_eq!(sent_frozen(&rx), vec![0]);
+}
+
+/// `Entity.DATA_NO_GRAVITY_ID` (5) reaches a guest's own client only when the
+/// flag changes, and a level change resets the publication baseline so the
+/// client's new player (built from zero data) is told again.
+#[test]
+fn a_guests_no_gravity_flag_reaches_its_client() {
+    let Some(mut body) = guest_motion() else {
+        return;
+    };
+    body.no_gravity = true;
+    let (mut hub, rx) = hub_with_a_guest();
+    hub.guests.update(0, |g| g.motion = Some(Box::new(body)));
+    hub.sync_player_state(0);
+    assert_eq!(sent_no_gravity(&rx), vec![true]);
+    hub.sync_player_state(0);
+    assert_eq!(sent_no_gravity(&rx), Vec::<bool>::new());
+    hub.guests
+        .update(0, |g| g.motion.as_mut().unwrap().no_gravity = false);
+    hub.sync_player_state(0);
+    assert_eq!(sent_no_gravity(&rx), vec![false]);
+    // The level change resets the baseline (as `sent_frozen` and `sent_air`
+    // already do), so the cleared flag still reaches the client. A respawn
+    // keeps it: the respawned player's client is built from zero data, so the
+    // default false is sent again as a fresh dirty entry.
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    let mut next_entity = 2;
+    let border = crate::worldborder::WorldBorder::default();
+    let ctx = TickCtx {
+        sea_level: 63,
+        world: &mut world,
+        entities: &[],
+        next_entity: &mut next_entity,
+        spawn: [0.5, 64.0, 0.5],
+        spawn_angle: [0.0; 2],
+        spawn_dimension: "minecraft:overworld",
+        difficulty: 2,
+        difficulty_locked: false,
+        clock_rate: 1.0,
+        tick_rate: 20.0,
+        tick_frozen: false,
+        tick_steps: Default::default(),
+        collision: None,
+        border: &border,
+        streaming: None,
+    };
+    hub.change_level(0, [100.5, 49.0, 0.5], 0.0, None, false, 0, &ctx);
+    hub.guests
+        .update(0, |g| g.motion.as_mut().unwrap().no_gravity = true);
+    hub.sync_player_state(0);
+    assert_eq!(sent_no_gravity(&rx), vec![true]);
+}
+
+/// The no-gravity flags (`Entity.DATA_NO_GRAVITY_ID`, index 5) of the
+/// `SetEntityData` packets the guest was sent.
+fn sent_no_gravity(rx: &std::sync::mpsc::Receiver<crate::lan::Out>) -> Vec<bool> {
+    let mut sent = Vec::new();
+    while let Ok(out) = rx.try_recv() {
+        let crate::lan::Out::Packet(body) = out else {
+            continue;
+        };
+        let mut r = horizon_protocol::buf::Reader::new(&body);
+        let id = r.varint().unwrap();
+        if let Ok(C::SetEntityData(p)) = C::decode(id, r.rest()) {
+            for (index, serializer, value) in p.values {
+                if index == 5
+                    && serializer == horizon_protocol::entity_data::serializer::BOOLEAN
+                    && let Value::Bool(flag) = value
+                {
+                    sent.push(flag);
+                }
+            }
+        }
+    }
+    sent
 }
 
 /// The host and port of the transfer packets the guest was sent.
@@ -3157,24 +3269,7 @@ fn an_attacks_swing_goes_with_it_past_the_move_behind() {
     let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
     let mut next_entity = 2;
     let border = crate::worldborder::WorldBorder::default();
-    let mut ctx = TickCtx {
-        sea_level: 63,
-        world: &mut world,
-        entities: &[],
-        next_entity: &mut next_entity,
-        spawn: [0.5, 64.0, 0.5],
-        spawn_angle: [0.0; 2],
-        spawn_dimension: "minecraft:overworld",
-        difficulty: 2,
-        difficulty_locked: false,
-        clock_rate: 1.0,
-        tick_rate: 20.0,
-        tick_frozen: false,
-        tick_steps: Default::default(),
-        collision: None,
-        border: &border,
-        streaming: None,
-    };
+    let mut ctx = make_ctx(&mut world, &mut next_entity, &border);
     let events = hub.drain_packets(&mut ctx);
     let handled: Vec<&S> = events
         .iter()
@@ -3234,24 +3329,7 @@ fn drain_then_move(
     let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
     let mut next_entity = 2;
     let border = crate::worldborder::WorldBorder::default();
-    let mut ctx = TickCtx {
-        sea_level: 63,
-        world: &mut world,
-        entities: &[],
-        next_entity: &mut next_entity,
-        spawn: [0.5, 64.0, 0.5],
-        spawn_angle: [0.0; 2],
-        spawn_dimension: "minecraft:overworld",
-        difficulty: 2,
-        difficulty_locked: false,
-        clock_rate: 1.0,
-        tick_rate: 20.0,
-        tick_frozen: false,
-        tick_steps: Default::default(),
-        collision: None,
-        border: &border,
-        streaming: None,
-    };
+    let mut ctx = make_ctx(&mut world, &mut next_entity, &border);
     let handled = hub
         .drain_packets(&mut ctx)
         .into_iter()
@@ -3302,6 +3380,150 @@ fn a_stab_keeps_the_move_behind_it_in_its_tick() {
     assert_eq!(g.position[0], before.0[0] + 0.3, "the move was not handled");
 }
 
+/// What a guest sends in [`one_drain`]: a move to `x` past its start, a RELEASE_USE_ITEM (which the
+/// game runs after the drain) and the end of its client's tick.
+#[derive(Clone, Copy)]
+enum Sent {
+    Move(f64),
+    Release,
+    End,
+}
+
+/// The packets of one drain, their events applied in order as the game does, with `released` run at
+/// a release: the known movement each release ran with, and the hub after.
+fn one_drain(
+    sent: &[Sent],
+    setup: impl FnOnce(&mut Guest),
+    released: impl Fn(&mut Guest),
+) -> (Vec<[f64; 3]>, Hub) {
+    let (mut hub, _rx) = hub_with_a_guest();
+    let [x, y, z] = hub.guests[0].position;
+    hub.guests.update(0, |g| {
+        g.load_timeout = 0;
+        setup(g);
+        for packet in sent {
+            g.inbox.push_back(InboxItem::uncredited(match *packet {
+                Sent::Move(dx) => S::MovePlayerPos(play::MovePlayerPos {
+                    x: x + dx,
+                    y,
+                    z,
+                    flags: 1,
+                }),
+                Sent::Release => S::PlayerAction(play::PlayerAction {
+                    action: 6,
+                    pos: [0; 3],
+                    direction: 0,
+                    sequence: 0,
+                }),
+                Sent::End => S::ClientTickEnd(horizon_protocol::packets::Empty),
+            }));
+        }
+    });
+    let mut world = floor_at(0);
+    let mut shots = Vec::new();
+    let events = {
+        let (mut next_entity, border) = (2, crate::worldborder::WorldBorder::default());
+        hub.drain_packets(&mut make_ctx(&mut world, &mut next_entity, &border))
+    };
+    for event in events {
+        match event {
+            HostEvent::Packet(_, p) if matches!(&*p, S::PlayerAction(_)) => {
+                shots.push(hub.guests[0].known_movement);
+                hub.guests.update(0, |g| released(g));
+            }
+            HostEvent::TickEnd(conn, known) => hub.client_tick_end(conn, known),
+            _ => {}
+        }
+    }
+    (shots, hub)
+}
+
+/// Client ticks that arrive in one drain (network jitter) leave the known movement that
+/// `handleMovePlayer` and `handleClientTickEnd` leave in packet order: the last tick's.
+#[test]
+fn client_ticks_in_one_drain_keep_the_last_ones_move() {
+    use Sent::{End, Move};
+    let known = |sent: &[Sent]| one_drain(sent, |_| {}, |_| {}).1.guests[0].known_movement;
+    assert_eq!(
+        known(&[Move(0.125), End, Move(0.375), End]),
+        [0.25, 0.0, 0.0]
+    );
+    assert_eq!(known(&[End, Move(0.125), End]), [0.125, 0.0, 0.0]);
+    assert_eq!(known(&[Move(0.125), End, End]), [0.0; 3]);
+    // The second tick's end comes in the next drain.
+    let (_, mut hub) = one_drain(&[Move(0.125), End, Move(0.375)], |_| {}, |_| {});
+    assert_eq!(hub.guests[0].known_movement, [0.25, 0.0, 0.0]);
+    let end = hub.guests.update(0, Guest::end_movement_tick);
+    let conn = hub.guests[0].conn;
+    hub.client_tick_end(conn, Some(end));
+    assert_eq!(hub.guests[0].known_movement, [0.25, 0.0, 0.0]);
+}
+
+/// A release shoots with the known movement of its place among the packets, however many client
+/// ticks end behind it before the game runs it.
+#[test]
+fn a_release_shoots_with_the_movement_of_its_client_tick() {
+    use Sent::{End, Move, Release};
+    let run = |sent: &[Sent]| {
+        let (shots, hub) = one_drain(sent, |_| {}, |_| {});
+        (shots, hub.guests[0].known_movement)
+    };
+    let moved = [0.125, 0.0, 0.0];
+    assert_eq!(run(&[Move(0.125), Release, End]), (vec![moved], moved));
+    assert_eq!(
+        run(&[Move(0.125), Release, End, End]),
+        (vec![moved], [0.0; 3])
+    );
+    assert_eq!(
+        run(&[Move(0.125), End, Release, End]),
+        (vec![moved], [0.0; 3])
+    );
+    assert_eq!(
+        run(&[Move(0.125), End, End, Release]),
+        (vec![[0.0; 3]], [0.0; 3])
+    );
+    // The ticks before it end with less, and nothing.
+    let moved = [0.5, 0.0, 0.0];
+    assert_eq!(run(&[End, Move(0.5), Release, End]), (vec![moved], moved));
+    assert_eq!(
+        run(&[Move(-0.25), End, Move(0.25), Release, End]),
+        (vec![moved], moved)
+    );
+}
+
+/// Getting on or off a vehicle between a drain's packets keeps the client tick's move, the player's
+/// own or its vehicle's, and the next tick without one has none.
+#[test]
+fn a_mount_or_dismount_in_the_drain_keeps_the_ticks_move() {
+    use Sent::{End, Move, Release};
+    let rides = |known| {
+        move |g: &mut Guest| {
+            g.set_known_movement(known, true);
+        }
+    };
+    let on = |g: &mut Guest| g.vehicle = Some(7);
+    let on_and_moves = |g: &mut Guest| {
+        on(g);
+        rides([0.5, 0.0, 0.0])(g);
+    };
+    let moves_and_off = |g: &mut Guest| {
+        rides([0.5, 0.0, 0.0])(g);
+        g.vehicle = None;
+    };
+    let after = |hub: &mut Hub| {
+        let conn = hub.guests[0].conn;
+        let first = hub.guests[0].known_movement;
+        hub.client_tick_end(conn, None);
+        (first, hub.guests[0].known_movement)
+    };
+    let mut hub = one_drain(&[Move(0.125), Release, End], |_| {}, on).1;
+    assert_eq!(after(&mut hub), ([0.125, 0.0, 0.0], [0.0; 3]));
+    let mut hub = one_drain(&[Release, End], |_| {}, on_and_moves).1;
+    assert_eq!(after(&mut hub), ([0.5, 0.0, 0.0], [0.0; 3]));
+    let mut hub = one_drain(&[Release, End], on, moves_and_off).1;
+    assert_eq!(after(&mut hub), ([0.5, 0.0, 0.0], [0.0; 3]));
+}
+
 /// #17206's review: a rider's MoveVehicle and its ClientTickEnd in one drain.
 /// The hub hands the game the move and queues the tick-end reset behind it, so
 /// the game sets the rider's movement before the reset keeps it for the tick
@@ -3334,31 +3556,14 @@ fn a_vehicle_move_and_its_tick_end_keep_packet_order() {
     let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
     let mut next_entity = 2;
     let border = crate::worldborder::WorldBorder::default();
-    let mut ctx = TickCtx {
-        sea_level: 63,
-        world: &mut world,
-        entities: &[],
-        next_entity: &mut next_entity,
-        spawn: [0.5, 64.0, 0.5],
-        spawn_angle: [0.0; 2],
-        spawn_dimension: "minecraft:overworld",
-        difficulty: 2,
-        difficulty_locked: false,
-        clock_rate: 1.0,
-        tick_rate: 20.0,
-        tick_frozen: false,
-        tick_steps: Default::default(),
-        collision: None,
-        border: &border,
-        streaming: None,
-    };
+    let mut ctx = make_ctx(&mut world, &mut next_entity, &border);
     let events = hub.drain_packets(&mut ctx);
     // The move goes to the game first; the tick-end reset follows it in order.
     let kinds: Vec<&str> = events
         .iter()
         .filter_map(|e| match e {
             HostEvent::Packet(_, p) if matches!(&**p, S::MoveVehicle(_)) => Some("move"),
-            HostEvent::TickEnd(_) => Some("tick-end"),
+            HostEvent::TickEnd(..) => Some("tick-end"),
             _ => None,
         })
         .collect();
@@ -3386,7 +3591,7 @@ fn a_vehicle_move_and_its_tick_end_keep_packet_order() {
         g.known_movement = [0.4, 0.0, 0.0];
         g.movement_this_tick = true;
     });
-    hub.client_tick_end(conn);
+    hub.client_tick_end(conn, None);
     assert_eq!(
         hub.guests[0].known_movement,
         [0.4, 0.0, 0.0],
@@ -3394,7 +3599,7 @@ fn a_vehicle_move_and_its_tick_end_keep_packet_order() {
     );
     assert!(!hub.guests[0].movement_this_tick);
     // The next tick has no move of either: its tick end zeroes the movement.
-    hub.client_tick_end(conn);
+    hub.client_tick_end(conn, None);
     assert_eq!(
         hub.guests[0].known_movement, [0.0; 3],
         "a client tick with no move of either has none"
@@ -3897,24 +4102,7 @@ impl mod_api::Hooks for Watcher {
 fn send_chunks(hub: &mut Hub, world: &mut World) {
     let mut next_entity = 100;
     let border = crate::worldborder::WorldBorder::default();
-    let ctx = TickCtx {
-        sea_level: 63,
-        world,
-        entities: &[],
-        next_entity: &mut next_entity,
-        spawn: [0.5, 64.0, 0.5],
-        spawn_angle: [0.0; 2],
-        spawn_dimension: "minecraft:overworld",
-        difficulty: 2,
-        difficulty_locked: false,
-        clock_rate: 1.0,
-        tick_rate: 20.0,
-        tick_frozen: false,
-        tick_steps: Default::default(),
-        collision: None,
-        border: &border,
-        streaming: None,
-    };
+    let ctx = make_ctx(world, &mut next_entity, &border);
     for _ in 0..3 {
         hub.ticks += 10;
         {
@@ -3962,6 +4150,73 @@ fn a_passage_makes_the_hub_record_the_chunks_it_sends() {
         .flat_map(|kind| four.map(|c| (kind, overworld.clone(), c)))
         .collect();
     assert_eq!(got, expected);
+}
+
+/// #26733: a miss is answered once for each reference sent, with its hash.
+#[test]
+fn a_chunk_miss_is_taken_once_for_its_reference() {
+    let (mut hub, mut world) = hub_with_chunk_holds();
+    let sent = hub.guests[0].sent_chunks.clone();
+    // Sent in full: nothing to miss.
+    miss_chunk(&mut hub, 7);
+    assert_eq!(hub.guests[0].sent_chunks, sent);
+    hub.guests.update(0, |g| g.referenced.insert((0, 0), 7));
+    miss_chunk(&mut hub, 8);
+    assert_eq!(hub.guests[0].sent_chunks, sent, "another hash");
+    watches(&mut hub);
+    miss_chunk(&mut hub, 7);
+    assert_eq!(hub.guests[0].chunk_queue.first(), Some(&(0, 0)));
+    send_chunks(&mut hub, &mut world);
+    assert_eq!(hub.guests[0].sent_chunks, sent);
+    assert_eq!(watches(&mut hub).len(), 3, "unwatched, watched, sent");
+    miss_chunk(&mut hub, 7);
+    assert_eq!(hub.guests[0].sent_chunks, sent, "the same miss again");
+    assert!(hub.chunk_watches.is_empty());
+}
+
+/// #26733: a column whose reference the client missed, and which the player leaves before it is
+/// sent again, does not stay watched.
+#[test]
+fn a_missed_chunk_left_before_its_resend_is_unwatched() {
+    use super::super::chunk_watch::ChunkWatchKind::{Unwatch, Watch};
+    let (mut hub, mut world) = hub_with_chunk_holds();
+    assert_eq!(hub.guests[0].watched.len(), 4);
+    hub.guests.update(0, |g| g.referenced.insert((0, 0), 7));
+    miss_chunk(&mut hub, 7);
+    hub.guests.update(0, |g| g.position = [400.5, 64.0, 0.5]);
+    send_chunks(&mut hub, &mut world);
+    assert!(hub.guests[0].watched.is_empty());
+    let of = |events: &[(_, String, [i32; 2])], kind| {
+        let mut chunks: Vec<_> = events.iter().filter(|e| e.0 == kind).map(|e| e.2).collect();
+        chunks.sort_unstable();
+        chunks
+    };
+    let events = watches(&mut hub);
+    assert_eq!(of(&events, Watch).len(), 4);
+    assert_eq!(of(&events, Unwatch), of(&events, Watch));
+}
+
+/// A guest whose client keeps chunks, sent the four of its view, with their watches recorded.
+fn hub_with_chunk_holds() -> (Hub, World) {
+    use horizon_protocol::chunk_ref;
+    let mut capability = crate::lan::chunk_ref::Capability::default();
+    capability.query(1);
+    capability.receive(&chunk_ref::answer(&[7])).unwrap();
+    let (mut hub, _rx) = hub_with_a_guest();
+    let mut world = floor_at(1);
+    hub.guests.update(0, |g| g.view_distance = 2);
+    hub.chunk_watches.record_for_passages();
+    send_chunks(&mut hub, &mut world);
+    hub.guests
+        .update(0, |g| g.sender.chunk_holds = capability.holds());
+    (hub, world)
+}
+
+/// The client says it lost the entry `hash` of the column at the origin.
+fn miss_chunk(hub: &mut Hub, hash: u64) {
+    use horizon_protocol::chunk_ref::{self, Chunk, Message};
+    let miss = Message::Miss(Chunk { x: 0, z: 0, hash });
+    hub.chunk_miss(0, &chunk_ref::encode(&miss));
 }
 
 /// `ChunkWatchEvent`: each near chunk sent is watched then sent, once;
@@ -4024,24 +4279,7 @@ fn the_watch_trio_follows_each_sent_chunk() {
         hub.set_dimension("minecraft:the_nether");
         let mut next_entity = 100;
         let border = crate::worldborder::WorldBorder::default();
-        let ctx = TickCtx {
-            sea_level: 63,
-            world: &mut world,
-            entities: &[],
-            next_entity: &mut next_entity,
-            spawn: [0.5, 64.0, 0.5],
-            spawn_angle: [0.0; 2],
-            spawn_dimension: "minecraft:overworld",
-            difficulty: 2,
-            difficulty_locked: false,
-            clock_rate: 1.0,
-            tick_rate: 20.0,
-            tick_frozen: false,
-            tick_steps: Default::default(),
-            collision: None,
-            border: &border,
-            streaming: None,
-        };
+        let ctx = make_ctx(&mut world, &mut next_entity, &border);
         hub.change_level(0, [0.5, 64.0, 0.5], 0.0, None, true, 0, &ctx);
         // The nether's chunks: the level left and the new one are a run
         // each, which names its level once.
@@ -4094,6 +4332,75 @@ fn slow_batch_feedback_only_paces_socket_guests() {
             S::ChunkBatchReceived(play::ChunkBatchReceived { chunks_per_tick }),
         );
         let batch = hub.next_batch(0, &world, None).expect("ack frees a batch");
+        assert_eq!(batch.near.len(), expected, "{address}");
+    }
+}
+
+/// A vanilla client gets vanilla's 64 a tick at most; Horizon's gets what it asks for once the rate has
+/// grown there, and asking for anything at all stays bounded.
+#[test]
+fn only_a_horizon_client_is_sent_more_than_64_chunks_a_tick() {
+    let mut world = floor_at(0);
+    for (brand, asked, expected) in [
+        ("vanilla", 300.0, 64.0),
+        ("horizon", 300.0, 300.0),
+        ("horizon", f32::INFINITY, 512.0),
+        ("horizon", f32::NAN, 0.01),
+    ] {
+        let (mut hub, _rx) = hub_with_a_guest();
+        hub.guests.update(0, |g| {
+            g.address = "127.0.0.1:25565".parse().unwrap();
+            g.brand = brand.into();
+        });
+        for _ in 0..12 {
+            hub.guests.update(0, |g| g.unacknowledged = 1);
+            tick_packet(
+                &mut hub,
+                &mut world,
+                S::ChunkBatchReceived(play::ChunkBatchReceived {
+                    chunks_per_tick: asked,
+                }),
+            );
+        }
+        assert_eq!(hub.guests[0].chunks_per_tick, expected, "{brand} {asked}");
+    }
+}
+
+/// Once loaded, the single-player game's own client is sent 128 columns a tick; a socket guest that asks
+/// for the same stays at vanilla's 64.
+#[test]
+fn the_memory_connection_is_sent_128_chunks_a_tick() {
+    let mut world = floor_at(0);
+    for (address, expected) in [
+        (crate::lan::conn::MEMORY_ADDRESS, 128),
+        ("127.0.0.1:25565".parse().unwrap(), 64),
+    ] {
+        let (mut hub, _rx) = hub_with_a_guest();
+        hub.ticks = 3;
+        hub.guests.update(0, |g| {
+            g.address = address;
+            g.loaded = true;
+        });
+        // The rate a socket guest is allowed doubles from 9 with each answer.
+        for _ in 0..4 {
+            hub.guests.update(0, |g| g.unacknowledged = 1);
+            tick_packet(
+                &mut hub,
+                &mut world,
+                S::ChunkBatchReceived(play::ChunkBatchReceived {
+                    chunks_per_tick: 300.0,
+                }),
+            );
+        }
+        for i in 0..200 {
+            let (x, z) = (i % 20, i / 20);
+            let mut chunk = crate::chunk::Chunk::empty(x, z);
+            chunk.lit = true;
+            world.chunks.insert((x, z), std::sync::Arc::new(chunk));
+            hub.guests.update(0, |g| g.chunk_queue.push((x, z)));
+        }
+        hub.guests.update(0, |g| g.batch_quota = 0.0);
+        let batch = hub.next_batch(0, &world, None).expect("a batch is due");
         assert_eq!(batch.near.len(), expected, "{address}");
     }
 }
@@ -4222,6 +4529,19 @@ fn memory_connection_first_view_sends_every_ready_column() {
         hub.next_batch(0, &world, None).is_none(),
         "the tick after placement still waits"
     );
+    let memory = hub.guests[0].address;
+    hub.guests.update(0, |g| {
+        g.brand = "horizon".into();
+        g.address = ([127, 0, 0, 1], 1).into();
+    });
+    assert!(
+        hub.next_batch(0, &world, None).is_some(),
+        "a Horizon client's chunks do not wait"
+    );
+    hub.guests.update(0, |g| {
+        g.brand = String::new();
+        g.address = memory;
+    });
 
     hub.ticks = 3;
     hub.guests.update(0, |g| {
@@ -4406,24 +4726,7 @@ fn kept_with_second_player_at(alice_at: [f64; 3]) -> (usize, usize) {
     let mut world = floor_at(1);
     let mut next_entity = 100;
     let border = crate::worldborder::WorldBorder::default();
-    let ctx = TickCtx {
-        sea_level: 63,
-        world: &mut world,
-        entities: &[],
-        next_entity: &mut next_entity,
-        spawn: [0.5, 64.0, 0.5],
-        spawn_angle: [0.0; 2],
-        spawn_dimension: "minecraft:overworld",
-        difficulty: 2,
-        difficulty_locked: false,
-        clock_rate: 1.0,
-        tick_rate: 20.0,
-        tick_frozen: false,
-        tick_steps: Default::default(),
-        collision: None,
-        border: &border,
-        streaming: None,
-    };
+    let ctx = make_ctx(&mut world, &mut next_entity, &border);
     for _ in 0..3 {
         hub.ticks += 10;
         for i in 0..hub.guests.len() {
@@ -4704,22 +5007,8 @@ fn a_disguise_change_puts_a_mods_camera_back_on_the_entity() {
     // The entity packets a tracking pass sent: removals, additions (id, type) and cameras.
     let mut pass = |hub: &mut Hub| {
         let mut ctx = TickCtx {
-            sea_level: 63,
-            world: &mut world,
             entities: &entities,
-            next_entity: &mut next_entity,
-            spawn: [0.5, 64.0, 0.5],
-            spawn_angle: [0.0; 2],
-            spawn_dimension: "minecraft:overworld",
-            difficulty: 2,
-            difficulty_locked: false,
-            clock_rate: 1.0,
-            tick_rate: 20.0,
-            tick_frozen: false,
-            tick_steps: Default::default(),
-            collision: None,
-            border: &border,
-            streaming: None,
+            ..make_ctx(&mut world, &mut next_entity, &border)
         };
         hub.track_entities(&mut ctx);
         let mut sent = Vec::new();
@@ -4804,11 +5093,8 @@ fn online_players_named_is_online_players_filtered_by_name() {
     assert!(conns("dave").is_empty());
 }
 
-#[test]
-fn blatant_setback_discards_unconsumed_movement() {
-    use crate::lan::prediction::Over;
-
-    let (mut hub, _rx) = hub_with_a_guest();
+fn hub_with_setbacks() -> (Hub, std::sync::mpsc::Receiver<crate::lan::Out>) {
+    let (mut hub, rx) = hub_with_a_guest();
     let mut config = horizon_anticheat::Config {
         log: String::new(),
         ..horizon_anticheat::Config::default()
@@ -4817,6 +5103,14 @@ fn blatant_setback_discards_unconsumed_movement() {
     config.blatant.restrict = 1.0;
     config.blatant.min_samples = 1;
     hub.anticheat = Some(Box::new(crate::lan::anticheat::Anticheat::new(config)));
+    (hub, rx)
+}
+
+#[test]
+fn blatant_setback_discards_unconsumed_movement() {
+    use crate::lan::prediction::Over;
+
+    let (mut hub, _rx) = hub_with_setbacks();
 
     let conn = hub.guests[0].conn;
     let trusted = [0.5, 65.0, 0.5];
@@ -4893,15 +5187,7 @@ fn blatant_setback_discards_unconsumed_movement() {
 fn blatant_setback_keeps_the_accepted_prefix() {
     use crate::lan::prediction::Over;
 
-    let (mut hub, _rx) = hub_with_a_guest();
-    let mut config = horizon_anticheat::Config {
-        log: String::new(),
-        ..horizon_anticheat::Config::default()
-    };
-    config.blatant.mode = horizon_anticheat::CheckMode::FlagAndTemporaryRestriction;
-    config.blatant.restrict = 1.0;
-    config.blatant.min_samples = 1;
-    hub.anticheat = Some(Box::new(crate::lan::anticheat::Anticheat::new(config)));
+    let (mut hub, _rx) = hub_with_setbacks();
     hub.guests.update(0, |g| g.load_timeout = 0);
 
     let conn = hub.guests[0].conn;
@@ -4954,15 +5240,7 @@ fn blatant_setback_keeps_the_accepted_prefix() {
 }
 
 fn setback_hub() -> Hub {
-    let (mut hub, _rx) = hub_with_a_guest();
-    let mut config = horizon_anticheat::Config {
-        log: String::new(),
-        ..horizon_anticheat::Config::default()
-    };
-    config.blatant.mode = horizon_anticheat::CheckMode::FlagAndTemporaryRestriction;
-    config.blatant.restrict = 1.0;
-    config.blatant.min_samples = 1;
-    hub.anticheat = Some(Box::new(crate::lan::anticheat::Anticheat::new(config)));
+    let (mut hub, _rx) = hub_with_setbacks();
     hub.guests.update(0, |g| g.load_timeout = 0);
     hub
 }
@@ -5250,15 +5528,7 @@ fn blatant_setback_keeps_positionless_landings() {
 fn blatant_setback_keeps_a_command_teleport_pending() {
     use crate::lan::prediction::Over;
 
-    let (mut hub, _rx) = hub_with_a_guest();
-    let mut config = horizon_anticheat::Config {
-        log: String::new(),
-        ..horizon_anticheat::Config::default()
-    };
-    config.blatant.mode = horizon_anticheat::CheckMode::FlagAndTemporaryRestriction;
-    config.blatant.restrict = 1.0;
-    config.blatant.min_samples = 1;
-    hub.anticheat = Some(Box::new(crate::lan::anticheat::Anticheat::new(config)));
+    let (mut hub, _rx) = hub_with_setbacks();
 
     let conn = hub.guests[0].conn;
     let before = hub.guests[0].position;
@@ -5293,24 +5563,7 @@ fn a_level_change_and_a_respawn_end_the_use_the_hub_heard() {
     let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
     let mut next_entity = 2;
     let border = crate::worldborder::WorldBorder::default();
-    let ctx = TickCtx {
-        sea_level: 63,
-        world: &mut world,
-        entities: &[],
-        next_entity: &mut next_entity,
-        spawn: [0.5, 64.0, 0.5],
-        spawn_angle: [0.0; 2],
-        spawn_dimension: "minecraft:overworld",
-        difficulty: 2,
-        difficulty_locked: false,
-        clock_rate: 1.0,
-        tick_rate: 20.0,
-        tick_frozen: false,
-        tick_steps: Default::default(),
-        collision: None,
-        border: &border,
-        streaming: None,
-    };
+    let ctx = make_ctx(&mut world, &mut next_entity, &border);
     let fixture = crate::test_fixtures::vanilla();
     let (from, to) = ([0.5, 70.0, 0.5], [100.5, 49.0, 0.5]);
     let at = |position| Turn {
@@ -5334,13 +5587,13 @@ fn a_level_change_and_a_respawn_end_the_use_the_hub_heard() {
         hub.guests.update(0, |g| {
             g.riptide_charge = Some(Charge {
                 since: 0,
-                level: 3,
+                strength: 3.0,
                 off_hand: false,
                 wet: true,
             });
             g.riptide_launch = Some(Told {
                 at: 0,
-                level: 3,
+                strength: 3.0,
                 lift: false,
                 from: g.position,
                 look: None,
@@ -5357,12 +5610,12 @@ fn a_level_change_and_a_respawn_end_the_use_the_hub_heard() {
             let mut replay = None;
             let _ = turn(&mut record, &mut replay, &server, at(from), run);
             // The push's tick, where the launch takes it.
-            let push = Launch::new(3, 0.0, -80.0, false).push();
+            let push = Launch::new(3.0, 0.0, -80.0, false).push();
             let pushed = [from[0] + push[0], from[1] + push[1], from[2] + push[2]];
             record.released();
             record.moved(Some(pushed), Some((0.0, -80.0)), 0);
             record.tick_end(0, false);
-            record.launched(3, false);
+            record.launched(3.0, false);
             if played {
                 let _ = turn(&mut record, &mut replay, &server, at(from), run);
             }
@@ -5435,22 +5688,8 @@ fn track_entities_clears_guest_scratch_when_guest_is_removed() {
     let mut next_entity = 100;
     let entities = [];
     let mut ctx = TickCtx {
-        sea_level: 63,
-        world: &mut world,
         entities: &entities,
-        next_entity: &mut next_entity,
-        spawn: [0.5, 64.0, 0.5],
-        spawn_angle: [0.0; 2],
-        spawn_dimension: "minecraft:overworld",
-        difficulty: 2,
-        difficulty_locked: false,
-        clock_rate: 1.0,
-        tick_rate: 20.0,
-        tick_frozen: false,
-        tick_steps: Default::default(),
-        collision: None,
-        border: &border,
-        streaming: None,
+        ..make_ctx(&mut world, &mut next_entity, &border)
     };
 
     let g0 = hub.guests[0].entity_id;
@@ -5516,22 +5755,8 @@ fn virtual_operator_is_hidden_from_players_list_tracking_and_chunks() {
     let mut next_entity = 100;
     let entities = [];
     let mut ctx = TickCtx {
-        sea_level: 63,
-        world: &mut world,
         entities: &entities,
-        next_entity: &mut next_entity,
-        spawn: [0.5, 64.0, 0.5],
-        spawn_angle: [0.0; 2],
-        spawn_dimension: "minecraft:overworld",
-        difficulty: 2,
-        difficulty_locked: false,
-        clock_rate: 1.0,
-        tick_rate: 20.0,
-        tick_frozen: false,
-        tick_steps: Default::default(),
-        collision: None,
-        border: &border,
-        streaming: None,
+        ..make_ctx(&mut world, &mut next_entity, &border)
     };
     hub.track_entities(&mut ctx);
     assert!(!hub.guests[0].tracker.is_tracking(vop_entity));
@@ -5678,24 +5903,7 @@ fn virtual_operator_kick_finishes_on_poll() {
     let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
     let mut next_entity = 100;
     let border = crate::worldborder::WorldBorder::default();
-    let mut ctx = TickCtx {
-        sea_level: 63,
-        world: &mut world,
-        entities: &[],
-        next_entity: &mut next_entity,
-        spawn: [0.5, 64.0, 0.5],
-        spawn_angle: [0.0; 2],
-        spawn_dimension: "minecraft:overworld",
-        difficulty: 2,
-        difficulty_locked: false,
-        clock_rate: 1.0,
-        tick_rate: 20.0,
-        tick_frozen: false,
-        tick_steps: Default::default(),
-        collision: None,
-        border: &border,
-        streaming: None,
-    };
+    let mut ctx = make_ctx(&mut world, &mut next_entity, &border);
     let events = hub.poll(&mut ctx);
 
     let kicked = events
@@ -5756,31 +5964,6 @@ fn virtual_operator_stays_pinned_during_region_handoff() {
 
 #[test]
 fn virtual_operator_displaced_when_real_player_joins_with_same_uuid_or_name() {
-    fn make_ctx<'a>(
-        world: &'a mut World,
-        next_entity: &'a mut u32,
-        border: &'a crate::worldborder::WorldBorder,
-    ) -> TickCtx<'a> {
-        TickCtx {
-            sea_level: 63,
-            world,
-            entities: &[],
-            next_entity,
-            spawn: [0.5, 64.0, 0.5],
-            spawn_angle: [0.0; 2],
-            spawn_dimension: "minecraft:overworld",
-            difficulty: 2,
-            difficulty_locked: false,
-            clock_rate: 1.0,
-            tick_rate: 20.0,
-            tick_frozen: false,
-            tick_steps: Default::default(),
-            collision: None,
-            border,
-            streaming: None,
-        }
-    }
-
     // Case 1: Real player joins with matching UUID -> vop cleanly displaced, real player admitted.
     {
         let (mut hub, rx) = hub_with_a_guest();
@@ -6087,7 +6270,15 @@ fn virtual_operator_ignored_by_public_chat_and_last_seen() {
     assert!(hub.chat_as(real_uuid, Tag::String("chat_as line".into())));
     let bound = hub.bind_chat_type("say_command", Tag::String("Server".into()), None);
     hub.broadcast_source_chat(&bound, Tag::String("server say".into()), None, &[]);
-    hub.broadcast_command_chat(0, "say_command", None, "player say", &[], &mut events);
+    hub.broadcast_command_chat(
+        0,
+        "say_command",
+        None,
+        &Text::literal("player say"),
+        false,
+        &[],
+        &mut events,
+    );
 
     let vop = hub.virtual_operator().expect("vop stays alive");
     assert_eq!(

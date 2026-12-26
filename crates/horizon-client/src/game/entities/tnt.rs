@@ -6,6 +6,7 @@ use horizon_client::lan::playerdata::{ints_uuid, uuid_ints};
 use horizon_client::{Result, items::ItemStack, mobs::Who, text::Text};
 use horizon_core::{
     geometry::{Aabb, Vec3},
+    jmath,
     position::BlockPos,
     random::RandomSource,
 };
@@ -17,9 +18,10 @@ impl Game<'_> {
     /// `LocalPlayer.pick`: a live, tracked primed TNT is pickable using its own box.
     pub(super) fn primed_tnt_hit(&self, reach: f64) -> Option<(&PrimedTnt, f64)> {
         let (eye, direction) = self.aim()?;
+        let in_chain = self.camera_chain();
         self.tnts
             .iter()
-            .filter(|tnt| tnt.id != 0 && !self.same_camera_vehicle_chain(tnt.id))
+            .filter(|tnt| tnt.id != 0 && !in_chain(tnt.id))
             .filter_map(|tnt| {
                 let bounds =
                     self.client_copy_box(tnt.id, tnt.position, [0.98, 0.98, 0.15], tnt.bounds());
@@ -149,7 +151,11 @@ impl Game<'_> {
             id: self.next_entity,
             position,
             previous: position,
-            velocity: Vec3::new(-rot.sin() * 0.02, f64::from(0.2f32), -rot.cos() * 0.02),
+            velocity: Vec3::new(
+                -jmath::sin(rot) * 0.02,
+                f64::from(0.2f32),
+                -jmath::cos(rot) * 0.02,
+            ),
             fuse,
             on_ground: false,
             support: Default::default(),
@@ -275,6 +281,8 @@ impl Game<'_> {
         let tnt_owner = t.primer.or_else(|| self.tnt_player_uuid(owner, guest));
         let in_water = self.bounds_in_water(bounds);
         self.tnts.remove(i);
+        // `PrimedTnt.tick` discards the entity as its fuse ends.
+        self.note_leave(id, mod_api::LeaveReason::Discarded, None);
         // PrimedTnt.tick: with `tnt_explodes` off it goes away without exploding.
         if !self
             .ui
@@ -344,8 +352,23 @@ impl Game<'_> {
         }
     }
 
-    /// `EntityReference.of(owner)`: the UUID of the player or mob that lit it.
-    fn tnt_owner_uuid(&mut self, owner: Option<Who>, guest: Option<u32>) -> Option<[i32; 4]> {
+    /// The reference `PrimedTnt.getOwner` resolves for the TNT `id`: who lit
+    /// it, else the `owner` it was loaded with.
+    pub(super) fn tnt_owner_reference(&mut self, id: u32) -> Option<[i32; 4]> {
+        let t = self.tnts.iter().find(|t| t.id == id)?;
+        let (owner, guest, primer) = (t.owner, t.guest, t.primer);
+        primer
+            .map(uuid_ints)
+            .or_else(|| self.tnt_owner_uuid(owner, guest))
+            .or_else(|| horizon_client::entity_nbt::tnt_owner(self.persist.raw.get(&id)?))
+    }
+    /// `EntityReference.of(owner)`: the UUID of the player (on `guest`, else
+    /// the level's own) or mob that owns a TNT or a rocket.
+    pub(super) fn tnt_owner_uuid(
+        &mut self,
+        owner: Option<Who>,
+        guest: Option<u32>,
+    ) -> Option<[i32; 4]> {
         match owner? {
             Who::Player => self.player_uuid_of(guest),
             Who::Mob(id) if self.mobs.iter().any(|m| m.id == id) => Some(self.uuid_for(id)),
@@ -545,13 +568,38 @@ fn tnt_seat(tnt: Vec3, rider_offset: f64) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use horizon_core::nbt::Tag;
+
+    fn primed_tnt(at: Vec3) -> PrimedTnt {
+        PrimedTnt {
+            ticks: 0,
+            attachment_lifetime: Default::default(),
+            rotation: [0.0, 0.0],
+            join: Default::default(),
+            no_gravity: false,
+            id: 0,
+            position: at,
+            previous: at,
+            velocity: Vec3::ZERO,
+            fuse: 80,
+            on_ground: false,
+            support: Default::default(),
+            fall_distance: 0.0,
+            stuck: Vec3::ZERO,
+            in_water: false,
+            owner: None,
+            guest: None,
+            primer: None,
+            power: 4.0,
+            used_portal: false,
+            block_state: None,
+            size_answer: None,
+        }
+    }
 
     #[test]
     fn saved_block_state_follows_the_model_instead_of_raw_input() {
-        use {
-            horizon_core::nbt::Tag,
-            horizon_world::registry::{BlockRegistry, BlockStateId},
-        };
+        use horizon_world::registry::{BlockRegistry, BlockStateId};
         let unstable = Tag::compound([
             ("id", Tag::String("minecraft:tnt".into())),
             (
@@ -579,28 +627,11 @@ mod tests {
         ]))
         .unwrap();
         let mut tnt = PrimedTnt {
-            ticks: 0,
-            attachment_lifetime: Default::default(),
-            rotation: [0.0, 0.0],
-            join: Default::default(),
             id: 1,
-            position: Vec3::ZERO,
-            previous: Vec3::ZERO,
-            velocity: Vec3::ZERO,
             fuse: 400,
-            on_ground: false,
-            support: Default::default(),
-            fall_distance: 0.0,
-            stuck: Vec3::ZERO,
-            in_water: false,
-            owner: None,
-            guest: None,
-            primer: None,
             no_gravity: true,
-            power: 4.0,
-            used_portal: false,
             block_state: Some(BlockStateId(1)),
-            size_answer: None,
+            ..primed_tnt(Vec3::ZERO)
         };
         let raw = Tag::compound([("block_state", Tag::String("audit_missing:block".into()))]);
         for (state, expected) in [
@@ -648,50 +679,17 @@ mod tests {
         assert!((seat.y - (64.0 + f64::from(0.98_f32) - 0.14)).abs() < 1e-9);
     }
 
-    #[test]
-    fn a_piston_slime_bounce_launches_primed_tnt() {
-        use horizon_core::geometry::Direction;
-        use horizon_world::piston_push::bounce_velocity;
-        let mut tnt = PrimedTnt {
-            ticks: 0,
-            attachment_lifetime: Default::default(),
-            rotation: [0.0, 0.0],
-            join: Default::default(),
-            no_gravity: false,
-            id: 0,
-            position: Vec3::new(0.5, 1.0, 0.5),
-            previous: Vec3::new(0.5, 1.0, 0.5),
-            velocity: Vec3::ZERO,
-            fuse: 80,
-            on_ground: true,
-            support: Default::default(),
-            fall_distance: 0.0,
-            stuck: Vec3::ZERO,
-            in_water: false,
-            owner: None,
-            guest: None,
-            primer: None,
-            power: 4.0,
-            used_portal: false,
-            block_state: None,
-            size_answer: None,
-        };
-        tnt.velocity = bounce_velocity(Direction::Up, tnt.velocity);
-        tnt.on_ground = false;
-        assert_eq!(tnt.velocity.y, 1.0);
-        assert!(!tnt.on_ground);
-    }
-
-    /// `Entity.collectColliders` (#7080): the world border's wall stops primed
-    /// TNT. A border of size 10 around (20, 20) has its east wall at x = 25;
-    /// the TNT starts at x = 24 on the test scene's flat ground, 1.5 east.
-    #[test]
-    fn the_world_border_stops_primed_tnt() {
+    fn movement_blocks() -> Option<(
+        std::path::PathBuf,
+        horizon_client::assets::Assets,
+        horizon_client::assets::RenderAssets,
+        horizon_client::blocks::BlockFacts,
+    )> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")
             .join(horizon_core::VANILLA_VERSION);
         if !root.join("movement-properties.nbt").exists() {
-            return;
+            return None;
         }
         let assets = horizon_client::assets::Assets::load(&root).unwrap();
         let render = assets
@@ -700,6 +698,17 @@ mod tests {
             ))
             .unwrap();
         let facts = horizon_client::blocks::BlockFacts::load(&root, assets.registry).unwrap();
+        Some((root, assets, render, facts))
+    }
+
+    /// `Entity.collectColliders` (#7080): the world border's wall stops primed
+    /// TNT. A border of size 10 around (20, 20) has its east wall at x = 25;
+    /// the TNT starts at x = 24 on the test scene's flat ground, 1.5 east.
+    #[test]
+    fn the_world_border_stops_primed_tnt() {
+        let Some((root, assets, render, facts)) = movement_blocks() else {
+            return;
+        };
         let fluids = horizon_client::motion::FluidResources::new(&assets, &facts).unwrap();
         let collision = horizon_client::collisions::load(&root, assets.registry).unwrap();
         let world = horizon_client::world::World::test_scene(&assets, &render, 3).unwrap();
@@ -709,28 +718,9 @@ mod tests {
         for bordered in [false, true] {
             let at = Vec3::new(24.0, 4.0, 20.5);
             let mut tnt = PrimedTnt {
-                ticks: 0,
-                attachment_lifetime: Default::default(),
-                rotation: [0.0, 0.0],
-                join: Default::default(),
-                no_gravity: false,
-                id: 0,
-                position: at,
-                previous: at,
                 velocity: Vec3::new(1.5, 0.0, 0.0),
-                fuse: 80,
                 on_ground: true,
-                support: Default::default(),
-                fall_distance: 0.0,
-                stuck: Vec3::ZERO,
-                in_water: false,
-                owner: None,
-                guest: None,
-                primer: None,
-                power: 4.0,
-                used_portal: false,
-                block_state: None,
-                size_answer: None,
+                ..primed_tnt(at)
             };
             let border = bordered.then_some(&border);
             tnt.tick(
@@ -762,19 +752,9 @@ mod tests {
     /// stone. Skips quietly without the vanilla data (CI has none).
     #[test]
     fn primed_tnt_on_soul_sand_or_honey_is_slowed_by_the_move() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client")
-            .join(horizon_core::VANILLA_VERSION);
-        if !root.join("movement-properties.nbt").exists() {
+        let Some((root, assets, render, facts)) = movement_blocks() else {
             return;
-        }
-        let assets = horizon_client::assets::Assets::load(&root).unwrap();
-        let render = assets
-            .reload(&horizon_assets::resource_source::ResourceRoot::directory(
-                root.to_path_buf(),
-            ))
-            .unwrap();
-        let facts = horizon_client::blocks::BlockFacts::load(&root, assets.registry).unwrap();
+        };
         let fluids = horizon_client::motion::FluidResources::new(&assets, &facts).unwrap();
         let collision = horizon_client::collisions::load(&root, assets.registry).unwrap();
         let motion = horizon_client::motion::MotionResources::load(&root, &assets).unwrap();
@@ -794,28 +774,9 @@ mod tests {
             }
             let at = Vec3::new(19.5, top, 20.5);
             let mut tnt = PrimedTnt {
-                ticks: 0,
-                attachment_lifetime: Default::default(),
-                rotation: [0.0, 0.0],
-                join: Default::default(),
-                no_gravity: false,
-                id: 0,
-                position: at,
-                previous: at,
                 velocity: Vec3::new(0.2, 0.0, 0.0),
-                fuse: 80,
                 on_ground: true,
-                support: Default::default(),
-                fall_distance: 0.0,
-                stuck: Vec3::ZERO,
-                in_water: false,
-                owner: None,
-                guest: None,
-                primer: None,
-                power: 4.0,
-                used_portal: false,
-                block_state: None,
-                size_answer: None,
+                ..primed_tnt(at)
             };
             tnt.tick(
                 &world,
@@ -845,19 +806,9 @@ mod tests {
 
     #[test]
     fn primed_tnt_follows_water_currents_after_moving() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client")
-            .join(horizon_core::VANILLA_VERSION);
-        if !root.join("movement-properties.nbt").exists() {
+        let Some((root, assets, render, facts)) = movement_blocks() else {
             return;
-        }
-        let assets = horizon_client::assets::Assets::load(&root).unwrap();
-        let render = assets
-            .reload(&horizon_assets::resource_source::ResourceRoot::directory(
-                root.to_path_buf(),
-            ))
-            .unwrap();
-        let facts = horizon_client::blocks::BlockFacts::load(&root, assets.registry).unwrap();
+        };
         let fluids = horizon_client::motion::FluidResources::new(&assets, &facts).unwrap();
         let collision = horizon_client::collisions::load(&root, assets.registry).unwrap();
         let mut world = horizon_client::world::World::test_scene(&assets, &render, 3).unwrap();
@@ -874,30 +825,7 @@ mod tests {
         world.set(20, 4, 20, water).unwrap();
         world.set(21, 4, 20, flowing).unwrap();
         let at = Vec3::new(20.5, 4.0, 20.5);
-        let mut tnt = PrimedTnt {
-            ticks: 0,
-            attachment_lifetime: Default::default(),
-            rotation: [0.0, 0.0],
-            join: Default::default(),
-            no_gravity: false,
-            id: 0,
-            position: at,
-            previous: at,
-            velocity: Vec3::ZERO,
-            fuse: 80,
-            on_ground: false,
-            support: Default::default(),
-            fall_distance: 0.0,
-            stuck: Vec3::ZERO,
-            in_water: false,
-            owner: None,
-            guest: None,
-            primer: None,
-            power: 4.0,
-            used_portal: false,
-            block_state: None,
-            size_answer: None,
-        };
+        let mut tnt = primed_tnt(at);
         tnt.tick(
             &world,
             &collision,
@@ -1004,19 +932,9 @@ mod tests {
 
     #[test]
     fn a_soul_sand_bubble_column_lifts_primed_tnt() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client")
-            .join(horizon_core::VANILLA_VERSION);
-        if !root.join("movement-properties.nbt").exists() {
+        let Some((root, assets, render, facts)) = movement_blocks() else {
             return;
-        }
-        let assets = horizon_client::assets::Assets::load(&root).unwrap();
-        let render = assets
-            .reload(&horizon_assets::resource_source::ResourceRoot::directory(
-                root.to_path_buf(),
-            ))
-            .unwrap();
-        let facts = horizon_client::blocks::BlockFacts::load(&root, assets.registry).unwrap();
+        };
         let fluids = horizon_client::motion::FluidResources::new(&assets, &facts).unwrap();
         let collision = horizon_client::collisions::load(&root, assets.registry).unwrap();
         let mut world = horizon_client::world::World::test_scene(&assets, &render, 3).unwrap();
@@ -1042,30 +960,7 @@ mod tests {
         // BubbleColumnBlock.entityInside: the columns its box touches lift it
         // (Entity.handleOnInsideBubbleColumn / handleOnAboveBubbleColumn).
         let at = Vec3::new(20.5, 6.0, 20.5);
-        let mut tnt = PrimedTnt {
-            ticks: 0,
-            attachment_lifetime: Default::default(),
-            rotation: [0.0, 0.0],
-            join: Default::default(),
-            no_gravity: false,
-            id: 0,
-            position: at,
-            previous: at,
-            velocity: Vec3::ZERO,
-            fuse: 80,
-            on_ground: false,
-            support: Default::default(),
-            fall_distance: 0.0,
-            stuck: Vec3::ZERO,
-            in_water: false,
-            owner: None,
-            guest: None,
-            primer: None,
-            power: 4.0,
-            used_portal: false,
-            block_state: None,
-            size_answer: None,
-        };
+        let mut tnt = primed_tnt(at);
         for _ in 0..10 {
             tnt.tick(
                 &world,
@@ -1124,19 +1019,9 @@ mod tests {
     /// beyond it.
     #[test]
     fn a_bubble_column_on_the_way_pushes_primed_tnt() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client")
-            .join(horizon_core::VANILLA_VERSION);
-        if !root.join("movement-properties.nbt").exists() {
+        let Some((root, assets, render, facts)) = movement_blocks() else {
             return;
-        }
-        let assets = horizon_client::assets::Assets::load(&root).unwrap();
-        let render = assets
-            .reload(&horizon_assets::resource_source::ResourceRoot::directory(
-                root.to_path_buf(),
-            ))
-            .unwrap();
-        let facts = horizon_client::blocks::BlockFacts::load(&root, assets.registry).unwrap();
+        };
         let collision = horizon_client::collisions::load(&root, assets.registry).unwrap();
         let mut world = horizon_client::world::World::test_scene(&assets, &render, 3).unwrap();
         let water = assets.registry.default_state("minecraft:water").unwrap();
@@ -1153,28 +1038,9 @@ mod tests {
         world.set(20, 9, 20, water).unwrap();
         let pushed = |from: Vec3, to: Vec3| {
             let mut tnt = PrimedTnt {
-                ticks: 0,
-                attachment_lifetime: Default::default(),
-                used_portal: false,
-                rotation: [0.0, 0.0],
-                join: Default::default(),
-                no_gravity: false,
-                id: 0,
-                position: to,
                 previous: from,
-                velocity: Vec3::ZERO,
-                fuse: 80,
-                on_ground: false,
-                support: Default::default(),
                 fall_distance: 3.0,
-                stuck: Vec3::ZERO,
-                in_water: false,
-                owner: None,
-                guest: None,
-                primer: None,
-                power: 4.0,
-                block_state: None,
-                size_answer: None,
+                ..primed_tnt(to)
             };
             let original = Some(to.subtract(from));
             tnt.apply_effects_from_blocks(
@@ -1200,19 +1066,9 @@ mod tests {
     /// the column has water above it.
     #[test]
     fn primed_tnt_reports_the_surface_of_a_bubble_column() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client")
-            .join(horizon_core::VANILLA_VERSION);
-        if !root.join("movement-properties.nbt").exists() {
+        let Some((root, assets, render, facts)) = movement_blocks() else {
             return;
-        }
-        let assets = horizon_client::assets::Assets::load(&root).unwrap();
-        let render = assets
-            .reload(&horizon_assets::resource_source::ResourceRoot::directory(
-                root.to_path_buf(),
-            ))
-            .unwrap();
-        let facts = horizon_client::blocks::BlockFacts::load(&root, assets.registry).unwrap();
+        };
         let fluids = horizon_client::motion::FluidResources::new(&assets, &facts).unwrap();
         let collision = horizon_client::collisions::load(&root, assets.registry).unwrap();
         let mut world = horizon_client::world::World::test_scene(&assets, &render, 3).unwrap();
@@ -1233,32 +1089,8 @@ mod tests {
         }
         world.set(20, 2, 20, soul_sand).unwrap();
         let at = Vec3::new(20.5, 6.0, 20.5);
-        let primed = || PrimedTnt {
-            ticks: 0,
-            attachment_lifetime: Default::default(),
-            rotation: [0.0, 0.0],
-            join: Default::default(),
-            no_gravity: false,
-            id: 0,
-            position: at,
-            previous: at,
-            velocity: Vec3::ZERO,
-            fuse: 80,
-            on_ground: false,
-            support: Default::default(),
-            fall_distance: 0.0,
-            stuck: Vec3::ZERO,
-            in_water: false,
-            owner: None,
-            guest: None,
-            primer: None,
-            power: 4.0,
-            used_portal: false,
-            block_state: None,
-            size_answer: None,
-        };
         let mut tops = Vec::new();
-        let mut tnt = primed();
+        let mut tnt = primed_tnt(at);
         for _ in 0..30 {
             tops.extend(
                 tnt.tick(
@@ -1282,7 +1114,7 @@ mod tests {
         );
         // Water above the top block: it is no longer the surface.
         world.set(20, 9, 20, water).unwrap();
-        let mut tnt = primed();
+        let mut tnt = primed_tnt(at);
         for _ in 0..10 {
             assert!(
                 tnt.tick(
@@ -1399,12 +1231,7 @@ mod tests {
         game.add_primed_tnt(at, 0.0, 80, None, None);
         // Exercise the actual command teleport path rather than setting its flag.
         let id = game.tnts[0].id;
-        game.remember_tags(
-            id,
-            &horizon_core::nbt::Tag::Compound(
-                [("Silent".into(), horizon_core::nbt::Tag::Byte(1))].into(),
-            ),
-        );
+        game.remember_tags(id, &Tag::Compound([("Silent".into(), Tag::Byte(1))].into()));
         game.audio.heard.clear();
         game.teleport_to_in_level(
             Target::Tnt(id),
@@ -1552,7 +1379,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn portal_transfer_ordinary_nbt_cannot_supply_runtime_immunity() {
-        use horizon_core::nbt::Tag;
         let mut resources = None;
         let mut game = server_game(&mut resources).expect("set HORIZON_TEST_RESOURCES");
         for marker in [0, 1] {
@@ -1644,7 +1470,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn loaded_tnt_fuse_uses_numeric_short_and_saves_without_raw() {
-        use horizon_core::nbt::Tag;
         let mut resources = None;
         let Some(mut game) = server_game(&mut resources) else {
             return;
@@ -1733,7 +1558,6 @@ mod tests {
     #[ignore = "daily"]
     fn live_data_commands_adopt_into_the_existing_tnt() {
         use crate::game::commands::Target;
-        use horizon_core::nbt::Tag;
         let mut resources = None;
         let mut game = server_game(&mut resources).expect("prepared Game resources are required");
         game.build_registries();
@@ -2060,7 +1884,6 @@ mod tests {
         // An operator's commands.
         game.ui.registries.permission = 4;
         use crate::game::commands::Target;
-        use horizon_core::nbt::Tag;
         for kind in ["splash_potion", "lingering_potion", "experience_bottle"] {
             let stack = ItemStack::new(&format!("minecraft:{kind}"), 1);
             // The dispenser at (8, 100, 8) facing south.
@@ -2092,13 +1915,10 @@ mod tests {
     fn set_silent(game: &mut Game<'_>, id: u32, silent: bool) {
         game.remember_tags(
             id,
-            &horizon_core::nbt::Tag::Compound(
-                [(
-                    "Silent".into(),
-                    horizon_core::nbt::Tag::Byte(i8::from(silent)),
-                )]
-                .into_iter()
-                .collect(),
+            &Tag::Compound(
+                [("Silent".into(), Tag::Byte(i8::from(silent)))]
+                    .into_iter()
+                    .collect(),
             ),
         );
     }
@@ -2178,7 +1998,9 @@ mod tests {
         resources: &mut Option<std::sync::Arc<crate::game::Resources>>,
     ) -> Option<Box<Game<'_>>> {
         let mut game = server_game(resources)?;
-        // Observe the server's real emission requests without a camera or render tick.
+        // A game with a window: a dedicated server makes no blast particles of its own.
+        game.options.dedicated = None;
+        // Observe its real emission requests without a camera or render tick.
         game.particles.requested = Some(Vec::new());
         Some(game)
     }

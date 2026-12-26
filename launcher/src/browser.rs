@@ -88,6 +88,16 @@ impl SourceId {
         }
     }
 
+    /// The one project search `text` names, by its slug or id, on a source that looks one up:
+    /// `#pvc-plus`, `#oKsOeGEg`. It finds unlisted projects, which a search leaves out. A `#`
+    /// alone names nothing.
+    pub fn named(self, text: &str) -> Option<&str> {
+        match self {
+            SourceId::Modrinth => horizon_modrinth::parse_named(text),
+            SourceId::CurseForge | SourceId::Horizon => None,
+        }
+    }
+
     /// The source a list names after the author ("from {source}") for project `id`: Modrinth and
     /// CurseForge always, Horizon's registry only for Horizon's own projects
     /// ([`horizon::official`]), so a contributor's project reads "by <author>" alone.
@@ -173,7 +183,9 @@ impl Project {
     pub fn as_datapack(self) -> Project {
         Project {
             page: match self.source {
-                SourceId::Modrinth => format!("https://modrinth.com/datapack/{}", self.slug),
+                SourceId::Modrinth => {
+                    horizon_modrinth::project_page_url(modrinth::SITE, "datapack", &self.slug)
+                }
                 _ => self.page,
             },
             kind: Kind::DataPack,
@@ -222,6 +234,10 @@ pub struct Version {
     pub optional: Vec<modrinth::OptionalDependency>,
     /// Structured dependencies (required, optional, incompatible).
     pub dependencies: Vec<Dependency>,
+    /// Required dependencies pinned to one version, as `(project id, version id)` on the same
+    /// source (Modrinth's `version_id`). Only a Java instance's installer honours them
+    /// ([`java_instance::plan`]); elsewhere they block the version ([`Version::why_blocked`]).
+    pub pinned: Vec<(String, String)>,
     /// Why this version can't be downloaded from here (CurseForge authors can forbid it).
     pub blocked: Option<String>,
 }
@@ -233,6 +249,18 @@ impl Version {
             .iter()
             .find(|f| f.primary)
             .or_else(|| self.files.first())
+    }
+
+    /// Why an installer that can't honour [`Self::pinned`] can't take this version, if it can't.
+    pub fn why_blocked(&self) -> Option<String> {
+        self.blocked.clone().or_else(|| {
+            (!self.pinned.is_empty()).then(|| {
+                crate::i18n::tr(
+                    "This version has a required dependency pinned to a specific version. The installer cannot honor that pin.",
+                )
+                .into()
+            })
+        })
     }
 }
 
@@ -462,7 +490,7 @@ fn newest_release(versions: &[String]) -> Option<&str> {
 pub fn pick(kind: Kind, versions: &[Version], everything: bool) -> Option<&Version> {
     let mut usable = versions
         .iter()
-        .filter(|v| v.blocked.is_none() && v.file().is_some());
+        .filter(|v| v.why_blocked().is_none() && v.file().is_some());
     if versions
         .iter()
         .any(|v| v.loaders.iter().any(|l| l == horizon::LOADER))

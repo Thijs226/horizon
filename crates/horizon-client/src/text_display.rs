@@ -424,6 +424,8 @@ pub struct CachedQuads {
     animated: bool,
     pub lines: Lines,
     pub batch: crate::hud::HudBatch,
+    /// Where the opaque lines start in `batch` ([`Self::blended_and_solid`]).
+    solid: usize,
     bounds: (glam::Vec3, glam::Vec3),
 }
 
@@ -447,7 +449,10 @@ impl CachedQuads {
     pub fn new(atlas: &crate::hud::HudAtlas, d: &TextDisplayData, background: u32) -> Self {
         let lines = Lines::split(&atlas.font, &d.text, d.line_width);
         let mut batch = crate::hud::HudBatch::scratch([1, 1]);
-        draw(&mut batch, atlas, d, &lines, background);
+        let behind = draw(&mut batch, atlas, d, &lines, background);
+        // `canRenderAsSolid` looks at the text's colour alone: a translucent shadow stays with it.
+        let opaque = d.opacity as u8 == u8::MAX;
+        let solid = if opaque { behind } else { batch.vertices.len() };
         let mut lo = glam::Vec3::splat(f32::INFINITY);
         let mut hi = glam::Vec3::splat(f32::NEG_INFINITY);
         for v in &batch.vertices {
@@ -476,8 +481,16 @@ impl CachedQuads {
             animated,
             lines,
             batch,
+            solid,
             bounds: (lo, hi),
         }
+    }
+
+    /// `SubmitNodeCollection.submitTextPart`: what blends (the background, and the lines of a
+    /// translucent display), then the opaque lines, which vanilla draws before anything that
+    /// blends. Only depth-tested text is split: see-through text has a phase of its own.
+    pub fn blended_and_solid(&self) -> (&[crate::hud::HudVertex], &[crate::hud::HudVertex]) {
+        self.batch.vertices.split_at(self.solid)
     }
 
     pub fn transformed_bounds(&self, matrix: glam::Mat4) -> (glam::Vec3, glam::Vec3) {
@@ -514,14 +527,16 @@ pub const CORNERS: [usize; 4] = [5, 2, 1, 0];
 /// -height, 0)`: the background and each line, in text units, each quad's
 /// `depth` its z (the background 0.01 behind, `Font.prepareBackground`).
 /// `default_background` is `Options.getBackgroundOpacity(0.25)` as a colour.
+/// Returns how many vertices the background takes, the first ones.
 pub fn draw(
     batch: &mut crate::hud::HudBatch,
     atlas: &crate::hud::HudAtlas,
     d: &TextDisplayData,
     lines: &Lines,
     default_background: u32,
-) {
+) -> usize {
     use crate::hud::rgba;
+    let start = batch.vertices.len();
     let (width, height) = (lines.width, lines.height());
     let bg = if d.flags & 4 != 0 {
         default_background
@@ -529,14 +544,10 @@ pub fn draw(
         d.background as u32
     };
     if bg != 0 {
-        let start = batch.vertices.len();
-        batch.fill(
+        batch.text_background(
             atlas,
             // submitTextBackground(-1, -1, width, height): corners, not a size.
-            -1.0,
-            -1.0,
-            width + 1.0,
-            height + 1.0,
+            [-1.0, -1.0, width + 1.0, height + 1.0],
             rgba(
                 (bg >> 16) as u8,
                 (bg >> 8) as u8,
@@ -548,6 +559,7 @@ pub fn draw(
             v.depth = -0.01;
         }
     }
+    let behind = batch.vertices.len() - start;
     let align = d.align();
     for (i, (line, line_width)) in lines.lines.iter().enumerate() {
         let x = match align {
@@ -564,6 +576,7 @@ pub fn draw(
             d.flags & 1 != 0,
         );
     }
+    behind
 }
 
 #[cfg(test)]
@@ -598,6 +611,29 @@ mod tests {
         let right =
             matrix.project_point3(glam::Vec3::X).x > matrix.project_point3(glam::Vec3::ZERO).x;
         [ccw, right]
+    }
+
+    /// `SubmitNodeCollection.canRenderAsSolid`: never a background, and only fully opaque lines.
+    #[test]
+    fn only_opaque_lines_draw_ahead_of_what_blends() {
+        let atlas = crate::hud::HudAtlas::boot();
+        let split = |background, opacity| {
+            let d = TextDisplayData {
+                text: Arc::new(Text::literal("Hologram")),
+                background,
+                opacity,
+                ..Default::default()
+            };
+            let quads = CachedQuads::new(&atlas, &d, 0);
+            let (blends, solid) = quads.blended_and_solid();
+            assert!(solid.iter().all(|v| v.depth >= 0.0));
+            (blends.len() / 6, solid.len() / 6)
+        };
+        let (behind, letters) = split(0, -1);
+        assert!(behind == 0 && letters > 0);
+        assert_eq!(split(0x4000_0000, -1), (1, letters));
+        assert_eq!(split(-1, -1), (1, letters));
+        assert_eq!(split(-1, 40), (1 + letters, 0));
     }
 
     #[test]

@@ -124,8 +124,6 @@ impl Launcher {
             .py(px(14.))
             .px(px(16.))
             .bg(t.panel)
-            .border_2()
-            .border_color(t.outline)
             .children(blocks::edges(t.bevel, t.lip, theme::BEVEL))
             .child(
                 div()
@@ -199,11 +197,8 @@ impl Launcher {
             self.disk_for = self.installed.clone();
             let (tags, tx) = (self.installed.clone(), self.tx.clone());
             std::thread::spawn(move || {
-                let disk = tags.into_iter().map(|t| {
-                    let n = backend::disk_use(&t);
-                    (t, n)
-                });
-                let _ = tx.send(Msg::DiskUse(disk.collect()));
+                let (disk, total) = backend::disk_use(&tags);
+                let _ = tx.send(Msg::DiskUse(disk, total));
             });
         }
         let on_disk = |tag: &String| {
@@ -212,7 +207,7 @@ impl Launcher {
                 .filter(|_| self.installed.contains(tag))
                 .map(|(_, n)| *n)
         };
-        let used: u64 = self.installed.iter().filter_map(on_disk).sum();
+        let used = self.disk_total;
         if t.glass {
             return self.glass_versions(&on_disk, used, cx);
         }
@@ -512,8 +507,7 @@ impl Launcher {
                         .gap(px(12.))
                         .p(px(18.))
                         .bg(t.panel)
-                        .border_2()
-                        .border_color(if *outdated { t.danger } else { t.outline })
+                        .when(*outdated, |d| d.border_2().border_color(t.danger))
                         .children(blocks::edges(t.bevel, t.lip, theme::BEVEL))
                         .child(head)
                         .children(banner)
@@ -640,7 +634,7 @@ impl Launcher {
             } else if installed {
                 self.version_actions(&tag, cx).into_any_element()
             } else if release.asset.is_none() {
-                let (line, download) = horizon_launcher::refusals::no_build_card();
+                let (line, download) = horizon_launcher::refusals::no_build_card(release.withdrawn);
                 let line = text(theme::CAPTION).text_color(t.muted).child(line);
                 match download {
                     Some(url) => line
@@ -685,8 +679,7 @@ impl Launcher {
             .py(px(14.))
             .px(px(16.))
             .bg(t.panel)
-            .border_2()
-            .border_color(if outdated { t.danger } else { t.outline })
+            .when(outdated, |d| d.border_2().border_color(t.danger))
             .children(blocks::edges(t.bevel, t.lip, theme::BEVEL))
             .child(hover_layer(&id, t.raised, 0., 0.))
             .child(
@@ -786,6 +779,7 @@ mod tests {
             date: "2026-12-15".into(),
             time: String::new(),
             asset: None,
+            withdrawn: false,
             prerelease: false,
             nightly: nightly.then(|| "nightly".into()),
             minecraft: Some("26.4".into()),

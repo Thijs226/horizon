@@ -14,8 +14,13 @@ use std::{
 /// What the stand-in game saw.
 #[derive(Default)]
 pub struct Seen {
+    pub hosts: Vec<String>,
+    /// The protocol each handshake stated.
+    pub protocols: Vec<i32>,
     /// (name, UUID, address) of every forwarded login, after its signature checked out.
     pub logins: Vec<(String, u128, String)>,
+    /// The (name, value) properties forwarded with each login.
+    pub properties: Vec<Vec<(String, String)>>,
     /// The play packets it received, as (id, payload).
     pub play: Vec<(i32, Vec<u8>)>,
     /// The configuration packets it received.
@@ -111,6 +116,11 @@ fn serve(stream: TcpStream, seen: &Mutex<Seen>, secret: &[u8]) -> Result<(), wir
     let mut c = Connection::from_stream(stream)?;
     let (id, payload) = c.recv()?;
     let hello = handshake::decode_intention(id, &payload, 32767)?;
+    {
+        let mut seen = seen.lock().unwrap();
+        seen.hosts.push(hello.host);
+        seen.protocols.push(hello.protocol);
+    }
     if hello.intent == handshake::STATUS {
         c.recv()?;
         c.send(
@@ -150,10 +160,18 @@ fn serve(stream: TcpStream, seen: &Mutex<Seen>, secret: &[u8]) -> Result<(), wir
     let address = r.string(64)?;
     let uuid = r.uuid()?;
     assert_eq!(r.string(16)?, hello.name);
-    seen.lock()
-        .unwrap()
-        .logins
-        .push((hello.name.clone(), uuid, address));
+    let mut properties = Vec::new();
+    for _ in 0..r.varint()? {
+        properties.push((r.string(64)?, r.string(32767)?));
+        if r.bool()? {
+            r.string(1024)?;
+        }
+    }
+    {
+        let mut seen = seen.lock().unwrap();
+        seen.logins.push((hello.name.clone(), uuid, address));
+        seen.properties.push(properties);
+    }
     c.send(
         &login::Clientbound::LoginFinished(login::LoginFinished {
             profile: login::GameProfile {
@@ -230,7 +248,7 @@ pub fn join(port: u16, name: &str, said: &[(i32, Vec<u8>)]) -> Connection {
     c.send(
         &handshake::Serverbound::Intention(handshake::Intention {
             protocol: wire::PROTOCOL_VERSION,
-            host: "localhost".into(),
+            host: "localhost?ignored=1&_id=panel%26west".into(),
             port,
             intent: handshake::LOGIN,
         })
@@ -269,13 +287,33 @@ pub fn join(port: u16, name: &str, said: &[(i32, Vec<u8>)]) -> Connection {
     c
 }
 
-/// Bind `port` (0: any), waiting out a restart's old sockets.
+/// A port below every system's ephemeral range: a restarting game frees its port for a moment, and
+/// a test binding port 0 meanwhile would keep one from that range for the rest of the run.
+fn bind_outside_ephemeral() -> TcpListener {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    // Each process steps through a block of 100 ports of its own before entering the next one.
+    let block = std::process::id() % 100 * 100;
+    let mut last = None;
+    for _ in 0..10_000 {
+        let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let port = 20_000 + (block.wrapping_add(next) % 10_000) as u16;
+        match TcpListener::bind(("127.0.0.1", port)) {
+            Ok(listener) => return listener,
+            Err(error) => last = Some((port, error)),
+        }
+    }
+    panic!("no free port in 20000..30000 after 10000 tries, last: {last:?}")
+}
+
+/// Bind `port` (0: a fresh one), waiting out a restart's old sockets.
 ///
 /// A restarted game rebinds the port its predecessor listened on: that game's
-/// connection threads can still hold sockets on it for a moment, and once it is
-/// free another test's ephemeral bind can take it. Both clear on their own, so
-/// retry rather than failing the run on the first `AddrInUse`.
+/// connection threads can still hold sockets on it for a moment. That clears on its
+/// own, so retry rather than failing the run on the first `AddrInUse`.
 fn bind_retrying(port: u16) -> TcpListener {
+    if port == 0 {
+        return bind_outside_ephemeral();
+    }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         match TcpListener::bind(("127.0.0.1", port)) {
@@ -343,6 +381,7 @@ fn a_player_joins_chats_and_the_game_sees_who_they_are() {
     assert_eq!((id, payload.as_slice()), (ECHOED, &b"hello"[..]));
 
     let seen = game.seen.lock().unwrap();
+    assert_eq!(seen.hosts, ["127.0.0.1?_id=panel%26west"]);
     let (name, uuid, address) = &seen.logins[0];
     assert_eq!(name, "Steve");
     // Offline mode: the UUID of the name, which is the real one for an offline server.
@@ -370,12 +409,12 @@ fn the_server_list_is_the_games_and_says_restarting_while_it_is_down() {
     let secret = super::secret(&dir).unwrap();
     let game = FakeGame::start(&secret);
     let (proxy, port) = proxy_for(&game, &dir);
-    let ask = || {
+    let ask = |protocol| {
         let mut c = Connection::connect("127.0.0.1", port, Duration::from_secs(5)).unwrap();
         c.send(
             &handshake::Serverbound::Intention(handshake::Intention {
-                protocol: wire::PROTOCOL_VERSION,
-                host: "localhost".into(),
+                protocol,
+                host: "localhost?_id=panel&other=1".into(),
                 port,
                 intent: handshake::STATUS,
             })
@@ -398,9 +437,14 @@ fn the_server_list_is_the_games_and_says_restarting_while_it_is_down() {
         );
         r.json
     };
-    assert!(ask().contains("restarting"), "down");
+    assert!(ask(772).contains("restarting"), "down");
     proxy.game_up();
-    assert!(ask().contains("fake game"));
+    assert!(ask(772).contains("fake game"));
+    let seen = game.seen.lock().unwrap();
+    assert_eq!(seen.hosts, ["127.0.0.1?_id=panel"]);
+    // This proxy lets no older client in, so the game, whatever its own setting, isn't told of one.
+    assert_eq!(seen.protocols, [wire::PROTOCOL_VERSION]);
+    drop(seen);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -710,6 +754,7 @@ fn restart_in_place(how: &str) {
     player.echo(b"after");
     let seen = again.seen.lock().unwrap();
     assert_eq!(seen.logins.len(), 1);
+    assert_eq!(seen.hosts, ["127.0.0.1?_id=panel%26west"]);
     assert_eq!(
         (seen.logins[0].0.as_str(), seen.logins[0].1),
         ("Steve", wire::offline_uuid("Steve"))
@@ -830,6 +875,55 @@ fn a_player_who_comes_while_the_game_is_down_is_held_until_it_is_up() {
 }
 
 #[test]
+fn only_so_many_newcomers_wait_for_a_game_that_is_down() {
+    let dir = temp_dir("waiting");
+    let game = FakeGame::start(&super::secret(&dir).unwrap());
+    // The proxy is never told that the game is up.
+    let (_proxy, port) = proxy_for(&game, &dir);
+    // The default `max_players` and the spare places; loopback has no share per address.
+    let most = Config::default().server.max_players as usize + 64;
+    let _held: Vec<_> = (0..most)
+        .map(|i| Player::login_only(port, &format!("Held{i}")))
+        .collect();
+    let mut late = Connection::connect("127.0.0.1", port, Duration::from_secs(5)).unwrap();
+    late.reader
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    late.send(
+        &handshake::Serverbound::Intention(handshake::Intention {
+            protocol: wire::PROTOCOL_VERSION,
+            host: "localhost".into(),
+            port,
+            intent: handshake::LOGIN,
+        })
+        .encode(),
+    )
+    .unwrap();
+    late.send(
+        &login::Serverbound::Hello(login::ServerHello {
+            name: "Late".into(),
+            uuid: 0,
+        })
+        .encode(),
+    )
+    .unwrap();
+    // Refused before the login finishes; compression may be set first.
+    let refusal = loop {
+        let (id, payload) = late.recv().unwrap();
+        match login::Clientbound::decode(id, &payload).unwrap() {
+            login::Clientbound::SetupCompression(_) => {}
+            login::Clientbound::Disconnect(refusal) => break refusal.reason_json,
+            _ => panic!("a newcomer past the limit was let in"),
+        }
+    };
+    assert!(
+        refusal.contains("multiplayer.disconnect.server_full"),
+        "{refusal}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_game_that_never_comes_back_ends_with_a_translated_disconnect() {
     let dir = temp_dir("timeout");
     let secret = super::secret(&dir).unwrap();
@@ -910,4 +1004,80 @@ fn a_player_who_logged_in_no_longer_holds_a_place_before_login() {
         thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(open.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn older_login_through_proxy_uses_the_clients_compression_boundary_and_profile() {
+    let dir = temp_dir("older-login");
+    let game = FakeGame::start(&super::secret(&dir).unwrap());
+    for enabled in [false, true] {
+        let mut config = Config::default();
+        config.server.online_mode = false;
+        config.server.accept_older_clients = enabled;
+        config.server.bind = "127.0.0.1".into();
+        config.server.port = free_port();
+        config.proxy.game_port = game.port;
+        let proxy = start(&dir, &config, |_, _| {}).unwrap();
+        proxy.game_up();
+        let port = config.server.port;
+        let mut c = Connection::connect("127.0.0.1", port, Duration::from_secs(5)).unwrap();
+        c.reader
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        c.send(
+            &handshake::Serverbound::Intention(handshake::Intention {
+                protocol: 777, // 26.3
+                host: "localhost".into(),
+                port,
+                intent: handshake::LOGIN,
+            })
+            .encode(),
+        )
+        .unwrap();
+        if !enabled {
+            assert_eq!(c.recv().unwrap().0, 0, "login disconnect");
+            continue;
+        }
+        let mut hello = wire::Writer::new();
+        hello.varint(0);
+        hello.string("Older");
+        hello.uuid(wire::offline_uuid("Older"));
+        c.send(&hello.data).unwrap();
+        let (id, payload) = c.recv().unwrap();
+        assert_eq!(id, 3);
+        let threshold = Reader::new(&payload).varint().unwrap();
+        c.set_compression(threshold);
+        let (id, profile) = c.recv().unwrap();
+        assert_eq!(id, 2);
+        let mut expected = wire::Writer::new();
+        expected.uuid(wire::offline_uuid("Older"));
+        expected.string("Older");
+        expected.varint(0);
+        expected.uuid(wire::offline_uuid("Older"));
+        assert_eq!(profile, expected.data);
+        // The game is told the client's release, but spoken to in its own protocol.
+        let seen = game.seen.lock().unwrap();
+        assert_eq!(seen.protocols, [wire::PROTOCOL_VERSION]);
+        assert_eq!(
+            seen.properties,
+            [[("horizon:client_protocol".to_owned(), "777".to_owned())]]
+        );
+        drop(seen);
+        // The game answers a client the proxy lets in by that client's protocol.
+        let mut ping = Connection::connect("127.0.0.1", port, Duration::from_secs(5)).unwrap();
+        ping.send(
+            &handshake::Serverbound::Intention(handshake::Intention {
+                protocol: 772,
+                host: "localhost".into(),
+                port,
+                intent: handshake::STATUS,
+            })
+            .encode(),
+        )
+        .unwrap();
+        ping.send(&status::Serverbound::StatusRequest(wire::Empty).encode())
+            .unwrap();
+        ping.recv().unwrap();
+        assert_eq!(game.seen.lock().unwrap().protocols.last(), Some(&772));
+    }
 }

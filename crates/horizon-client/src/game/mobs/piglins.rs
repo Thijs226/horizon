@@ -19,7 +19,6 @@ impl Game<'_> {
         &mut self,
         alert: horizon_client::mobs::undead::PiglinAlert,
     ) {
-        use horizon_client::mobs::Who;
         let horizon_client::mobs::undead::PiglinAlert {
             mob,
             source,
@@ -30,6 +29,20 @@ impl Game<'_> {
             .as_ref()
             .and_then(|host| host.mob_players.get(&source).copied())
             .or(self.lan_acting);
+        if self.accepts_mob_alert(mob, target, player) {
+            self.set_event_ai_target(mob, Some(target), player);
+        }
+    }
+
+    /// The snapshot used to queue a group alert can precede the recipient's
+    /// own turn, a direct retaliation, or another group's alert.
+    pub(super) fn accepts_mob_alert(
+        &self,
+        mob: u32,
+        target: horizon_client::mobs::Who,
+        player: Option<u32>,
+    ) -> bool {
+        use horizon_client::mobs::Who;
         let target_team = match target {
             Who::Mob(id) => self.mob_team(id),
             Who::Player => match player {
@@ -39,17 +52,21 @@ impl Game<'_> {
                 None => self.player_team(),
             },
         };
-        if target == Who::Mob(mob)
-            || horizon_client::scoreboard::teams_allied(self.mob_team(mob), target_team)
-            || self
+        target != Who::Mob(mob)
+            && !horizon_client::scoreboard::teams_allied(self.mob_team(mob), target_team)
+            && self
                 .mobs
                 .iter()
                 .find(|other| other.id == mob)
-                .is_none_or(|other| other.ai.target.is_some())
-        {
-            return;
-        }
-        self.set_event_ai_target(mob, Some(target), player);
+                .is_some_and(|other| {
+                    // A piglin can already be chasing the offered mob while
+                    // its ANGRY_AT memory still points to a different mob.
+                    let refresh = matches!(target, Who::Mob(_))
+                        && matches!(other.species(), Species::Piglin | Species::PiglinBrute)
+                        && other.ai.target == Some(target)
+                        && (other.extra.anger == 0 || other.extra.piglin.angry_at != Some(target));
+                    other.alive() && (other.ai.target.is_none() || refresh)
+                })
     }
     /// The `ANGRY_AT` a piglin or brute held when an offer arrived, while
     /// its anger counter stands (the snapshot's rule as well).
@@ -87,12 +104,7 @@ impl Game<'_> {
         player: Option<u32>,
     ) {
         let previous_angry = self.piglin_previous_angry(mob);
-        let Some(from) = self
-            .mobs
-            .iter()
-            .find(|m| m.id == mob)
-            .map(|m| m.position)
-        else {
+        let Some(from) = self.mobs.iter().find(|m| m.id == mob).map(|m| m.position) else {
             return;
         };
         // The incoming target must still resolve (and, for a mob, live):
@@ -181,8 +193,7 @@ impl Game<'_> {
         // its player and nemesis branches while it stands.
         if accepted
             && let Some(at) = self.mobs.iter().position(|m| {
-                m.id == mob
-                    && matches!(m.species(), Species::Piglin | Species::PiglinBrute)
+                m.id == mob && matches!(m.species(), Species::Piglin | Species::PiglinBrute)
             })
             && let Some(who) = self.mobs[at].ai.target
         {
@@ -320,7 +331,18 @@ impl Game<'_> {
     /// `PiglinAi.mobInteract`: hand a piglin the held `stack` (`canAdmire`: only
     /// piglin currency is accepted from the hand; other loved items are passed over).
     pub(super) fn give_piglin(&mut self, index: usize, stack: &ItemStack) -> bool {
-        horizon_gameplay::piglins::give_piglin(self, index, stack)
+        if !horizon_gameplay::piglins::give_piglin(self, index, stack) {
+            return false;
+        }
+        // The player keeps the rest, or the whole stack in creative.
+        if (self.creative || stack.count > 1) && self.provenance_on() {
+            let slot = horizon_items::equipment::OFFHAND;
+            if let Some(mut given) = self.mobs[index].extra.slot_stack(slot).cloned() {
+                self.provenance_rekey_copy(&mut given);
+                self.mobs[index].extra.set_slot_stack(slot, Some(given));
+            }
+        }
+        true
     }
     /// `PiglinAi.stopHoldingOffHandItem`, when the admiring ran out or a hit
     /// stopped it (`piglin::stop_admiring`, which bars the barter). An adult
@@ -554,13 +576,20 @@ impl Game<'_> {
 
 impl PiglinLevel for Game<'_> {
     fn piglin_barter_items(&mut self) -> Vec<ItemStack> {
+        // `PiglinAi.getBarterResponseItems` gives the roll the level and no origin.
+        let place = self.hit_place(None);
         let items = world_items!(self);
         let table = "minecraft:gameplay/piglin_bartering";
         let sequence = items
             .loot_sequence(table)
             .unwrap_or_else(|| "minecraft:gameplay/piglin_bartering".to_owned());
         let random = self.rand_sequences.get(&sequence, self.level.seed);
-        items.loot_table(table, false, None, random)
+        let mut drops = horizon_world::loot::with_native_loot_place(place, || {
+            items.loot_table(table, false, None, random)
+        });
+        // `LootContextParamSets.PIGLIN_BARTER` has no ORIGIN.
+        self.search_drop_maps(&mut drops, None, false);
+        drops
     }
     fn res_items(&self) -> &Items {
         self.res.items()
@@ -737,6 +766,13 @@ mod tests {
             // player 13, its nearest.
             let host = game.lan.as_mut().unwrap();
             host.mob_players.insert(9002, 13);
+            let previous = game.guest_identity(13).unwrap().0;
+            game.mobs
+                .iter_mut()
+                .find(|m| m.id == 9002)
+                .unwrap()
+                .ai
+                .guest_identity = Some((13, previous));
             game.handle_mob_events(vec![MobEvent::SetTarget {
                 mob: 9002,
                 target: Who::Player,
@@ -749,6 +785,31 @@ mod tests {
                 game.lan.as_ref().unwrap().mob_players.get(&9002),
                 Some(&12),
                 "the alerted piglin goes for player 12, who hit the first one"
+            );
+            // Another source queued an alert from the same idle snapshot.
+            game.handle_mob_events(vec![MobEvent::SetTarget {
+                mob: 9002,
+                target: Who::Player,
+                player: Some(13),
+            }])
+            .unwrap();
+            assert_eq!(game.lan.as_ref().unwrap().mob_players.get(&9002), Some(&12));
+
+            // Reconnect before the recipient borrows the attacker's view.
+            game.guest_disconnected(12);
+            let host = game.lan.as_mut().unwrap();
+            let index = host.hub.guests.iter().position(|g| g.conn == 12).unwrap();
+            let old = host.hub.guests.remove(index);
+            let mut returning = guest(14);
+            returning.uuid = old.uuid;
+            returning.loaded = true;
+            returning.position = old.position;
+            host.hub.guests.push(returning);
+            let views = game.lan_guest_views();
+            let alerted = game.mobs.iter().find(|m| m.id == 9002).unwrap();
+            assert_eq!(
+                crate::game::lan_mobs::player_for(alerted, None, &views, Some(12)).0,
+                Some(14)
             );
         });
     }
@@ -864,7 +925,13 @@ mod tests {
                 "changing the ANGRY_AT memory to the hoglin starts the wait"
             );
             assert_eq!(
-                game.mobs.iter().find(|m| m.id == 9001).unwrap().extra.piglin.angry_at,
+                game.mobs
+                    .iter()
+                    .find(|m| m.id == 9001)
+                    .unwrap()
+                    .extra
+                    .piglin
+                    .angry_at,
                 Some(Who::Mob(9002))
             );
             // A hoglin that cannot be hunted starts no wait in a recipient.
@@ -985,11 +1052,19 @@ mod tests {
                 .get("minecraft:zombie")
                 .unwrap()
                 .clone();
-            game.mobs
-                .push(Mob::new(9001, piglin_kind.clone(), Vec3::new(0.0, 64.0, 0.0), 0.0));
+            game.mobs.push(Mob::new(
+                9001,
+                piglin_kind.clone(),
+                Vec3::new(0.0, 64.0, 0.0),
+                0.0,
+            ));
             for (id, x) in [(9002, 2.0), (9003, 5.0), (9004, 10.0)] {
-                game.mobs
-                    .push(Mob::new(id, zombie_kind.clone(), Vec3::new(x, 64.0, 0.0), 0.0));
+                game.mobs.push(Mob::new(
+                    id,
+                    zombie_kind.clone(),
+                    Vec3::new(x, 64.0, 0.0),
+                    0.0,
+                ));
             }
             {
                 let m = game.mobs.iter_mut().find(|m| m.id == 9001).unwrap();
@@ -1011,7 +1086,11 @@ mod tests {
             ])
             .unwrap();
             let recipient = game.mobs.iter().find(|m| m.id == 9001).unwrap();
-            assert_eq!(recipient.ai.target, Some(Who::Mob(9002)), "the nearer first offer stands");
+            assert_eq!(
+                recipient.ai.target,
+                Some(Who::Mob(9002)),
+                "the nearer first offer stands"
+            );
             assert_eq!(
                 recipient.extra.piglin.angry_at,
                 Some(Who::Mob(9002)),
@@ -1019,8 +1098,12 @@ mod tests {
             );
             // A dead current still in the level (9006, health 0, not yet
             // removed) resolves and stands against a farther offer.
-            game.mobs
-                .push(Mob::new(9005, piglin_kind.clone(), Vec3::new(20.0, 64.0, 0.0), 0.0));
+            game.mobs.push(Mob::new(
+                9005,
+                piglin_kind.clone(),
+                Vec3::new(20.0, 64.0, 0.0),
+                0.0,
+            ));
             let mut dead = Mob::new(9006, zombie_kind.clone(), Vec3::new(21.0, 64.0, 0.0), 0.0);
             dead.health = 0.0;
             game.mobs.push(dead);
@@ -1046,8 +1129,12 @@ mod tests {
             // A removed current (9008, nearer than the offer but gone
             // from the level) counts as no current, so the farther
             // offer takes the recipient.
-            game.mobs
-                .push(Mob::new(9007, piglin_kind.clone(), Vec3::new(30.0, 64.0, 0.0), 0.0));
+            game.mobs.push(Mob::new(
+                9007,
+                piglin_kind.clone(),
+                Vec3::new(30.0, 64.0, 0.0),
+                0.0,
+            ));
             let mut gone = Mob::new(9008, zombie_kind.clone(), Vec3::new(31.0, 64.0, 0.0), 0.0);
             gone.removed = true;
             game.mobs.push(gone);
@@ -1162,8 +1249,7 @@ mod tests {
             .unwrap();
             let recipient = game.mobs.iter().find(|m| m.id == 9001).unwrap();
             assert_eq!(
-                recipient.extra.anger,
-                123,
+                recipient.extra.anger, 123,
                 "re-offering the held player starts no new anger"
             );
             game.handle_mob_events(vec![MobEvent::PiglinAngerTarget {

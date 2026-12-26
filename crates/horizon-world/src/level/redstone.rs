@@ -73,12 +73,12 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         pos: BlockPos,
         direction: Direction,
         npos: BlockPos,
-        _neighbour: BlockStateId,
+        neighbour: BlockStateId,
     ) -> BlockStateId {
         let b = self.b;
         match direction {
             Direction::Down => {
-                if self.wire_can_survive_on(npos) {
+                if self.wire_can_survive_on(npos, neighbour) {
                     state
                 } else {
                     b.air()
@@ -164,16 +164,17 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     }
     fn wire_incoming_signal(&self, pos: BlockPos) -> i32 {
         let mut signal = 0;
+        let above_pos = above(pos);
+        let covered = self.is_redstone_conductor(self.state(above_pos), above_pos);
         for direction in HORIZONTAL {
             let neighbour_pos = rel(pos, direction);
             let neighbour = self.state(neighbour_pos);
             signal = signal.max(self.wire_power_of(neighbour));
-            let above_pos = above(pos);
-            if self.is_redstone_conductor(neighbour, neighbour_pos)
-                && !self.is_redstone_conductor(self.state(above_pos), above_pos)
-            {
-                signal = signal.max(self.wire_power_of(self.state(above(neighbour_pos))));
-            } else if !self.is_redstone_conductor(neighbour, neighbour_pos) {
+            if self.is_redstone_conductor(neighbour, neighbour_pos) {
+                if !covered {
+                    signal = signal.max(self.wire_power_of(self.state(above(neighbour_pos))));
+                }
+            } else {
                 signal = signal.max(self.wire_power_of(self.state(below(neighbour_pos))));
             }
         }
@@ -847,14 +848,19 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             volume: 0.3,
             pitch: if powered { 0.6 } else { 0.5 },
         });
-        self.game_event(
-            pos,
-            if powered {
-                "minecraft:block_activate"
-            } else {
-                "minecraft:block_deactivate"
-            },
-        );
+        // Both callers of `LeverBlock.pull` (`useWithoutItem`, `onExplosionHit`) pass a null player,
+        // so its game event has no source: a shrieker doesn't shriek and a warden gains no anger
+        // for a lever flip (#20789).
+        self.sourceless(|s| {
+            s.game_event(
+                pos,
+                if powered {
+                    "minecraft:block_activate"
+                } else {
+                    "minecraft:block_deactivate"
+                },
+            )
+        });
     }
 
     // ---- consumers ----
@@ -1301,16 +1307,16 @@ impl<L: super::signal_access::SignalAccess + ?Sized> Signals<'_, L> {
     }
     fn vanilla_signal(&self, state: BlockStateId, pos: BlockPos, direction: Direction) -> i32 {
         let b = self.b;
+        let class = b.data(state).class;
         // BlockBehaviour.getSignal is `ownSignal` for a TestBlock, which is
         // not an `isSignalSource`.
-        if b.data(state).class == Class::TestBlock {
+        if class == Class::TestBlock {
             return self.level.block_entity_signal(pos, state, direction);
         }
         if !b.has_flag(state, state_flags::SIGNAL_SOURCE) {
             return 0;
         }
-        let data = b.data(state);
-        match data.class {
+        match class {
             Class::RedstoneWire => self.wire_signal(state, pos, direction),
             Class::Comparator => {
                 if b.facing(state) == direction && b.table.bool(state, b.props.powered) {
@@ -1347,13 +1353,7 @@ impl<L: super::signal_access::SignalAccess + ?Sized> Signals<'_, L> {
             return 0;
         }
         match b.data(state).class {
-            Class::RedstoneWire => {
-                if self.wire_signal_off {
-                    0
-                } else {
-                    self.wire_signal(state, pos, direction)
-                }
-            }
+            Class::RedstoneWire => self.wire_signal(state, pos, direction),
             Class::Comparator => self.vanilla_signal(state, pos, direction),
             Class::TrappedChest => {
                 if direction == Direction::Up {
@@ -1380,18 +1380,63 @@ impl<L: super::signal_access::SignalAccess + ?Sized> Signals<'_, L> {
         if power == 0 {
             return 0;
         }
-        if direction != Direction::Up {
-            let connected = self.wire_connection_state(state, pos);
-            if self
-                .b
-                .table
-                .text(connected, self.direction_prop(direction.opposite()))
-                == "none"
-            {
-                return 0;
-            }
+        if direction != Direction::Up && !self.wire_reaches(state, pos, direction.opposite()) {
+            return 0;
         }
         power
+    }
+    /// Whether [`Self::wire_connection_state`] of `state` at `pos` has a side toward `toward`: the
+    /// one thing `wire_signal` asks of it, once per block beside every wire. Building the state
+    /// takes all four sides and a dozen property writes; this mostly takes one or two sides.
+    pub(super) fn wire_reaches(
+        &self,
+        state: BlockStateId,
+        pos: BlockPos,
+        toward: Direction,
+    ) -> bool {
+        if self.level.has_redstone_wire_connection_hook() || self.level.has_signal_source_hook() {
+            // A mod's Part is asked for all four sides, in vanilla's order.
+            return self.wire_connected(self.wire_connection_state(state, pos), toward);
+        }
+        let can_up = self.wire_can_connect_up(pos);
+        if self.wire_side_connects(pos, toward, can_up) {
+            return true;
+        }
+        // An unconnected side still points out when nothing connects across it (a line's end, a
+        // cross), except on a wire that was a dot and stays one.
+        let across = super::query::clockwise(toward);
+        if self.wire_side_connects(pos, across, can_up)
+            || self.wire_side_connects(pos, across.opposite(), can_up)
+        {
+            return false;
+        }
+        !self.wire_is_dot(state) || self.wire_side_connects(pos, toward.opposite(), can_up)
+    }
+    /// `wire_connecting_side(..) != "none"` without a mod's Part, the cheapest question first.
+    fn wire_side_connects(
+        &self,
+        pos: BlockPos,
+        direction: Direction,
+        can_connect_up: bool,
+    ) -> bool {
+        let b = self.b;
+        let relative_pos = rel(pos, direction);
+        let relative = self.state(relative_pos);
+        if self.should_wire_connect_to(relative_pos, relative, Some(direction), false) {
+            return true;
+        }
+        if !self.is_redstone_conductor(relative, relative_pos) {
+            let below_pos = below(relative_pos);
+            if self.should_wire_connect_to(below_pos, self.state(below_pos), None, false) {
+                return true;
+            }
+        }
+        if !can_connect_up {
+            return false;
+        }
+        let above_pos = above(relative_pos);
+        self.should_wire_connect_to(above_pos, self.state(above_pos), None, false)
+            && (b.instance_of(relative, Class::TrapDoor) || self.wire_can_survive_on(relative_pos))
     }
     /// `SignalGetter.getDirectSignal(pos, direction)`.
     pub fn direct_signal(&self, pos: BlockPos, direction: Direction) -> i32 {
@@ -1447,6 +1492,38 @@ impl<L: super::signal_access::SignalAccess + ?Sized> Signals<'_, L> {
         }
         best
     }
+    /// `BlockState.getOwnSignal`: the signal a block at its own position emits,
+    /// ignoring the queried face. `getBestOwnOrNeighbourSignal` is used by
+    /// sulfur cubes standing in redstone wire, pressure plates and the like.
+    pub(crate) fn own_signal(&self, state: BlockStateId, pos: BlockPos) -> i32 {
+        let b = self.b;
+        if !self.is_signal_source(state) {
+            return 0;
+        }
+        match b.data(state).class {
+            Class::RedstoneWire => b.table.int(state, b.props.power),
+            Class::Comparator => {
+                if b.table.bool(state, b.props.powered) {
+                    self.comparator_output(pos)
+                } else {
+                    0
+                }
+            }
+            Class::TrappedChest | Class::Jukebox => {
+                self.level.block_entity_signal(pos, state, Direction::Up)
+            }
+            _ => SIGNAL_ORDER
+                .into_iter()
+                .map(|direction| Self::nibble(b.facts(state).weak, direction))
+                .max()
+                .unwrap_or(0),
+        }
+    }
+    /// `SignalGetter.getBestOwnOrNeighbourSignal`.
+    pub fn best_own_or_neighbor_signal(&self, pos: BlockPos) -> i32 {
+        self.best_neighbor_signal(pos)
+            .max(self.own_signal(self.state(pos), pos))
+    }
     fn should_wire_connect_to(
         &self,
         pos: BlockPos,
@@ -1478,6 +1555,13 @@ impl<L: super::signal_access::SignalAccess + ?Sized> Signals<'_, L> {
     fn wire_can_survive_on(&self, pos: BlockPos) -> bool {
         let state = self.support_state(pos);
         self.sturdy(pos, Direction::Up) || self.b.is_block(state, self.b.named.hopper)
+    }
+    /// `RedstoneWireBlock.canSurviveOn` for a shape update's `neighbourState`:
+    /// `BlockState.updateShape` reads the state passed with the queued update, not
+    /// the live block at the neighbour position.
+    fn wire_can_survive_on_neighbor(&self, pos: BlockPos, state: BlockStateId) -> bool {
+        self.sturdy_for_state(pos, state, Direction::Up)
+            || self.b.is_block(state, self.b.named.hopper)
     }
     fn wire_connecting_side(
         &self,
@@ -1601,8 +1685,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     pub fn best_neighbor_signal(&self, pos: BlockPos) -> i32 {
         self.signals().best_neighbor_signal(pos)
     }
-    fn wire_can_survive_on(&self, pos: BlockPos) -> bool {
-        self.signals().wire_can_survive_on(pos)
+    pub fn best_own_or_neighbor_signal(&self, pos: BlockPos) -> i32 {
+        self.signals().best_own_or_neighbor_signal(pos)
+    }
+    fn wire_can_survive_on(&self, pos: BlockPos, state: BlockStateId) -> bool {
+        self.signals().wire_can_survive_on_neighbor(pos, state)
     }
     fn wire_connecting_side(
         &self,

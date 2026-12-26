@@ -657,7 +657,11 @@ impl Game<'_> {
         // `retained_inputs`, a held cursor restored below. Only what remains
         // in the slots and on the cursor drops.
         let dead = self.lan.as_mut().and_then(|host| {
-            let gi = host.hub.guests.iter().position(|g| g.conn == conn && g.dead)?;
+            let gi = host
+                .hub
+                .guests
+                .iter()
+                .position(|g| g.conn == conn && g.dead)?;
             let gm = host
                 .play
                 .get_mut(&conn)?
@@ -1069,6 +1073,17 @@ mod tests {
         (villager, rx, first)
     }
 
+    fn merchant_slot<'a>(game: &'a mut Game<'_>) -> &'a mut Option<GuestMerchant> {
+        &mut game
+            .lan
+            .as_mut()
+            .unwrap()
+            .play
+            .get_mut(&12)
+            .unwrap()
+            .merchant
+    }
+
     #[test]
     #[ignore = "daily"]
     fn changing_an_open_merchant_to_an_unknown_profession_closes_without_trading() {
@@ -1077,16 +1092,7 @@ mod tests {
             let (_villager, rx, mut offer) = open_trade(game, 1);
             offer.uses = 3;
             {
-                let gm = game
-                    .lan
-                    .as_mut()
-                    .unwrap()
-                    .play
-                    .get_mut(&12)
-                    .unwrap()
-                    .merchant
-                    .as_mut()
-                    .unwrap();
+                let gm = merchant_slot(game).as_mut().unwrap();
                 gm.merchant.session.offers[0] = offer.clone();
                 gm.merchant.session.xp = 17;
                 gm.slots[1] = Some(ItemStack::new("minecraft:coal", 2));
@@ -1266,7 +1272,8 @@ mod tests {
         with_game(|game| {
             let (villager, rx, first) = open_trade(game, 1);
 
-            // MerchantOffers packets (id 53) the guest was sent since last asked.
+            // MerchantOffers packets the guest was sent since last asked.
+            let offers = u8::try_from(horizon_protocol::ids::play::clientbound::MERCHANT_OFFERS);
             let sent_offers = || {
                 let mut n = 0;
                 while let Ok(out) = rx.try_recv() {
@@ -1275,7 +1282,10 @@ mod tests {
                         horizon_client::lan::Out::Packets(bodies) => bodies,
                         _ => Vec::new(),
                     };
-                    n += bodies.iter().filter(|b| b.first() == Some(&53)).count();
+                    n += bodies
+                        .iter()
+                        .filter(|b| b.first() == offers.as_ref().ok())
+                        .count();
                 }
                 n
             };
@@ -1306,12 +1316,9 @@ mod tests {
                     .unwrap()
             );
             assert_eq!(sent_offers(), 3);
-            // The mob still has the old offers; the screen has the new ones.
-            assert_eq!(
-                game.mobs[0].extra.trade.as_ref().unwrap().offers,
-                vec![first]
-            );
+            // The mob and the open screen have the one list of offers, as in vanilla.
             let live = vec![changed.clone(), second.clone()];
+            assert_eq!(game.mobs[0].extra.trade.as_ref().unwrap().offers, live);
             assert_eq!(villager.offers(game), Some(live.try_into_api().unwrap()));
             assert_eq!(villager.xp(game), Some(40));
             assert_eq!(villager.level(game), Some(3));
@@ -1333,16 +1340,7 @@ mod tests {
             assert_eq!(sent_offers(), 1);
 
             // Closing the screen gives the mob the edited trades.
-            let mut gm = game
-                .lan
-                .as_mut()
-                .unwrap()
-                .play
-                .get_mut(&12)
-                .unwrap()
-                .merchant
-                .take()
-                .unwrap();
+            let mut gm = merchant_slot(game).take().unwrap();
             game.merchant_closed(&mut gm.merchant);
             let trade = game.mobs[0].extra.trade.as_ref().unwrap();
             assert_eq!((trade.offers.clone(), trade.xp), (vec![changed], 40));
@@ -1362,16 +1360,7 @@ mod tests {
             assert!(villager.set_xp(game, 5));
             assert_eq!(game.lan_trade_session(12).unwrap().sequences.len(), 4);
             // The trade makes 12 experience: past level 1's 10, so level 2 is rolled.
-            let mut gm = game
-                .lan
-                .as_mut()
-                .unwrap()
-                .play
-                .get_mut(&12)
-                .unwrap()
-                .merchant
-                .take()
-                .unwrap();
+            let mut gm = merchant_slot(game).take().unwrap();
             let items = game.items();
             let trade_env = merchant::TradeEnv {
                 trades: &game.stations().trades,
@@ -1484,6 +1473,31 @@ mod tests {
         });
     }
 
+    fn dead_trader(game: &mut Game<'_>, wheat: ItemStack) -> usize {
+        let gm = merchant_slot(game).as_mut().unwrap();
+        gm.slots[0] = Some(wheat);
+        gm.slots[1] = Some(ItemStack::new("minecraft:coal", 2));
+        let dimension = game.dim.id().to_owned();
+        game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+            g.dimension = dimension.into();
+            g.carried = Some(ItemStack::new("minecraft:apple", 3));
+            g.health = 0.0;
+            g.dead = true;
+        });
+        game.dropped.len()
+    }
+
+    fn drops_since(game: &Game<'_>, since: usize) -> Vec<(String, u32)> {
+        let mut ground: Vec<(String, u32)> = game
+            .dropped
+            .iter()
+            .skip(since)
+            .map(|e| (e.stack.item.to_string(), e.stack.count))
+            .collect();
+        ground.sort();
+        ground
+    }
+
     /// `MerchantMenu.removed` for a player who is not alive: the cursor stack and both
     /// payment slots drop where it died, none goes back into its inventory.
     #[test]
@@ -1491,39 +1505,14 @@ mod tests {
     fn a_dead_traders_payment_and_cursor_drop_where_it_died() {
         with_game(|game| {
             let _ = open_trade(game, 1);
-            let gm = game
-                .lan
-                .as_mut()
-                .unwrap()
-                .play
-                .get_mut(&12)
-                .unwrap()
-                .merchant
-                .as_mut()
-                .unwrap();
-            gm.slots[0] = Some(ItemStack::new("minecraft:wheat", 20));
-            gm.slots[1] = Some(ItemStack::new("minecraft:coal", 2));
-            let dimension = game.dim.id().to_owned();
-            game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
-                g.dimension = dimension.into();
-                g.carried = Some(ItemStack::new("minecraft:apple", 3));
-                g.health = 0.0;
-                g.dead = true;
-            });
-            let since = game.dropped.len();
+            let since = dead_trader(game, ItemStack::new("minecraft:wheat", 20));
             // The close a dead player's menu gets (the tick after its death, or its respawn).
             game.guest_close_menus_and_tell(12);
             assert!(game.lan.as_ref().unwrap().play[&12].merchant.is_none());
             let g = &game.lan.as_ref().unwrap().hub.guests[0];
             assert!(g.carried.is_none());
             assert!(g.inventory.iter().all(Option::is_none), "{:?}", g.inventory);
-            let mut ground: Vec<(String, u32)> = game
-                .dropped
-                .iter()
-                .skip(since)
-                .map(|e| (e.stack.item.to_string(), e.stack.count))
-                .collect();
-            ground.sort();
+            let ground = drops_since(game, since);
             assert_eq!(
                 ground,
                 [
@@ -1562,10 +1551,14 @@ mod tests {
                 count: wheat.count,
                 actor: Actor::Server,
                 source: MintSource::Command,
-                at: Location::PlayerSlot { player: 12, slot: 0 },
+                at: Location::PlayerSlot {
+                    player: 12,
+                    slot: 0,
+                },
             });
             assert!(
-                sink.query_as(0, &Query::Quarantine(wheat.stack_id), 1, Actor::Server).lines[0]
+                sink.query_as(0, &Query::Quarantine(wheat.stack_id), 1, Actor::Server)
+                    .lines[0]
                     .ends_with("held.")
             );
             let wheat_id = wheat.stack_id.raw();
@@ -1574,26 +1567,7 @@ mod tests {
                 .unwrap()
                 .hub
                 .set_provenance(Some(sink.clone()));
-            let gm = game
-                .lan
-                .as_mut()
-                .unwrap()
-                .play
-                .get_mut(&12)
-                .unwrap()
-                .merchant
-                .as_mut()
-                .unwrap();
-            gm.slots[0] = Some(wheat);
-            gm.slots[1] = Some(ItemStack::new("minecraft:coal", 2));
-            let dimension = game.dim.id().to_owned();
-            game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
-                g.dimension = dimension.into();
-                g.carried = Some(ItemStack::new("minecraft:apple", 3));
-                g.health = 0.0;
-                g.dead = true;
-            });
-            let since = game.dropped.len();
+            let since = dead_trader(game, wheat);
             game.guest_close_menus_and_tell(12);
             assert!(game.lan.as_ref().unwrap().play[&12].merchant.is_none());
             let g = &game.lan.as_ref().unwrap().hub.guests[0];
@@ -1607,13 +1581,7 @@ mod tests {
                 .collect();
             custody.extend(g.retained_inputs.iter().map(|s| s.stack_id.raw()));
             assert_eq!(custody.iter().filter(|&&id| id == wheat_id).count(), 1);
-            let mut ground: Vec<(String, u32)> = game
-                .dropped
-                .iter()
-                .skip(since)
-                .map(|e| (e.stack.item.to_string(), e.stack.count))
-                .collect();
-            ground.sort();
+            let ground = drops_since(game, since);
             assert_eq!(
                 ground,
                 [

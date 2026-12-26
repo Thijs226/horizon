@@ -393,8 +393,8 @@ fn a_client_reports_the_piston_replay_before_the_matching_update() {
     });
 }
 
-/// The centre-move and radius drops tell one unload per dropped column and none for the
-/// kept ones; the client level going tells the rest.
+/// The out-of-range, radius, and slot-eviction drops tell one unload per dropped column and none
+/// for the kept ones; the client level going tells the rest.
 #[test]
 #[ignore = "daily"]
 fn every_route_that_frees_a_column_tells_its_unload() {
@@ -413,5 +413,62 @@ fn every_route_that_frees_a_column_tells_its_unload() {
         assert_eq!(without_blocks(take_calls()), unloaded([7, 0]));
         assert_eq!(game.forget_all_remote_columns(), [(13, 0)]);
         assert_eq!(without_blocks(take_calls()), unloaded([13, 0]));
+
+        // A slot collision in the ring cache evicts the old column before loading the new one.
+        let radius = game.remote.as_ref().unwrap().view_distance;
+        let view_range = (radius.max(2) + 3) * 2 + 1;
+        game.remote_chunk(&stone_column(game, 0, 0), None);
+        take_calls();
+        game.remote.as_mut().unwrap().chunk_center = (view_range, 0);
+        game.remote_chunk(&stone_column(game, view_range, 0), None);
+        assert_eq!(
+            take_calls(),
+            [
+                unload([0, 0], Some("minecraft:stone")),
+                load([view_range, 0], Some("minecraft:stone")),
+            ]
+        );
+    });
+}
+
+/// A column the server sends again, and a respawn into the level the client is in, which keeps
+/// its columns, end the ghost blocks; an unload hook reads the server's block under one.
+#[test]
+#[ignore = "daily"]
+fn a_resent_column_and_a_kept_level_end_a_ghost_block() {
+    const NAME: &str = "game::native_hooks::client_chunk_hooks_tests::a_resent_column_and_a_kept_level_end_a_ghost_block";
+    if run_fresh_cases(NAME, "HORIZON_CLIENT_GHOST_RESEND", &["game"]) {
+        return;
+    }
+    with_client(|game| {
+        let packet = stone_column(game, 3, 4);
+        let pos = [48, 64, 64];
+        let registry = &game.pack.assets.registry;
+        let [stone, dirt] =
+            ["minecraft:stone", "minecraft:dirt"].map(|name| registry.default_state(name).unwrap());
+        let drawn = |game: &Game<'_>| game.world.drawn_block(48, 64, 64);
+        game.remote_chunk(&packet, None);
+
+        assert!(game.client_set_block(pos, dirt));
+        assert_eq!(drawn(game), dirt);
+        game.remote_chunk(&packet, None);
+        assert_eq!(drawn(game), stone);
+
+        assert!(game.client_set_block(pos, dirt));
+        game.enter_remote_dimension(
+            &overworld(),
+            true,
+            horizon_client::level_loading::Reason::Other,
+        );
+        assert!(game.world.chunks.contains_key(&(3, 4)), "the level is kept");
+        assert_eq!(drawn(game), stone);
+
+        assert!(game.client_set_block(pos, dirt));
+        take_calls();
+        game.forget_remote_columns(&mut [(3, 4)].into_iter().collect(), true);
+        let block = Some("minecraft:stone".to_owned());
+        let level = "minecraft:overworld".to_owned();
+        assert_eq!(take_calls(), [("unload", level, [3, 4], block)]);
+        assert!(!game.client_reset_block(pos));
     });
 }

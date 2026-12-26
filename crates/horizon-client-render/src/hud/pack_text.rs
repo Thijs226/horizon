@@ -70,12 +70,8 @@ fn load_text(
     glue: &Glue,
     modifiers: &mut Modifiers,
 ) -> Option<Arc<CoreProgram>> {
-    let oit = defines.contains(&"OIT");
     let used = std::cell::RefCell::new(Vec::new());
     let mut program = load_core_with(root, defaults, "text", defines, glue, &|name| {
-        if oit && oit_input(name).is_some() {
-            return true;
-        }
         if !modifiers.provides(name) {
             return false;
         }
@@ -83,26 +79,6 @@ fn load_text(
         true
     })?;
     let core = Arc::get_mut(&mut program).unwrap();
-    if oit {
-        // Vanilla's OIT reads the stage targets with texelFetch, not a filtering sampler.
-        for (_, global) in core.fragment.global_variables.iter_mut() {
-            if let Some(binding) = global.binding.as_mut()
-                && let Some(index) = binding
-                    .binding
-                    .checked_sub(crate::core_shader::other_binding(0))
-                && index % 2 == 0
-                && let Some(slot) = core
-                    .other
-                    .get((index / 2) as usize)
-                    .and_then(|n| oit_input(n))
-            {
-                *binding = naga::ResourceBinding {
-                    group: 2,
-                    binding: slot,
-                };
-            }
-        }
-    }
     if let Err(error) = modifiers.register(core, &used.into_inner()) {
         log::warn!("the resource pack's text shader is not used: {error}");
         return None;
@@ -110,16 +86,14 @@ fn load_text(
     Some(program)
 }
 
-fn oit_input(name: &str) -> Option<u32> {
-    match name {
-        "DepthBoundsSampler" => Some(1),
-        "Coeff0" => Some(2),
-        "Coeff1" => Some(3),
-        _ => None,
-    }
-}
+/// What `RenderPipelines.text` defines for text the world lights and fogs. The programs for the
+/// GUI and for see-through text get `IS_GUI` and `IS_SEE_THROUGH` instead, 26.3's names for them:
+/// 26.4 has none, and packs made for either version read what they expect.
+const IN_WORLD: &str = "AFFECTED_BY_FOG_AND_LIGHT";
 
-/// `RenderPipelines.OIT_SNIPPET`: the three programs share one set of eight coefficients.
+/// The improved transparency's three programs. Its targets are Horizon's own (`oit.wgsl`), so the
+/// pack's ordinary shader runs in every stage and `core_text/oit.glsl` ends it: a pack needs no
+/// transparency code, and vanilla's in its includes stays out behind `#ifdef OIT`.
 /// A partial set cannot work: never mix a pack's fragment coverage with native accumulation.
 fn load_oit(
     root: &ResourceSource,
@@ -127,18 +101,11 @@ fn load_oit(
     grayscale: bool,
     modifiers: &mut Modifiers,
 ) -> Option<[Arc<CoreProgram>; 3]> {
-    let mut stage = |extra: &[&str]| {
-        let mut defines = vec![
-            "OIT",
-            "OIT_WAVELET_RANK 2",
-            "OIT_COEFF_COUNT 8",
-            "OIT_COEFF_ATTACHMENT_COUNT 2",
-            "RENDERPEARL_DEPTH_IS_ZERO_TO_ONE",
-        ];
+    let mut stage = |stage| {
+        let mut defines = vec![IN_WORLD, stage];
         if grayscale {
             defines.push("IS_GRAYSCALE");
         }
-        defines.extend_from_slice(extra);
         load_text(
             root,
             defaults,
@@ -147,11 +114,8 @@ fn load_oit(
             modifiers,
         )
     };
-    Some([
-        stage(&["OIT_ALPHA_ONLY", "OIT_DEPTH_BOUNDS"])?,
-        stage(&["OIT_ALPHA_ONLY", "OIT_TRANSMITTANCE"])?,
-        stage(&["OIT_ACCUMULATE"])?,
-    ])
+    let [bounds, transmittance, accumulate] = crate::gfx::core_text::STAGE_DEFINES;
+    Some([stage(bounds)?, stage(transmittance)?, stage(accumulate)?])
 }
 
 /// The packs' core shader `name` (`shaders/core/<name>.vsh` and `.fsh`) over `defaults` (the
@@ -205,8 +169,7 @@ pub(super) fn load_core_with(
                     .then(|| horizon_polytone::shaders::GLOBALS.to_owned())
             })
     };
-    let world_color =
-        name == "text" && !defines.contains(&"IS_GUI") && !defines.contains(&"OIT_ALPHA_ONLY");
+    let world_color = name == "text" && !defines.contains(&"IS_GUI");
     match crate::core_shader::translate_core_mapped(
         &vertex,
         &fragment,
@@ -256,14 +219,26 @@ pub(super) fn load_shaders(
         &[],
         &crate::gfx::core_sky::SUNRISE_GLUE,
     );
-    atlas.text_shaders.world = text(&[], &crate::gfx::core_text::WORLD_GLUE);
+    // `RenderPipelines.BLOCK_SCREEN_EFFECT`: the underwater overlay, in GL's window space.
+    atlas.water_shader = crate::gfx::core_models::load(
+        root,
+        defaults,
+        "position_tex_color",
+        &[],
+        &crate::gfx::core_water::GLUE,
+        Some(&crate::gfx::core_water::OUTPUT),
+    )
+    .map(Arc::new);
+    atlas.text_shaders.world = text(&[IN_WORLD], &crate::gfx::core_text::WORLD_GLUE);
     atlas.text_shaders.see_through = text(
         &["IS_SEE_THROUGH"],
         &crate::gfx::core_text::SEE_THROUGH_GLUE,
     );
     atlas.text_shaders.gui_grayscale = text(&["IS_GUI", "IS_GRAYSCALE"], &TEXT_GLUE);
-    atlas.text_shaders.world_grayscale =
-        text(&["IS_GRAYSCALE"], &crate::gfx::core_text::WORLD_GLUE);
+    atlas.text_shaders.world_grayscale = text(
+        &[IN_WORLD, "IS_GRAYSCALE"],
+        &crate::gfx::core_text::WORLD_GLUE,
+    );
     atlas.text_shaders.see_through_grayscale = text(
         &["IS_SEE_THROUGH", "IS_GRAYSCALE"],
         &crate::gfx::core_text::SEE_THROUGH_GLUE,
@@ -292,6 +267,9 @@ impl super::HudRenderer {
             .iter()
             .map(|(rect, animation)| (*rect, animation.clone(), (usize::MAX, 0, 0)))
             .collect();
+        self.gpu_animator = self.atlas_texture.as_ref().and_then(|texture| {
+            super::animate::HudGpuAnimator::new(device, texture, &self.sprite_animations)
+        });
         self.set_text_shaders(device, &atlas.text_shaders);
         self.set_gui_shader(device, atlas.gui_shader.as_deref());
         self.set_blit_shader(device, atlas.blit_shader.as_deref());

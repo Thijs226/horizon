@@ -85,6 +85,54 @@ fn content_shapes_drive_outline_and_collision() {
     fs::remove_dir_all(scratch).unwrap();
 }
 
+/// A shulker box's outline grows with its lid, except for a mod's box that declares `shapes`: it keeps them, a full
+/// block too.
+#[test]
+#[ignore = "daily"]
+fn a_shulker_like_box_keeps_the_outline_it_declares() {
+    use horizon_world::{collision::CachedCollisionRegistry, collision_context::EntityContextKind};
+    let Some(base) = prepared() else {
+        return;
+    };
+    let scratch = std::env::temp_dir().join(format!("horizon-content-box-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&scratch);
+    let m = folder_mod(
+        &scratch.join("mod"),
+        &[
+            ("horizon-mod.toml", &manifest("boxtest", "")),
+            (
+                "data/boxtest/horizon/block/crate.json",
+                r#"{"template":"minecraft:shulker_box","shapes":{"default":[[0.25,0,0.25,0.75,1,0.75]]}}"#,
+            ),
+            (
+                "data/boxtest/horizon/block/cube.json",
+                r#"{"template":"minecraft:shulker_box","shapes":{"default":[[0,0,0,1,1,1]]}}"#,
+            ),
+            (
+                "data/boxtest/horizon/block/plain.json",
+                r#"{"template":"minecraft:shulker_box"}"#,
+            ),
+        ],
+    );
+    let root = resource_root_fixture(&base, Path::new(""), &[m], &scratch.join("cache")).unwrap();
+    let registry = Assets::load(&root).unwrap().registry;
+    let (named, _) = nbt::read_named(
+        &fs::read(root.join("cached-collision.nbt")).unwrap(),
+        nbt::Limits::tables(),
+    )
+    .unwrap();
+    let cached = CachedCollisionRegistry::from_nbt(&named.tag, registry).unwrap();
+    let west = |name: &str| {
+        let state = registry.default_state(name).unwrap();
+        let outline = cached.context_outline_shape(state, EntityContextKind::Player);
+        outline.map(|shape| shape.boxes()[0].min_position().x)
+    };
+    assert_eq!(west("boxtest:crate"), Some(0.25));
+    assert_eq!(west("boxtest:cube"), Some(0.0));
+    assert_eq!(west("boxtest:plain"), None, "it follows the lid");
+    fs::remove_dir_all(&scratch).unwrap();
+}
+
 #[test]
 fn content_block_default_state_is_validated_and_overlaid() {
     let scratch = std::env::temp_dir().join(format!("horizon-mod-default-{}", std::process::id()));
@@ -794,4 +842,293 @@ fn placement_definitions_includes_mod_double_plants() {
     assert!(names.contains(&"planttest:tall_reed"));
     assert!(!names.contains(&"planttest:plain_stone"));
     fs::remove_dir_all(&scratch).unwrap();
+}
+
+/// A block on vanilla's scaffolding template collides as scaffolding: scaffolding's collision
+/// depends on who touches it, so the game knows it only by this rule, and without it the first
+/// entity to touch the block stops the game ("unsupported block collision state").
+#[test]
+#[ignore = "daily"]
+fn a_block_on_the_scaffolding_template_collides_as_scaffolding() {
+    use horizon_world::{collision::CachedCollisionRegistry, registry::BlockStateId};
+    let Some(base) = prepared() else {
+        return;
+    };
+    let scratch = std::env::temp_dir().join(format!(
+        "horizon-content-scaffolding-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&scratch);
+    let m = folder_mod(
+        &scratch.join("mod"),
+        &[
+            ("horizon-mod.toml", &manifest("scafftest", "")),
+            (
+                "data/scafftest/horizon/block/frame.json",
+                r#"{"template":"minecraft:scaffolding"}"#,
+            ),
+        ],
+    );
+    let root = resource_root_fixture(&base, Path::new(""), &[m], &scratch.join("cache")).unwrap();
+    let registry = Assets::load(&root).unwrap().registry;
+    let (named, _) = nbt::read_named(
+        &fs::read(root.join("cached-collision.nbt")).unwrap(),
+        nbt::Limits::tables(),
+    )
+    .unwrap();
+    let collision = CachedCollisionRegistry::from_nbt(&named.tag, registry).unwrap();
+    let frames: Vec<BlockStateId> = (0..registry.len())
+        .map(|i| BlockStateId(i as u32))
+        .filter(|id| registry.state(*id).unwrap().name == "scafftest:frame")
+        .collect();
+    assert!(!frames.is_empty());
+    for state in frames {
+        assert!(collision.is_scaffolding_collision(state), "{state:?}");
+    }
+    fs::remove_dir_all(&scratch).unwrap();
+}
+
+/// A block whose template's shape depends on more than its state (a spike's offset, a shulker
+/// box's lid) has that shape too, state by state; without it the first entity to touch the block
+/// stops the game. A shape of the mod's own stays as declared.
+#[test]
+#[ignore = "daily"]
+fn a_block_on_a_template_with_a_changing_shape_collides_as_its_template() {
+    use horizon_core::geometry::{Direction, VoxelShape};
+    use horizon_world::{
+        block_collision::{BlockCollisionRegistry, DynamicCollisionWorld, ShulkerCollisionState},
+        block_support::{BlockSupportRegistry, SupportType},
+        collision::CachedCollisionRegistry,
+        dynamic_support::DynamicSupportWorld,
+        registry::BlockStateId,
+    };
+    /// A world where every shulker box is half open.
+    struct HalfOpen;
+    impl DynamicSupportWorld for HalfOpen {
+        type Error = std::convert::Infallible;
+        fn shulker_is_closed(
+            &mut self,
+            _: [i32; 3],
+        ) -> std::result::Result<Option<bool>, Self::Error> {
+            Ok(Some(false))
+        }
+        fn moving_piston_shape(
+            &mut self,
+            _: [i32; 3],
+        ) -> std::result::Result<Option<VoxelShape>, Self::Error> {
+            Ok(None)
+        }
+    }
+    impl DynamicCollisionWorld for HalfOpen {
+        fn shulker_collision_state(
+            &mut self,
+            _: [i32; 3],
+        ) -> std::result::Result<Option<ShulkerCollisionState>, Self::Error> {
+            Ok(Some(ShulkerCollisionState {
+                previous_progress: 0.5,
+                progress: 0.5,
+            }))
+        }
+    }
+    let Some(base) = prepared() else {
+        return;
+    };
+    let scratch =
+        std::env::temp_dir().join(format!("horizon-content-dynamic-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&scratch);
+    let templates = [
+        "pointed_dripstone",
+        "icicle",
+        "bamboo",
+        "shulker_box",
+        "powder_snow",
+    ];
+    let files: Vec<(String, String)> = templates
+        .iter()
+        .map(|template| {
+            (
+                format!("data/dyntest/horizon/block/{template}.json"),
+                format!(r#"{{"template":"minecraft:{template}"}}"#),
+            )
+        })
+        .chain([(
+            "data/dyntest/horizon/block/crate.json".to_owned(),
+            r#"{"template":"minecraft:shulker_box","shapes":{"default":[[0.25,0,0.25,0.75,1,0.75]]}}"#
+                .to_owned(),
+        )])
+        .collect();
+    let manifest = manifest("dyntest", "");
+    let mut entries = vec![("horizon-mod.toml", manifest.as_str())];
+    entries.extend(
+        files
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_str())),
+    );
+    let m = folder_mod(&scratch.join("mod"), &entries);
+    let root = resource_root_fixture(&base, Path::new(""), &[m], &scratch.join("cache")).unwrap();
+    let registry = Assets::load(&root).unwrap().registry;
+    let table = |name: &str| {
+        nbt::read_named(&fs::read(root.join(name)).unwrap(), nbt::Limits::tables())
+            .unwrap()
+            .0
+            .tag
+    };
+    let cached =
+        CachedCollisionRegistry::from_nbt(&table("cached-collision.nbt"), registry).unwrap();
+    let collision = BlockCollisionRegistry::new(std::sync::Arc::new(cached)).unwrap();
+    let support =
+        BlockSupportRegistry::from_nbt(&table("worldgen/blocks/cached-support.nbt"), registry)
+            .unwrap();
+    let position = [3, 70, 8];
+    let boxes = |state| {
+        collision
+            .collision_shape(&mut HalfOpen, state, position)
+            .unwrap()
+            .boxes()
+            .to_vec()
+    };
+    let faces = |state| {
+        Direction::ALL.map(|direction| {
+            support
+                .is_face_sturdy(&mut HalfOpen, state, position, direction, SupportType::Full)
+                .unwrap()
+        })
+    };
+    let mut compared = 0;
+    for id in (0..registry.len()).map(|i| BlockStateId(i as u32)) {
+        let mut state = registry.state(id).unwrap().clone();
+        let Some(name) = state.name.strip_prefix("dyntest:") else {
+            continue;
+        };
+        if name == "crate" {
+            assert_eq!(boxes(id)[0].min_position().x, 0.25);
+            assert_eq!(boxes(id)[0].max_position().y, 1.0);
+            continue;
+        }
+        state.name = format!("minecraft:{name}");
+        let template = registry.id(&state).unwrap();
+        assert_eq!(boxes(id), boxes(template), "{state:?}");
+        assert_eq!(faces(id), faces(template), "{state:?}");
+        compared += 1;
+    }
+    assert!(compared > templates.len());
+    fs::remove_dir_all(&scratch).unwrap();
+}
+
+/// The faces of a mod's block that hold others up come from its declared collision shape, as
+/// vanilla's `getBlockSupportShape` does, whichever template it has.
+#[test]
+#[ignore = "daily"]
+fn declared_shapes_decide_which_faces_are_sturdy() {
+    use horizon_core::geometry::Direction::{Down, East, Up};
+    use horizon_world::level::Behaviours;
+
+    let Some(base) = prepared() else {
+        return;
+    };
+    let scratch = std::env::temp_dir().join(format!("horizon-mod-sturdy-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&scratch);
+    let dir = scratch.join("shelf");
+    for (name, text) in [
+        (
+            "horizon-mod.toml",
+            "id = \"shelf\"\nname = \"Shelf\"\nversion = \"0.1.0\"\napi = \"0.2\"\nside = \"both\"\ncapabilities = [\"registries\"]\n",
+        ),
+        (
+            "data/shelf/horizon/block/tray.json",
+            r#"{"template": "minecraft:iron_block", "shapes": {"default": [[0, 0, 0, 1, 0.25, 1]]}}"#,
+        ),
+        (
+            "data/shelf/horizon/block/post.json",
+            r#"{"template": "minecraft:iron_block", "shapes": {"default": [[0.375, 0, 0.375, 0.625, 1, 0.625]]}}"#,
+        ),
+        (
+            "data/shelf/horizon/block/crate.json",
+            r#"{"template": "minecraft:end_rod", "shapes": {"default": [[0, 0, 0, 1, 1, 1]]}}"#,
+        ),
+        (
+            "data/shelf/horizon/block/plain.json",
+            r#"{"template": "minecraft:iron_block"}"#,
+        ),
+        // A full outline, and a collision shape that differs by state.
+        (
+            "data/shelf/horizon/block/lid.json",
+            r#"{"template": "minecraft:iron_block", "state_properties": {"low": {"type": "boolean"}},
+                "shapes": {"default": [[0, 0, 0, 1, 1, 1]]},
+                "collision_shapes": {"property": "low", "values":
+                    {"false": [[0, 0, 0, 1, 1, 1]], "true": [[0, 0, 0, 1, 0.25, 1]]}}}"#,
+        ),
+    ] {
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let package = horizon_mod_package::Package::read(&dir).unwrap();
+    let m = ContentMod {
+        id: "shelf".into(),
+        content: Content::read(&dir, &package.manifest).unwrap(),
+        jars: Vec::new(),
+    };
+    let relative = relative_base(&base);
+    let root = resource_root_fixture(
+        &relative,
+        Path::new(""),
+        std::slice::from_ref(&m),
+        &scratch.join("cache"),
+    )
+    .unwrap();
+    let assets = Assets::load(&root).unwrap();
+    let registry = assets.registry;
+    let b = Behaviours::load(registry, &root).unwrap();
+    // Full, centre and rigid support, on the top, bottom and east faces.
+    let faces = |id: &str| {
+        let state = registry.default_state(id).unwrap();
+        [Up, Down, East].map(|d| {
+            [
+                b.is_face_sturdy(state, d),
+                b.is_face_sturdy_center(state, d),
+                b.is_face_sturdy_rigid(state, d),
+            ]
+        })
+    };
+    let (all, none) = ([true; 3], [false; 3]);
+    assert_eq!(faces("shelf:tray"), [none, all, none]);
+    let middle = [false, true, false];
+    assert_eq!(faces("shelf:post"), [middle, middle, none]);
+    assert_eq!(faces("shelf:crate"), [all; 3]);
+    assert_eq!(faces("shelf:plain"), [all; 3]);
+    // World generation reads the same faces from its own table.
+    let file = horizon_world::registry::BlockTableFile::open(
+        &root.join("worldgen/blocks/cached-support.nbt"),
+        registry,
+    )
+    .unwrap();
+    let support = horizon_world::block_support::CachedBlockSupportRegistry::from_table(
+        file.table("support").unwrap(),
+    )
+    .unwrap();
+    let tray = registry.default_state("shelf:tray").unwrap();
+    for (direction, sturdy) in [(Up, false), (Down, true)] {
+        let full = horizon_world::block_support::SupportType::Full;
+        assert_eq!(
+            support.is_face_sturdy(tray, direction, full).unwrap(),
+            Some(sturdy)
+        );
+    }
+    for (low, sturdy) in [("false", true), ("true", false)] {
+        let mut lid = registry
+            .state(registry.default_state("shelf:lid").unwrap())
+            .unwrap()
+            .clone();
+        lid.properties.insert("low".into(), low.into());
+        let lid = registry.id(&lid).unwrap();
+        assert_eq!(b.is_face_sturdy(lid, Up), sturdy, "low={low}");
+        let full = horizon_world::block_support::SupportType::Full;
+        assert_eq!(
+            support.is_face_sturdy(lid, Up, full).unwrap(),
+            Some(sturdy),
+            "low={low}"
+        );
+    }
+    fs::remove_dir_all(scratch).unwrap();
 }

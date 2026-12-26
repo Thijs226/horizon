@@ -53,7 +53,7 @@ and compares their outputs.
 - **Read the vanilla code before writing Horizon's.** `tools/rea_vanilla.py` queries the pinned game bytecode:
   `python3 tools/rea_vanilla.py method net.minecraft.world.level.block.DispenserBlock dispenseFrom`.
   Say in your pull request which vanilla classes and methods you followed.
-- **One version: 26.3.** Parity work targets 26.3 until its parity is good, redstone first. Don't open pull requests
+- **One version: 26.4.1.** Parity work targets 26.4.1 until its parity is good, redstone first. Don't open pull requests
   that move Horizon to a newer Minecraft version for now; to join servers on a newer version, put a Via proxy
   (ViaVersion, ViaProxy) in front of them.
 - **Ports of vanilla behaviour come with a harness**, new or extended, so the next change can't silently break
@@ -130,6 +130,13 @@ vanilla harnesses only when your branch changes a harness, an oracle, a probe or
 ones your change can affect, and main's parity run checks them after the merge. `--harnesses` runs them on your
 machine anyway (it needs the vanilla data). It exits non-zero when something fails.
 
+If your machine is small or busy, your fork can run the same checks on GitHub's free runners, one runner per part, and
+print the same block in the run's summary (sync your fork's `main` first, so that it has the workflow):
+
+```sh
+gh workflow run self-check.yml --repo <you>/horizon --ref <branch>
+```
+
 For the game workspace, Clippy checks all targets of the touched crates and their transitive workspace dependents,
 including examples. The dependency scope includes optional, platform, build and development dependencies. Tests run
 library, binary, integration and doc tests without building unrelated example executables. Shared Cargo
@@ -164,12 +171,14 @@ it (edited on every push, never repeated): talk to its author in the thread befo
 - **One change per pull request**, under about 3000 lines of code; split bigger work into pieces that each make
   sense alone. Smaller pull requests get reviewed and merged faster. Bigger than that:
   [large pull requests](#large-pull-requests). What counts: lines added plus lines removed, outside Markdown (`.md`)
-  files and test files (any `tests/` or `test/` folder, and `test_*.py`). Tests inside a source file
-  (`#[cfg(test)]` modules) don't count, and neither do lines moved unchanged (same text, whitespace ignored, runs of
-  3 or more lines), so a refactor that moves code can be far bigger than 3000 lines.
+  files, test files (any `tests/` or `test/` folder, and `test_*.py`) and translations (`lang/*.json`). Tests inside
+  a source file (`#[cfg(test)]` modules) don't count, and neither do lines moved unchanged (same text, whitespace
+  ignored, runs of 3 or more lines), so a refactor that moves code can be far bigger than 3000 lines.
   pr_ready counts it the same way and warns when a pull request is over.
 - **Small fixes of one kind are one change.** The same defect in several tools, or several small fixes to one tool
   or harness, go in one pull request that lists each issue it fixes (`Fixes #1, Fixes #2`).
+  Cleanups that change no behaviour go in one pull request per area, with one issue for all of them; skip those that
+  only change how the code is spelled.
 - **Fill in the template**: what and why, the vanilla reference, the pr_ready block, screenshots for anything you
   can see.
 - **Prove an in-game change before you open the pull request.** If players would see or feel the change in the
@@ -193,8 +202,8 @@ it (edited on every push, never repeated): talk to its author in the thread befo
   `perf`, `feature` (new for players), `extra` (Horizon-only, off by default), `tooling` or `docs`. A workflow sets
   that label from the box, else from the title, and area labels (`launcher`, `mobs`, `worldgen`, `rendering`, `translations`...)
   from the title and the paths you change. A size label (`size: XS` up to 50 lines, `S` 150, `M` 500, `L` 3000,
-  `XL` over) counts the lines GitHub shows as added and removed outside Markdown and test files: what counts above,
-  but with moved lines and inline tests, which the label can't tell apart.
+  `XL` over) counts the lines GitHub shows as added and removed outside Markdown, test and translation files: what
+  counts above, but with moved lines and inline tests, which the label can't tell apart.
   `label:parity` is the list of real progress toward vanilla.
 - **Release labels** (we set them if you can't): `feature` also puts it under "New" in the release notes,
   `skip-release` when players see no change (tooling, docs, tests), nothing for a fix. `release-now` is for crash
@@ -211,6 +220,8 @@ is verified fixed on the current head, another `@horizon-rust/horizon-team` revi
 PRs do not collide.
 A bot, CodeRabbit, also comments when a pull request opens. Treat it like any reviewer: fix what's right, say why
 when it isn't, and resolve the thread. It can't block a merge; `@coderabbitai review` asks it to look again.
+A second bot, Greptile, reviews only when asked: comment `@greptileai` on a pull request with risky changes. Its
+reviews come from a small monthly allowance, and its findings are advice too.
 Stay with your pull request after opening it: watch it until CI passes and CodeRabbit's first round of comments
 is fixed or answered, so reviewers find it green and ready.
 

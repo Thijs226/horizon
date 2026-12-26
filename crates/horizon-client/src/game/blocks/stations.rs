@@ -524,7 +524,7 @@ fn rgb_of(rgba: u32) -> u32 {
 /// `openMenu`: `AbstractFurnaceBlock.openContainer` and
 /// `BrewingStandBlock.useWithoutItem` award it even when `createMenu` refused
 /// a lock, so the refused open calls this too.
-pub(super) fn station_open_stat(name: &str) -> Option<&'static str> {
+pub(super) fn station_open_stat(name: &str, is_anvil: bool) -> Option<&'static str> {
     Some(match name {
         "minecraft:crafting_table" => "interact_with_crafting_table",
         "minecraft:furnace" => "interact_with_furnace",
@@ -537,7 +537,7 @@ pub(super) fn station_open_stat(name: &str) -> Option<&'static str> {
         "minecraft:stonecutter" => "interact_with_stonecutter",
         "minecraft:loom" => "interact_with_loom",
         "minecraft:cartography_table" => "interact_with_cartography_table",
-        n if n.ends_with("anvil") => "interact_with_anvil",
+        _ if is_anvil => "interact_with_anvil",
         _ => return None,
     })
 }
@@ -569,7 +569,14 @@ impl Game<'_> {
         self.station_changed();
         self.beacon_opened();
         // The block's interaction statistic.
-        if award_stat && let Some(stat) = station_open_stat(name) {
+        if award_stat
+            && let Some(stat) = station_open_stat(
+                name,
+                self.res
+                    .behaviours()
+                    .is_anvil(self.world.block(pos[0], pos[1], pos[2])),
+            )
+        {
             self.award_custom_stat(stat, 1);
         }
         true
@@ -708,6 +715,9 @@ impl Game<'_> {
         let (player, name) = (self.own_uuid(), self.own_profile_name());
         let mut result = s.result.clone();
         self.native_prepare_smithing(player, &name, s.pos, &mut result);
+        if let Some(player) = self.player_handle_of(player, self.own_entity_id() as u32) {
+            self.native_prepare_smithing_result(player, &name, s.pos, &s.inputs, &mut result);
+        }
         s.result = result;
     }
     /// `slotsChanged` / `createResult` for the open station.
@@ -788,7 +798,6 @@ impl Game<'_> {
                     s.inputs[1].as_ref(),
                     s.inputs[2].as_ref(),
                 );
-                s.smithing_error = s.inputs.iter().all(Option::is_some) && s.result.is_none();
             }
             // The menu engine keeps the merchant's result (Game::menu_session).
             Kind::Merchant => {}
@@ -799,6 +808,7 @@ impl Game<'_> {
         }
         if s.kind == Kind::Smithing && self.remote.is_none() {
             self.prepare_smithing_answer(&mut s);
+            s.smithing_error = s.inputs.iter().all(Option::is_some) && s.result.is_none();
         }
         self.station = Some(s);
     }
@@ -857,7 +867,7 @@ impl Game<'_> {
                 Some(other) => {
                     let mut moved = 0;
                     let mut slot_after = Some(other.clone());
-                    if can_be_in_bundle(&self.loop_context, other) {
+                    if can_be_in_bundle(&self.loop_context, items, other) {
                         let take = other.count.min(contents.room_for(items, other));
                         if take > 0 {
                             let mut taken = other.clone();
@@ -891,7 +901,8 @@ impl Game<'_> {
                             stack.count -= amount;
                         }
                         if stack.count > 0 {
-                            let fits = fits_inside_container_items(&self.loop_context, &stack);
+                            let fits =
+                                fits_inside_container_items(&self.loop_context, items, &stack);
                             contents.try_insert(items, &mut stack, fits);
                             if stack.count > 0 {
                                 // The rest refused to go back inside (a mod
@@ -931,7 +942,7 @@ impl Game<'_> {
         match (carried, right) {
             (Some(mut held), false) => {
                 let moved = if allowed {
-                    let fits = fits_inside_container_items(&self.loop_context, &held);
+                    let fits = fits_inside_container_items(&self.loop_context, items, &held);
                     contents.try_insert(items, &mut held, fits)
                 } else {
                     0
@@ -1790,7 +1801,6 @@ impl Game<'_> {
         )
     }
 
-    #[allow(clippy::needless_question_mark)] // TODO(arismoko/horizon#2273)
     pub(in crate::game) fn item_resource_tooltip(
         &self,
         stack: &ItemStack,
@@ -1799,16 +1809,14 @@ impl Game<'_> {
     ) -> Option<Vec<mod_api::TooltipElement>> {
         self.items().get(&stack.item)?;
         let mod_callbacks = IN_TOOLTIP_CALLBACK.with(|depth| depth.get() == 0);
-        Some(
-            self.build_stack_tooltip_lines(stack, false, creative, advanced, mod_callbacks)
-                .into_iter()
-                .map(|(text, color)| {
-                    text.try_into_api()
-                        .map(|text| mod_api::TooltipElement::Text(text, color))
-                })
-                .collect::<Result<Vec<_>, _>>()
-                .ok()?,
-        )
+        self.build_stack_tooltip_lines(stack, false, creative, advanced, mod_callbacks)
+            .into_iter()
+            .map(|(text, color)| {
+                text.try_into_api()
+                    .map(|text| mod_api::TooltipElement::Text(text, color))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .ok()
     }
 
     fn build_stack_tooltip_lines(
@@ -1858,7 +1866,6 @@ impl Game<'_> {
         // HangingEntityItem.appendHoverText: a painting's variant, its title,
         // author and size, or in a creative tab "Random variant".
         if &*stack.item == "minecraft:painting" && display.shows("minecraft:painting/variant") {
-            use horizon_client::text::Text;
             if let Some(v) = self.painting_variants().of_stack(stack) {
                 for part in [&v.title, &v.author].into_iter().flatten() {
                     let text = horizon_client::component::to_text(part, &mut |_| Text::empty());
@@ -2826,14 +2833,14 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
+    use mod_api::{ItemTooltipEvent, ModEntry, Mods};
+    use std::sync::{Arc, atomic::Ordering};
+
     #[test]
     #[ignore = "daily"]
     fn anvil_subscriber_probe_and_answer_cache() {
-        use mod_api::{self, AnvilUpdateEvent, Flow, HookId, Hooks, HostSide, ModEntry};
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
+        use mod_api::{self, AnvilUpdateEvent, Flow, HookId, Hooks, HostSide};
+        use std::sync::atomic::AtomicUsize;
 
         struct DefaultMod;
         #[mod_api::__subscriptions]
@@ -2903,13 +2910,9 @@ mod tests {
     #[ignore = "daily"]
     fn a_mods_anvil_menu_runs_the_anvil_update_listeners() {
         use mod_api::{
-            self, AnvilUpdateEvent, AnvilUpdateInputs, Flow, Hooks, HostSide, ItemStack, ModEntry,
-            PlayerRef,
+            self, AnvilUpdateEvent, AnvilUpdateInputs, Flow, Hooks, HostSide, ItemStack, PlayerRef,
         };
-        use std::sync::{
-            Arc, Mutex,
-            atomic::{AtomicBool, Ordering},
-        };
+        use std::sync::{Mutex, atomic::AtomicBool};
 
         let api_stack = |id: &str, count: u32| -> ItemStack {
             crate::game::api_values::test_snapshot(&super::ItemStack::new(id, count))
@@ -3011,7 +3014,7 @@ mod tests {
 
         // Server side: fake player runs listeners in order in its turn, returns edits or None on cancel/stale.
         mod_platform::testing::with_mods(Arc::clone(&mods), || {
-            super::super::native_entity_refs::tests::with_game(|game| {
+            super::super::native_guest_turn_tests::with_guests(|game| {
                 let diamond_sword = api_stack("minecraft:diamond_sword", 1);
                 *replacement.lock().unwrap() = Some(diamond_sword.clone());
                 let inputs = AnvilUpdateInputs {
@@ -3075,6 +3078,14 @@ mod tests {
                     xp_cost: 3,
                     material_cost: 1,
                 };
+                let _server = crate::game::native_client_session::tests::logged_client(game);
+                game.player = Some(
+                    horizon_client::motion::PlayerMotion::new(
+                        game.motion,
+                        horizon_core::geometry::Vec3::new(0.5, 64.0, 0.5),
+                    )
+                    .unwrap(),
+                );
                 let local = game.local_player().unwrap();
                 *target.lock().unwrap() = Some(local);
 
@@ -3099,7 +3110,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn resource_tooltip_uses_inventory_lines_and_explicit_flags() {
-        use mod_api::{ItemResource, TooltipElement};
+        use mod_api::ItemResource;
 
         crate::game::native_entity_refs::tests::with_client_game(|game| {
             let stack = super::ItemStack::new("minecraft:iron_sword", 1);
@@ -3128,11 +3139,10 @@ mod tests {
     #[ignore = "daily"]
     fn resource_tooltip_includes_mod_edits_and_falls_back_to_base_lines_reentrantly() {
         use mod_api::{
-            self, ClientHost, Hooks, ItemPart, ItemResource, ItemTooltipEvent, ModEntry, Mods,
-            Registrar, TooltipAppendContext, TooltipAppender, TooltipElement, TooltipEvent,
-            TooltipPlacement,
+            self, ClientHost, Hooks, ItemPart, ItemResource, Registrar, TooltipAppendContext,
+            TooltipAppender, TooltipEvent, TooltipPlacement,
         };
-        use std::sync::{Arc, Mutex};
+        use std::sync::Mutex;
 
         #[derive(Clone)]
         struct PartLine;
@@ -3249,10 +3259,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn tooltip_part_lines_come_after_the_name_and_never_for_a_hidden_tooltip() {
-        use mod_api::{
-            self, ClientHost, Hooks, ItemPart, ItemTooltipEvent, ModEntry, Mods, Registrar,
-            TooltipEvent,
-        };
+        use mod_api::{self, ClientHost, Hooks, ItemPart, Registrar, TooltipEvent};
 
         #[derive(Clone)]
         struct Lore;
@@ -3358,7 +3365,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_mod_can_annotate_enchantments_by_their_description_key() {
-        use mod_api::{ClientHost, Hooks, ItemTooltipEvent, ModEntry, Mods, text::TextContent};
+        use mod_api::{ClientHost, Hooks, text::TextContent};
 
         struct DescriptionMod;
         #[mod_api::__subscriptions]
@@ -3399,10 +3406,9 @@ mod tests {
     #[ignore = "daily"]
     fn attribute_tooltip_hooks_hide_modifiers_and_add_lines_after_them() {
         use mod_api::{
-            self, AddAttributeTooltipsEvent, ClientHost, GatherSkippedAttributeTooltipsEvent,
-            Hooks, ModEntry, Mods,
+            self, AddAttributeTooltipsEvent, ClientHost, GatherSkippedAttributeTooltipsEvent, Hooks,
         };
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::AtomicBool;
 
         static HIDE: AtomicBool = AtomicBool::new(false);
         struct Mod;
@@ -3461,12 +3467,8 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn gathered_tooltip_components_wrap_only_when_a_mod_sets_the_width() {
-        use horizon_client::text::Text;
-        use mod_api::{
-            self, ClientHost, Hooks, ModEntry, Mods, RenderTooltipGatherComponentsEvent,
-            TooltipElement, TooltipImage,
-        };
-        use std::sync::atomic::{AtomicU8, Ordering};
+        use mod_api::{self, ClientHost, Hooks, RenderTooltipGatherComponentsEvent};
+        use std::sync::atomic::AtomicU8;
 
         static MODE: AtomicU8 = AtomicU8::new(0);
         struct Mod;
@@ -3808,10 +3810,7 @@ mod cycling_tests {
     #[test]
     #[ignore = "daily"]
     fn a_tooltip_pre_answer_moves_or_cancels_the_tooltip() {
-        use horizon_client::text::Text;
-        use mod_api::{
-            self, ClientHost, Hooks, ModEntry, Mods, RenderTooltipPreEvent, TooltipElement,
-        };
+        use mod_api::{self, ClientHost, Hooks, ModEntry, Mods, RenderTooltipPreEvent};
         use std::sync::atomic::{AtomicU8, Ordering};
 
         static MODE: AtomicU8 = AtomicU8::new(0);

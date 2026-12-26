@@ -268,7 +268,6 @@ pub struct SoundInstance {
     pub effects: mod_api::SoundEffects,
 }
 impl SoundInstance {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         identifier: &str,
         source: usize,
@@ -2499,7 +2498,6 @@ mod tests {
         let mut ctx = TickContext {
             vehicle: Some(99),
             carts: vec![cart],
-            player_underwater: false,
             ..TickContext::default()
         };
 

@@ -495,7 +495,7 @@ impl<'a> Bench<'a> {
         };
         for event in self.hub.drain_packets(&mut ctx) {
             match event {
-                HostEvent::TickEnd(conn) => self.hub.client_tick_end(conn),
+                HostEvent::TickEnd(conn, known) => self.hub.client_tick_end(conn, known),
                 HostEvent::Warn(line) => self.warns.push(line),
                 _ => {}
             }
@@ -516,10 +516,12 @@ impl<'a> Bench<'a> {
     }
 
     fn level(&self, check: Check) -> f32 {
-        let config = &self.hub.anticheat.as_deref().unwrap().config;
-        self.hub.guests[0]
-            .anticheat
-            .vl(config, check, self.hub.ticks)
+        let anticheat = self.hub.anticheat.as_deref().unwrap();
+        self.hub.guests[0].anticheat.vl_at(
+            &anticheat.config,
+            check,
+            anticheat.now_ms(self.hub.ticks),
+        )
     }
 
     /// One client tick and the server's tick that hears it. Returns whether the client was on the
@@ -536,12 +538,7 @@ impl<'a> Bench<'a> {
         let fixture = self.f;
         let world = &mut *self.world;
         let over = self.hub.guests.update(0, |g| {
-            let waiting = g.awaiting_teleport.is_some();
-            let (Some(record), Some(server)) = (g.record.as_deref_mut(), g.motion.as_deref())
-            else {
-                return None;
-            };
-            let mut run = |body: &mut PlayerMotion, keys, sprinting| {
+            let mut run = g.replay_motion(|body: &mut PlayerMotion, keys, sprinting| {
                 MotionWorld {
                     entities: &[],
                     player: body,
@@ -556,6 +553,11 @@ impl<'a> Bench<'a> {
                     damage_hooks: &crate::health::DamageHooks::NONE,
                 }
                 .replayed_tick(keys, sprinting)
+            });
+            let waiting = g.awaiting_teleport.is_some();
+            let (Some(record), Some(server)) = (g.record.as_deref_mut(), g.motion.as_deref())
+            else {
+                return None;
             };
             if let Some(restart) = record.take_restart() {
                 let mut excused = restart.kept_motion;
@@ -585,13 +587,28 @@ impl<'a> Bench<'a> {
         over
     }
 
+    /// The answers to the pings among what the server sent since the client last read it
+    /// (ClientCommonPacketListenerImpl.handlePing): one each, in order, and none it did not send.
+    fn pongs(&mut self) -> Vec<S> {
+        let mut pongs = Vec::new();
+        while let Ok(out) = self.out.try_recv() {
+            let crate::lan::Out::Packet(body) = out else {
+                continue;
+            };
+            let mut reader = horizon_protocol::buf::Reader::new(&body);
+            let id = reader.varint().unwrap();
+            if let Ok(C::Ping(ping)) = C::decode(id, &body[reader.position()..]) {
+                pongs.push(S::Pong(Ping { id: ping.id }));
+            }
+        }
+        pongs
+    }
+
     /// One client tick with these keys and this look, as a vanilla client sends it
     /// (LocalPlayer.tick, sendPosition): its packets, and whether it was on the ground.
     fn step(&mut self, input: u8, yaw: f32, claim: Claim, count: u64) -> (Vec<S>, bool) {
-        // The ping that ended the server's last tick, answered first.
-        let mut packets = vec![S::Pong(Ping {
-            id: self.hub.ticks as u32 as i32,
-        })];
+        // The pings the server sent since, answered first.
+        let mut packets = self.pongs();
         // A teleport the server sent: the client goes there and says so.
         if let Some((id, at)) = self.hub.guests[0].awaiting_teleport {
             self.teleports += 1;
@@ -642,7 +659,7 @@ impl<'a> Bench<'a> {
         if self.client.sprinting != self.told.4 {
             let action = if self.client.sprinting { 1 } else { 2 };
             packets.push(S::PlayerCommand(play::PlayerCommand {
-                id: 0,
+                id: self.hub.guests[0].entity_id,
                 action,
                 data: 0,
             }));
@@ -725,7 +742,7 @@ fn place(f: &Vanilla, world: &World, rng: &mut Rng, high: bool) -> Vec3 {
     Vec3::new(f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5)
 }
 
-/// An honest client wherever it goes: `ground` never flags it, the server never sends it back
+/// An honest client wherever it goes: `ground` and `packets` never flag it, the server never sends it back
 /// (`moved wrongly`, `moved too quickly`), vanilla's floating kick never comes, and what it says of
 /// the ground stands.
 #[test]
@@ -751,11 +768,16 @@ fn an_honest_clients_packets_are_never_flagged_sent_back_or_kicked() {
                     ticks += 1;
                     let (input, yaw) = pilot.next(&mut rng);
                     let grounded = bench.tick(input, yaw, Claim::Honest, 0);
+                    // As at the end of every server tick; the client answers in its next one.
+                    bench.hub.anticheat_ping();
                     let level = bench.level(Check::Ground);
+                    let packets = bench.level(Check::Packets);
                     let wrong = if let Some(reason) = bench.kicked() {
                         Some(format!("kicked: {reason}"))
                     } else if level > 0.0 {
                         Some(format!("ground level {level}"))
+                    } else if packets > 0.0 {
+                        Some(format!("packets level {packets}"))
                     } else if bench.teleports > 0 {
                         Some("sent back".to_owned())
                     } else if !bench.warns.is_empty() {
@@ -1250,7 +1272,7 @@ fn drain_attacks(bench: &mut Bench) -> u32 {
     let mut attacks = 0;
     for event in bench.hub.drain_packets(&mut ctx) {
         match event {
-            HostEvent::TickEnd(conn) => bench.hub.client_tick_end(conn),
+            HostEvent::TickEnd(conn, known) => bench.hub.client_tick_end(conn, known),
             HostEvent::Packet(_, packet) if matches!(*packet, S::Attack(_)) => attacks += 1,
             _ => {}
         }
@@ -1346,4 +1368,185 @@ fn effects_and_attributes_are_recorded_as_their_packets_left_them() {
     bench.hub.guests.update(0, |g| g.dead = false);
     bench.hub.anticheat_ping();
     assert!(bench.hub.guests[0].record.as_deref().unwrap().started());
+}
+
+/// Walk into and past the pointed dripstone shown to an older client at an icicle.
+#[test]
+fn honest_26_3_walk_beside_icicles() {
+    use horizon_protocol::adapter::ServerVersion;
+    let Some(f) = fixture() else { return };
+    let mut server = scene(f, Yard::Bare, &mut Rng::new(1));
+    let mut client = scene(f, Yard::Bare, &mut Rng::new(1));
+    for x in 6..=13 {
+        server
+            .set(x, FLOOR, 12, state(f, "minecraft:icicle", false).unwrap())
+            .unwrap();
+        client
+            .set(
+                x,
+                FLOOR,
+                12,
+                state(f, "minecraft:pointed_dripstone", false).unwrap(),
+            )
+            .unwrap();
+    }
+    for x in [6.5, 13.5, 13.9, 14.0, 14.1, 5.9, 6.0, 6.1] {
+        let start = Vec3::new(x, f64::from(FLOOR), 9.5);
+        let mut bench = Bench::new(f, &mut server, start);
+        bench.hub.set_anticheat(recording());
+        bench
+            .hub
+            .guests
+            .update(0, |g| g.sender.older_client = Some(ServerVersion::V26_3));
+        for tick in 0..45 {
+            std::mem::swap(bench.world, &mut client);
+            let (packets, _) = bench.step(FORWARD, 0.0, Claim::Honest, tick);
+            std::mem::swap(bench.world, &mut client);
+            bench.serve(packets);
+            if let Some(over) = bench.replay() {
+                let guest = &bench.hub.guests[0];
+                let replay = guest.replay.as_ref().unwrap();
+                bench.hub.anticheat_prediction(
+                    guest.conn,
+                    &over,
+                    replay.agreed(),
+                    replay.blatant_boundary(),
+                    "minecraft:overworld",
+                    "none",
+                );
+            }
+            assert!(bench.kicked().is_none());
+            assert!(
+                bench.hub.guests[0].awaiting_teleport.is_none(),
+                "x={x} tick={tick}"
+            );
+            assert_eq!(bench.teleports, 0);
+        }
+        assert!(bench.client.position.z > 11.0);
+    }
+    // A listener can displace an accepted walk into the row. The remainder
+    // must meet the same face as a real dripstone block at that column.
+    {
+        use super::pending_move_tests::{at, drain, standing};
+        let mut hub = standing(true, vec![at(0.5)]);
+        let _ = drain(&mut hub);
+        let conn = hub.guests[0].conn;
+        let border = crate::worldborder::WorldBorder::default();
+        for step in 0..=20 {
+            let z = 12.0 + f64::from(step) / 20.0;
+            let mut remainder = |world: &World, version| {
+                hub.guests.update(0, |g| {
+                    g.sender.older_client = version;
+                    g.position = [5.5, f64::from(FLOOR), z];
+                    g.pending_move.as_mut().unwrap().report.to = [6.1, f64::from(FLOOR), z];
+                });
+                hub.recheck_displaced_report(conn, world, &f.collision, border.geometry());
+                hub.guests[0].pending_move.as_ref().unwrap().report.to
+            };
+            let expected = remainder(&client, None);
+            assert_eq!(
+                remainder(&server, Some(ServerVersion::V26_3)),
+                expected,
+                "z={z}"
+            );
+        }
+    }
+}
+
+#[test]
+fn icicle_collision_still_rejects_occupied_positions() {
+    use horizon_protocol::adapter::ServerVersion;
+    let Some(f) = fixture() else { return };
+    for block in ["minecraft:icicle", "minecraft:stone"] {
+        let mut world = scene(f, Yard::Bare, &mut Rng::new(1));
+        for y in FLOOR..=FLOOR + 2 {
+            world
+                .set(6, y, 12, state(f, block, false).unwrap())
+                .unwrap();
+        }
+        for version in [None, Some(ServerVersion::V26_3)] {
+            let start = Vec3::new(6.5, f64::from(FLOOR), 11.5);
+            let mut bench = Bench::new(f, &mut world, start);
+            bench
+                .hub
+                .guests
+                .update(0, |g| g.sender.older_client = version);
+            bench.serve(vec![S::MovePlayerPos(play::MovePlayerPos {
+                x: start.x,
+                y: start.y,
+                z: 12.5,
+                flags: 1,
+            })]);
+            let guest = &bench.hub.guests[0];
+            assert_eq!(guest.position[2], start.z, "{block} {version:?}");
+            assert!(guest.awaiting_teleport.is_some(), "{block} {version:?}");
+        }
+    }
+}
+
+#[test]
+fn a_26_3_walk_on_a_waterlogged_icicle_keeps_its_ground() {
+    use horizon_protocol::adapter::ServerVersion;
+    let Some(f) = fixture() else { return };
+    let mut server = scene(f, Yard::Bare, &mut Rng::new(1));
+    let mut client = scene(f, Yard::Bare, &mut Rng::new(1));
+    server
+        .set(10, FLOOR, 12, state(f, "minecraft:icicle", true).unwrap())
+        .unwrap();
+    client
+        .set(
+            10,
+            FLOOR,
+            12,
+            state(f, "minecraft:pointed_dripstone", true).unwrap(),
+        )
+        .unwrap();
+    let start = Vec3::new(9.95, f64::from(FLOOR + 1), 12.1);
+    let mut bench = Bench::new(f, &mut server, start);
+    bench
+        .hub
+        .guests
+        .update(0, |g| g.sender.older_client = Some(ServerVersion::V26_3));
+    let mut claims = 0;
+    for tick in 0..5 {
+        std::mem::swap(bench.world, &mut client);
+        let (packets, grounded) = bench.step(FORWARD, 0.0, Claim::Honest, tick);
+        std::mem::swap(bench.world, &mut client);
+        bench.serve(packets);
+        if grounded {
+            claims += 1;
+            assert!(bench.hub.guests[0].on_ground);
+            assert_eq!(bench.level(Check::Ground), 0.0);
+        }
+    }
+    assert!(claims >= 2, "{claims}");
+}
+
+#[test]
+fn a_26_3_setback_after_placing_icicles_uses_the_dripstone_edge() {
+    use horizon_protocol::adapter::ServerVersion;
+    let Some(f) = fixture() else { return };
+    let mut world = scene(f, Yard::Bare, &mut Rng::new(1));
+    let (mut hub, _) = hub_with_a_guest();
+    hub.guests
+        .update(0, |g| g.sender.older_client = Some(ServerVersion::V26_3));
+    let guest = &hub.guests[0];
+    let border = crate::worldborder::WorldBorder::default();
+    let safe = |w: &World, at| guest.safe_setback(w, &f.collision, border.geometry(), at);
+    let left = [9.95, f64::from(FLOOR), 12.5];
+    let right = [10.95, f64::from(FLOOR), 12.5];
+    assert_eq!(safe(&world, left), left);
+    for z in 12..=15 {
+        world
+            .set(10, FLOOR, z, state(f, "minecraft:icicle", false).unwrap())
+            .unwrap();
+    }
+    for version in [ServerVersion::V26_3, ServerVersion::V1_21_4] {
+        hub.guests
+            .update(0, |g| g.sender.older_client = Some(version));
+        let guest = &hub.guests[0];
+        let safe = |at| guest.safe_setback(&world, &f.collision, border.geometry(), at);
+        assert_ne!(safe(left), left);
+        assert_eq!(safe(right), right);
+    }
 }

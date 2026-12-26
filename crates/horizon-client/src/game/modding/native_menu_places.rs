@@ -460,6 +460,31 @@ impl Game<'_> {
         }
     }
 
+    /// The stack in the mod place `(provider, key)` left it. A look-alike put there later has
+    /// the same identity (contents aside), so menus bound to the old stack close now.
+    pub(super) fn close_menus_bound_to_mod_place(&mut self, provider: &'static str, key: u64) {
+        let Some(lan) = self.lan.as_ref() else {
+            return;
+        };
+        let stale: Vec<(u32, u128)> = lan
+            .menus
+            .iter()
+            .filter(|(_, menus)| {
+                menus.slot_places.as_ref().is_some_and(|backed| {
+                    backed
+                        .mod_bound
+                        .iter()
+                        .any(|(p, k, _)| (*p, *k) == (provider, key))
+                })
+            })
+            .filter_map(|(&conn, _)| Some((conn, lan.hub.guest(conn)?.uuid)))
+            .collect();
+        for (conn, uuid) in stale {
+            self.forget_menu_places(conn);
+            self.close_menu(uuid);
+        }
+    }
+
     /// Whether the stacks `conn`'s held places were bound to are still where they were: the same
     /// inventory slot (the same hotbar slot selected) holding the same stack, its contents aside.
     fn held_places_bound(&self, conn: u32, player: mod_api::PlayerRef) -> bool {
@@ -620,7 +645,13 @@ impl Game<'_> {
                 (backed.initialized
                     && backed.window == open.window
                     && mod_api::__private::menu_listens(HookId::MenuSlotChanged, &open.registry_id))
-                .then_some((conn, guest.uuid, open.window, open.size, backed.places.len()))
+                .then_some((
+                    conn,
+                    guest.uuid,
+                    open.window,
+                    open.size,
+                    backed.places.len(),
+                ))
             })
             .collect();
         menus.sort_unstable_by_key(|&(conn, ..)| conn);
@@ -700,7 +731,8 @@ impl Game<'_> {
             {
                 return false;
             }
-            let Some(mod_api::MenuSlotBacking::Place(place)) = self.menu_slot_backing(menu, write.slot)
+            let Some(mod_api::MenuSlotBacking::Place(place)) =
+                self.menu_slot_backing(menu, write.slot)
             else {
                 return false;
             };
@@ -709,6 +741,21 @@ impl Game<'_> {
             }
         }
         true
+    }
+
+    /// Defers a `ModItem` place-change notice from a direct provider/nested write until the root
+    /// transaction commits so rolled-back writes never notify open backed menus.
+    pub(super) fn notice_place_write(&mut self, place: &ItemPlace, tx: &mod_api::Transaction) {
+        if !self.transaction_holds(tx) || !self.is_logical_server() {
+            return;
+        }
+        let mut root = place;
+        while let ItemPlace::Nested { parent, .. } = root {
+            root = &**parent;
+        }
+        if let ItemPlace::Mod { provider, key } = *root {
+            self.after_commit(super::transactions::After::ModPlaceWrite { provider, key });
+        }
     }
 
     /// The storage-change notice: an `ItemPlace` write to `place`, if it affects an open backed
@@ -738,9 +785,7 @@ impl Game<'_> {
                     self.queue_menu_refresh(conn, uuid);
                 }
             }
-            ItemPlace::EntitySlot { .. }
-            | ItemPlace::Equipment { .. }
-            | ItemPlace::Mod { .. } => {
+            ItemPlace::EntitySlot { .. } | ItemPlace::Equipment { .. } | ItemPlace::Mod { .. } => {
                 let Some(lan) = self.lan.as_ref() else {
                     return;
                 };
@@ -749,7 +794,10 @@ impl Game<'_> {
                     .iter()
                     .filter_map(|(&conn, state)| {
                         let backed = state.slot_places.as_ref()?;
-                        if backed.noticed || !place_matches_backing(root, &backed.places) {
+                        if backed.noticed
+                            || !(place_matches_backing(root, &backed.places)
+                                || mod_bound_matches(root, backed))
+                        {
                             return None;
                         }
                         let guest = lan.hub.guest(conn)?;
@@ -846,6 +894,15 @@ impl Game<'_> {
         };
         let size = open.size;
         let hidden = usize::try_from(slot).is_ok_and(|at| at < size && open.hidden.contains(&at));
+        // A spectator moves no items: its click is only told to the mods (`native_menu_clicked`).
+        if self
+            .lan
+            .as_ref()
+            .and_then(|lan| lan.hub.guest(conn))
+            .is_some_and(|guest| guest.spectator())
+        {
+            return hidden;
+        }
         let Some((backed_window, count, locked)) = self.menu_places_of(conn) else {
             return hidden;
         };
@@ -939,6 +996,16 @@ pub(super) fn place_matches_backing(root: &ItemPlace, places: &[MenuSlotPlace]) 
         }),
         _ => false,
     }
+}
+
+/// Whether `root` is a mod place whose stack a backed menu's held container was bound to
+/// (`mod_bound`): a write there may swap in a look-alike, so the menu must look again.
+fn mod_bound_matches(root: &ItemPlace, backed: &MenuSlotPlaces) -> bool {
+    matches!(
+        root,
+        ItemPlace::Mod { provider, key }
+            if backed.mod_bound.iter().any(|(p, k, _)| (*p, *k) == (*provider, *key))
+    )
 }
 
 /// Diffs `before` and `after` backed slots, skipping take-only result slots, in ascending slot
@@ -1076,8 +1143,7 @@ pub(super) mod tests {
     pub(in crate::game) use super::super::native_entity_refs::tests::with_game as with_base_game;
     use super::super::native_item_places::tests::{guest, open_to_lan};
     use super::*;
-    use horizon_client::items::ItemStack;
-    use horizon_client::lan::menu::Slots;
+    use horizon_client::containers::ModMenuType;
     use mod_api::{MenuReplace, MenuSlotBacking};
 
     struct Backpack;
@@ -1174,6 +1240,37 @@ pub(super) mod tests {
 
     #[test]
     #[ignore = "daily"]
+    fn a_spectators_shift_click_on_a_backed_menu_moves_nothing() {
+        with_game(|game| {
+            let window = backpack_menu(game);
+            let host: &mut dyn ServerHost = game;
+            let menu = host.menu(123, window).unwrap();
+            let player = menu.fields().player;
+            let places: Vec<_> = (0..27)
+                .map(|slot| MenuSlotPlace::HeldItem {
+                    hand: Hand::Main,
+                    slot,
+                })
+                .collect();
+            assert_eq!(
+                game.player_back_mod_menu_slots(player, window, places),
+                Ok(())
+            );
+            let lan = game.lan.as_mut().unwrap();
+            let at = lan.hub.guests.iter().position(|g| g.uuid == 123).unwrap();
+            lan.hub.guests.update(at, |guest| {
+                guest.game_mode = horizon_client::lan::guest::SPECTATOR;
+            });
+            // Inventory slot 9 is menu slot 27: told to the mods, not moved into the box.
+            assert!(!game.place_menu_click(123, window, 27, 0, 1));
+            let host: &mut dyn ServerHost = game;
+            assert_eq!(held_slot(0).amount(host), 0);
+            assert_eq!(ItemPlace::MenuSlot { menu, slot: 27 }.amount(host), 64);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn a_shift_click_into_a_held_backpack_writes_through_its_handler() {
         with_game(|game| {
             let window = backpack_menu(game);
@@ -1240,6 +1337,127 @@ pub(super) mod tests {
         let guests = &mut game.lan.as_mut().unwrap().hub.guests;
         let index = guests.connection_index(1).unwrap();
         guests.update(index, edit);
+    }
+
+    /// Gives guest 1's open menu the type of a mod's menu with `slots` slots.
+    fn as_mod_menu(
+        game: &mut Game<'_>,
+        slots: usize,
+        crafting: Option<horizon_client::containers::ModCrafting>,
+    ) {
+        let kind: &'static ModMenuType = Box::leak(Box::new(ModMenuType {
+            id: "test:small",
+            slots,
+            data_slots: 0,
+            results: vec![],
+            inputs: vec![],
+            crafting,
+            links: None,
+            player_equipment: false,
+        }));
+        edit_guest(game, |guest| {
+            guest.native_menu = vec![None; slots];
+            let open = guest.menu.as_mut().unwrap();
+            (open.size, open.mod_type) = (slots, Some(kind));
+        });
+    }
+
+    /// Refuses stone in the menu's own first slot, and has a crafting recipe kind of its own.
+    struct Fussy;
+    #[mod_api::horizon_part]
+    impl mod_api::MenuPart for Fussy {
+        fn menu_slot_rules(
+            &self,
+            _: &dyn mod_api::Host,
+            event: &mut mod_api::MenuSlotRulesEvent<'_>,
+        ) {
+            if (event.container, event.slot) == (mod_api::MenuContainer::Main, 0) {
+                event.may_place = false;
+            }
+        }
+    }
+    impl mod_api::CraftingRecipeKind for Fussy {
+        type Value = ();
+        fn codec(&self) -> Option<mod_api::CraftingRecipeCodec<()>> {
+            Some(mod_api::CraftingRecipeCodec::wire())
+        }
+        fn decode(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn write(&self, _: &()) -> Result<String, String> {
+            Ok("{}".into())
+        }
+        fn matches(&self, _: &(), _: mod_api::CraftingGrid) -> bool {
+            false
+        }
+        fn assemble(&self, _: &(), _: mod_api::CraftingGrid) -> Option<mod_api::ItemStack> {
+            None
+        }
+    }
+    struct FussyMod;
+    #[mod_api::__subscriptions]
+    impl mod_api::Hooks for FussyMod {
+        fn register(&self, r: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
+            r.menu_part("minecraft:generic_9x3", Fussy);
+            r.register_crafting_recipe_serializer("fussy", Fussy);
+        }
+    }
+    fn with_fussy(test: impl FnOnce(&mut Game<'_>)) {
+        let mods: mod_api::Mods = vec![mod_api::ModEntry::new("fussy", Box::new(FussyMod))].into();
+        crate::game::api_values::install_parts(&mods).unwrap();
+        mod_platform::testing::with_mods(mods, || with_base_game(test));
+    }
+
+    /// `menu_slot_rules` is asked about the slot the click is on.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mod_menu_of_one_slot_asks_its_part_about_that_slot() {
+        with_fussy(|game| {
+            let window = backpack_menu(game);
+            as_mod_menu(game, 1, None);
+            let menu = game.menu(123, window).unwrap();
+            let stone = ItemStack::new("minecraft:stone", 1);
+            assert_eq!(game.menu_slot_holds(menu, 0, &stone), Some(0));
+            assert_eq!(game.menu_slot_holds(menu, 1, &stone), Some(64));
+        });
+    }
+
+    /// The game makes no craft in a menu without a block, so it has none to refuse the result by.
+    #[test]
+    #[ignore = "daily"]
+    fn a_blockless_crafting_menu_gives_up_its_result() {
+        with_fussy(|game| {
+            let window = backpack_menu(game);
+            assert!(world_recipes!(game).has_mod_crafting());
+            let crafting = horizon_client::containers::ModCrafting {
+                grid: 0,
+                size: 1,
+                result: 1,
+            };
+            as_mod_menu(game, 2, Some(crafting));
+            edit_guest(game, |guest| {
+                guest.native_menu[1] = Some(ItemStack::new("minecraft:stone", 1));
+            });
+            let menu = game.menu(123, window).unwrap();
+            let stone = ItemStack::new("minecraft:stone", 1);
+            assert_eq!(game.menu_slot_gives(menu, 1), Some(true));
+            assert_eq!(game.menu_slot_holds(menu, 1, &stone), Some(0));
+        });
+    }
+
+    /// The slots after a mod menu's own are the player's, whatever number it declares.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mod_menu_of_one_slot_ends_with_the_last_hotbar_slot() {
+        with_game(|game| {
+            let window = backpack_menu(game);
+            as_mod_menu(game, 1, None);
+            let menu = game.menu(123, window).unwrap();
+            let stone = ItemStack::new("minecraft:stone", 1);
+            assert_eq!(game.menu_slot_holds(menu, 0, &stone), Some(64));
+            assert_eq!(game.menu_slot_holds(menu, 36, &stone), Some(64));
+            assert_eq!(game.menu_slot_holds(menu, 37, &stone), None);
+        });
     }
 
     fn held_places(hand: Hand, slots: std::ops::Range<usize>) -> Vec<MenuSlotPlace> {

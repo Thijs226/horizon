@@ -81,6 +81,43 @@ fn pack<T>(values: &[T], bits: u8, id: impl Fn(&T) -> u64) -> Vec<i64> {
     data
 }
 
+/// [`pack`] of palette indices as they are, with the entry width a compile-time constant for the widths a section
+/// uses (shifts that are constants, a word's entries unrolled), and the run-time width for any other.
+fn pack_ids(ids: &[u32], bits: u8) -> Vec<i64> {
+    fn fixed<const BITS: usize>(ids: &[u32]) -> Vec<i64> {
+        let per = 64 / BITS;
+        let mut data = Vec::with_capacity(ids.len().div_ceil(per));
+        let mut words = ids.chunks_exact(per);
+        for word in &mut words {
+            let mut w = 0u64;
+            for (k, &id) in word.iter().enumerate() {
+                w |= u64::from(id) << (k * BITS);
+            }
+            data.push(w as i64);
+        }
+        let last = words.remainder();
+        if !last.is_empty() {
+            let mut w = 0u64;
+            for (k, &id) in last.iter().enumerate() {
+                w |= u64::from(id) << (k * BITS);
+            }
+            data.push(w as i64);
+        }
+        data
+    }
+    match bits {
+        1 => fixed::<1>(ids),
+        2 => fixed::<2>(ids),
+        3 => fixed::<3>(ids),
+        4 => fixed::<4>(ids),
+        5 => fixed::<5>(ids),
+        6 => fixed::<6>(ids),
+        7 => fixed::<7>(ids),
+        8 => fixed::<8>(ids),
+        _ => pack(ids, bits, |&id| u64::from(id)),
+    }
+}
+
 /// One PalettedContainer as sent.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Paletted {
@@ -302,7 +339,7 @@ impl Paletted {
             };
         }
         let data = if has_palette {
-            pack(ids, bits, |&id| u64::from(id))
+            pack_ids(ids, bits)
         } else {
             pack(ids, bits, |&id| palette[id as usize] as u64)
         };
@@ -555,7 +592,8 @@ pub fn nibble(layer: &[u8], i: usize) -> u8 {
 }
 
 // Generated retained-allocation traversals; regenerate with protocol-retained-gen.
-impl crate::retained::OwnedHeap for Strategy {
+use crate::retained::OwnedHeap;
+impl OwnedHeap for Strategy {
     fn owned_heap_bytes(&self) -> usize {
         match self {
             Self::Blocks => 0usize,
@@ -564,20 +602,19 @@ impl crate::retained::OwnedHeap for Strategy {
         }
     }
 }
-impl crate::retained::OwnedHeap for Paletted {
+impl OwnedHeap for Paletted {
     fn owned_heap_bytes(&self) -> usize {
         let Self {
             bits,
             palette,
             data,
         } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(bits))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(palette))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(data))
+        OwnedHeap::owned_heap_bytes(bits)
+            .saturating_add(OwnedHeap::owned_heap_bytes(palette))
+            .saturating_add(OwnedHeap::owned_heap_bytes(data))
     }
 }
-impl crate::retained::OwnedHeap for Section {
+impl OwnedHeap for Section {
     fn owned_heap_bytes(&self) -> usize {
         let Self {
             non_empty,
@@ -585,20 +622,19 @@ impl crate::retained::OwnedHeap for Section {
             states,
             biomes,
         } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(non_empty))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(fluids))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(states))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(biomes))
+        OwnedHeap::owned_heap_bytes(non_empty)
+            .saturating_add(OwnedHeap::owned_heap_bytes(fluids))
+            .saturating_add(OwnedHeap::owned_heap_bytes(states))
+            .saturating_add(OwnedHeap::owned_heap_bytes(biomes))
     }
 }
-impl crate::retained::OwnedHeap for Heightmaps {
+impl OwnedHeap for Heightmaps {
     fn owned_heap_bytes(&self) -> usize {
         let Self = self;
         0usize
     }
 }
-impl crate::retained::OwnedHeap for Layers {
+impl OwnedHeap for Layers {
     fn owned_heap_bytes(&self) -> usize {
         let Self = self;
         0usize
@@ -609,6 +645,22 @@ impl crate::retained::OwnedHeap for Layers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packing_palette_indices_matches_the_run_time_width_at_every_width() {
+        for bits in 1..=16u8 {
+            for len in [0usize, 1, 2, 63, 64, 65, 4095, 4096] {
+                let ids: Vec<u32> = (0..len)
+                    .map(|i| ((i * 2654435761 + i / 7) as u32) & ((1u32 << bits) - 1))
+                    .collect();
+                assert_eq!(
+                    pack_ids(&ids, bits),
+                    pack(&ids, bits, |&id| u64::from(id)),
+                    "{bits} bits, {len} entries"
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_light_layer_is_2048_bytes_or_refused() {

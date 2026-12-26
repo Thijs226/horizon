@@ -207,6 +207,7 @@ fn queried_context_and_ability_reach_native_adapter() {
         // the inline check and vanilla's named predicate, which data without it falls back to
         for condition in [
             json!({"type":"minecraft:match_tool","predicate":{"items":"minecraft:shears"}}),
+            json!({"type":"match_tool","predicate":{"items":"minecraft:shears"}}),
             json!("minecraft:tool/can_shear"),
         ] {
             assert_eq!(drops_with(condition), expected, "{tool:?}");
@@ -359,6 +360,7 @@ fn queried_ability_tags_use_prepared_item_sets() {
         interact_actor: None,
         location: None,
         keep_empty: false,
+        dynamic: &[],
     };
     assert!(context.condition(&guard, &mut LegacyRandom::new(9)));
     for invalid in [
@@ -405,6 +407,185 @@ fn set_count_truncates_a_fractional_constant() {
     }
 }
 
+/// The types of entries, functions, conditions and number providers are read by
+/// `Registry.byNameCodec`, so one written without a namespace is `minecraft`'s.
+#[test]
+fn a_type_without_a_namespace_is_minecrafts() {
+    let data = data(vec![]);
+    let stone = json!({"type":"minecraft:item","name":"minecraft:stone"});
+    let with = |field: &str, value: Value| {
+        let mut entry = stone.clone();
+        entry[field] = value;
+        json!({"pools":[{"rolls":1,"entries":[entry]}]})
+    };
+    for (long, count) in [
+        (
+            json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:alternatives","children":[
+                {"type":"minecraft:sequence","children":[{"type":"minecraft:group","children":[
+                    {"type":"minecraft:loot_table","value":{"pools":[{"rolls":1,"entries":[stone]}]}}]}]}]}]}]}),
+            Some(1),
+        ),
+        (
+            with(
+                "modifier",
+                json!({"type":"minecraft:set_count","count":{"type":"minecraft:binomial","n":7,"p":1.0}}),
+            ),
+            Some(7),
+        ),
+        // The key older data dispatches a function on.
+        (
+            with(
+                "modifier",
+                json!({"function":"minecraft:set_count","count":{"type":"minecraft:constant","value":5}}),
+            ),
+            Some(5),
+        ),
+        (
+            with(
+                "modifier",
+                json!({"type":"minecraft:apply_bonus","enchantment":"minecraft:fortune",
+                    "formula":"minecraft:binomial_with_bonus_count",
+                    "parameters":{"extra":3,"probability":1.0}}),
+            ),
+            Some(4),
+        ),
+        (
+            with(
+                "condition",
+                json!({"type":"minecraft:inverted","term":{"type":"minecraft:any_of","terms":[]}}),
+            ),
+            Some(1),
+        ),
+        (
+            with(
+                "modifier",
+                json!({"type":"minecraft:set_contents","component":"minecraft:container",
+                    "entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}),
+            ),
+            Some(1),
+        ),
+        (
+            json!({"pools":[{"rolls":{"type":"minecraft:uniform","min":1,"max":4},"entries":[stone],
+                "condition":{"type":"minecraft:random_chance",
+                    "chance":{"type":"minecraft:uniform","min":1.0,"max":2.0}},
+                "modifier":{"type":"minecraft:set_count",
+                    "count":{"type":"minecraft:uniform","min":1,"max":64}}}]}),
+            None,
+        ),
+    ] {
+        let mut text = long.to_string();
+        for key in ["type", "function", "formula"] {
+            text = text.replace(&format!(r#""{key}":"minecraft:"#), &format!(r#""{key}":""#));
+        }
+        let short: Value = serde_json::from_str(&text).unwrap();
+        let mut randoms = [LegacyRandom::new(7), LegacyRandom::new(7)];
+        let [expected, drops] =
+            [(0, &long), (1, &short)].map(|(i, t)| data.inline_loot_table(t, &mut randoms[i]));
+        assert!(!expected.is_empty(), "{long}");
+        assert_eq!(drops, expected, "{short}");
+        if let Some(count) = count {
+            assert_eq!(drops.iter().map(|d| d.count).sum::<u32>(), count, "{short}");
+        }
+        let [mut long, mut short] = randoms;
+        assert_eq!(short.next_long(), long.next_long());
+    }
+}
+
+/// `Identifier.CODEC` reads the ids in loot data, so one written without a namespace, or with an
+/// empty one, is `minecraft`'s.
+#[test]
+fn an_id_without_a_namespace_is_minecrafts() {
+    let table = |entry: Value| json!({"pools":[{"rolls":1,"entries":[entry]}]});
+    let stone = |field: &str, value: Value| {
+        let mut entry = json!({"type":"minecraft:item","name":"minecraft:stone"});
+        entry[field] = value;
+        entry
+    };
+    let clay = json!({"type":"minecraft:item","name":"minecraft:clay"});
+    let mut data = data(vec![("minecraft:blocks/clay", table(clay))]);
+    data.item_tag_order
+        .insert("minecraft:mud".into(), vec!["minecraft:mud".into()]);
+    data.predicates = Arc::new(HashMap::from([(
+        "minecraft:always".to_owned(),
+        json!({"type":"minecraft:all_of","terms":[]}),
+    )]));
+    let pickaxe = crate::item_data::stack_from_hover(&json!({"id":"minecraft:diamond_pickaxe",
+        "components":{"minecraft:enchantments":{"minecraft:fortune":3}}}))
+    .unwrap();
+    let roll = |entry: Value| {
+        let mut random = LegacyRandom::new(7);
+        let mut drops =
+            data.inline_loot_table_with_tool(&table(entry), Some(&pickaxe), &mut random);
+        assert_eq!(drops.len(), 1);
+        drops.remove(0)
+    };
+    for empty in ["", ":"] {
+        let id = |path: &str| format!("{empty}{path}");
+        for (entry, item, count) in [
+            (
+                json!({"type":"minecraft:item","name":id("dirt")}),
+                "minecraft:dirt",
+                1,
+            ),
+            (
+                json!({"type":"minecraft:tag","items":id("dirt")}),
+                "minecraft:dirt",
+                1,
+            ),
+            (
+                json!({"type":"minecraft:tag","items":[id("dirt")],"expand":true}),
+                "minecraft:dirt",
+                1,
+            ),
+            (
+                json!({"type":"minecraft:tag","items":format!("#{}", id("mud"))}),
+                "minecraft:mud",
+                1,
+            ),
+            (
+                json!({"type":"minecraft:loot_table","value":id("blocks/clay")}),
+                "minecraft:clay",
+                1,
+            ),
+            (
+                stone("condition", json!(id("always"))),
+                "minecraft:stone",
+                1,
+            ),
+            (
+                stone(
+                    "condition",
+                    json!({"type":"minecraft:table_bonus","enchantment":id("fortune"),
+                        "chances":[0.0,0.0,0.0,1.0]}),
+                ),
+                "minecraft:stone",
+                1,
+            ),
+            (
+                stone(
+                    "modifier",
+                    json!({"type":"minecraft:apply_bonus","enchantment":id("fortune"),
+                        "formula":"minecraft:binomial_with_bonus_count",
+                        "parameters":{"extra":0,"probability":1.0}}),
+                ),
+                "minecraft:stone",
+                4,
+            ),
+        ] {
+            let text = entry.to_string();
+            let given = roll(entry);
+            assert_eq!((&*given.item, given.count), (item, count), "{text}");
+        }
+        let potion = json!({"type":"minecraft:set_potion","id":id("swiftness")});
+        let potion = roll(stone("modifier", potion));
+        assert_eq!(potion.potion(), Some("minecraft:swiftness"));
+    }
+    let glass = json!({"blocks":"glass"});
+    let props = horizon_world::chunk::BlockProperties::new();
+    assert!(data.matches_block_state(&glass, "minecraft:glass", &props));
+    assert!(!data.matches_block_state(&glass, "minecraft:dirt", &props));
+}
+
 /// `LootPool.addRandomItems`: base `rolls` draws before `bonus_rolls`
 /// (`rolls.getInt(context) + Mth.floor(bonusRolls.getFloat(context) * context.getLuck())`).
 #[test]
@@ -436,6 +617,7 @@ fn pool_draws_base_rolls_before_bonus_rolls() {
         interact_actor: None,
         location: None,
         keep_empty: false,
+        dynamic: &[],
     };
     let mut saw_order_difference = false;
     for seed in 0..32_i64 {
@@ -504,6 +686,7 @@ fn luck_context<'a>(
         interact_actor: None,
         location: None,
         keep_empty: false,
+        dynamic: &[],
     }
 }
 
@@ -685,4 +868,137 @@ fn nested_stacks_stream_through_outer_modifiers_in_order() {
         saw_buffered_difference,
         "test seeds must distinguish streamed from buffered modifier order"
     );
+}
+
+#[test]
+fn add_table_on_an_items_engine_root_roll_adds_the_item() {
+    let root = std::env::temp_dir().join(format!(
+        "horizon-items-glm-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("data/minecraft/loot_table/gameplay")).unwrap();
+    std::fs::create_dir_all(root.join("data/test/loot_table")).unwrap();
+    std::fs::create_dir_all(root.join("data/test/loot_modifiers")).unwrap();
+    std::fs::write(
+        root.join("data/minecraft/loot_table/gameplay/piglin_bartering.json"),
+        r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:obsidian"}]}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("data/test/loot_table/barter_bonus.json"),
+        r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:emerald"}]}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("data/test/loot_modifiers/barter_bonus.json"),
+        r#"{"type":"neoforge:add_table","table":"test:barter_bonus"}"#,
+    )
+    .unwrap();
+    let overlay = horizon_world::loot::PackOverlay::NONE;
+    let tables = horizon_world::loot::shared_tables(&root, &overlay).unwrap();
+    let modifiers = horizon_world::loot::load_global_loot_modifiers(&root, &overlay, &tables);
+    let mut items = Items::for_tests(HashMap::new());
+    items.set_loot_tables(tables);
+    items.set_global_loot_modifiers(modifiers);
+    let drops = items.loot_table(
+        "minecraft:gameplay/piglin_bartering",
+        false,
+        None,
+        &mut LegacyRandom::new(1),
+    );
+    let ids: Vec<&str> = drops.iter().map(|s| s.item.as_ref()).collect();
+    assert_eq!(ids, ["minecraft:obsidian", "minecraft:emerald"]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn abort_pools() -> &'static str {
+    r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stone"}]},{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:a","weight":2147483647},{"type":"minecraft:item","name":"minecraft:b","weight":2147483647}]},{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]}"#
+}
+
+fn items_with_modifiers(tag: &str, files: &[(&str, &str)]) -> (std::path::PathBuf, Items) {
+    let root = std::env::temp_dir().join(format!(
+        "horizon-items-glm-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    for (rel, body) in files {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+    let overlay = horizon_world::loot::PackOverlay::NONE;
+    let tables = horizon_world::loot::shared_tables(&root, &overlay).unwrap();
+    let modifiers = horizon_world::loot::load_global_loot_modifiers(&root, &overlay, &tables);
+    let mut items = Items::for_tests(HashMap::new());
+    items.set_loot_tables(tables);
+    items.set_global_loot_modifiers(modifiers);
+    (root, items)
+}
+
+#[test]
+fn aborted_base_roll_skips_global_modifiers_and_keeps_rng() {
+    let (root, items) = items_with_modifiers(
+        "base-abort",
+        &[
+            (
+                "data/minecraft/loot_table/gameplay/piglin_bartering.json",
+                abort_pools(),
+            ),
+            (
+                "data/test/loot_table/bonus.json",
+                r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:emerald"}]}]}"#,
+            ),
+            (
+                "data/test/loot_modifiers/bonus.json",
+                r#"{"type":"neoforge:add_table","condition":{"type":"minecraft:random_chance","chance":1.0},"table":"test:bonus"}"#,
+            ),
+        ],
+    );
+    let mut rng = LegacyRandom::new(3);
+    let drops = items.loot_table("minecraft:gameplay/piglin_bartering", false, None, &mut rng);
+    let ids: Vec<&str> = drops.iter().map(|s| s.item.as_ref()).collect();
+    assert_eq!(ids, ["minecraft:stone"]);
+    assert_eq!(rng.next_long(), LegacyRandom::new(3).next_long());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn aborted_add_table_keeps_pre_abort_stacks_and_skips_later_modifiers() {
+    let (root, items) = items_with_modifiers(
+        "mod-abort",
+        &[
+            (
+                "data/minecraft/loot_table/gameplay/piglin_bartering.json",
+                r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:obsidian"}]}]}"#,
+            ),
+            ("data/test/loot_table/partial.json", abort_pools()),
+            (
+                "data/test/loot_table/later.json",
+                r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:emerald"}]}]}"#,
+            ),
+            (
+                "data/test/loot_modifiers/partial.json",
+                r#"{"type":"neoforge:add_table","table":"test:partial","priority":1001}"#,
+            ),
+            (
+                "data/test/loot_modifiers/later.json",
+                r#"{"type":"neoforge:add_table","condition":{"type":"minecraft:random_chance","chance":1.0},"table":"test:later"}"#,
+            ),
+        ],
+    );
+    let mut rng = LegacyRandom::new(3);
+    let drops = items.loot_table("minecraft:gameplay/piglin_bartering", false, None, &mut rng);
+    let ids: Vec<&str> = drops.iter().map(|s| s.item.as_ref()).collect();
+    assert_eq!(ids, ["minecraft:obsidian", "minecraft:stone"]);
+    assert_eq!(rng.next_long(), LegacyRandom::new(3).next_long());
+    let _ = std::fs::remove_dir_all(&root);
 }

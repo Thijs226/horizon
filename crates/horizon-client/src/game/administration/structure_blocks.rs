@@ -14,16 +14,14 @@ use horizon_client::{
 };
 use horizon_core::position::BlockPos;
 use horizon_protocol::packets::play;
-use std::collections::HashSet;
+use std::{collections::HashSet, path::Path, sync::atomic::AtomicBool};
 use {
-    horizon_core::{
-        nbt,
-        nbt::{Compound, Limits, NamedTag, Tag},
-    },
+    horizon_core::nbt::{Compound, NamedTag, Tag},
     horizon_world::{
-        compression::Compression,
         level::{TemplateSettings, flags},
-        worldgen::structure::{BlockInfo, EntityInfo, StructureTemplate, save_nbt},
+        worldgen::structure::{
+            BlockInfo, EntityInfo, StructureTemplate, save_nbt, template_file::TemplateFile,
+        },
     },
 };
 
@@ -55,6 +53,48 @@ pub(super) fn template_size(tag: &Tag) -> [i32; 3] {
 fn portable_path(path: &str) -> bool {
     path.split('/')
         .all(|s| !s.is_empty() && s != "." && s != "..")
+}
+
+/// Writes `template` as `name`'s file in the world at `world_root`, whole or not at all: a crash or
+/// a full disk leaves the structure that was saved there before, and so does a region's game that
+/// is `abandoned` when it last looks, just before the new file takes the old one's place. Whether
+/// the new one is there.
+fn write_template_file(
+    world_root: &Path,
+    name: &str,
+    template: &TemplateFile,
+    abandoned: Option<&AtomicBool>,
+) -> bool {
+    let (ns, path) = name.split_once(':').unwrap_or(("minecraft", name));
+    if !portable_path(path) || !portable_path(ns) {
+        return false;
+    }
+    let file = world_root
+        .join("generated")
+        .join(ns)
+        .join("structures")
+        .join(format!("{path}.nbt"));
+    let written = template
+        .stored()
+        .and_then(|bytes| save::replace_file_fenced(&file, &bytes, abandoned, world_root));
+    match written {
+        Ok(save::Replaced::Durable) => true,
+        Ok(save::Replaced::Unsynced(e)) => {
+            log::warn!(
+                "Horizon: structure template {name} was saved, but a power cut may still undo it: {}: {e}",
+                file.display()
+            );
+            true
+        }
+        Ok(save::Replaced::Abandoned) => false,
+        Err(e) => {
+            log::warn!(
+                "Horizon: structure template {name} was not saved: {}: {e}",
+                file.display()
+            );
+            false
+        }
+    }
 }
 
 /// Clamps a `SetStructureBlock`'s `offset` to `[-limit, limit]` and its `size`
@@ -253,48 +293,33 @@ impl Game<'_> {
     /// `StructureTemplateManager.get`: the cache (misses included), else the
     /// world's saved structures, else the game's own.
     pub(super) fn template_entry(&mut self, name: &str) -> Option<TemplateEntry> {
+        self.cached_template(name).cloned()
+    }
+
+    /// [`template_entry`](Self::template_entry) without copying it out of the cache.
+    pub(super) fn cached_template(&mut self, name: &str) -> Option<&TemplateEntry> {
         if self.regions.worker && self.fns.refresh_resources(&self.regions.global) {
             self.structure_templates.clear();
         }
-        if let Some(cached) = self.structure_templates.get(name) {
-            return cached.clone();
+        if !self.structure_templates.contains_key(name) {
+            let loaded = self.read_template_tag(name).map(|tag| TemplateEntry {
+                tag,
+                author: "?".to_owned(),
+            });
+            self.structure_templates.insert(name.to_owned(), loaded);
         }
-        let loaded = self.read_template_tag(name).map(|tag| TemplateEntry {
-            tag,
-            author: "?".to_owned(),
-        });
-        self.structure_templates
-            .insert(name.to_owned(), loaded.clone());
-        loaded
+        self.structure_templates.get(name)?.as_ref()
     }
 
     /// `StructureTemplateManager.save`: the file under the world's
     /// `generated` folder.
-    fn write_template(&self, name: &str, tag: &Tag) -> bool {
-        let (ns, path) = name.split_once(':').unwrap_or(("minecraft", name));
-        if !portable_path(path) || !portable_path(ns) {
-            return false;
-        }
-        let file = self
-            .world_root
-            .join("generated")
-            .join(ns)
-            .join("structures")
-            .join(format!("{path}.nbt"));
-        let Some(parent) = file.parent() else {
-            return false;
-        };
-        let named = NamedTag {
-            name: "".into(),
-            tag: tag.clone(),
-        };
-        let Ok(raw) = nbt::write_named(&named, Limits::templates()) else {
-            return false;
-        };
-        let Ok(bytes) = Compression::Gzip.encode(&raw) else {
-            return false;
-        };
-        std::fs::create_dir_all(parent).is_ok() && std::fs::write(file, bytes).is_ok()
+    fn write_template(&self, name: &str, template: &TemplateFile) -> bool {
+        write_template_file(
+            &self.world_root,
+            name,
+            template,
+            self.regions.abandoned.as_deref(),
+        )
     }
 
     /// `StructureTemplate.fillFromWorld` for a box at `origin`: every block
@@ -363,10 +388,13 @@ impl Game<'_> {
     fn template_entities(&mut self, origin: [i32; 3], size: [i32; 3]) -> Vec<EntityInfo> {
         let min = origin.map(f64::from);
         let max = [0, 1, 2].map(|i| min[i] + f64::from(size[i]));
+        // Entities are kept by stored chunk; the box's position filter below stays as it was.
+        let alias = self.world.chunks.alias().clone();
         let chunks: HashSet<(i32, i32)> = (origin[0] >> 4..=(origin[0] + size[0] - 1) >> 4)
             .flat_map(|cx| {
                 (origin[2] >> 4..=(origin[2] + size[2] - 1) >> 4).map(move |cz| (cx, cz))
             })
+            .map(|(cx, cz)| alias.chunk(cx, cz))
             .collect();
         let mut out = Vec::new();
         for (_, tags) in self.entity_chunks(&chunks, false) {
@@ -424,7 +452,6 @@ impl Game<'_> {
     /// The static `StructureBlockEntity.saveStructure`: `getOrCreate`, then
     /// `fillFromWorld`, which leaves a template alone when a side of the area
     /// is empty; `ignore_air` is `ignoreBlocks = [AIR]`.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn save_structure_area(
         &mut self,
         name: &str,
@@ -454,11 +481,23 @@ impl Game<'_> {
                 |e| e.tag,
             )
         };
-        let saved = !to_disk || self.write_template(name, &tag);
+        // One too large to be read again is not saved, nor kept.
+        let named = NamedTag {
+            name: "".into(),
+            tag,
+        };
+        let template = match TemplateFile::save(&named) {
+            Ok(template) => template,
+            Err(e) => {
+                log::warn!("Horizon: structure template {name} was not saved: {e}");
+                return false;
+            }
+        };
+        let saved = !to_disk || self.write_template(name, &template);
         self.structure_templates.insert(
             name.to_owned(),
             Some(TemplateEntry {
-                tag,
+                tag: named.tag,
                 author: author.to_owned(),
             }),
         );
@@ -867,6 +906,92 @@ mod tests {
         assert!(!portable_path("a//b"));
         assert!(!portable_path("a/./b"));
         assert!(!portable_path(""));
+    }
+
+    fn template(width: i32) -> TemplateFile {
+        let size = Tag::List(vec![Tag::Int(width), Tag::Int(1), Tag::Int(1)]);
+        TemplateFile::save(&NamedTag {
+            name: "".into(),
+            tag: Tag::compound([("size", size)]),
+        })
+        .unwrap()
+    }
+
+    fn width(file: &Path) -> i32 {
+        template_size(&TemplateFile::read(file).unwrap().tag().unwrap())[0]
+    }
+
+    /// The file saved before is replaced by a finished new one, never truncated and written over:
+    /// its other name still reads the old structure whole. A save that fails leaves it alone.
+    #[test]
+    fn saving_a_structure_again_never_writes_into_the_saved_file() {
+        let world = tempfile::tempdir().unwrap();
+        let folder = world.path().join("generated/demo/structures/house");
+        let (file, before) = (folder.join("small.nbt"), folder.join("before.nbt"));
+        let save =
+            |t: &TemplateFile| write_template_file(world.path(), "demo:house/small", t, None);
+
+        assert!(save(&template(1)));
+        std::fs::hard_link(&file, &before).unwrap();
+        assert!(save(&template(2)));
+        assert_eq!(width(&file), 2);
+        assert_eq!(width(&before), 1);
+
+        // A folder where the new file is prepared: the save fails.
+        std::fs::create_dir(folder.join("small.nbt_new")).unwrap();
+        assert!(!save(&template(3)));
+        assert_eq!(width(&file), 2);
+    }
+
+    /// In a folder that can be written but not listed, the new file takes the old one's place and
+    /// then can't be synced: it is saved, and said to be. (Root lists it all the same.)
+    #[cfg(unix)]
+    #[test]
+    fn a_structure_in_place_but_not_synced_counts_as_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        let live = AtomicBool::new(false);
+        for abandoned in [None, Some(&live)] {
+            let world = tempfile::tempdir().unwrap();
+            let folder = world.path().join("generated/demo/structures");
+            std::fs::create_dir_all(&folder).unwrap();
+            let mode = |mode| {
+                std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            mode(0o300);
+            let saved = write_template_file(world.path(), "demo:small", &template(1), abandoned);
+            mode(0o700);
+            assert!(saved);
+            assert_eq!(width(&folder.join("small.nbt")), 1);
+        }
+    }
+
+    /// The new file keeps who may read the one it replaces, and one that may not be written stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_structure_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let world = tempfile::tempdir().unwrap();
+        let file = world.path().join("generated/demo/structures/small.nbt");
+        let live = AtomicBool::new(false);
+        let save = |width, abandoned| {
+            write_template_file(world.path(), "demo:small", &template(width), abandoned)
+        };
+        let set = |mode| {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        assert!(save(1, None));
+        for (width_now, mode, abandoned) in [(2, 0o600, None), (3, 0o666, Some(&live))] {
+            set(mode);
+            assert!(save(width_now, abandoned));
+            assert_eq!(width(&file), width_now);
+            let now = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(now & 0o777, mode);
+        }
+        set(0o444);
+        // Root may write it all the same.
+        let writable = std::fs::OpenOptions::new().write(true).open(&file).is_ok();
+        assert_eq!(save(4, None), writable);
+        assert_eq!(width(&file), if writable { 4 } else { 3 });
     }
 
     #[test]

@@ -2,7 +2,8 @@
 //! resources' background load, and the world's own content tables.
 use super::*;
 use horizon_client::block_transform::Transformers;
-use horizon_client::lan::data::world::Definitions;
+use horizon_client::lan::data::world::{Definitions, Refused};
+use horizon_assets::resource_source::ResourceSource;
 use horizon_client::mobs::{sulfur_cube, trial_spawner};
 
 /// A dimension type, its timelines by name, and the environment they make.
@@ -24,16 +25,22 @@ pub(super) struct BoundWorld {
     sulfur: Arc<sulfur_cube::Archetypes>,
 }
 
+type BoundDefinitions = (
+    test_instances::Tests,
+    Transformers,
+    trial_spawner::Configs,
+    sulfur_cube::Archetypes,
+);
+
 impl Game<'_> {
-    fn bind_world_registries(
+    /// The registries whose definitions name entries of others.
+    fn bind_definitions(
         &self,
-        root: &std::path::Path,
-        overlay: &horizon_world::loot::PackOverlay,
+        files: &Definitions,
         items: &Items,
         damage: &horizon_world::damage_source::Catalog,
-    ) -> Result<BoundWorld> {
-        let files = Arc::new(Definitions::load(root, overlay)?);
-        let tests = test_instances::Tests::bind(&files, &self.ui.rules)?;
+    ) -> std::result::Result<BoundDefinitions, Refused> {
+        let tests = test_instances::Tests::bind(files, &self.ui.rules)?;
         for (id, list) in files.entries("block_transformer") {
             for transform in list.as_array().unwrap() {
                 if let Some(raw) = transform["sound"].as_str() {
@@ -43,9 +50,8 @@ impl Game<'_> {
                         .ids("minecraft:sound_event")
                         .contains(&sound)
                     {
-                        return Err(
-                            format!("block_transformer {id}: unknown sound_event {sound}").into(),
-                        );
+                        let why = format!("unknown sound_event {sound}");
+                        return Err(Refused::new("block_transformer", id, why));
                     }
                 }
             }
@@ -55,13 +61,35 @@ impl Game<'_> {
             files.entries("block_transformer"),
             files.entries("worldgen/block_state_provider"),
         )?;
-        let spawners = Arc::new(trial_spawner::Configs::bind(&files)?);
-        let sulfur = Arc::new(sulfur_cube::Archetypes::bind(
-            &files,
+        let spawners = trial_spawner::Configs::bind(files)?;
+        let sulfur = sulfur_cube::Archetypes::bind(
+            files,
             items,
             &self.res.motion().attributes,
             &|name| horizon_client::mobs::NamedDamage::registered(damage, name),
-        )?);
+        )?;
+        Ok((tests, transformers, spawners, sulfur))
+    }
+
+    /// `content` holds the content mods' files: one that is refused is left out and logged.
+    fn bind_world_registries(
+        &self,
+        root: &std::path::Path,
+        overlay: &horizon_world::loot::PackOverlay,
+        content: &ResourceSource,
+        items: &Items,
+        damage: &horizon_world::damage_source::Catalog,
+    ) -> Result<BoundWorld> {
+        let mut files = Definitions::load_for_world(root, overlay, content)?;
+        let (tests, transformers, spawners, sulfur) = loop {
+            match self.bind_definitions(&files, items, damage) {
+                Ok(bound) => break bound,
+                Err(refused) if files.leave_out(&refused, root, overlay, content) => {}
+                Err(refused) => return Err(refused.into()),
+            }
+        };
+        let files = Arc::new(files);
+        let (spawners, sulfur) = (Arc::new(spawners), Arc::new(sulfur));
         let mut environments = HashMap::new();
         for (name, json, _) in Definitions::dimensions(root, overlay)? {
             let ids = files
@@ -95,22 +123,20 @@ impl Game<'_> {
             inline_environments.insert(level, (json.clone(), ids, environment));
         }
         let mut markers = HashMap::new();
-        for (id, file) in files.entries("timeline") {
+        for (id, _) in files.entries("timeline") {
             let t = &files.timelines[id];
-            for (name, marker) in file["time_markers"].as_object().into_iter().flatten() {
-                let name = horizon_client_core::identifier::parse_identifier(name).unwrap();
+            // The ticks as the codec read them: a data pack may write `6000.0`.
+            for marker in &t.markers {
+                let name = horizon_client_core::identifier::parse_identifier(&marker.id).unwrap();
                 markers
                     .entry(t.clock.clone())
                     .or_insert_with(HashMap::new)
                     .insert(
                         name,
                         chat::TimeMarker {
-                            ticks: marker
-                                .as_i64()
-                                .or_else(|| marker["ticks"].as_i64())
-                                .unwrap(),
+                            ticks: i64::from(marker.ticks),
                             period: t.period.map(i64::from),
-                            show: marker["show_in_commands"].as_bool().unwrap_or(false),
+                            show: marker.show_in_commands,
                         },
                     );
             }
@@ -192,9 +218,14 @@ impl BoundWorld {
         let Some((json, names, _)) = self.level_type(key.id(), &facts.id) else {
             return;
         };
-        let clock = json["default_clock"]
-            .as_str()
-            .and_then(horizon_client_core::identifier::parse_identifier);
+        // A held time's clock is already settled: the type's JSON may name none, or a
+        // shared one that must not be held.
+        let clock = match facts.fixed_time {
+            Some(_) => facts.default_clock.clone(),
+            None => json["default_clock"]
+                .as_str()
+                .and_then(horizon_client_core::identifier::parse_identifier),
+        };
         if facts.timelines != *names || facts.default_clock != clock {
             let mut resolved = facts.clone();
             resolved.timelines.clone_from(names);
@@ -247,6 +278,21 @@ fn same_enchantment_damage_tags(
                         .all(|member| members.contains(member))
             })
         })
+}
+
+/// Whether an installed mod can make the world's recipe, station or profession tables differ
+/// from the ones built at resource load: it decodes recipes, answers their ingredients, adds
+/// recipe property sets or declares villager professions.
+pub(super) fn mods_shape_recipe_tables() -> bool {
+    use mod_api::HookId;
+    !mod_api::__private::parts_installation::recipe_serializers().is_empty()
+        || [
+            HookId::Ingredient,
+            HookId::RecipePropertySets,
+            HookId::RegisterVillagerProfessions,
+        ]
+        .into_iter()
+        .any(mod_api::__private::listened)
 }
 
 /// Owned inputs for [`horizon_world::loot::PackOverlay`], assembled the same way for world open,
@@ -363,6 +409,11 @@ impl Game<'_> {
         );
         if std::mem::take(&mut self.pending_pack_reload) {
             self.reload_packs();
+        }
+        // Before the entry takes the title, and the answer on it, away.
+        self.answer_graphics_api();
+        if self.graphics_api_shown() {
+            return Ok(());
         }
         match self.pending_entry.take() {
             Some(PendingWorldEntry::Local {
@@ -610,6 +661,18 @@ impl Game<'_> {
         self.world_entity_tags()
             .unwrap_or(&self.res.mob_data().entity_tags)
     }
+    /// `EntityType.is(TagKey)` by type name: the tag this world plays with.
+    /// A remote client answers from the tags its server sent (installed in
+    /// `server_items`), as `is_redirectable_type`; otherwise the world's
+    /// data packs' tags over the game's own.
+    pub(in crate::game) fn entity_type_is(&self, tag: &str, type_name: &str) -> bool {
+        if let Some(items) = &self.server_items {
+            return items.entity_type_in_tag(tag, type_name);
+        }
+        self.entity_type_tags()
+            .get(tag)
+            .is_some_and(|members| members.contains(type_name))
+    }
     /// `LivingEntity.canBreatheUnderwater` for a player (`Player` doesn't override it):
     /// `minecraft:player` in the world's `#can_breathe_under_water`. Vanilla's tag doesn't
     /// list it; a data pack can add it.
@@ -696,20 +759,25 @@ impl Game<'_> {
             files,
             conditions,
             hidden: filters,
-        } = build_pack_overlay(&self.mods, stack, root, contributed)?;
+        } = horizon_client::spans::startup::time("wt.overlay", || {
+            build_pack_overlay(&self.mods, stack, root, contributed)
+        })?;
         let overlay = horizon_world::loot::PackOverlay {
             conditions: &conditions,
             files: &files,
             hidden: &filters,
         };
-        let mut data_map_types = Vec::new();
+        let mut data_map_types: Vec<_> = transformables::map_type(&overlay).into_iter().collect();
+        data_map_types.extend(block_transform_appenders::map_type(&overlay));
         self.native_data_map_types(&mut data_map_types);
         let base = if reload {
             &self.health_resources
         } else {
             &self.res.motion().health
         };
-        let health = base.with_packs(root, &overlay, reload)?;
+        let health = horizon_client::spans::startup::time("wt.health", || {
+            base.with_packs(root, &overlay, reload)
+        })?;
         let shared = self.res.rest.get().filter(|rest| {
             let inputs = &rest.table_inputs;
             !reload
@@ -717,12 +785,15 @@ impl Game<'_> {
                 && stack.builtin.is_some()
                 && stack.enabled_packs().next().is_none()
                 && !conditions.has_registered()
-                && mod_api::__private::installed_code_ids().next().is_none()
                 && inputs.root == root
                 && inputs.content.same_generation(stack.content.source())
                 && inputs.conditions == conditions
                 && std::ptr::eq(inputs.registry, self.pack.assets.registry)
         });
+        // Reading items calls no mod code, so a code mod's server shares them
+        // too. The tables built from recipes are read again when a mod decodes
+        // recipes, answers their ingredients or adds to what they hold.
+        let mods_shape_recipes = mods_shape_recipe_tables();
         let (items, bindings_match) = startup::time("world.items", || -> Result<_> {
             let mut items = if let Some(rest) = shared {
                 (*rest.items).clone()
@@ -753,10 +824,18 @@ impl Game<'_> {
         })?;
         let bound = match self.world_tables.as_ref().filter(|_| reload) {
             Some(tables) => tables.bound.clone(),
-            None => Arc::new(self.bind_world_registries(root, &overlay, &items, &health.damage)?),
+            None => Arc::new(horizon_client::spans::startup::time(
+                "wt.bind_registries",
+                || {
+                    let content = stack.content.source();
+                    self.bind_world_registries(root, &overlay, content, &items, &health.damage)
+                },
+            )?),
         };
         let (recipes, stations, reload_sources) = if let Some(rest) = shared
             && bindings_match
+            && !mods_shape_recipes
+            && !rest.table_inputs.mods_shape_recipes
             && !rest.table_inputs.recipes_use_class_tags
         {
             (rest.recipes.clone(), rest.stations.clone(), None)
@@ -788,7 +867,7 @@ impl Game<'_> {
                     (&sources, &recipes),
                 )
             });
-            self.prepare_professions(&items, &mut stations)?;
+            self.prepare_professions(&items, &mut stations, root, &overlay)?;
             (
                 Arc::new(recipes),
                 Arc::new(stations),
@@ -800,6 +879,7 @@ impl Game<'_> {
         // the registries they list.
         // Resolve membership against the very generation that will be published.
         // In particular, generation exhaustion refuses preparation before any state changes.
+        let registries_step = horizon_client::spans::startup::step("wt.datapack_registries");
         let mut datapack_candidate = self.datapack_candidate(stack, &conditions)?;
         if let Some(candidate) = &mut datapack_candidate {
             native_registry_entries::bind_datapack_tags(root, &overlay, candidate)?;
@@ -817,6 +897,8 @@ impl Game<'_> {
                 },
             )
             .transpose()?;
+        drop(registries_step);
+        let _rest_step = horizon_client::spans::startup::step("wt.tail");
         let received = horizon_client::datapack_net::received();
         let datapack_set = if self.is_logical_server() {
             datapack_registries.as_ref()
@@ -908,8 +990,15 @@ impl Game<'_> {
             },
             self.bind_villager_types(pack_tags.get("worldgen/biome"))?,
         )?;
+        let sounds = items.component_registry.ids("minecraft:sound_event");
         let data_maps = native_data_maps::DataMaps::load(&data_map_types, &overlay, &registries)
             .with_builtins(builtin)
+            .bind_transformables(self.pack.assets.registry, &bound.files, |sound| {
+                sounds.iter().any(|known| known == sound)
+            })
+            .bind_block_transform_appenders(self.pack.assets.registry, &bound.files, |sound| {
+                sounds.iter().any(|known| known == sound)
+            })
             .prepare_sync()?
             .with_biome_keys(mod_api::__private::BiomeKeys::new(
                 horizon_client::datapack_net::next_session(),
@@ -926,11 +1015,8 @@ impl Game<'_> {
             Providers::load_with_overlay(root, &overlay)
         });
         drop(registries);
-        let painting_variants = if shared.is_some() {
-            self.painting_variants.clone()
-        } else {
-            paintings::PaintingVariants::load_with_overlay(root, &overlay)
-        };
+        // Nor do the startup variants: a content mod's would be missing until `/reload`.
+        let painting_variants = paintings::PaintingVariants::load_with_overlay(root, &overlay);
         // The variant registries are the server's, frozen when it starts: a `/reload` keeps
         // their entries. Their biome tags refresh only when the staged tables install
         // (`install_world_tables`), so a reload a later validation step refuses leaves the
@@ -943,9 +1029,7 @@ impl Game<'_> {
                 pack_tags
                     .get("worldgen/structure")
                     .unwrap_or(&HashMap::new()),
-                pack_tags
-                    .get("worldgen/biome")
-                    .unwrap_or(&HashMap::new()),
+                pack_tags.get("worldgen/biome").unwrap_or(&HashMap::new()),
             )),
         };
         // After the variant load: filtering its entries records condition errors.
@@ -1199,6 +1283,7 @@ impl Game<'_> {
         self.sync_advancement_registries();
         self.adv.reset_tree();
         self.announce_data_bound(mod_api::TagsUpdateCause::ServerDataLoad { reload: true });
+        self.announce_loot_tables_all_loaded(true);
         self.resolve_enchantment_answers();
         self.resolve_enchant_particles();
         self.announce_data_maps_updated(mod_api::DataMapsUpdateCause::ServerReload);
@@ -1284,13 +1369,19 @@ impl Game<'_> {
             }
         };
         if let Some(loot) = &loot {
+            loot.warn_faulty_tables();
             self.sync_loot_enchantment_answers(loot);
+            self.items().set_loot_data(loot);
         }
-        if !mod_api::__private::mods().is_empty()
-            && let Some(loot) = &loot
+        // The items roll block drops with their own copy of the modifiers, so they need the
+        // bound conditions without a code mod too.
+        if let Some(loot) = &loot
+            && (!mod_api::__private::mods().is_empty()
+                || !loot.global_loot_modifiers().entries().is_empty())
         {
             let mut items = self.items().clone();
             items.set_loot_tables(loot.tables().clone());
+            items.set_global_loot_modifiers(loot.global_loot_modifiers().clone());
             self.set_server_items(Some(Arc::new(items)));
         }
         self.server_loot.set(loot);
@@ -1449,108 +1540,32 @@ impl Game<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use horizon_assets::resource_source::{ResourceRoot, ResourceSource};
+#[path = "world_entry/tests.rs"]
+mod tests;
+
+#[cfg(test)]
+mod recipe_table_sharing_tests {
+    struct Quiet;
+    #[mod_api::__subscriptions]
+    impl mod_api::Hooks for Quiet {}
+    struct Professions;
+    #[mod_api::__subscriptions]
+    impl mod_api::Hooks for Professions {
+        fn register_villager_professions(
+            &self,
+            _: &mod_api::RegistrationContext,
+            _: &mut mod_api::RegisterVillagerProfessionsEvent<'_>,
+        ) {
+        }
+    }
 
     #[test]
-    #[ignore = "daily"]
-    fn content_only_provider_override_applies_on_initial_open_and_reload() {
-        let root = std::env::var_os("HORIZON_TEST_RESOURCES")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../.local/horizon-client")
-                    .join(horizon_core::VANILLA_VERSION)
-            });
-        assert!(
-            root.join("movement-properties.nbt").exists(),
-            "prepared resources missing at {}",
-            root.display()
-        );
-
-        let scratch = std::env::temp_dir().join(format!(
-            "horizon-world-providers-staging-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&scratch);
-        let content_dir = scratch.join("content");
-        let world_root = scratch.join("world");
-        let override_dir = content_dir.join("data/minecraft/context_int_provider/cooking");
-        std::fs::create_dir_all(&override_dir).unwrap();
-        std::fs::create_dir_all(&world_root).unwrap();
-        std::fs::write(override_dir.join("time_coal.json"), "640").unwrap();
-
-        let content_source = ResourceSource::directory(content_dir);
-        let resource_root = ResourceRoot::directory(root.clone()).with_data(
-            ResourceSource::directory(root.clone()),
-            content_source.clone(),
-        );
-
-        let settings = Settings::default();
-        let loaded = load_resources(
-            resource_root,
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
-            execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = execution_role::ExecutionRole::IntegratedServer;
-        let res = loaded.resources;
-        let mut game = Game::new(
-            &res,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&ResourceSource::directory(root.clone())),
-            None,
-        )
-        .unwrap();
-        game.join_world_rest().unwrap();
-
-        // Confirm startup rest is ready with the same content generation so the
-        // shared-input gate passes on initial open, while startup providers are
-        // still root-only (1600).
-        let rest = game.res.rest.get().expect("startup rest loaded");
-        assert!(rest.table_inputs.content.same_generation(&content_source));
-        let coal_provider = serde_json::json!("minecraft:cooking/time_coal");
-        let coal_item = mod_api::__private::item_key("minecraft:coal").unwrap();
-        assert_eq!(game.active_providers().int_value(&coal_provider), 1600);
-        assert_eq!(game.item_burn_time(coal_item), Some(1600));
-
-        let stack = functions::pack_stack(
-            &world_root,
-            &root,
-            &ResourceSource::directory(root.clone()),
-            &content_source,
-            false,
-            &[],
-            &[],
-        );
-        assert!(stack.builtin.is_some());
-        assert!(stack.enabled_packs().next().is_none());
-
-        // Initial world open (`reload = false`, shared gate active) must apply
-        // the content-only provider override rather than reusing root-only rest.
-        game.open_world_tables(&stack, &root).unwrap();
-        assert_eq!(game.active_providers().int_value(&coal_provider), 640);
-        assert_eq!(game.item_burn_time(coal_item), Some(640));
-
-        // `/reload` (`reload = true`) must produce the same overridden value.
-        let (reloaded, _, _) = game.stage_world_tables(&stack, true, &root).unwrap();
-        game.world_tables = reloaded;
-        assert_eq!(game.active_providers().int_value(&coal_provider), 640);
-        assert_eq!(game.item_burn_time(coal_item), Some(640));
-
-        let _ = std::fs::remove_dir_all(&scratch);
+    fn only_a_mod_that_shapes_recipes_keeps_a_world_from_the_startup_tables() {
+        let shapes = super::mods_shape_recipe_tables;
+        let quiet = vec![mod_api::ModEntry::new("quiet", Box::new(Quiet))];
+        mod_platform::testing::with_mods(quiet.into(), || assert!(!shapes()));
+        let professions = vec![mod_api::ModEntry::new("jobs", Box::new(Professions))];
+        mod_platform::testing::with_mods(professions.into(), || assert!(shapes()));
+        mod_platform::testing::with_recipe_types(&["test:kind"], || assert!(shapes()));
     }
 }

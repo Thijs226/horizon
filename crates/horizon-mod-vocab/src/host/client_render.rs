@@ -94,7 +94,7 @@ pub trait ClientRenderClientHost {
     /// Vanilla's `TextureManager.register(id, new DynamicTexture(...))`, without a resource
     /// reload: the calling mod's image `id` from `rgba`, `width * height` pixels of four bytes, row
     /// by row from the top left, backed by its own standalone `Rgba8Unorm` GPU texture (nearest
-    /// filtering, repeat addressing, one mip, no atlas slot budget). `DrawContext::sprite` and
+    /// filtering, repeat addressing, one mip). `DrawContext::sprite` and
     /// world draws via [`RenderAssets::entity_solid`] / [`RenderAssets::entity_cutout`] /
     /// [`RenderAssets::entity_translucent`] + [`BlockEntityDrawContext::textured_quad`] can draw
     /// it immediately, and its pixels reach the GPU on the next frame. It survives resource
@@ -103,8 +103,9 @@ pub trait ClientRenderClientHost {
     /// Refused by name, with nothing changed and nothing allocated, as [`DynamicTextureError`]
     /// lists: `Unavailable` on a server, `NotOwned` for an id outside the mod's namespaces,
     /// `BadSize` for a side of 0 or pixels that are not `width * height * 4` bytes, `TooLarge`
-    /// for a side past the device's maximum 2D texture dimension, and `NameTaken` for an id that
-    /// already names a live dynamic texture or a GUI sprite.
+    /// for a side past the device's maximum 2D texture dimension, `NameTaken` for an id that
+    /// already names a live dynamic texture or a GUI sprite, and `OverBudget` when the create would
+    /// take the mod past its live image/byte budget or its queued-copy byte budget.
     #[access(WorldOnly)]
     fn create_dynamic_texture(
         &mut self,
@@ -114,13 +115,35 @@ pub trait ClientRenderClientHost {
         rgba: &[u8],
     ) -> Result<(), DynamicTextureError>;
     /// Side: client.
+    /// Vanilla's `TextureManager.register(id, new DynamicTexture(...))` with explicit sampling:
+    /// like [`create_dynamic_texture`](Self::create_dynamic_texture), but the standalone
+    /// `Rgba8Unorm` GPU texture uses `sampler.filter` and `sampler.address` instead of nearest
+    /// filtering and repeat addressing. [`DynamicTextureSampler::default`] or
+    /// [`DynamicTextureSampler::new`] builds the sampler; `DynamicTextureSampler::default()`
+    /// selects nearest filtering and repeat addressing. The chosen sampler stays with the texture across
+    /// [`update_dynamic_texture`](Self::update_dynamic_texture) size changes until freed.
+    ///
+    /// Refused by name, with nothing changed and nothing allocated, as [`DynamicTextureError`]
+    /// lists: `Unavailable`, `NotOwned`, `BadSize`, `TooLarge`, `NameTaken`, and `OverBudget` when
+    /// the create would take the mod past its budgets.
+    #[access(WorldOnly)]
+    fn create_dynamic_texture_with(
+        &mut self,
+        id: &Identifier,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        sampler: DynamicTextureSampler,
+    ) -> Result<(), DynamicTextureError>;
+    /// Side: client.
     /// Vanilla's `DynamicTexture.upload` of new pixels: the calling mod's image `id` takes
     /// `rgba`, `width * height` pixels of four bytes, from the next frame on. Changing the size
     /// reallocates the underlying GPU texture in place under the same id.
     ///
     /// Refused by name, with nothing changed, as [`DynamicTextureError`] lists: `Unavailable`,
-    /// `NotOwned`, `Unknown` for an id that names no live dynamic texture, `BadSize`, and
-    /// `TooLarge`.
+    /// `NotOwned`, `Unknown` for an id that names no live dynamic texture, `BadSize`, `TooLarge`,
+    /// and `OverBudget` when the growth would take the mod past its live byte budget or its
+    /// queued-copy byte budget.
     #[access(WorldOnly)]
     fn update_dynamic_texture(
         &mut self,
@@ -136,8 +159,9 @@ pub trait ClientRenderClientHost {
     /// untouched.
     ///
     /// Refused by name, with nothing changed: `Unavailable`, `NotOwned`, `Unknown`, `BadSize`
-    /// (zero side or wrong byte length), and `OutOfBounds` when `origin + size` exceeds the
-    /// texture's dimensions.
+    /// (zero side or wrong byte length), `OutOfBounds` when `origin + size` exceeds the texture's
+    /// dimensions, and `OverBudget` when the region would take the mod's queued-copy bytes past its
+    /// byte budget.
     #[access(WorldOnly)]
     fn update_dynamic_texture_region(
         &mut self,
@@ -155,9 +179,9 @@ pub trait ClientRenderClientHost {
     #[access(WorldOnly)]
     fn free_dynamic_texture(&mut self, id: &Identifier) -> Result<(), DynamicTextureError>;
     /// Side: client.
-    /// Remaining dynamic texture budget for the calling mod. Standalone GPU dynamic textures have
-    /// no atlas slot or byte cap, so this reports `u32::MAX` images and `u64::MAX` bytes when
-    /// available. `Unavailable` on a server, `NotOwned` when no mod is calling.
+    /// Remaining dynamic texture budget for the calling mod: real images and live pixel bytes it
+    /// may still create under its per-mod cap of 4096 live images and 512 MiB of live pixels (four
+    /// bytes a pixel). `Unavailable` on a server, `NotOwned` when no mod is calling.
     #[access(WorldOnly)]
     fn dynamic_texture_budget(&self) -> Result<DynamicTextureBudget, DynamicTextureError>;
     /// Side: client.

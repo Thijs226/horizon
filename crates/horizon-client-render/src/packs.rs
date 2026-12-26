@@ -10,6 +10,8 @@ use crate::resource_source::stays_inside;
 use crate::text::Style;
 use crate::text::Text;
 pub use horizon_client_core::pattern;
+#[cfg(windows)]
+use horizon_threads::junction;
 pub use import::{DropOutcome, import_dropped};
 pub use leaf_overrides::packs_override_leaves;
 use pattern::Pattern;
@@ -708,7 +710,6 @@ pub fn polytone_choices_file() -> std::path::PathBuf {
 
 /// Reads the choices from `path` (none when it is missing or broken).
 pub fn load_polytone_choices(path: &Path) -> BTreeMap<String, horizon_polytone::pack::ConfigValue> {
-    use horizon_polytone::pack::ConfigValue;
     let Ok(bytes) = fs::read(path) else {
         return BTreeMap::new();
     };
@@ -734,7 +735,6 @@ pub fn save_polytone_choices(
     path: &Path,
     choices: &BTreeMap<String, horizon_polytone::pack::ConfigValue>,
 ) -> std::io::Result<()> {
-    use horizon_polytone::pack::ConfigValue;
     let map: serde_json::Map<String, serde_json::Value> = choices
         .iter()
         .map(|(id, v)| {
@@ -1060,12 +1060,6 @@ fn link(target: &Path, at: &Path) -> io::Result<()> {
         // filesystem without hardlinks) still copies.
         fs::hard_link(target, at).or_else(|_| fs::copy(target, at).map(|_| ()))
     }
-}
-/// A directory junction (`horizon_threads::junction`); the mirror falls back to copying the
-/// tree when it fails.
-#[cfg(windows)]
-fn junction(target: &Path, at: &Path) -> io::Result<()> {
-    horizon_threads::junction(target, at)
 }
 #[cfg(not(windows))]
 fn junction(_: &Path, _: &Path) -> io::Result<()> {
@@ -1414,7 +1408,6 @@ fn build_overlay_uncached(
         .collect();
     /// A zip entry to write: its pack, its name in the zip and where it goes.
     type Extract<'a> = (&'a crate::resource_source::ResourceSource, &'a str, PathBuf);
-    #[allow(clippy::too_many_arguments)]
     fn mirror<'a>(
         rel: &str,
         vanilla: &Path,

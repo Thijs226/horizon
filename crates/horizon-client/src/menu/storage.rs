@@ -111,6 +111,8 @@ pub struct State {
     /// `ResultContainer.recipeUsed`: the recipe the last `recompute` made
     /// the result with, which the take awards (`awardUsedRecipes`).
     pub(super) recipe_used: Option<String>,
+    /// Present only when a server listener changed the result for this grid.
+    pub(super) prepared_craft: Option<Box<crafting_take::PreparedCraft>>,
     pub(super) container_limits: Vec<Option<u32>>,
     pub carried: Option<ItemStack>,
     pub data: Vec<i32>,
@@ -141,10 +143,10 @@ pub struct State {
     /// stack taken and the grid row by row before the take used it, for the
     /// caller (`native_item_crafted`).
     pub item_crafted: Vec<(String, ItemStack, Vec<Option<ItemStack>>)>,
-    /// `ItemStack.onCraftedBy` counts from merchant result callbacks, without a recipe id.
+    /// `ItemStack.onCraftedBy` counts from result slots, without a recipe id.
     pub crafted_counts: Vec<(Arc<str>, i32)>,
-    /// `MerchantResultSlot.removeCount`, reset by checkTakeAchievements.
-    pub(super) merchant_remove_count: i32,
+    /// `ResultSlot`/`MerchantResultSlot.removeCount`, reset on take.
+    pub(super) remove_count: i32,
     /// Potions taken from a brewing stand's bottle slots
     /// (`PotionSlot.onTake`), for the caller.
     pub brewed: Vec<ItemStack>,
@@ -154,6 +156,11 @@ pub struct State {
     /// Stacks taken from brewing stand bottle slots, for
     /// `PlayerBrewedPotionEvent`.
     pub brewed_potion_takes: Vec<ItemStack>,
+    /// Set on the server for a mod block menu while `menu_slot_take` is listened to.
+    pub mod_result_hook: bool,
+    /// Each declared mod result slot and total actual stack taken in the click.
+    /// The caller snapshots what remains, then dispatches after inventory writeback.
+    pub mod_result_takes: Vec<(usize, ItemStack)>,
     /// Set by a server caller when a mod listens: every
     /// `FurnaceResultSlot.checkTakeAchievements` then goes to `item_smelted`.
     pub item_smelted_hook: bool,
@@ -164,6 +171,8 @@ pub struct State {
     /// Set by a server caller when a mod listens: every smithing result
     /// taken then goes to `item_smithed`.
     pub item_smithed_hook: bool,
+    /// A result refill must reach the server's listeners before another take.
+    pub prepare_result_hook: bool,
     /// Each smithing result taken (`SmithingMenu.onTake`, or `onQuickCraft`
     /// for a shift-click), for `ItemSmithedEvent`: the template, base and
     /// addition as they were before the take used them, and the stack taken.

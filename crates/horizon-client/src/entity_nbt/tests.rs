@@ -1,3 +1,5 @@
+use crate::mobs::Species;
+
 /// `ItemEntity.readAdditionalSaveData` reads `Age` and `PickupDelay` with
 /// `getShortOr`: an int tag is narrowed (`IntTag.shortValue`,
 /// `(short)(value & 65535)`), so 40000 is -25536 and 65536 is 0.
@@ -204,6 +206,8 @@ fn non_arrow_projectiles_round_trip_their_can_break_predicate() {
         shake: 0,
         dealt_damage: false,
         critical: false,
+        base_damage: 2.0,
+        pierce_level: 0,
         pickup: super::Pickup::Disallowed,
         left_owner: false,
         has_been_shot: false,
@@ -284,7 +288,7 @@ fn a_shulkers_attach_face_is_narrowed_to_a_byte_first() {
     let mut kind = crate::mobs::sensor_scan_tests::kind();
     let ty = Arc::make_mut(&mut kind);
     ty.id = "minecraft:shulker".into();
-    ty.species = crate::mobs::Species::Shulker;
+    ty.species = Species::Shulker;
     let types = [("minecraft:shulker".into(), kind)].into();
     let face = |saved: Tag| {
         let raw = Tag::compound([
@@ -443,7 +447,6 @@ fn conversion_keeps_only_the_old_mobs_command_tags() {
 
 #[test]
 fn an_ageable_mob_that_cannot_be_a_baby_saves_no_age() {
-    use crate::mobs::Species;
     // AgeableMob.addAdditionalSaveData writes Age only when canBeABaby is
     // true, so every ageable class that overrides it to false writes none
     // of it: a frog and a camel husk keep no raw `Age` either.
@@ -483,7 +486,6 @@ fn an_ageable_mob_that_cannot_be_a_baby_saves_no_age() {
 
 #[test]
 fn zombie_nautilus_save_omits_ignored_age_fields() {
-    use crate::mobs::Species;
     for (id, species) in [
         ("minecraft:zombie_nautilus", Species::ZombieNautilus),
         ("minecraft:nautilus", Species::Nautilus),
@@ -531,7 +533,7 @@ fn a_horses_unknown_coat_and_markings_wrap() {
     let mut kind = crate::mobs::sensor_scan_tests::kind();
     let ty = Arc::make_mut(&mut kind);
     ty.id = "minecraft:horse".into();
-    ty.species = crate::mobs::Species::Horse;
+    ty.species = Species::Horse;
     let types = [("minecraft:horse".into(), kind)].into();
     let look = |saved: i32| {
         let raw = Tag::compound([
@@ -636,8 +638,8 @@ fn an_unknown_axolotl_variant_is_lucy_and_a_parrots_is_clamped() {
         ]);
         mob_from_nbt(&raw, &types, 1, None).unwrap().extra.variant
     };
-    let axolotl = |saved| variant(crate::mobs::Species::Axolotl, "minecraft:axolotl", saved);
-    let parrot = |saved| variant(crate::mobs::Species::Parrot, "minecraft:parrot", saved);
+    let axolotl = |saved| variant(Species::Axolotl, "minecraft:axolotl", saved);
+    let parrot = |saved| variant(Species::Parrot, "minecraft:parrot", saved);
     assert_eq!([0, 3, 4, 5, 7, -1].map(axolotl), [0, 3, 4, 0, 0, 0]);
     assert_eq!([0, 3, 4, 5, 7, -1].map(parrot), [0, 3, 4, 4, 4, 0]);
 }
@@ -650,7 +652,7 @@ fn a_templated_animal_keeps_its_love_through_a_reload() {
     let mut kind = crate::mobs::sensor_scan_tests::kind();
     let ty = Arc::make_mut(&mut kind);
     ty.id = "example:spotted_cow".into();
-    ty.species = crate::mobs::Species::Cow;
+    ty.species = Species::Cow;
     let types = [("example:spotted_cow".into(), kind)].into();
     let raw = Tag::compound([
         ("id", string("example:spotted_cow")),
@@ -678,7 +680,7 @@ fn a_horses_save_keeps_a_helmet_and_its_body_armour_apart() {
     let mut kind = crate::mobs::sensor_scan_tests::kind();
     let ty = Arc::make_mut(&mut kind);
     ty.id = "minecraft:horse".into();
-    ty.species = crate::mobs::Species::Horse;
+    ty.species = Species::Horse;
     let types = [("minecraft:horse".into(), kind)].into();
     let raw = Tag::compound([
         ("id", string("minecraft:horse")),
@@ -726,7 +728,7 @@ fn an_emptied_body_slot_is_not_saved_from_the_earlier_nbt() {
     let mut kind = crate::mobs::sensor_scan_tests::kind();
     let ty = Arc::make_mut(&mut kind);
     ty.id = "minecraft:sulfur_cube".into();
-    ty.species = crate::mobs::Species::SulfurCube;
+    ty.species = Species::SulfurCube;
     let types = [("minecraft:sulfur_cube".into(), kind)].into();
     let raw = Tag::compound([
         ("id", string("minecraft:sulfur_cube")),
@@ -756,7 +758,7 @@ fn a_wolfs_save_keeps_its_armour_and_a_helmet_apart() {
     let mut kind = crate::mobs::sensor_scan_tests::kind();
     let ty = Arc::make_mut(&mut kind);
     ty.id = "minecraft:wolf".into();
-    ty.species = crate::mobs::Species::Wolf;
+    ty.species = Species::Wolf;
     let types = [("minecraft:wolf".into(), kind)].into();
     let armor = Tag::compound([
         ("id", string("minecraft:wolf_armor")),
@@ -790,6 +792,22 @@ fn a_wolfs_save_keeps_its_armour_and_a_helmet_apart() {
     assert_eq!(m.extra.head_id(), Some("minecraft:iron_helmet"));
 }
 
+fn legacy_wolf_loader() -> impl Fn(&str) -> Mob {
+    let mut kind = crate::mobs::sensor_scan_tests::kind();
+    let ty = Arc::make_mut(&mut kind);
+    ty.id = "minecraft:wolf".into();
+    ty.species = Species::Wolf;
+    let types = [("minecraft:wolf".into(), kind)].into();
+    move |owner: &str| {
+        let raw = Tag::compound([
+            ("id", string("minecraft:wolf")),
+            ("Pos", doubles(&[4.5, 220.0, 4.5])),
+            ("Owner", string(owner)),
+        ]);
+        mob_from_nbt(&raw, &types, 1, None).unwrap()
+    }
+}
+
 /// `TamableAnimal.readAdditionalSaveData` on a legacy save whose `Owner` is
 /// a player name: the name converts to that player's UUID (here, with no
 /// dedicated server's cache, the offline player of the name as written), a
@@ -797,19 +815,7 @@ fn a_wolfs_save_keeps_its_armour_and_a_helmet_apart() {
 /// nobody — the mob comes up untamed.
 #[test]
 fn a_legacy_owner_name_converts_to_its_player() {
-    let mut kind = crate::mobs::sensor_scan_tests::kind();
-    let ty = Arc::make_mut(&mut kind);
-    ty.id = "minecraft:wolf".into();
-    ty.species = crate::mobs::Species::Wolf;
-    let types = [("minecraft:wolf".into(), kind)].into();
-    let load = |owner: &str| {
-        let raw = Tag::compound([
-            ("id", string("minecraft:wolf")),
-            ("Pos", doubles(&[4.5, 220.0, 4.5])),
-            ("Owner", string(owner)),
-        ]);
-        mob_from_nbt(&raw, &types, 1, None).unwrap()
-    };
+    let load = legacy_wolf_loader();
     let alex = horizon_protocol::crypto::offline_uuid("Alex");
     let wolf = load("Alex");
     assert_eq!(
@@ -839,19 +845,7 @@ fn a_legacy_owner_name_converts_to_its_player() {
 /// offline player.
 #[test]
 fn a_cached_owner_name_converts_to_the_cached_uuid_before_offline() {
-    let mut kind = crate::mobs::sensor_scan_tests::kind();
-    let ty = Arc::make_mut(&mut kind);
-    ty.id = "minecraft:wolf".into();
-    ty.species = crate::mobs::Species::Wolf;
-    let types = [("minecraft:wolf".into(), kind)].into();
-    let load = |owner: &str| {
-        let raw = Tag::compound([
-            ("id", string("minecraft:wolf")),
-            ("Pos", doubles(&[4.5, 220.0, 4.5])),
-            ("Owner", string(owner)),
-        ]);
-        mob_from_nbt(&raw, &types, 1, None).unwrap()
-    };
+    let load = legacy_wolf_loader();
     let cached = 0x069a79f444e94726a5befca90e38aaf5u128;
     crate::save::note_known_player("CachedOwnerMike", cached);
     for owner in ["CachedOwnerMike", "cachedownermike"] {
@@ -894,19 +888,7 @@ fn no_legacy_owner_cache(_name: &str) -> Option<u128> {
 /// the file's entry for it, as vanilla adds the join to that same cache.
 #[test]
 fn a_usercache_owner_name_converts_to_the_cached_uuid_before_offline() {
-    let mut kind = crate::mobs::sensor_scan_tests::kind();
-    let ty = Arc::make_mut(&mut kind);
-    ty.id = "minecraft:wolf".into();
-    ty.species = crate::mobs::Species::Wolf;
-    let types = [("minecraft:wolf".into(), kind)].into();
-    let load = |owner: &str| {
-        let raw = Tag::compound([
-            ("id", string("minecraft:wolf")),
-            ("Pos", doubles(&[4.5, 220.0, 4.5])),
-            ("Owner", string(owner)),
-        ]);
-        mob_from_nbt(&raw, &types, 1, None).unwrap()
-    };
+    let load = legacy_wolf_loader();
     crate::save::install_legacy_owner_cache(file_cached_owner);
     for owner in ["FileCacheMike", "filecachemike"] {
         let wolf = load(owner);
@@ -939,7 +921,7 @@ fn a_horses_legacy_owner_name_converts_and_a_cleared_owner_stays_cleared() {
     let mut kind = crate::mobs::sensor_scan_tests::kind();
     let ty = Arc::make_mut(&mut kind);
     ty.id = "minecraft:horse".into();
-    ty.species = crate::mobs::Species::Horse;
+    ty.species = Species::Horse;
     let types = [("minecraft:horse".into(), kind)].into();
     let raw = Tag::compound([
         ("id", string("minecraft:horse")),
@@ -984,14 +966,11 @@ fn a_horses_legacy_owner_name_converts_and_a_cleared_owner_stays_cleared() {
 #[test]
 fn a_neutral_mobs_legacy_anger_time_becomes_remaining_ticks() {
     for (species, id) in [
-        (crate::mobs::Species::Wolf, "minecraft:wolf"),
-        (crate::mobs::Species::IronGolem, "minecraft:iron_golem"),
-        (crate::mobs::Species::PolarBear, "minecraft:polar_bear"),
-        (crate::mobs::Species::Enderman, "minecraft:enderman"),
-        (
-            crate::mobs::Species::ZombifiedPiglin,
-            "minecraft:zombified_piglin",
-        ),
+        (Species::Wolf, "minecraft:wolf"),
+        (Species::IronGolem, "minecraft:iron_golem"),
+        (Species::PolarBear, "minecraft:polar_bear"),
+        (Species::Enderman, "minecraft:enderman"),
+        (Species::ZombifiedPiglin, "minecraft:zombified_piglin"),
     ] {
         let mut kind = crate::mobs::sensor_scan_tests::kind();
         let ty = Arc::make_mut(&mut kind);
@@ -1044,8 +1023,8 @@ fn a_neutral_mobs_legacy_anger_time_becomes_remaining_ticks() {
 #[test]
 fn a_collar_colour_outside_the_sixteen_reads_white() {
     for (species, id) in [
-        (crate::mobs::Species::Wolf, "minecraft:wolf"),
-        (crate::mobs::Species::Cat, "minecraft:cat"),
+        (Species::Wolf, "minecraft:wolf"),
+        (Species::Cat, "minecraft:cat"),
     ] {
         let mut kind = crate::mobs::sensor_scan_tests::kind();
         let ty = Arc::make_mut(&mut kind);
@@ -1073,7 +1052,7 @@ fn a_bat_wakes_and_hangs_again_without_losing_other_flags() {
     let mut kind = crate::mobs::sensor_scan_tests::kind();
     let ty = Arc::make_mut(&mut kind);
     ty.id = "minecraft:bat".into();
-    ty.species = crate::mobs::Species::Bat;
+    ty.species = Species::Bat;
     let types = [("minecraft:bat".into(), kind)].into();
     let raw = Tag::compound([
         ("id", string("minecraft:bat")),
@@ -1096,7 +1075,7 @@ fn fused_creeper(fuse: Option<i16>) -> (Mob, Tag) {
     let mut kind = crate::mobs::sensor_scan_tests::kind();
     let ty = Arc::make_mut(&mut kind);
     ty.id = "minecraft:creeper".into();
-    ty.species = crate::mobs::Species::Creeper;
+    ty.species = Species::Creeper;
     let types = [("minecraft:creeper".into(), kind)].into();
     let mut tag = Tag::compound([
         ("id", string("minecraft:creeper")),
@@ -1204,7 +1183,6 @@ fn creeper_fall_swell_uses_custom_fuse_without_a_zero_floor() {
 
 #[test]
 fn villager_level_round_trips_above_byte_range() {
-    use crate::mobs::Species;
     let mut kind = crate::mobs::sensor_scan_tests::kind();
     let def = Arc::make_mut(&mut kind);
     def.id = "minecraft:villager".into();
@@ -1229,7 +1207,7 @@ fn unresolved_villager_profession_round_trips_through_entity_nbt() {
     let mut kind = crate::mobs::sensor_scan_tests::kind();
     let def = Arc::make_mut(&mut kind);
     def.id = "minecraft:villager".into();
-    def.species = crate::mobs::Species::Villager;
+    def.species = Species::Villager;
     let types = [("minecraft:villager".into(), kind)].into();
     let data = Tag::compound([
         ("profession", string("example:nested/engineer")),
@@ -1253,7 +1231,7 @@ fn villager_types() -> HashMap<String, Arc<MobType>> {
     let mut kind = crate::mobs::sensor_scan_tests::kind();
     let def = Arc::make_mut(&mut kind);
     def.id = "minecraft:villager".into();
-    def.species = crate::mobs::Species::Villager;
+    def.species = Species::Villager;
     [("minecraft:villager".into(), kind)].into()
 }
 
@@ -1511,7 +1489,6 @@ fn brain_memory_dimensions_round_trip() {
 
 #[test]
 fn loaded_villager_command_names_follow_profession_and_custom_name() {
-    use crate::mobs::Species;
     let mut kind = crate::mobs::sensor_scan_tests::kind();
     let def = Arc::make_mut(&mut kind);
     def.id = "minecraft:villager".into();
@@ -1611,7 +1588,7 @@ fn a_wandering_trader_loads_as_an_adult() {
         let mut kind = crate::mobs::sensor_scan_tests::kind();
         let def = Arc::make_mut(&mut kind);
         def.id = "minecraft:wandering_trader".into();
-        def.species = crate::mobs::Species::WanderingTrader;
+        def.species = Species::WanderingTrader;
         let types = [("minecraft:wandering_trader".into(), kind)].into();
         let tag = Tag::compound([
             ("id", string("minecraft:wandering_trader")),
@@ -1632,7 +1609,6 @@ fn a_wandering_trader_loads_as_an_adult() {
 
 #[test]
 fn other_mob_command_names_keep_their_type_and_custom_name() {
-    use crate::mobs::Species;
     for (id, species, key) in [
         (
             "minecraft:zombie_villager",
@@ -1731,6 +1707,8 @@ fn rocket_and_trident_round_trip() {
             shake: 3,
             dealt_damage: true,
             critical: true,
+            base_damage: -2.5,
+            pierce_level: 5,
             pickup: Pickup::CreativeOnly,
             left_owner: true,
             has_been_shot: true,
@@ -1758,6 +1736,11 @@ fn rocket_and_trident_round_trip() {
     // `AbstractArrow`: the crit flag round-trips through `crit`.
     assert!(t.critical);
     assert_eq!(tag.get("crit"), Some(&Tag::Byte(1)));
+    // `damage` (`putDouble`) and `PierceLevel` (`putByte`) as the trident holds
+    // them, not the defaults.
+    assert_eq!(tag.get("damage"), Some(&Tag::Double((-2.5_f64).to_bits())));
+    assert_eq!(tag.get("PierceLevel"), Some(&Tag::Byte(5)));
+    assert_eq!((t.base_damage, t.pierce_level), (-2.5, 5));
     assert!(t.left_owner && t.has_been_shot);
     assert_eq!(t.owner, Some([5, 6, 7, 8]));
     assert_eq!((t.yaw, t.pitch), (10.0, 20.0));
@@ -1767,13 +1750,7 @@ fn rocket_and_trident_round_trip() {
 /// back; a compound without an item is no spawner.
 #[test]
 fn ominous_item_spawner_round_trip() {
-    let item = ItemStack {
-        stack_id: horizon_core::provenance::StackId::NONE,
-        item: Arc::from("minecraft:ominous_trial_key"),
-        count: 1,
-        damage: 0,
-        extra: None,
-    };
+    let item = ItemStack::new("minecraft:ominous_trial_key", 1);
     let raw = Tag::compound([("CustomName", string("kept"))]);
     let at = Vec3::new(10.5, 64.25, -3.5);
     let tag = ominous_item_spawner_to_nbt(&item, at, 97, [1, 2, 3, 4], Some(&raw));
@@ -1978,6 +1955,52 @@ fn armor_stand_drops_a_motion_component_past_ten() {
     ]);
     let a = armor_stand_from_nbt(&tag, 7).unwrap();
     assert_eq!(a.velocity, Vec3::new(10.0, 0.0, -10.0), "10 itself stays");
+}
+
+/// `Entity.load`'s Motion clamp binds every loaded entity, not only the
+/// armor stand's: a mob, a dropped item and an arrow with a component past
+/// 10 blocks a tick load that component as 0, the others as saved.
+#[test]
+fn mobs_items_and_arrows_drop_a_motion_component_past_ten_on_load() {
+    let mut kind = crate::mobs::sensor_scan_tests::kind();
+    let ty = Arc::make_mut(&mut kind);
+    ty.id = "minecraft:cow".into();
+    ty.species = Species::Cow;
+    let types = [("minecraft:cow".into(), kind)].into();
+    let tag = Tag::compound([
+        ("id", string("minecraft:cow")),
+        ("Pos", doubles(&[0.0, 64.0, 0.0])),
+        ("Motion", doubles(&[20.0, -0.5, -10.5])),
+    ]);
+    let m = mob_from_nbt(&tag, &types, 1, None).unwrap();
+    assert_eq!(m.velocity, Vec3::new(0.0, -0.5, 0.0));
+
+    let item_tag = horizon_core::nbt::parse_snbt(
+        "{Pos:[0d,64d,0d],Item:{id:\"minecraft:stone\",count:1},Motion:[20d,-0.5d,-10.5d]}",
+    )
+    .unwrap()
+    .0;
+    let item = item_entity_from_nbt(&item_tag, 1, 0.0).unwrap();
+    assert_eq!(item.velocity, Vec3::new(0.0, -0.5, 0.0));
+    let item_tag = horizon_core::nbt::parse_snbt(
+        "{Pos:[0d,64d,0d],Item:{id:\"minecraft:stone\",count:1},Motion:[10d,0d,-10d]}",
+    )
+    .unwrap()
+    .0;
+    let item = item_entity_from_nbt(&item_tag, 1, 0.0).unwrap();
+    assert_eq!(
+        item.velocity,
+        Vec3::new(10.0, 0.0, -10.0),
+        "10 itself stays"
+    );
+
+    let tag = Tag::compound([
+        ("id", string("minecraft:arrow")),
+        ("Pos", doubles(&[0.0, 64.0, 0.0])),
+        ("Motion", doubles(&[20.0, -0.5, -10.5])),
+    ]);
+    let (arrow, _) = arrow_from_nbt(&tag, None, |_| None).unwrap();
+    assert_eq!(arrow.velocity, Vec3::new(0.0, -0.5, 0.0));
 }
 
 fn falling_decode_registry() -> BlockRegistry {
@@ -2508,7 +2531,7 @@ fn nbt_numeric_flags_decode_and_save_modeled_values_without_raw() {
     let mut kind = crate::mobs::sensor_scan_tests::kind();
     let def = Arc::make_mut(&mut kind);
     def.id = "minecraft:pig".into();
-    def.species = crate::mobs::Species::Pig;
+    def.species = Species::Pig;
     let types = [("minecraft:pig".into(), kind)].into();
     for (input, expected) in [
         (None, false),
@@ -2581,7 +2604,7 @@ fn a_goats_horn_flags_are_read_as_bytes() {
     let mut kind = crate::mobs::sensor_scan_tests::kind();
     let ty = Arc::make_mut(&mut kind);
     ty.id = "minecraft:goat".into();
-    ty.species = crate::mobs::Species::Goat;
+    ty.species = Species::Goat;
     let types = [("minecraft:goat".into(), kind)].into();
     let lost = |left: Option<Tag>| {
         let mut fields = vec![
@@ -2607,7 +2630,7 @@ fn non_mob_saves_drop_mob_flags_without_losing_entity_fields() {
     let mut kind = crate::mobs::sensor_scan_tests::kind();
     let def = Arc::make_mut(&mut kind);
     def.id = "minecraft:pig".into();
-    def.species = crate::mobs::Species::Pig;
+    def.species = Species::Pig;
     let types = [("minecraft:pig".into(), kind)].into();
     for input in [None, Some(0), Some(1)] {
         for id in [
@@ -2615,6 +2638,10 @@ fn non_mob_saves_drop_mob_flags_without_losing_entity_fields() {
             "minecraft:oak_chest_boat",
             "minecraft:armor_stand",
             "minecraft:item",
+            "minecraft:minecart",
+            "minecraft:end_crystal",
+            "minecraft:ender_dragon",
+            "minecraft:evoker_fangs",
             "minecraft:pig",
         ] {
             let mut raw = Tag::compound([
@@ -2643,6 +2670,12 @@ fn non_mob_saves_drop_mob_flags_without_losing_entity_fields() {
                 let saved = match id {
                     "minecraft:armor_stand" => armor_stand_to_nbt(&stand, uuid, source),
                     "minecraft:item" => item_entity_to_nbt(&item, uuid, source),
+                    "minecraft:minecart" | "minecraft:end_crystal" | "minecraft:ender_dragon" => {
+                        vehicle_to_nbt(id, boat.0, boat.1, [0.0; 2], (false, 0.0), uuid, source)
+                    }
+                    "minecraft:evoker_fangs" => {
+                        evoker_fangs_to_nbt(boat.0, 0.0, 10, None, uuid, source, None)
+                    }
                     "minecraft:pig" => {
                         let mut mob = mob_from_nbt(&raw, &types, 1, None).unwrap();
                         // The writer must use live state, even opposite stale raw values.
@@ -2668,6 +2701,10 @@ fn non_mob_saves_drop_mob_flags_without_losing_entity_fields() {
                         saved.get("PersistenceRequired"),
                         Some(&Tag::Byte(i8::from(live)))
                     );
+                } else if id == "minecraft:ender_dragon" {
+                    for key in ["NoAI", "PersistenceRequired"] {
+                        assert_eq!(saved.get(key), source.and_then(|tag| tag.get(key)));
+                    }
                 } else {
                     assert!(saved.get("NoAI").is_none(), "{id} {input:?}");
                     assert!(saved.get("PersistenceRequired").is_none(), "{id} {input:?}");
@@ -2696,7 +2733,7 @@ fn animal_integer_loads_save_modeled_values_without_raw_source() {
     let mut kind = crate::mobs::sensor_scan_tests::kind();
     let def = Arc::make_mut(&mut kind);
     def.id = "minecraft:pig".into();
-    def.species = crate::mobs::Species::Pig;
+    def.species = Species::Pig;
     let types = [("minecraft:pig".into(), kind)].into();
     for (input, expected) in [
         (None, 0),
@@ -2771,7 +2808,7 @@ fn animal_nbt_preserves_signed_integer_in_love_and_defaults_after_removal() {
     let mut kind = crate::mobs::sensor_scan_tests::kind();
     let def = Arc::make_mut(&mut kind);
     def.id = "minecraft:pig".into();
-    def.species = crate::mobs::Species::Pig;
+    def.species = Species::Pig;
     let types = [("minecraft:pig".into(), kind)].into();
     for (input, expected) in [
         (Tag::Int(-32769), -32769),
@@ -3087,7 +3124,7 @@ fn a_stand_with_a_min_duration_effect_loads_and_drops_it_without_ticking() {
     let input = horizon_core::nbt::parse_snbt(r#"{id:"minecraft:armor_stand",Pos:[2.5d,200d,4.5d],active_effects:[{id:"minecraft:speed",duration:-2147483648,hidden_effect:{duration:-2147483648}}]}"#).unwrap().0;
     let mut stand = armor_stand_from_nbt(&input, 7).unwrap();
     assert_eq!(stand.effects[0].duration, i32::MIN);
-    stand.tick_effects();
+    stand.tick_effects(20.0);
     assert!(stand.effects.is_empty(), "the spent effect dropped");
     assert!(
         stand.effect_chains.is_empty(),
@@ -3103,6 +3140,8 @@ fn summoned_trident_defaults_are_not_pickable_or_already_shot() {
     let loaded = trident_from_nbt(&raw).unwrap();
     // `getBooleanOr("crit", false)`: absent is not critical.
     assert!(!loaded.critical);
+    // `getDoubleOr("damage", 2.0)` and `getByteOr("PierceLevel", 0)`.
+    assert_eq!((loaded.base_damage, loaded.pierce_level), (2.0, 0));
     assert_eq!(loaded.pickup, Pickup::Disallowed);
     assert!(!loaded.left_owner && !loaded.has_been_shot);
     let trident = ItemStack::new("minecraft:trident", 1);
@@ -3117,6 +3156,8 @@ fn summoned_trident_defaults_are_not_pickable_or_already_shot() {
             shake: 0,
             dealt_damage: false,
             critical: loaded.critical,
+            base_damage: loaded.base_damage,
+            pierce_level: loaded.pierce_level,
             pickup: loaded.pickup,
             left_owner: loaded.left_owner,
             has_been_shot: loaded.has_been_shot,
@@ -3135,6 +3176,17 @@ fn summoned_trident_defaults_are_not_pickable_or_already_shot() {
     assert!(tag.get("LeftOwner").is_none());
     assert_eq!(tag.get("HasBeenShot"), Some(&Tag::Byte(0)));
     assert_eq!(tag.get("pickup"), Some(&Tag::Byte(0)));
+    assert_eq!(tag.get("damage"), Some(&Tag::Double(2.0_f64.to_bits())));
+    assert_eq!(tag.get("PierceLevel"), Some(&Tag::Byte(0)));
+    // Any number reads: an int `damage` is that many, a short `PierceLevel`
+    // keeps its low byte (`NumericTag.byteValue`).
+    let numbers = Tag::compound([
+        ("Pos", doubles(&[0.0, 0.0, 0.0])),
+        ("damage", Tag::Int(3)),
+        ("PierceLevel", Tag::Short(300)),
+    ]);
+    let loaded = trident_from_nbt(&numbers).unwrap();
+    assert_eq!((loaded.base_damage, loaded.pierce_level), (3.0, 44));
 }
 #[test]
 fn orb_age_narrows_to_a_signed_short_on_load_and_save() {
@@ -3259,6 +3311,23 @@ fn a_loaded_fire_counts_down_and_a_cloud_clears_it() {
     assert_eq!(cleared("{Fire:-5s}"), Some(-5));
     assert_eq!(cleared("{Fire:0s}"), Some(0));
     assert_eq!(cleared("{Age:5}"), None);
+}
+
+/// `Entity.processPortalCooldown` takes one tick off a positive
+/// `PortalCooldown`; 0, a negative value and an absent field stay.
+#[test]
+fn a_loaded_portal_cooldown_counts_down_to_zero() {
+    let ticked = |snbt: &str| {
+        let mut tag = horizon_core::nbt::parse_snbt(snbt).unwrap().0;
+        super::count_down_portal_cooldown(&mut tag);
+        tag.get("PortalCooldown").cloned()
+    };
+    assert_eq!(ticked("{PortalCooldown:250}"), Some(Tag::Int(249)));
+    assert_eq!(ticked("{PortalCooldown:1}"), Some(Tag::Int(0)));
+    assert_eq!(ticked("{PortalCooldown:0}"), Some(Tag::Int(0)));
+    assert_eq!(ticked("{PortalCooldown:-5}"), Some(Tag::Int(-5)));
+    assert_eq!(ticked("{PortalCooldown:3b}"), Some(Tag::Int(2)));
+    assert_eq!(ticked("{Age:5}"), None);
 }
 
 #[test]

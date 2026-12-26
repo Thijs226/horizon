@@ -297,8 +297,8 @@ impl Game<'_> {
                 }
             })
         };
-        let walk =
-            entity_lists_of!(self).walk_in_join_order(|handle, seq| visit(&mut walk_state, handle, seq));
+        let walk = entity_lists_of!(self)
+            .walk_in_join_order(|handle, seq| visit(&mut walk_state, handle, seq));
         let walk_error = walk.err().map(|e| format!("{e:?}"));
         if walk_error.is_some() {
             // The join-order walk refused the lists after visiting some entities; hash them list
@@ -1189,7 +1189,7 @@ impl Game<'_> {
 
     fn collect_seat_digest_entries(&self, dim: Dim, local: bool) -> Vec<SeatDigestEntry> {
         let mut entries = Vec::new();
-        for (&vehicle, slots) in &self.persist.passenger_slots {
+        for (&vehicle, slots) in self.persist.passenger_slots.iter() {
             let slot_hashes: Vec<SeatSlotDigest> = slots
                 .iter()
                 .map(|slot| match slot {
@@ -1793,7 +1793,6 @@ fn uuid_string(words: [i32; 4]) -> String {
 /// A block entity's saved payload without the `id`/`x`/`y`/`z` bookkeeping (vanilla's `saveWithoutMetadata`):
 /// the type, and the payload as shared-dump JSON. `keepPacked` is Horizon's chunk-save bookkeeping, not state.
 fn be_bookkeeping(tag: &horizon_core::nbt::Tag) -> (String, serde_json::Value) {
-    use horizon_core::nbt::Tag;
     let id = match tag.get("id") {
         Some(Tag::String(id)) => id.to_string_lossy(),
         _ => String::new(),
@@ -1819,7 +1818,6 @@ fn be_bookkeeping(tag: &horizon_core::nbt::Tag) -> (String, serde_json::Value) {
 
 /// A saved tag as shared-dump JSON (docs/shared-state-dump.md): the numeric type survives as a `$`-key.
 fn tag_json(tag: &horizon_core::nbt::Tag) -> serde_json::Value {
-    use horizon_core::nbt::Tag;
     match tag {
         Tag::End => serde_json::json!({"$end": null}),
         Tag::Byte(value) => serde_json::json!({"$b": value}),
@@ -2024,7 +2022,9 @@ mod tests {
         };
         tape.sources = tape.segments.keys().map(|(_, s)| s.clone()).collect();
         let restored: std::collections::HashSet<String> =
-            ["level".to_string(), "entity:a".to_string()].into_iter().collect();
+            ["level".to_string(), "entity:a".to_string()]
+                .into_iter()
+                .collect();
         let no_random: std::collections::HashSet<String> =
             ["entity:b".to_string()].into_iter().collect();
         let unserved = tick0_unserved(&tape, &restored, &no_random);
@@ -2033,7 +2033,10 @@ mod tests {
         assert!(unserved[0].1.contains("source=entity:b"), "{unserved:?}");
         assert!(unserved[0].1.contains("no own random"), "{unserved:?}");
         assert!(unserved[1].1.contains("source=entity:c"), "{unserved:?}");
-        assert!(unserved[1].1.contains("holds no such source"), "{unserved:?}");
+        assert!(
+            unserved[1].1.contains("holds no such source"),
+            "{unserved:?}"
+        );
     }
 
     fn sample_player(uuid: u128, name: &str, vehicle: Option<u32>) -> PlayerDigestEntry {

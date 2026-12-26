@@ -48,6 +48,7 @@ name = "Soft Light"
 version = "1.0.0"
 api = "0.2"                # the shader API line the WGSL is written for
 post_opaque = true         # optional, let post passes read the world before translucent terrain
+blocks = true              # optional, needs [[post]] or [[before_world]]: `block_at`, the blocks around the camera, in the passes that name it
 description = "..."        # optional, like authors and license
 shared = ["common.wgsl"]   # optional: WGSL put before every stage's file, in order
 
@@ -135,6 +136,10 @@ filter = "linear"          # optional: linear (default) or nearest
 wrap = "repeat"            # optional: repeat (default) or clamp
 # depth = 32               # optional: a texture_3d<f32> of 32 slices stacked top to bottom in the PNG
 
+[[textures]]               # or block sprites of the player's resource packs: a texture_2d_array<f32>
+id = "glass_sprites"
+sprites = ["block/ice", "block/slime_block", "block/honey_block_top"]   # layer i is the i-th name; 1 to 64
+
 [[lights]]                 # 256 at most: block_light_color's colour, the first entry that matches
 color = [0.3, 0.7, 1.0]    # each channel 0 to 4
 blocks = ["soul_*"]        # block names, any number of * each
@@ -176,8 +181,10 @@ so a parallax effect fades out where the geometry took over.
 
 An option's `override` has the type of its kind: `bool`, `f32`, `i32`, or `u32` for a choice (the index of the
 value). The pack holds only the manifest, the `.wgsl` files it names (each used, UTF-8, 256 KiB at most),
-`README.md`, `LICENSE` (`.md`, `.txt`) and `icon.png`, under plain paths, 8 MiB in all. A `.hshader` is built
-the same way every time (files in path order, fixed dates), so a pack's SHA-256 depends only on its files.
+`README.md`, `LICENSE` (`.md`, `.txt`) and `icon.png`, under plain paths, 8 MiB in all, and the `.bin` files its
+`[[resource]]` entries name, 64 MiB more. A folder may nest at most 16 subfolder levels (a `.hshader` has no such
+limit). A `.hshader` is built the same way every time (files in path order, fixed dates), so a pack's SHA-256
+depends only on its files.
 
 Native selections are saved as `horizon:<id>`; option values live in
 `shaderpacks/.horizon-options/<id>.txt`. Updates and file renames keep both. Existing filename
@@ -225,19 +232,22 @@ keeps drawing. What a pack works with:
   block entities, dropped and framed items, particles; `input.kind` says which), from its texture, tint, vanilla's
   shade and hurt flash, its light and a normal, with the material stage's shadow maps and coloured lights. It returns
   the material stage's `Surface`, so a pack lights both with one function. The game draws every
-  `kind` through it (0 to 4), the hand under `blend = "gamma"`; the reference lists what stays Horizon's.
+  `kind` through it (0 to 4), the hand under `blend = "gamma"` (or into the world picture before post stages under
+  `hand = "scene"`). Engine TAA and frame generation keep the hand in the overlay. The reference lists what stays Horizon's.
 - **`[frame] primaries`**: `"bt709"` (the default) or `"bt2020"`, the primaries of every colour a stage reads or
   returns. BT.2020 holds colours outside sRGB, which HDR displays show. It needs `blend = "linear"`. `Frame` says
   which in `primaries`, with that space's luminance weights in `luminance`, after `black_level`. `"bt2020"` passes
   the check, but the game doesn't serve it yet.
 - **`[motion]`** (no keys, needs `[[post]]`): every post pass gets `fn motion_at(texel: vec2<i32>) -> MotionData`, how
-  each pixel's surface moved since last frame, for temporal passes. The check takes it, but **the game doesn't draw
-  it yet** and refuses a pack that has it.
+  each pixel's surface moved since last frame, for temporal passes.
 - **`[material] coverage`**: `"engine"` (the default) or `"pack"`, whose alpha decides which points of terrain are
   drawn. Under `"engine"` solid and cutout terrain keep Horizon's alpha test on the texture's alpha and ignore the
   returned alpha, translucent terrain is cut on the texture's alpha too and takes the returned alpha as its opacity,
   and the check refuses a `discard` reachable from `material`. Under `"pack"` the returned alpha drives the alpha
   test and the stage may `discard`.
+- **`[material] translucent_coverage`**: `"engine"` or `"pack"`, `coverage` for translucent terrain only; when absent
+  it is `coverage`. `coverage = "engine"` with `translucent_coverage = "pack"` keeps solid terrain on the engine's
+  alpha test and depth pre-pass while the stage cuts holes in translucent terrain.
 - **`[entity] coverage`**: the same for the entity stage. Under `"engine"` (the default) an entity keeps Horizon's
   coverage: the texture's alpha times the layer's opacity is cut below 0.1 and blends, the returned alpha is ignored,
   and the check refuses a `discard` reachable from `entity`. Under `"pack"` the returned alpha is cut and blends, and
@@ -253,6 +263,9 @@ keeps drawing. What a pack works with:
   zeroed. A disabled compute or `[[before_world]]` pass creates no pipeline, and a disabled resource has no GPU
   allocation. Passes that read, write or use a gated resource as their output must use the same option. Changing
   the option rebuilds the pack.
+- **`[frame] antialiasing`**: `"engine"`, or no key (the default), only beside `[[post]]`: the player's TAA and
+  upscaling resolve the picture the last post pass draws, before the `[tonemap]`
+  ([reference](shaders-reference-0.2.md#frame-antialiasing)).
 - **`[frame] fog`**: `"engine"` (the default) or `"pack"`, which fogs what its stages draw itself. Under `"pack"`
   Horizon skips its fog on what `material` and `entity` return, and every stage gets `vanilla_fog(position)`,
   vanilla's fog at a point, with the frame's two fog distances it reads (`fog_environment`, `fog_render`), so a pack
@@ -266,13 +279,16 @@ file = "tonemap.wgsl"
 [material]
 file = "material.wgsl"
 coverage = "engine"        # optional: engine (default) or pack, when the material cuts its own holes
+translucent_coverage = "engine"  # optional: engine or pack, for translucent terrain only; the default is coverage's value
 surface_material = true    # optional, default false: `set_surface` packs smoothness, reflectance, porosity, emission, data and the id into the surface target, and the stage gets `set_surface_material`
 surface_albedo = true      # optional, default false: terrain (and, under `[entity] surface`, entities) writes the albedo/light/ao target the post's `albedo_at` reads; terrain draws single-sampled
+translucent_surface = true # optional, default false: the frontmost translucent terrain (water, glass, ice) also writes a surface layer, which post and compute passes read through `translucent_surface_at`
 
 [entity]                   # optional: the colour of entities, block entities, items and particles
 file = "entity.wgsl"
 coverage = "engine"        # optional: engine (default) or pack, when the stage cuts or fades entities itself
 surface = true             # optional, default false: the stage gets `set_surface`, and `surface_at` reads entities too
+hand = "overlay"           # optional: overlay (default) or scene, to draw the first-person hand before post stages and bind `hand_mask`
 
 [frame]
 blend = "gamma"            # optional: gamma (default) or linear
@@ -283,7 +299,7 @@ jitter = false             # optional: true (or an option's id) moves the world 
 [ray_tracing]              # optional, needs [[post]], [[before_world]], [material] or [entity]: the post stage gets `trace` and `trace_any`, other supported stages get them where they call them
 lights = true              # optional, default false: the light sources (`ray_lights_near`, `ray_light`) in the stages that name them
 step = true                # optional, default false: `trace_step`, a ray query whose per-surface rule is the pack's `ray_step`, in the stages that name it
-[motion]                   # optional, needs [[post]]: the post stage's motion guide (not drawn yet)
+[motion]                   # optional, needs [[post]]: the post stage's motion guide
 ```
 
 API 0.1, the gamma line before it, is retired. To move a pack over, set `api = "0.2"` and treat every colour as
@@ -335,6 +351,45 @@ An overlay showing what each pass draws (F3 already shows what each costs).
 
 ## Changelog
 
+- 2026-12-22: API 0.2 (addition, experimental; an older 0.2 build refuses a pack that uses it): a `[[textures]]` entry
+  may list block sprites instead of naming a PNG: `sprites = ["block/ice", "block/slime_block"]` makes a
+  `texture_2d_array<f32>` (with its `<id>_sampler`) whose layer i is the i-th name's sprite in the active resource
+  packs, as the game stores it, with every mip level it holds (#25412). 1 to 64 names, `minecraft:` by default, no
+  `*`, none twice; an entry has `file` or `sprites`, and `depth` goes with `file` only. It counts as one of the 8
+  `[[textures]]` and takes one binding, in every stage that reads them. A name no sprite has gives a transparent black
+  layer and a warning in the log. An animated sprite gives the one frame its layer shows when the pack is built.
+  On OpenGL one name or a multiple of six gives one more, empty layer, so count the names, not `textureNumLayers`.
+  `filter = "linear"` also blends mip levels (a PNG has one). Packs without such an entry are unchanged.
+- 2026-12-21: API 0.2 (addition, experimental): `[material] translucent_coverage`.
+- 2026-12-21: API 0.2 (addition, experimental): `[material] translucent_surface = true` (off by default) adds a
+  surface layer for the frontmost translucent terrain (water, stained glass, ice): the material's translucent
+  fragments also store their `set_surface` values and depth, laid out as the solid terrain's are. Post and compute
+  passes read it through `translucent_surface_at(texel)` (`scene_translucent_surface`, binding 84), `present` where
+  translucent terrain is the frontmost thing in `scene_depth`, which then holds its depth. So a post pass can light
+  and denoise water and glass once, where the material pays for every overlapping layer. A device without
+  independent blending refuses a pack that sets the key; a pack without it is built as before (#25549).
+- 2026-12-20: API 0.2 (change, experimental; an older 0.2 build refuses a pack past 128 options): a pack may declare
+  1024 options (was 128), room for a port of a full Iris ray-traced pack, whose camera and lens presets, colour
+  grading and cloud styles take about 810 (#25547). Every pack that passed still passes, unchanged; the 32 option
+  pages of up to 64 items each still bound what the menu lists.
+- 2026-12-20: API 0.2 (addition, experimental; an older 0.2 build refuses the key): a `[[resource]]` buffer may name
+  a `file`, a `.bin` path in the pack of exactly `buffer` bytes, raw and little-endian as WGSL reads them. The buffer
+  holds it when it is made and again whenever its `keep` clears it, in place of zeros, so a pack ships a noise volume,
+  a star catalogue or a lookup table instead of generating it. A pack's `.bin` files may take 64 MiB together,
+  besides the 8 MiB of the rest (#25550).
+- 2026-12-20: API 0.2 (addition, experimental): `blocks = true` at the manifest root gives the post, compute and
+  `[[before_world]]` passes whose files name them the blocks around the camera: `block_at(cell)` returns a
+  `GridBlock` with the block's `[[materials]]` id (as `RayHit.material` reports it), its fluid and the fluid's amount,
+  and whether it isn't air, over a 128³ grid moved in 16-block steps (`block_cell`, `block_corner`, `block_grid`,
+  bindings 85 and 86). For packs that voxelize the world: caustics, water depth, flood-fill light (#25548). The
+  names are taken only in the passes that name one, and a pack without the key, or whose files name none, binds
+  nothing and builds no grid. An older 0.2 build refuses a pack with the key.
+- 2026-12-20: API 0.2 (addition, experimental; an older 0.2 build refuses a pack that uses it): a kept buffer's
+  `element` may be `"atomic<f32>"`, for light splatted by many invocations at once (#25315). A compute pass that writes
+  such a buffer `x` gets `x_add(i, value)`, `x_load(i)` and `x_store(i, value)` in place of the array, and a stage that
+  reads it has `array<f32>`. The add is the GPU's own where it has one (Vulkan and Metal), and a compare-and-swap loop
+  where it doesn't, as on DirectX 12: the pack's WGSL is the same on both, and `frame.has_float_atomics` tells them
+  apart. A pack without such a buffer is built from the same WGSL as before, a test holds.
 - 2026-12-19: API 0.2 (addition): `[sky] clouds` now also accepts an option id (`clouds = "<option>"`,
   keeping Minecraft's clouds while the option is non-zero) or a table (`clouds = { option = "<option>", values = [1] }`,
   keeping them when an `int` or `choice` option matches one of the listed values) (#25321). Boolean `true` and
@@ -347,6 +402,11 @@ An overlay showing what each pass draws (F3 already shows what each costs).
   (#25315). Every pack that passed still passes, unchanged; fixed-size textures stay at 32 MiB and the frame's compute
   invocations at their cap. The device still bounds each pass: the game refuses at load a buffer past the device's
   largest storage binding, resources that don't fit in video memory, or a pass binding more than the device takes.
+- 2026-12-19: API 0.2 (addition): `[entity] hand = "scene"` (`"overlay"` by default) draws the first-person hand
+  and what it holds into the world picture before the post stages with its own projection and dedicated depth
+  (leaving `scene_depth` intact), including under HDR output and `[frame] blend = "linear"`. Engine TAA and frame
+  generation keep the overlay. Raster and compute `[[post]]` passes get `hand_mask` (`texture_2d<f32>`, binding 64,
+  `R8Unorm`): `1.0` where the hand drew and `0.0` elsewhere. Without the key nothing changes (#25322).
 - 2026-12-16: API 0.2 (fix): block entities kept on the GPU (chests, signs, banners, shulker boxes and the
   other cached ones) cast into a pack's `shadow_map` like the rest of the entities, in view or not (#24899, step 5 of #14583).
   No WGSL name changes.
@@ -454,6 +514,12 @@ An overlay showing what each pass draws (F3 already shows what each costs).
   now reach `block_normal_map`, `block_specular_map`, `hit_normal_map` and `[displacement]`. The engine stacks the
   arrays into one texture per map for Horizon packs the first time one needs them. Before, every layer past the
   first array read the defaults, which hit packs with connected-texture variants (#21385).
+- 2026-12-07: API 0.2 (game, experimental): the game draws `[motion]`'s guide for a native pack's post passes
+  instead of refusing the pack; its entities are then posed on the CPU.
+- 2026-12-24: API 0.2 (addition, experimental): `[frame] antialiasing = "engine"` (only beside `[[post]]`):
+  the player's TAA, and its upscaling, resolve the picture the pack's last post pass draws, before its `[tonemap]`
+  (#16126 steps 6 and 7, after NikitaMGrimm's plan). A pack without the key is unchanged. Older 0.2 builds refuse
+  unknown `[frame]` keys.
 - 2026-11-24: API 0.2 (addition, experimental): `[frame] jitter` (off by default), `true` or an option's id: under
   the pack's own `[[post]]` chain the world moves by TAA's sub-pixel offset every frame, read in `frame.jitter` and
   `frame.previous_jitter`, so a temporal pass has sub-pixel detail to gather (#20296). A pack without the key is

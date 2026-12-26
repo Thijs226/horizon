@@ -8,10 +8,14 @@
 //! armor stands are asked before and after their ticks, the other simulated entity families
 //! before theirs, a guest's body once per server tick, and on a client its own body after its
 //! tick and tracked client copies at vanilla's refresh moments (construction before
-//! `entity_constructing`, synced data updates, and client ticks).
+//! `entity_constructing`, synced data updates, and client ticks). A mod that changes the size
+//! another way calls `EntityRef::refresh_dimensions` (`entity_refresh_dimensions`), which asks
+//! again at once, as vanilla's `Entity.refreshDimensions` does.
 
 use super::Game;
+use super::commands::Target;
 use horizon_client::entities::ArmorStand;
+use horizon_client::motion::PlayerMotion;
 use horizon_client::pose::{Dimensions, SizeAnswer};
 use horizon_client::projectiles::{Projectile, ProjectileKind};
 use horizon_core::geometry::{Aabb, Vec3};
@@ -93,18 +97,16 @@ pub(in crate::game) fn projectile_vanilla_dims(kind: &ProjectileKind) -> [f32; 3
 }
 
 impl Game<'_> {
-    /// Ask `entity_size` for an entity whose vanilla size in `pose` is `vanilla`, unless
-    /// `previous` was already asked for both. `None`: nothing to ask, keep `previous`.
-    fn ask_entity_size(
+    /// The answer `entity_size` gives for an entity whose vanilla size in `pose` is `vanilla`,
+    /// asked now. `previous` is the answer it had (its size is the `old_size` the hook sees).
+    /// `None`: no world is open.
+    fn entity_size_answer(
         &self,
         id: u32,
         pose: Pose,
         vanilla: [f32; 3],
         previous: Option<SizeAnswer>,
     ) -> Option<SizeAnswer> {
-        if previous.is_some_and(|answer| answer.asked(pose, vanilla)) {
-            return None;
-        }
         let entity = EntityRef::new(self.native_lifecycle.epoch()?, id);
         // `getOldSize`: the size it had (the last answer's, or vanilla's on the first ask).
         let old = previous.map_or(vanilla, |answer| answer.effective());
@@ -122,6 +124,21 @@ impl Game<'_> {
             vanilla,
             size: (usable && size != vanilla).then_some(size),
         })
+    }
+
+    /// Ask `entity_size` for an entity whose vanilla size in `pose` is `vanilla`, unless
+    /// `previous` was already asked for both. `None`: nothing to ask, keep `previous`.
+    fn ask_entity_size(
+        &self,
+        id: u32,
+        pose: Pose,
+        vanilla: [f32; 3],
+        previous: Option<SizeAnswer>,
+    ) -> Option<SizeAnswer> {
+        if previous.is_some_and(|answer| answer.asked(pose, vanilla)) {
+            return None;
+        }
+        self.entity_size_answer(id, pose, vanilla, previous)
     }
 
     /// The server's mobs whose pose or size changed since they were last asked.
@@ -300,9 +317,117 @@ impl Game<'_> {
         self.ask_entity_size(id, body.pose.into(), vanilla, body.size_answer)
     }
 
-    fn apply_body_size(body: &mut horizon_client::motion::PlayerMotion, answer: SizeAnswer) {
+    fn apply_body_size(body: &mut PlayerMotion, answer: SizeAnswer) {
         body.size_answer = Some(answer);
         body.dimensions = Dimensions::from_array(answer.effective());
+    }
+
+    /// `Entity.refreshDimensions` for a mod (`EntityRef::refresh_dimensions`): asks
+    /// `entity_size` again even though the pose and vanilla size did not change (a form change
+    /// may have changed the answer the cache holds), then applies it as vanilla does. A mob
+    /// whose box grew is moved to a free spot (`fudgePositionAfterSizeChange`); a player only
+    /// re-centres its box (`reapplyPosition`), which its derived box already does, so it keeps
+    /// its feet. False for another kind, a stale handle, or on a client.
+    pub(super) fn entity_refresh_dimensions(&mut self, entity: EntityRef) -> bool {
+        let Some(target) = self.native_entity_target(entity) else {
+            return false;
+        };
+        let id = entity.id();
+        match target {
+            Target::Mob(_) => self.refresh_mob_dimensions(id),
+            Target::Player | Target::Guest(_) => self.refresh_player_dimensions(id, target),
+            _ => false,
+        }
+    }
+
+    /// `refreshDimensions` for a mob: the new answer sizes its box, and a grown one is fudged.
+    fn refresh_mob_dimensions(&mut self, id: u32) -> bool {
+        let Some(i) = self.mobs.iter().position(|m| m.id == id) else {
+            return false;
+        };
+        let (pose, vanilla, previous) = (
+            self.mobs[i].pose(),
+            self.mobs[i].vanilla_dims(),
+            self.mobs[i].size_answer,
+        );
+        let (old_w, old_h, _) = self.mobs[i].dims();
+        let Some(answer) = self.entity_size_answer(id, pose, vanilla, previous) else {
+            return false;
+        };
+        let Some(m) = self.mobs.get_mut(i).filter(|m| m.id == id) else {
+            return false;
+        };
+        m.size_answer = Some(answer);
+        let (new_w, new_h, _) = m.dims();
+        if new_w > old_w || new_h > old_h {
+            self.fudge_grown_mob(i, old_w, old_h);
+        }
+        true
+    }
+
+    /// Vanilla's `fudgePositionAfterSizeChange` for the mob at `i`, which just grew from
+    /// `old_w` by `old_h`. `mob_world_base` borrows the game, so the list is set aside for the
+    /// move; it keeps its identity (a `JoinList` moved out and back).
+    fn fudge_grown_mob(&mut self, i: usize, old_w: f64, old_h: f64) {
+        let id = self.mobs[i].id;
+        let from = self.mobs[i].position;
+        let mut mobs = std::mem::take(&mut self.mobs);
+        let to = {
+            let world = self.mob_world_base(&[]);
+            mobs[i].refresh_dimensions_after(&world, old_w, old_h);
+            mobs[i].position
+        };
+        self.mobs = mobs;
+        if to != from {
+            self.entity_section_moved(id, Some([from.x, from.y, from.z]), [to.x, to.y, to.z]);
+        }
+    }
+
+    /// `refreshDimensions` for the host's own player or a guest: the body's new answer sizes
+    /// it. A player is never fudged (vanilla's `refreshDimensions` excludes `Player`), and
+    /// its box is derived from the position, so it keeps its feet.
+    fn refresh_player_dimensions(&mut self, id: u32, target: Target) -> bool {
+        if target == Target::Player {
+            let Some(answer) = self
+                .player
+                .as_ref()
+                .and_then(|body| self.refresh_body_size(id, body))
+            else {
+                return false;
+            };
+            if let Some(body) = self.player.as_mut() {
+                Self::apply_body_size(body, answer);
+                return true;
+            }
+            return false;
+        }
+        let Target::Guest(conn) = target else {
+            return false;
+        };
+        let answer = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guest(conn))
+            .and_then(|guest| guest.motion.as_deref())
+            .and_then(|body| self.refresh_body_size(id, body));
+        let Some(answer) = answer else {
+            return false;
+        };
+        let Some(body) = self
+            .lan
+            .as_mut()
+            .and_then(|host| host.hub.guests.motion_mut(conn))
+        else {
+            return false;
+        };
+        Self::apply_body_size(body, answer);
+        true
+    }
+
+    /// The answer `entity_size` gives for a body, asked now (see [`Self::entity_size_answer`]).
+    fn refresh_body_size(&self, id: u32, body: &PlayerMotion) -> Option<SizeAnswer> {
+        let vanilla = body.pose.dimensions(body.scale).to_array();
+        self.entity_size_answer(id, body.pose.into(), vanilla, body.size_answer)
     }
 
     /// The client's own body, after its tick (`LocalPlayer.tick` set its pose).
@@ -664,11 +789,7 @@ impl Game<'_> {
                 .eyes_tracked()
                 .find(|e| e.0 == id)
                 .map(|(_, [x, y, z], _, _)| Vec3::new(x, y, z)),
-            "minecraft:ender_dragon" => self
-                .dragon
-                .as_ref()
-                .filter(|d| d.id == id)
-                .map(|d| d.position),
+            "minecraft:ender_dragon" => self.dragon.get(id).map(|d| d.position),
             _ => self
                 .potions
                 .thrown
@@ -694,1003 +815,5 @@ impl Game<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-    use crate::game::native_entity_refs::tests::with_game;
-    use mod_api::{EntitySizeEvent, Hooks, Host, Pose};
-    use std::sync::{Arc, Mutex};
-
-    type Calls = Arc<Mutex<Vec<(Pose, [f32; 3], [f32; 3])>>>;
-
-    struct Grow(Calls);
-
-    #[mod_api::__subscriptions]
-    impl Hooks for Grow {
-        fn entity_size(&self, _: &dyn Host, event: &mut EntitySizeEvent<'_>) {
-            self.0
-                .lock()
-                .unwrap()
-                .push((event.pose, event.old_size, *event.size));
-            event.size[0] *= 2.0;
-            event.size[1] *= 2.0;
-        }
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn a_listeners_size_sizes_the_mobs_box_until_vanilla_changes_it() {
-        let calls = Calls::default();
-        let mods = vec![mod_api::ModEntry::new(
-            "grow",
-            Box::new(Grow(calls.clone())),
-        )]
-        .into();
-        mod_platform::testing::with_mods(mods, || {
-            with_game(|game| {
-                let id = game
-                    .spawn_mob_spawned(
-                        "cow",
-                        [1.0, 70.0, 3.0],
-                        crate::game::creatures::SpawnSite::Plain,
-                    )
-                    .unwrap();
-                let i = game.mobs.iter().position(|m| m.id == id).unwrap();
-                let vanilla = game.mobs[i].vanilla_dims();
-                game.native_mob_sizes();
-                let grown = [vanilla[0] * 2.0, vanilla[1] * 2.0, vanilla[2]];
-                let m = &game.mobs[i];
-                assert_eq!((m.width(), m.height()), (grown[0], grown[1]));
-                assert_eq!(m.eye_height(), f64::from(vanilla[2]));
-                assert!((m.bounds().size().y - f64::from(grown[1])).abs() < 1e-9);
-                // Asked once for a pose and vanilla size, from the constructor's.
-                game.native_mob_sizes();
-                assert_eq!(
-                    calls.lock().unwrap().as_slice(),
-                    &[(m_pose(game, i), vanilla, vanilla)]
-                );
-                // Grown down to a baby: asked again, from the size it had.
-                horizon_client::mobs::finalize::set_baby(&mut game.mobs[i], true);
-                game.native_mob_sizes();
-                let calls = calls.lock().unwrap();
-                assert_eq!(calls.len(), 2);
-                assert_eq!(calls[1].1, grown);
-                assert_eq!(calls[1].2, game.mobs[i].vanilla_dims());
-            })
-        });
-    }
-
-    struct SetSize(Arc<Mutex<[f32; 3]>>);
-
-    #[mod_api::__subscriptions]
-    impl Hooks for SetSize {
-        fn entity_size(&self, _: &dyn Host, event: &mut EntitySizeEvent<'_>) {
-            *event.size = *self.0.lock().unwrap();
-        }
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn invalid_size_answers_leave_the_mobs_default_box() {
-        let size = Arc::new(Mutex::new([1.0; 3]));
-        let mods = vec![mod_api::ModEntry::new(
-            "set_size",
-            Box::new(SetSize(size.clone())),
-        )]
-        .into();
-        mod_platform::testing::with_mods(mods, || {
-            with_game(|game| {
-                let id = game
-                    .spawn_mob_spawned(
-                        "cow",
-                        [1.0, 70.0, 3.0],
-                        crate::game::creatures::SpawnSite::Plain,
-                    )
-                    .unwrap();
-                let i = game.mobs.iter().position(|m| m.id == id).unwrap();
-                let vanilla = game.mobs[i].vanilla_dims();
-                let default_dims = game.mobs[i].dims();
-                for invalid in [
-                    f32::NAN,
-                    f32::INFINITY,
-                    f32::NEG_INFINITY,
-                    -1.0,
-                    32.001,
-                    1e30,
-                ] {
-                    for axis in 0..3 {
-                        let mut answer = vanilla;
-                        answer[axis] = invalid;
-                        *size.lock().unwrap() = answer;
-                        game.mobs[i].size_answer = None;
-                        game.native_mob_sizes();
-                        let mob = &game.mobs[i];
-                        assert_eq!(mob.size_answer.unwrap().effective(), vanilla, "{answer:?}");
-                        assert_eq!(mob.dims(), default_dims, "{answer:?}");
-                    }
-                }
-                // The reported crash input must never become a pathfinding extent.
-                *size.lock().unwrap() = [1e30; 3];
-                game.mobs[i].size_answer = None;
-                game.native_mob_sizes();
-                assert_eq!(game.mobs[i].dims(), default_dims);
-                // Both endpoints are valid: zero-size entities are vanilla too.
-                for accepted in [0.0, 32.0] {
-                    *size.lock().unwrap() = [accepted; 3];
-                    game.mobs[i].size_answer = None;
-                    game.native_mob_sizes();
-                    assert_eq!(
-                        game.mobs[i].dims(),
-                        (accepted.into(), accepted.into(), accepted.into())
-                    );
-                }
-                *size.lock().unwrap() = [0.0; 3];
-                game.mobs[i].size_answer = None;
-                for _ in 0..4 {
-                    game.native_mob_sizes();
-                    let mob = &game.mobs[i];
-                    let path_mob = mob.path_mob(&game.motion.attributes, 2);
-                    assert_eq!((path_mob.width, path_mob.height), (0.0, 0.0));
-                    let world = game.mob_world_base(&[]);
-                    assert!(world.no_collision(mob.bounds()));
-                    use horizon_client::mobs::path::{Evaluator, Finder};
-                    for evaluator in [Evaluator::Walk, Evaluator::Swim { breach: true }] {
-                        let finder = Finder::new(&world, &path_mob, evaluator);
-                        let _ = finder.walk_path_type(1, 70, 3);
-                        let _ = finder.find(&[[3, 70, 3]], 8.0, 0, 32);
-                    }
-                }
-            })
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn partial_collision_sizes_complete_navigation() {
-        // Resource loading and the shared mod fixture lock are not navigation.
-        // Start the deadline only once the fixture is ready, while keeping it
-        // outside the worker so a saturated collision loop still fails boundedly.
-        let (ready, started) = std::sync::mpsc::channel();
-        let (done, result) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            let size = Arc::new(Mutex::new([0.0; 3]));
-            let mods = vec![mod_api::ModEntry::new(
-                "set_size",
-                Box::new(SetSize(size.clone())),
-            )]
-            .into();
-            mod_platform::testing::with_mods(mods, || {
-                with_game(|game| {
-                    ready.send(()).unwrap();
-                    use horizon_client::mobs::path::{Evaluator, Finder, PathType};
-                    game.world
-                        .chunks
-                        .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
-                    let registry = &game.pack.assets.registry;
-                    let stone = registry.default_state("minecraft:stone").unwrap();
-                    let fence = registry.default_state("minecraft:oak_fence").unwrap();
-                    for x in 0..4 {
-                        for z in 0..4 {
-                            game.world.set(x, 69, z, stone).unwrap();
-                        }
-                    }
-                    game.world.set(0, 70, 0, fence).unwrap();
-                    // At the block corner, even subnormal widths remain represented
-                    // in the box's x/z extents; the fence post is not on the route.
-                    let id = game
-                        .spawn_mob_spawned(
-                            "cow",
-                            [0.0, 70.0, 0.0],
-                            crate::game::creatures::SpawnSite::Plain,
-                        )
-                        .unwrap();
-                    let i = game.mobs.iter().position(|m| m.id == id).unwrap();
-                    let vanilla = game.mobs[i].vanilla_dims();
-                    for answer in [[0.0; 3], [1e-30; 3], [1e-45; 3], vanilla] {
-                        *size.lock().unwrap() = answer;
-                        game.mobs[i].size_answer = None;
-                        game.native_mob_sizes();
-                        let mut mob = game.mobs[i].path_mob(&game.motion.attributes, 2);
-                        mob.on_ground = true;
-                        let world = game.mob_world_base(&[]);
-                        let finder = Finder::new(&world, &mob, Evaluator::Walk);
-                        assert_eq!(finder.walk_path_type(0, 70, 0), PathType::Fence);
-                        let path = finder.find(&[[2, 70, 0]], 8.0, 0, 32);
-                        assert!(path.is_some(), "{answer:?}");
-                    }
-                    let id = game
-                        .spawn_mob_spawned(
-                            "silverfish",
-                            [0.99, 70.0, 0.921591],
-                            crate::game::creatures::SpawnSite::Plain,
-                        )
-                        .unwrap();
-                    let i = game.mobs.iter().position(|m| m.id == id).unwrap();
-                    game.mobs[i].extra.model_scale = 0.0625;
-                    *size.lock().unwrap() = game.mobs[i].vanilla_dims();
-                    game.native_mob_sizes();
-                    let mut mob = game.mobs[i].path_mob(&game.motion.attributes, 2);
-                    mob.on_ground = true;
-                    assert!((mob.width - 0.025).abs() < 1e-8);
-                    assert!((mob.height - 0.01875).abs() < 1e-8);
-                    let world = game.mob_world_base(&[]);
-                    let finder = Finder::new(&world, &mob, Evaluator::Walk);
-                    assert_eq!(finder.walk_path_type(0, 70, 0), PathType::Fence);
-                    assert!(finder.find(&[[-1, 70, 0]], 8.0, 0, 32).is_some());
-                });
-            });
-            done.send(()).unwrap();
-        });
-        started.recv().expect("navigation fixture must initialize");
-        result
-            .recv_timeout(std::time::Duration::from_secs(30))
-            .expect("partial-collision navigation must finish within 30 seconds");
-        worker.join().unwrap();
-    }
-
-    fn m_pose(game: &crate::game::Game<'_>, i: usize) -> Pose {
-        game.mobs[i].pose()
-    }
-
-    #[test]
-    fn resized_wind_charges_keep_their_lowered_bottom() {
-        use super::{Projectile, ProjectileKind, Vec3, projectile_box};
-
-        for kind in [ProjectileKind::WindCharge, ProjectileKind::BreezeWindCharge] {
-            let charge = Projectile::new(kind, Vec3::new(1.0, 65.0, 2.0), None);
-            let bounds = projectile_box(&charge, Some([1.5, 2.0, 0.0]));
-            let bottom = 65.0 - f64::from(0.15_f32);
-            assert_eq!(bounds.min_position().components(), [0.25, bottom, 1.25]);
-            assert_eq!(
-                bounds.max_position().components(),
-                [1.75, bottom + 2.0, 2.75]
-            );
-        }
-    }
-
-    #[test]
-    fn falling_block_vanilla_eye_matches_f32_product_for_size_answer_holds() {
-        let construction_vanilla = [0.98_f32, 0.98_f32, 0.98_f32 * 0.85_f32];
-        let answer = super::SizeAnswer {
-            pose: Pose::Standing,
-            vanilla: construction_vanilla,
-            size: Some([1.96, 1.96, 1.666]),
-        };
-        assert_eq!(
-            answer.holds(Pose::Standing, construction_vanilla),
-            Some([1.96, 1.96, 1.666])
-        );
-        // The decimal literal 0.833f32 is 1 ulp below 0.98f32 * 0.85f32 and must not be used.
-        assert_ne!(0.833_f32, 0.98_f32 * 0.85_f32);
-    }
-
-    #[test]
-    fn non_mob_vanilla_dimension_helpers_match_vanilla() {
-        use super::{
-            armor_stand_vanilla_dims, cloud_vanilla_dims, interaction_vanilla_dims,
-            make_bounding_box,
-        };
-        let mut stand =
-            horizon_client::entities::ArmorStand::new(1, horizon_core::geometry::Vec3::ZERO, 0.0);
-        assert_eq!(
-            armor_stand_vanilla_dims(&stand, Pose::Standing),
-            [0.5, 1.975, 1.7775]
-        );
-        stand.small = true;
-        assert_eq!(
-            armor_stand_vanilla_dims(&stand, Pose::Standing),
-            [0.25, 0.9875, 0.9875]
-        );
-        stand.scale = 2.0;
-        assert_eq!(
-            armor_stand_vanilla_dims(&stand, Pose::Standing),
-            [0.5, 1.975, 1.975]
-        );
-        stand.marker = true;
-        assert_eq!(
-            armor_stand_vanilla_dims(&stand, Pose::Standing),
-            [0.0, 0.0, 0.0]
-        );
-        assert_eq!(
-            armor_stand_vanilla_dims(&stand, Pose::Sleeping),
-            [0.2, 0.2, 0.2]
-        );
-        assert_eq!(interaction_vanilla_dims(2.0, 4.0), [2.0, 4.0, 3.4]);
-        assert_eq!(interaction_vanilla_dims(-1.0, -2.0), [0.0, 0.0, 0.0]);
-        assert_eq!(cloud_vanilla_dims(3.0), [6.0, 0.5, 0.425]);
-        let bb = make_bounding_box(horizon_core::geometry::Vec3::new(1.0, 64.0, 2.0), 2.0, 3.0);
-        assert_eq!(bb.min_position().components(), [0.0, 64.0, 1.0]);
-        assert_eq!(bb.max_position().components(), [2.0, 67.0, 3.0]);
-    }
-
-    fn with_logged_in_client(f: impl FnOnce(&mut crate::game::Game<'_>)) {
-        use horizon_protocol::packets::play::{self, Clientbound as C};
-        with_game(|game| {
-            let (pipe, _server) = horizon_protocol::connection::Pipe::pair();
-            game.connect_local(pipe, "Steve").unwrap();
-            game.handle_packet(C::Login(play::Login {
-                player_id: 7,
-                hardcore: false,
-                levels: vec!["minecraft:overworld".into()],
-                max_players: 20,
-                chunk_radius: 8,
-                simulation_distance: 8,
-                reduced_debug_info: false,
-                show_death_screen: true,
-                limited_crafting: false,
-                spawn: play::SpawnInfo {
-                    dimension_type: 0,
-                    dimension: "minecraft:overworld".into(),
-                    game_type: 0,
-                    previous_game_type: None,
-                    flat: false,
-                    last_death: None,
-                    portal_cooldown: 0,
-                    sea_level: 63,
-                },
-                online_mode: false,
-                enforces_secure_chat: false,
-            }))
-            .unwrap();
-            game.handle_packet(C::PlayerPosition(play::PlayerPosition {
-                teleport: 1,
-                position: [0.5, 65.0, 0.5],
-                delta: [0.0; 3],
-                yaw: 0.0,
-                pitch: 0.0,
-                relatives: 0,
-            }))
-            .unwrap();
-            f(game);
-        });
-    }
-
-    fn add_entity_packet(
-        game: &crate::game::Game<'_>,
-        id: i32,
-        kind: &str,
-        position: [f64; 3],
-    ) -> horizon_protocol::packets::play::Clientbound {
-        let builtin = &game.remote.as_ref().unwrap().builtin;
-        let kind_id = builtin
-            .get("minecraft:entity_type")
-            .unwrap()
-            .id(kind)
-            .unwrap();
-        horizon_protocol::packets::play::Clientbound::AddEntity(
-            horizon_protocol::packets::play::AddEntity {
-                id,
-                uuid: id as u128,
-                kind: kind_id,
-                position,
-                velocity: [0.0; 3],
-                pitch: 0,
-                yaw: 0,
-                head_yaw: 0,
-                data: 0,
-            },
-        )
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn a_client_copy_is_sized_before_entity_constructing() {
-        use horizon_protocol::entity_data::{Value, serializer};
-        use horizon_protocol::packets::play::{self, Clientbound as C};
-
-        struct OrderHook {
-            events: Arc<Mutex<Vec<&'static str>>>,
-            calls: Calls,
-        }
-
-        #[mod_api::__subscriptions]
-        impl Hooks for OrderHook {
-            fn entity_size(&self, _: &dyn Host, event: &mut EntitySizeEvent<'_>) {
-                self.events.lock().unwrap().push("entity_size");
-                self.calls
-                    .lock()
-                    .unwrap()
-                    .push((event.pose, event.old_size, *event.size));
-                event.size[0] *= 2.0;
-                event.size[1] *= 2.0;
-            }
-
-            fn entity_constructing(
-                &self,
-                _: mod_api::HostSide<'_>,
-                _: &mut mod_api::EntityConstructingEvent,
-            ) {
-                self.events.lock().unwrap().push("entity_constructing");
-            }
-        }
-
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let calls = Calls::default();
-        let mods = vec![mod_api::ModEntry::new(
-            "order",
-            Box::new(OrderHook {
-                events: events.clone(),
-                calls: calls.clone(),
-            }),
-        )]
-        .into();
-        mod_platform::testing::with_mods(mods, || {
-            with_logged_in_client(|game| {
-                let pkt = add_entity_packet(game, 50, "minecraft:cow", [2.0, 65.0, 2.0]);
-                game.handle_packet(pkt).unwrap();
-                assert_eq!(
-                    events.lock().unwrap().as_slice(),
-                    &["entity_size", "entity_constructing"]
-                );
-                let cow = game.mobs.iter().find(|m| m.id == 50).unwrap();
-                let vanilla = cow.vanilla_dims();
-                assert_eq!(cow.width(), vanilla[0] * 2.0);
-                assert_eq!(cow.height(), vanilla[1] * 2.0);
-                let entity = game.entity(50).unwrap();
-                let bb = game.entity_bounding_box(entity).unwrap();
-                assert!(((bb[1][1] - bb[0][1]) - f64::from(vanilla[1] * 2.0)).abs() < 1e-6);
-                // Re-sending the same standing pose must not ask again.
-                game.handle_packet(C::SetEntityData(play::SetEntityData {
-                    id: 50,
-                    values: vec![(6, serializer::POSE, Value::Id(0))],
-                }))
-                .unwrap();
-                assert_eq!(calls.lock().unwrap().len(), 1);
-            });
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn a_client_copy_is_sized_by_its_synched_pose_not_its_bed() {
-        use horizon_protocol::entity_data::{Value, serializer};
-        use horizon_protocol::packets::play::{self, Clientbound as C};
-
-        let calls = Calls::default();
-        let mods = vec![mod_api::ModEntry::new(
-            "grow",
-            Box::new(Grow(calls.clone())),
-        )]
-        .into();
-        mod_platform::testing::with_mods(mods, || {
-            with_logged_in_client(|game| {
-                let pkt = add_entity_packet(game, 51, "minecraft:villager", [3.0, 65.0, 3.0]);
-                game.handle_packet(pkt).unwrap();
-                assert_eq!(calls.lock().unwrap().len(), 1);
-                // SLEEPING_POS_ID (index 14) moves the villager without changing DATA_POSE.
-                game.handle_packet(C::SetEntityData(play::SetEntityData {
-                    id: 51,
-                    values: vec![(
-                        14,
-                        serializer::OPTIONAL_BLOCK_POS,
-                        Value::OptPos(Some([3, 65, 3])),
-                    )],
-                }))
-                .unwrap();
-                assert_eq!(calls.lock().unwrap().len(), 1);
-                // DATA_POSE = Sleeping (2) refreshes dimensions and asks again.
-                game.handle_packet(C::SetEntityData(play::SetEntityData {
-                    id: 51,
-                    values: vec![(6, serializer::POSE, Value::Id(2))],
-                }))
-                .unwrap();
-                let calls = calls.lock().unwrap();
-                assert_eq!(calls.len(), 2);
-                assert_eq!(calls[1].0, Pose::Sleeping);
-            });
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn a_client_copy_takes_a_new_scale_at_its_tick() {
-        use horizon_protocol::packets::play::{self, Clientbound as C};
-
-        let calls = Calls::default();
-        let mods = vec![mod_api::ModEntry::new(
-            "grow",
-            Box::new(Grow(calls.clone())),
-        )]
-        .into();
-        mod_platform::testing::with_mods(mods, || {
-            with_logged_in_client(|game| {
-                let pkt = add_entity_packet(game, 52, "minecraft:cow", [4.0, 65.0, 4.0]);
-                game.handle_packet(pkt).unwrap();
-                assert_eq!(calls.lock().unwrap().len(), 1);
-                let scale_attr = game
-                    .motion
-                    .attributes
-                    .id("minecraft:scale")
-                    .unwrap()
-                    .registry_id();
-                for base in [1.5, 2.0] {
-                    game.handle_packet(C::UpdateAttributes(play::UpdateAttributes {
-                        id: 52,
-                        values: vec![play::AttributeSnapshot {
-                            attribute: scale_attr,
-                            base,
-                            modifiers: Vec::new(),
-                        }],
-                    }))
-                    .unwrap();
-                }
-                // Two scale updates before a tick do not ask immediately.
-                assert_eq!(calls.lock().unwrap().len(), 1);
-                game.tick_remote_entities(true);
-                // Asked once at the tick for the final scale (2.0).
-                assert_eq!(calls.lock().unwrap().len(), 2);
-                let cow = game.mobs.iter().find(|m| m.id == 52).unwrap();
-                let vanilla = cow.vanilla_dims();
-                assert_eq!(cow.width(), vanilla[0] * 2.0);
-                assert_eq!(cow.height(), vanilla[1] * 2.0);
-            });
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn a_floor_shulkers_client_copy_asks_as_its_lid_moves() {
-        use horizon_protocol::entity_data::{Value, serializer};
-        use horizon_protocol::packets::play::{self, Clientbound as C};
-
-        let calls = Calls::default();
-        let mods = vec![mod_api::ModEntry::new(
-            "grow",
-            Box::new(Grow(calls.clone())),
-        )]
-        .into();
-        mod_platform::testing::with_mods(mods, || {
-            with_logged_in_client(|game| {
-                let pkt = add_entity_packet(game, 53, "minecraft:shulker", [5.0, 65.0, 5.0]);
-                game.handle_packet(pkt).unwrap();
-                assert_eq!(calls.lock().unwrap().len(), 1);
-                // Shulker.DATA_PEEK_ID (17) sets the target peek; the lid opens on tick.
-                game.handle_packet(C::SetEntityData(play::SetEntityData {
-                    id: 53,
-                    values: vec![(17, serializer::BYTE, Value::Byte(100))],
-                }))
-                .unwrap();
-                assert_eq!(calls.lock().unwrap().len(), 1);
-                game.tick_remote_entities(true);
-                assert!(calls.lock().unwrap().len() >= 2);
-                let shulker = game.mobs.iter().find(|m| m.id == 53).unwrap();
-                let vanilla = shulker.vanilla_dims();
-                assert!(vanilla[1] > 1.0);
-                assert_eq!(shulker.height(), vanilla[1] * 2.0);
-                let size = shulker.bounds().size();
-                assert!((size.x - f64::from(vanilla[0] * 2.0)).abs() < 1e-6);
-                assert!((size.y - f64::from(vanilla[1] * 2.0)).abs() < 1e-6);
-                assert!((size.z - f64::from(vanilla[0] * 2.0)).abs() < 1e-6);
-            });
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn client_copies_of_other_kinds_ask_and_take_the_answer() {
-        use horizon_protocol::entity_data::{Value, serializer};
-        use horizon_protocol::packets::play::{self, Clientbound as C};
-
-        let calls = Calls::default();
-        let mods = vec![mod_api::ModEntry::new(
-            "grow",
-            Box::new(Grow(calls.clone())),
-        )]
-        .into();
-        mod_platform::testing::with_mods(mods, || {
-            with_logged_in_client(|game| {
-                // Boat
-                let boat_pkt = add_entity_packet(game, 60, "minecraft:oak_boat", [2.0, 65.0, 0.0]);
-                game.handle_packet(boat_pkt).unwrap();
-                let boat = game.boats.iter().find(|b| b.id == 60).unwrap();
-                let boat_bb = game.client_boat_bounds(boat);
-                assert!((boat_bb.size().x - super::super::boats::WIDTH * 2.0).abs() < 1e-4);
-                assert!((boat_bb.size().y - super::super::boats::HEIGHT * 2.0).abs() < 1e-4);
-
-                // Minecart
-                let cart_pkt = add_entity_packet(game, 61, "minecraft:minecart", [4.0, 65.0, 0.0]);
-                game.handle_packet(cart_pkt).unwrap();
-                let cart = game.carts.iter().find(|c| c.id == 61).unwrap();
-                let cart_bb = game.client_cart_bounds(cart);
-                assert!((cart_bb.size().x - super::super::minecarts::WIDTH * 2.0).abs() < 1e-4);
-
-                // Armor stand: normal, then small via DATA_CLIENT_FLAGS (15)
-                let stand_pkt =
-                    add_entity_packet(game, 62, "minecraft:armor_stand", [6.0, 65.0, 0.0]);
-                game.handle_packet(stand_pkt).unwrap();
-                let stand = game.armor_stands.iter().find(|a| a.id == 62).unwrap();
-                assert!(
-                    (game.client_armor_stand_bounds(stand).size().y - 1.975 * 2.0).abs() < 1e-4
-                );
-                game.handle_packet(C::SetEntityData(play::SetEntityData {
-                    id: 62,
-                    values: vec![(15, serializer::BYTE, Value::Byte(1))],
-                }))
-                .unwrap();
-                let stand = game.armor_stands.iter().find(|a| a.id == 62).unwrap();
-                assert!(
-                    (game.client_armor_stand_bounds(stand).size().y - 0.9875 * 2.0).abs() < 1e-4
-                );
-
-                // Interaction: DATA_WIDTH (8) and DATA_HEIGHT (9)
-                let int_pkt =
-                    add_entity_packet(game, 63, "minecraft:interaction", [8.0, 65.0, 0.0]);
-                game.handle_packet(int_pkt).unwrap();
-                game.handle_packet(C::SetEntityData(play::SetEntityData {
-                    id: 63,
-                    values: vec![
-                        (8, serializer::FLOAT, Value::Float(1.5)),
-                        (9, serializer::FLOAT, Value::Float(2.5)),
-                    ],
-                }))
-                .unwrap();
-                let interaction = game.interactions.get(&63).unwrap();
-                let int_bb = game.client_interaction_bounds(63, interaction);
-                assert!((int_bb.size().x - 3.0).abs() < 1e-4);
-                assert!((int_bb.size().y - 5.0).abs() < 1e-4);
-                let entity = game.entity(63).unwrap();
-                let api_bb = game.entity_bounding_box(entity).unwrap();
-                assert!(((api_bb[1][1] - api_bb[0][1]) - 5.0).abs() < 1e-4);
-
-                for (id, kind) in [
-                    (65, "minecraft:wind_charge"),
-                    (66, "minecraft:breeze_wind_charge"),
-                ] {
-                    let packet = add_entity_packet(game, id, kind, [9.0, 65.0, 0.0]);
-                    game.handle_packet(packet).unwrap();
-                    let bb = game.client_copy_bounds_for_id(id as u32).unwrap();
-                    assert_eq!(bb.min_position().y, 65.0 - f64::from(0.15_f32));
-                    assert_eq!(bb.size().y, 0.625);
-                }
-
-                // AreaEffectCloud: DATA_RADIUS (8)
-                let cloud_pkt =
-                    add_entity_packet(game, 64, "minecraft:area_effect_cloud", [10.0, 65.0, 0.0]);
-                game.handle_packet(cloud_pkt).unwrap();
-                game.handle_packet(C::SetEntityData(play::SetEntityData {
-                    id: 64,
-                    values: vec![(8, serializer::FLOAT, Value::Float(2.0))],
-                }))
-                .unwrap();
-                let cloud_bb = game.client_copy_bounds_for_id(64).unwrap();
-                assert!((cloud_bb.size().x - 8.0).abs() < 1e-4);
-                assert!((cloud_bb.size().y - 1.0).abs() < 1e-4);
-            });
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn every_simulated_entity_family_takes_a_listeners_size() {
-        use horizon_client::{
-            entities::{ArmorStand, Cushion, ExperienceOrb, ItemEntity, ItemFrame, Painting},
-            items::ItemStack,
-            projectiles::{Projectile, ProjectileKind},
-        };
-        use horizon_core::{geometry::Vec3, position::BlockPos, random::EntityRandom};
-        use horizon_gameplay::{
-            boats::Boat,
-            fireworks::Rocket,
-            minecarts::{CartKind, Minecart},
-            tnt::PrimedTnt,
-            trident::ThrownTrident,
-        };
-
-        let calls = Calls::default();
-        let mods = vec![mod_api::ModEntry::new(
-            "grow",
-            Box::new(Grow(calls.clone())),
-        )]
-        .into();
-        mod_platform::testing::with_mods(mods, || {
-            with_game(|game| {
-                let mut next_id = 10_000u32;
-                let mut alloc = || {
-                    next_id += 1;
-                    next_id
-                };
-                let at = Vec3::new(4.0, 70.0, 4.0);
-                let entity_ref = |game: &crate::game::Game<'_>, id: u32| {
-                    mod_api::EntityRef::new(game.native_lifecycle.epoch().unwrap(), id)
-                };
-                let assert_box_size = |game: &crate::game::Game<'_>, id: u32, w: f32, h: f32| {
-                    let [lo, hi] = game.entity_bounding_box(entity_ref(game, id)).unwrap();
-                    assert!(
-                        ((hi[0] - lo[0]) - f64::from(w)).abs() < 1e-6,
-                        "id={id} width got {} expected {w}",
-                        hi[0] - lo[0]
-                    );
-                    assert!(
-                        ((hi[1] - lo[1]) - f64::from(h)).abs() < 1e-6,
-                        "id={id} height got {} expected {h}",
-                        hi[1] - lo[1]
-                    );
-                };
-
-                // 1. Dropped item
-                let item_id = alloc();
-                game.dropped.push(ItemEntity {
-                    attachment_lifetime: Default::default(),
-                    rotation: [0.0, 0.0],
-                    join: Default::default(),
-                    section_order: 0,
-                    health: 5,
-                    fire_ticks: 0,
-                    id: item_id,
-                    stack: ItemStack::new("minecraft:stone", 1),
-                    thrower: None,
-                    target: None,
-                    position: at,
-                    previous: at,
-                    velocity: Vec3::ZERO,
-                    on_ground: true,
-                    fall_distance: 0.0,
-                    age: 0,
-                    pickup_delay: 0,
-                    bob_offset: 0.0,
-                    ticks: 0,
-                    needs_sync: false,
-                    stuck: Vec3::ZERO,
-                    was_touching_water: false,
-                    no_gravity: false,
-                    vertical_collision: false,
-                    horizontal_collision: false,
-                    random: EntityRandom::own(horizon_client::random_source::entity()),
-                    support: Default::default(),
-                    size_answer: None,
-                });
-                let item_vanilla = game.dropped.last().unwrap().vanilla_dims();
-                game.native_item_sizes();
-                assert_box_size(game, item_id, item_vanilla[0] * 2.0, item_vanilla[1] * 2.0);
-                // Re-asking with same vanilla size does not re-fire.
-                let before = calls.lock().unwrap().len();
-                game.native_item_sizes();
-                assert_eq!(calls.lock().unwrap().len(), before);
-
-                // 2. Experience orb
-                let orb_id = alloc();
-                game.orbs.push(ExperienceOrb {
-                    attachment_lifetime: Default::default(),
-                    rotation: [0.0, 0.0],
-                    join: Default::default(),
-                    section_order: 0,
-                    id: orb_id,
-                    position: at,
-                    previous: at,
-                    velocity: Vec3::ZERO,
-                    value: 1,
-                    age: 0,
-                    on_ground: true,
-                    count: 1,
-                    ticks: 0,
-                    health: 5,
-                    air: 300,
-                    no_gravity: false,
-                    following: None,
-                    first_tick: false,
-                    fire_ticks: 0,
-                    fall_distance: 0.0,
-                    support: Default::default(),
-                    size_answer: None,
-                });
-                let orb_vanilla = game.orbs.last().unwrap().vanilla_dims();
-                game.native_orb_sizes();
-                assert_box_size(game, orb_id, orb_vanilla[0] * 2.0, orb_vanilla[1] * 2.0);
-
-                // 3. Boat (including picking via boat_hit)
-                let boat_id = alloc();
-                game.boats.push(Boat::new(boat_id, "oak".into(), at, 0.0));
-                let boat_vanilla = game.boats.last().unwrap().vanilla_dims();
-                game.native_boat_sizes();
-                assert_box_size(game, boat_id, boat_vanilla[0] * 2.0, boat_vanilla[1] * 2.0);
-
-                // 4. Minecart
-                let cart_id = alloc();
-                game.carts
-                    .push(Minecart::new(cart_id, CartKind::Rideable, at));
-                let cart_vanilla = game.carts.last().unwrap().vanilla_dims();
-                game.native_cart_sizes();
-                assert_box_size(game, cart_id, cart_vanilla[0] * 2.0, cart_vanilla[1] * 2.0);
-
-                // 5. Projectile (large fireball — also pickable via redirectable_hit)
-                let proj_id = alloc();
-                let mut proj =
-                    Projectile::new(ProjectileKind::LargeFireball { power: 1 }, at, None);
-                proj.id = proj_id;
-                let proj_vanilla = proj.vanilla_dims();
-                game.creatures.projectiles.push(proj);
-                game.native_projectile_sizes();
-                assert_box_size(game, proj_id, proj_vanilla[0] * 2.0, proj_vanilla[1] * 2.0);
-
-                // 6. Armor stand + reverting when vanilla size changes (`small` toggled)
-                let stand_id = alloc();
-                game.armor_stands.push(ArmorStand::new(stand_id, at, 0.0));
-                let stand_vanilla = game.armor_stands.last().unwrap().vanilla_dims();
-                game.native_armor_stand_sizes();
-                assert_box_size(
-                    game,
-                    stand_id,
-                    stand_vanilla[0] * 2.0,
-                    stand_vanilla[1] * 2.0,
-                );
-                let stand_idx = game.armor_stands.len() - 1;
-                game.armor_stands.update(stand_idx, |s| s.small = true);
-                let small_vanilla = game.armor_stands[stand_idx].vanilla_dims();
-                assert_ne!(small_vanilla, stand_vanilla);
-                // Before the next pass, changing vanilla size reverts to the new vanilla box.
-                assert_box_size(game, stand_id, small_vanilla[0], small_vanilla[1]);
-                // Next pass asks again with the new vanilla size.
-                game.native_armor_stand_sizes();
-                assert_box_size(
-                    game,
-                    stand_id,
-                    small_vanilla[0] * 2.0,
-                    small_vanilla[1] * 2.0,
-                );
-
-                // 7. Primed TNT
-                let tnt_id = alloc();
-                game.tnts.push(PrimedTnt {
-                    attachment_lifetime: Default::default(),
-                    rotation: [0.0, 0.0],
-                    join: Default::default(),
-                    id: tnt_id,
-                    position: at,
-                    previous: at,
-                    velocity: Vec3::ZERO,
-                    fuse: 80,
-                    on_ground: true,
-                    fall_distance: 0.0,
-                    stuck: Vec3::ZERO,
-                    in_water: false,
-                    owner: None,
-                    guest: None,
-                    primer: None,
-                    no_gravity: false,
-                    power: 4.0,
-                    used_portal: false,
-                    block_state: None,
-                    ticks: 0,
-                    support: Default::default(),
-                    size_answer: None,
-                });
-                let tnt_vanilla = game.tnts.last().unwrap().vanilla_dims();
-                game.native_tnt_sizes();
-                assert_box_size(game, tnt_id, tnt_vanilla[0] * 2.0, tnt_vanilla[1] * 2.0);
-
-                // 8. Falling block
-                let falling_id = alloc();
-                let sand = game
-                    .pack
-                    .assets
-                    .registry
-                    .default_state("minecraft:sand")
-                    .unwrap();
-                game.falling.push(crate::game::FallingBlock {
-                    attachment_lifetime: Default::default(),
-                    rotation: [0.0, 0.0],
-                    join: Default::default(),
-                    id: falling_id,
-                    state: sand,
-                    start_pos: BlockPos::new(4, 70, 4),
-                    position: at,
-                    previous: at,
-                    velocity: Vec3::ZERO,
-                    age: 0,
-                    no_gravity: false,
-                    portal: Default::default(),
-                    drop_item: true,
-                    fall_distance: 0.0,
-                    on_ground: false,
-                    stuck: Vec3::ZERO,
-                    damage: Default::default(),
-                    saved: None,
-                    support: Default::default(),
-                    size_answer: None,
-                });
-                let falling_vanilla = game.falling.last().unwrap().vanilla_dims();
-                game.native_falling_sizes();
-                assert_box_size(
-                    game,
-                    falling_id,
-                    falling_vanilla[0] * 2.0,
-                    falling_vanilla[1] * 2.0,
-                );
-
-                // 9. Firework rocket
-                let rocket_id = alloc();
-                game.rockets.push(Rocket::remote(rocket_id, at, Vec3::ZERO));
-                let rocket_vanilla = game.rockets.last().unwrap().vanilla_dims();
-                game.native_rocket_sizes();
-                assert_box_size(
-                    game,
-                    rocket_id,
-                    rocket_vanilla[0] * 2.0,
-                    rocket_vanilla[1] * 2.0,
-                );
-
-                // 10. Thrown trident
-                let trident_id = alloc();
-                game.tridents
-                    .push(ThrownTrident::remote(trident_id, at, 0.0, 0.0));
-                let trident_vanilla = game.tridents.last().unwrap().vanilla_dims();
-                game.native_trident_sizes();
-                assert_box_size(
-                    game,
-                    trident_id,
-                    trident_vanilla[0] * 2.0,
-                    trident_vanilla[1] * 2.0,
-                );
-
-                // 11. Painting
-                let painting_id = alloc();
-                game.paintings.push(Painting {
-                    attachment_lifetime: Default::default(),
-                    join: Default::default(),
-                    id: painting_id,
-                    pos: [4, 70, 4],
-                    facing: 0,
-                    variant: "minecraft:kebab".into(),
-                    width: 1,
-                    height: 1,
-                    check_interval: 0,
-                    size_answer: None,
-                });
-                let painting_vanilla = game.paintings.last().unwrap().vanilla_dims();
-                game.native_painting_sizes();
-                assert_box_size(
-                    game,
-                    painting_id,
-                    painting_vanilla[0] * 2.0,
-                    painting_vanilla[1] * 2.0,
-                );
-
-                // 12. Item frame
-                let frame_id = alloc();
-                game.item_frames.push(ItemFrame {
-                    attachment_lifetime: Default::default(),
-                    join: Default::default(),
-                    id: frame_id,
-                    pos: [5, 70, 4],
-                    facing: 3,
-                    glow: false,
-                    item: None,
-                    rotation: 0,
-                    drop_chance: 1.0,
-                    fixed: false,
-                    invisible: false,
-                    check_interval: 0,
-                    custom_name: None,
-                    random: EntityRandom::own(horizon_client::random_source::entity()),
-                    size_answer: None,
-                });
-                let frame_vanilla = game.item_frames.last().unwrap().vanilla_dims();
-                game.native_item_frame_sizes();
-                assert_box_size(
-                    game,
-                    frame_id,
-                    frame_vanilla[0] * 2.0,
-                    frame_vanilla[1] * 2.0,
-                );
-
-                // 13. Cushion
-                let cushion_id = alloc();
-                game.cushions.push(Cushion {
-                    attachment_lifetime: Default::default(),
-                    join: Default::default(),
-                    id: cushion_id,
-                    position: at,
-                    pos: [4, 70, 4],
-                    yaw: 0.0,
-                    color: 0,
-                    check_interval: 0,
-                    custom_name: None,
-                    size_answer: None,
-                });
-                let cushion_vanilla = game.cushions.last().unwrap().vanilla_dims();
-                game.native_cushion_sizes();
-                let (lo, hi) = game.cushions.last().unwrap().bounds();
-                assert!(((hi[0] - lo[0]) - f64::from(cushion_vanilla[0] * 2.0)).abs() < 1e-6);
-                assert!(((hi[1] - lo[1]) - f64::from(cushion_vanilla[1] * 2.0)).abs() < 1e-6);
-            });
-        });
-    }
-}
+#[path = "entity_sizes/tests.rs"]
+mod tests;

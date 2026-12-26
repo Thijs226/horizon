@@ -75,6 +75,7 @@ impl Game<'_> {
             Some(Box::new(move |_| {
                 let _ = gone.send(json!({ "error": "the player is not here" }).to_string());
             })),
+            self.regions.abandoned.as_deref(),
         );
         true
     }
@@ -397,6 +398,7 @@ impl Game<'_> {
             .and_then(|host| host.hub.guests.iter().find(|g| g.uuid == uuid))
             .map(|g| g.conn)
         {
+            self.keep_player_spawn_loaded(conn);
             self.send_held_initial_tree(conn);
         }
         let directory = horizon_client::lan::playerdata::directory(&self.world_root);

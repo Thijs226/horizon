@@ -39,7 +39,7 @@ pub(in crate::game) fn server_sources(
     item_data: &ItemData,
     overlay: &horizon_world::loot::PackOverlay,
 ) -> std::io::Result<Arc<ResolvedSources>> {
-    server_sources_with(root, item_data, overlay, || {
+    server_sources_with(root, item_data, overlay, Default::default(), || {
         server_data_load(root, item_data)
     })
 }
@@ -48,6 +48,7 @@ fn server_sources_with(
     root: &std::path::Path,
     item_data: &ItemData,
     overlay: &horizon_world::loot::PackOverlay,
+    checked: horizon_items::recipe_sources::CheckedRecipes,
     load: impl FnOnce() -> std::io::Result<horizon_world::native_load_context::LoadContext>,
 ) -> std::io::Result<Arc<ResolvedSources>> {
     let generation = item_data.defaults().generation();
@@ -61,7 +62,7 @@ fn server_sources_with(
     }
     let context = load()?;
     let sources = Arc::new(
-        ResolvedSources::load(root, overlay, &context)
+        ResolvedSources::load_checked(root, overlay, &context, checked)
             .map_err(|error| std::io::Error::other(error.to_string()))?,
     );
     *slot = Some(ServerSources {
@@ -80,14 +81,15 @@ pub(in crate::game) fn initial_sources(
     root: &std::path::Path,
     item_data: &ItemData,
     overlay: &horizon_world::loot::PackOverlay,
+    checked: horizon_items::recipe_sources::CheckedRecipes,
 ) -> std::io::Result<Arc<ResolvedSources>> {
     use horizon_world::native_load_context::DataLoadOrigin;
     let context = item_data.context();
     if context.origin() == DataLoadOrigin::ServerDataLoad {
-        server_sources_with(root, item_data, overlay, || Ok(context.clone()))
+        server_sources_with(root, item_data, overlay, checked, || Ok(context.clone()))
     } else {
         Ok(Arc::new(
-            ResolvedSources::load(root, overlay, context)
+            ResolvedSources::load_checked(root, overlay, context, checked)
                 .map_err(|error| std::io::Error::other(error.to_string()))?,
         ))
     }
@@ -424,18 +426,20 @@ pub(in crate::game) fn preload_sync_data(item_data: &Arc<ItemData>) -> Option<Sy
 impl SyncPreload {
     /// The world is open: without packs of its own (`overlay`), what was read
     /// becomes `sync_data`'s; with them, `sync_data` loads them as before.
+    /// A failed speculative preload is not cached, so the owning startup path
+    /// can retry with current data.
     pub(in crate::game) fn adopt(self, overlay: &horizon_world::loot::PackOverlay) {
         if !overlay.is_empty() {
             return;
         }
-        if let Ok(read) = self.worker.join() {
+        if let Ok(Ok(data)) = self.worker.join() {
             let mut sync = SYNC.lock().unwrap_or_else(|e| e.into_inner());
             if !sync.world_packs && sync.data.as_ref().is_none_or(|cached| cached.with_packs) {
                 sync.data = Some(Synced {
                     root: self.root,
                     with_packs: false,
                     generation: self.generation,
-                    result: read.map(Arc::new),
+                    result: Ok(Arc::new(data)),
                 });
             }
         }
@@ -458,7 +462,32 @@ mod initial_source_tests {
         let context = LoadContext::new(DataLoadOrigin::ClientPreload, inputs, [] as [&str; 0]);
         let data = ItemData::load(root.path(), context).unwrap();
         assert!(
-            initial_sources(root.path(), &data, &horizon_world::loot::PackOverlay::NONE).is_err()
+            initial_sources(
+                root.path(),
+                &data,
+                &horizon_world::loot::PackOverlay::NONE,
+                Default::default(),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn failed_preload_is_not_cached_for_owning_startup() {
+        let root = tempfile::tempdir().unwrap();
+        let sentinel = u64::MAX;
+        let preload = SyncPreload {
+            root: root.path().to_path_buf(),
+            generation: sentinel,
+            worker: std::thread::spawn(|| Err("transient preload failure".into())),
+        };
+        preload.adopt(&horizon_world::loot::PackOverlay::NONE);
+        let sync = SYNC.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            sync.data
+                .as_ref()
+                .is_none_or(|cached| cached.generation != sentinel),
+            "a failed speculative preload must not poison SYNC cache"
         );
     }
 }

@@ -21,6 +21,10 @@ impl std::ops::Deref for Revised {
 }
 
 impl Revised {
+    pub(super) fn trim(&mut self) {
+        horizon_core::room::map(&mut self.map);
+        horizon_core::room::map(&mut self.revisions);
+    }
     fn touch(&mut self, pos: Pos) {
         self.revisions.insert(pos, next_token());
     }
@@ -97,6 +101,10 @@ impl Revised {
     }
     pub(super) fn reserve(&mut self, n: usize) {
         self.map.reserve(n);
+    }
+    pub(super) fn shrink_to_fit(&mut self) {
+        self.map.shrink_to_fit();
+        self.revisions.shrink_to_fit();
     }
     /// Takes the block entity at `pos` out with its revision, for another store ([`Self::put`]): a region's
     /// lend and take-back move block entities without changing them.

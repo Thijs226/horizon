@@ -453,8 +453,7 @@ pub(super) fn place_turning(
     let mut turn: Option<Mat4> = None;
     let mut next = spins.iter().peekable();
     for (i, v) in vertices.iter().enumerate() {
-        while let Some((start, spin)) = next.next_if(|(start, _)| *start <= i) {
-            let _ = start;
+        while let Some((_, spin)) = next.next_if(|(start, _)| *start <= i) {
             turn = spin.map(|s| s.turn(time));
         }
         let mut v = *v;
@@ -2161,8 +2160,10 @@ fn part_transform(part: &ModelPart) -> Mat4 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{host::draw::GameBlockEntityDrawContext, minecarts::PreparedModelFace};
     use super::*;
     use horizon_client::containers::{ModBlockEntity, ModBlockEntityFields};
+    use mod_api::BlockEntityDrawContext;
 
     fn draw() -> BlockEntityDraw {
         BlockEntityDraw {
@@ -2414,7 +2415,7 @@ mod tests {
 
     #[test]
     fn prepared_faces_transform_and_preserve_tint_and_emission() {
-        use super::super::minecarts::{PreparedModelFace, emit_model_faces};
+        use super::super::minecarts::emit_model_faces;
         let mut quad = bake_flat_face(
             [0.0; 3],
             [16.0; 3],
@@ -2464,7 +2465,10 @@ mod tests {
                 assert!((v.pos[axis] - positions[i % 4][axis]).abs() < 0.00001);
             }
             assert_eq!(v.uv, uvs[i % 4]);
-            assert_eq!(v.normal, [-127, 0, 0, 127]);
+            assert_eq!(
+                v.normal,
+                [-127, 0, 0, horizon_client::mesher::SHADED_CULL_W]
+            );
             assert_eq!(v.light, 0xC030);
             assert_eq!(v.color, if i < 4 { 0xFF563412 } else { 0xFF20_4080 });
         }
@@ -2497,7 +2501,7 @@ mod tests {
 
     #[test]
     fn prepared_models_stay_ordered_and_cpu_inside_the_block_span() {
-        use super::super::minecarts::{PreparedModelFace, emit_model_faces};
+        use super::super::minecarts::emit_model_faces;
         let mut quad = bake_flat_face(
             [0.0; 3],
             [16.0; 3],
@@ -2646,7 +2650,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_full_instance_buffer_bakes_the_tail_after_the_cut() {
-        use super::super::minecarts::PreparedModelFace;
         use horizon_client::gfx::cap_prepared_instance_slots;
         struct Reset;
         impl Drop for Reset {
@@ -2756,7 +2759,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn prepared_instance_matches_cpu_pixels() {
-        use glam::DVec3;
         use horizon_client::gfx::fail_next_prepared_upload;
         use mod_api::__private::game::Fields;
         let _fixture =
@@ -2880,9 +2882,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn resolved_model_draws_and_resource_replacement_invalidates_it() {
-        use super::super::host::draw::GameBlockEntityDrawContext;
-        use mod_api::BlockEntityDrawContext;
-
         let _fixture =
             horizon_client::models::standalone_fixture(vec!["minecraft:block/grass_block".into()]);
         super::super::native_entity_refs::tests::with_client_game(|game| {
@@ -2962,14 +2961,8 @@ mod tests {
             let mut emitted = Vec::new();
             super::super::minecarts::emit_model_faces(
                 [
-                    (
-                        super::super::minecarts::PreparedModelFace::new(&tinted, sprite),
-                        0x2030,
-                    ),
-                    (
-                        super::super::minecarts::PreparedModelFace::new(&plain, sprite),
-                        0x2030,
-                    ),
+                    (PreparedModelFace::new(&tinted, sprite), 0x2030),
+                    (PreparedModelFace::new(&plain, sprite), 0x2030),
                 ],
                 Mat4::IDENTITY,
                 true,
@@ -3089,12 +3082,9 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn model_tint_alpha_agrees_on_keep_deferred_and_batch() {
-        use super::super::host::draw::{GameBlockEntityDrawContext, GameWorldDrawContext};
+        use super::super::host::draw::GameWorldDrawContext;
         use horizon_client::gfx::entity_pixel_test::{self, PreparedInstanceDraw};
-        use mod_api::{
-            BlockEntityDrawContext, Identifier, LightCoords, ModelInstance, Overlay,
-            WorldDrawContext,
-        };
+        use mod_api::{LightCoords, ModelInstance, Overlay, WorldDrawContext};
         struct Restore;
         impl Drop for Restore {
             fn drop(&mut self) {
@@ -3257,10 +3247,10 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_pack_shades_batch_and_per_copy_models_with_one_program() {
-        use super::super::host::draw::{GameBlockEntityDrawContext, GameWorldDrawContext};
+        use super::super::host::draw::GameWorldDrawContext;
         use horizon_client::gfx::entity_pixel_test::{self, PACK_COLOURS};
-        use mod_api::{BlockEntityDrawContext, LightCoords, ModelInstance, Overlay};
-        use mod_api::{Identifier, WorldDrawContext};
+        use mod_api::WorldDrawContext;
+        use mod_api::{LightCoords, ModelInstance, Overlay};
         let _fixture =
             horizon_client::models::standalone_fixture(vec!["minecraft:block/grass_block".into()]);
         super::super::native_entity_refs::tests::with_client_game(|game| {
@@ -3417,9 +3407,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn text_lays_glyphs_out_under_the_pose_in_the_frames_light() {
-        use super::super::host::draw::GameBlockEntityDrawContext;
-        use mod_api::BlockEntityDrawContext;
-
         super::super::native_entity_refs::tests::with_game(|game| {
             // The server fixture only measures fonts; this test needs drawable glyphs.
             game.gui.atlas = horizon_client::hud::HudAtlas::build(
@@ -3510,9 +3497,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn fractional_text_advance_rounds_up_for_drawing_and_measurement() {
-        use super::super::host::draw::GameBlockEntityDrawContext;
         use horizon_assets::resource_source::{Resource, ResourceSource};
-        use mod_api::BlockEntityDrawContext;
         super::super::native_entity_refs::tests::with_game(|game| {
             let source = ResourceSource::indexed(std::collections::BTreeMap::from([(
                 "assets/minecraft/font/default.json".into(),
@@ -3603,9 +3588,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_mod_built_cube_face_draws_in_its_sprite() {
-        use super::super::host::draw::GameBlockEntityDrawContext;
-        use mod_api::BlockEntityDrawContext;
-
         super::super::native_entity_refs::tests::with_game(|game| {
             // A server-side game holds only the font, so the sprite is given its place.
             game.gui
@@ -3862,7 +3844,7 @@ mod tests {
             let quad = block_face(direction);
             let start = draw.vertices.len();
             if model {
-                let face = super::super::minecarts::PreparedModelFace::new(&quad, sprite());
+                let face = PreparedModelFace::new(&quad, sprite());
                 super::super::minecarts::emit_model_faces(
                     [(face, draw.light)],
                     draw.pose(),
@@ -3898,16 +3880,26 @@ mod tests {
         }
         let mut model = draw();
         six_faces(&mut model, true);
-        assert!(model.vertices.iter().all(|v| v.normal[3] == 127));
+        assert!(
+            model
+                .vertices
+                .iter()
+                .all(|v| horizon_client::mesher::culls_back(v.normal)),
+            "block model faces cull their back faces"
+        );
 
         let mut unshaded = draw();
         unshaded.shade = false;
         six_faces(&mut unshaded, false);
         six_faces(&mut unshaded, true);
         assert_eq!(unshaded.vertices.len(), 48);
-        for v in &unshaded.vertices {
+        for (i, v) in unshaded.vertices.iter().enumerate() {
             assert_eq!(v.color, u32::MAX);
-            assert_eq!(v.normal[3], 0, "no direction shading in the shader");
+            assert_eq!(
+                v.normal[3],
+                if i < 24 { 0 } else { 1 },
+                "no direction shading; model faces stay culled with the baked colour"
+            );
             assert_eq!(v.light, 0xF0F0);
         }
         // The model faces keep their outward normal for a shader pack's own lighting.
@@ -3945,7 +3937,7 @@ mod tests {
                     let quad = block_face(direction);
                     d.vertices.clear();
                     if model {
-                        let face = super::super::minecarts::PreparedModelFace::new(&quad, full);
+                        let face = PreparedModelFace::new(&quad, full);
                         super::super::minecarts::emit_model_faces(
                             [(face, d.light)],
                             Mat4::IDENTITY,
@@ -4458,9 +4450,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn draw_block_draws_special_renderer_blocks_with_default_data() {
-        use super::super::host::draw::GameBlockEntityDrawContext;
-        use mod_api::BlockEntityDrawContext;
-
         super::super::native_entity_refs::tests::with_client_game(|game| {
             game.gui.atlas = horizon_client::hud::HudAtlas::build(
                 &horizon_assets::resource_source::ResourceSource::directory(
@@ -4732,7 +4721,6 @@ mod tests {
 
     #[test]
     fn prepared_model_gpu_vertex_encodes_baked_face_color() {
-        use super::super::minecarts::PreparedModelFace;
         let mut quad = bake_flat_face(
             [0.0; 3],
             [16.0; 3],

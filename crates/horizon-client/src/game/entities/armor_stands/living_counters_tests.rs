@@ -71,7 +71,10 @@ fn a_stand_advances_its_living_counters_and_rests_when_they_settle() {
     game.tick_armor_stands().unwrap();
     assert_eq!(counters(&game, 0), (1, 300, 6.5, false));
     let saved = saved_tag(&game, 0);
-    assert_eq!(saved.get("HurtTime"), Some(&horizon_core::nbt::Tag::Short(1)));
+    assert_eq!(
+        saved.get("HurtTime"),
+        Some(&horizon_core::nbt::Tag::Short(1))
+    );
     assert_eq!(saved.get("Air"), Some(&horizon_core::nbt::Tag::Short(300)));
     assert_eq!(
         saved.get("AbsorptionAmount"),
@@ -116,7 +119,10 @@ fn a_fall_flying_stand_counts_glide_ticks_until_it_cannot_glide() {
         vec![(8.5, true, 1), (10.5, false, 0)],
         "the elytra stand glides on; the bare one stops at once"
     );
-    assert!(game.armor_stands[0].rest.is_none(), "a gliding stand never rests");
+    assert!(
+        game.armor_stands[0].rest.is_none(),
+        "a gliding stand never rests"
+    );
     game.tick_armor_stands().unwrap();
     assert_eq!(glide(&game), vec![(8.5, true, 2), (10.5, false, 0)]);
     let gliding_saved = saved_tag(&game, 0);
@@ -165,8 +171,14 @@ fn a_dying_stand_does_not_refill_air() {
     }
     let saved = saved_tag(&game, 0);
     assert_eq!(saved.get("Air"), Some(&horizon_core::nbt::Tag::Short(100)));
-    assert_eq!(saved.get("DeathTime"), Some(&horizon_core::nbt::Tag::Short(3)));
-    assert_eq!(saved.get("HurtTime"), Some(&horizon_core::nbt::Tag::Short(0)));
+    assert_eq!(
+        saved.get("DeathTime"),
+        Some(&horizon_core::nbt::Tag::Short(3))
+    );
+    assert_eq!(
+        saved.get("HurtTime"),
+        Some(&horizon_core::nbt::Tag::Short(0))
+    );
 }
 
 /// `PortalCooldown` lives in the portal pass's state, not on the stand:
@@ -191,11 +203,85 @@ fn a_stand_portal_cooldown_ticks_in_the_portal_pass() {
     };
     let said = get(&mut game);
     assert!(said.ends_with(": 3"), "summon restored it: {said}");
-    game.handle_entity_portals();
+    game.handle_vehicle_portals();
     let said = get(&mut game);
     assert!(said.ends_with(": 2"), "one portal pass: {said}");
-    game.handle_entity_portals();
-    game.handle_entity_portals();
+    game.handle_vehicle_portals();
+    game.handle_vehicle_portals();
     let said = get(&mut game);
     assert!(said.ends_with(": 0"), "spent: {said}");
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_stand_freezes_before_the_effect_expires_then_thaws() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    assert!(game.run_command(
+        r#"summon armor_stand 8.5 200 8.5 {TicksFrozen:4,active_effects:[{id:"minecraft:freezing",duration:2}]}"#
+    ));
+    for expected in [5, 4, 2, 0] {
+        game.tick_armor_stands().unwrap();
+        let saved = saved_tag(&game, 0);
+        assert_eq!(crate::game::boats::saved_ticks_frozen(&saved), expected);
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_capped_stand_resting_with_endless_freezing_wakes_when_cleared() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    assert!(game.run_command(
+        r#"summon armor_stand 8.5 200 8.5 {NoGravity:1b,TicksFrozen:140,active_effects:[{id:"minecraft:freezing",duration:-1}]}"#
+    ));
+    // The first tick creates the stand's movement_speed attribute instance.
+    // Settle that unrelated initialization before checking the freeze rest path.
+    game.tick_armor_stands().unwrap();
+    assert_eq!(
+        crate::game::boats::saved_ticks_frozen(&saved_tag(&game, 0)),
+        140
+    );
+    assert!(game.armor_stands[0].rest.is_none());
+    game.armor_stands[0].sync_dirty = false;
+    for _ in 0..100 {
+        game.tick_armor_stands().unwrap();
+        assert_eq!(
+            crate::game::boats::saved_ticks_frozen(&saved_tag(&game, 0)),
+            140
+        );
+        assert!(game.armor_stands[0].rest.is_none());
+    }
+    assert!(
+        game.run_command("effect clear @e[type=minecraft:armor_stand,limit=1] minecraft:freezing")
+    );
+    game.armor_stands[0].sync_dirty = false;
+    game.tick_armor_stands().unwrap();
+    assert_eq!(
+        crate::game::boats::saved_ticks_frozen(&saved_tag(&game, 0)),
+        138
+    );
+    assert!(game.armor_stands[0].rest.is_none());
+    assert!(game.armor_stands[0].sync_dirty);
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_stand_thaws_when_its_type_becomes_immune_to_freezing() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    assert!(game.run_command(
+        r#"summon armor_stand 8.5 200 8.5 {TicksFrozen:4,active_effects:[{id:"minecraft:freezing",duration:2}]}"#
+    ));
+    let mut items = game.items().clone();
+    std::sync::Arc::make_mut(&mut items.entity_type_tags).insert(
+        "minecraft:immune_to_freezing".into(),
+        ["minecraft:armor_stand".to_owned()].into(),
+    );
+    game.server_items = Some(std::sync::Arc::new(items));
+    game.tick_armor_stands().unwrap();
+    assert_eq!(
+        crate::game::boats::saved_ticks_frozen(&saved_tag(&game, 0)),
+        2
+    );
 }

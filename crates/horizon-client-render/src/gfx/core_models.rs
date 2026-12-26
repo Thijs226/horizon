@@ -55,6 +55,25 @@ const ENTITY: Glue = Glue {
     vertex_id: "int(gl_VertexIndex)",
 };
 
+/// `ItemFeatureRenderer` in the level (`RenderPipelines.ITEM_CUTOUT`): the quad's posed
+/// position, normal and tint before the cardinal shade, with UVs in the atlas the shader
+/// samples. `WorldSink` keeps the shade it baked into the colour in `glint_uv.x`.
+const ITEM_WORLD: Glue = Glue {
+    inputs: INPUTS,
+    prelude: "layout(location=0) in vec3 hz_pos;
+              layout(location=1) in vec2 hz_uv;
+              layout(location=2) in uint hz_layer;
+              layout(location=3) in vec4 hz_tint;
+              layout(location=4) in uvec4 hz_light;
+              layout(location=5) in vec4 hz_normal;
+              layout(location=6) in vec2 hz_item;",
+    setup: "Position = hz_pos; Normal = hz_normal.xyz; UV0 = hz_uv;
+            Color = vec4(min(hz_tint.rgb / max(hz_item.x, 1.0 / 255.0), vec3(1.0)), hz_tint.a);
+            UV1 = ivec2(0, 10); UV2 = ivec2(hz_light.y, hz_light.x);",
+    finish: "",
+    vertex_id: "int(gl_VertexIndex)",
+};
+
 const WORLD_COLOR: FragmentGlue = FragmentGlue {
     prelude: "layout(std140,set=0,binding=10) uniform HorizonModelFrame { vec4 hz_frame; };",
     // An `Rgba16Float` frame holds at most 65504; neither branch writes a negative colour.
@@ -64,14 +83,34 @@ const WORLD_COLOR: FragmentGlue = FragmentGlue {
 #[derive(Default)]
 pub struct ModelShaders {
     pub(crate) item: Option<CoreProgram>,
+    world_item: Option<CoreProgram>,
     entity: Option<CoreProgram>,
     entity_cull: Option<CoreProgram>,
 }
 
 impl ModelShaders {
+    /// Whether a pack's `core/item` draws items in the level: `WorldSink` then tags the quads
+    /// it can hand over.
+    pub(crate) fn has_world_item(&self) -> bool {
+        self.world_item.is_some()
+    }
+
+    /// Whether a pack's `core/entity` draws entity models in the level.
+    pub(crate) fn has_entity(&self) -> bool {
+        self.entity.is_some() || self.entity_cull.is_some()
+    }
+
     pub(crate) fn load(root: &ResourceSource, defaults: &ResourceSource) -> Self {
         Self {
             item: load(root, defaults, "item", &["ALPHA_CUTOUT 0.1"], &ITEM, None),
+            world_item: load(
+                root,
+                defaults,
+                "item",
+                &["ALPHA_CUTOUT 0.1"],
+                &ITEM_WORLD,
+                Some(&WORLD_COLOR),
+            ),
             entity: load(
                 root,
                 defaults,
@@ -95,7 +134,7 @@ impl ModelShaders {
 /// `ShaderManager.CompilationCache.getOrCompilePipeline`: both winning stages and their
 /// imports come from the same generation. A resolved index's omissions are pack filters;
 /// reading its underlay for a missing stage or include would undo those filters.
-fn load(
+pub(crate) fn load(
     root: &ResourceSource,
     defaults: &ResourceSource,
     name: &str,
@@ -209,7 +248,7 @@ fn uniform_entry(binding: u32, size: u64) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn material_sampler(device: &wgpu::Device, flags: TextureFlags) -> wgpu::Sampler {
+pub(crate) fn material_sampler(device: &wgpu::Device, flags: TextureFlags) -> wgpu::Sampler {
     let address = if flags.clamp {
         wgpu::AddressMode::ClampToEdge
     } else {
@@ -249,6 +288,20 @@ pub(crate) fn texture(
         view_formats: &[],
         texture_binding_view_dimension: None,
     })
+}
+
+/// Creates a 2D RGBA8 texture while catching out-of-memory and validation failures
+/// before callers invoke `create_view` or copy into an invalid handle.
+fn try_texture(device: &wgpu::Device, label: &str, size: [u32; 2]) -> Option<wgpu::Texture> {
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let tex = texture(device, label, size);
+    let oom_err = pollster::block_on(oom.pop());
+    let validation_err = pollster::block_on(validation.pop());
+    if oom_err.is_some() || validation_err.is_some() {
+        return None;
+    }
+    Some(tex)
 }
 
 /// `OverlayTexture`'s neutral and hurt rows are material inputs, not the diffuse texture.
@@ -631,12 +684,29 @@ struct Variant {
 
 struct Material {
     groups: [Option<wgpu::BindGroup>; 2],
+    /// A downloaded skin's atlas slot (`hud::SKIN_SLOTS`), which takes another skin at run
+    /// time: its rect and the image a frame that draws it copies the slot into.
+    slot: Option<(Rect, wgpu::Texture)>,
+}
+
+/// What draws a run of the entity geometry: Horizon's own pipeline, the pack's `core/entity`
+/// with an entity image (its key and cull variant), or its `core/item` (cull variant).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Run {
+    Native,
+    Entity([u32; 2], usize),
+    Item(usize),
 }
 
 pub(super) struct World {
     variants: [Option<Variant>; 2],
     materials: HashMap<[u32; 2], Material>,
-    runs: Vec<(Range<u32>, Option<([u32; 2], usize)>)>,
+    /// `core/item` over the whole atlas, which `WorldSink`'s UVs index, without and with
+    /// back-face culling.
+    items: [Option<(Variant, wgpu::BindGroup)>; 2],
+    runs: Vec<(Range<u32>, Run)>,
+    /// The atlas the materials come from.
+    source: wgpu::Texture,
 }
 
 fn ordinary(layer: u32) -> bool {
@@ -674,7 +744,46 @@ impl World {
                 pipeline,
             })
         });
-        if variants.iter().all(Option::is_none) {
+        let atlas_view = source.create_view(&Default::default());
+        let atlas_sampler = material_sampler(
+            device,
+            TextureFlags {
+                clamp: true,
+                blur: false,
+            },
+        );
+        let items = std::array::from_fn(|i| {
+            let program = shaders.world_item.as_ref()?;
+            let resources = Resources::new(device, queue, program, true);
+            let pipeline = resources.pipeline(
+                device,
+                program,
+                format,
+                wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<super::Vertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &super::ENTITY_ATTRIBUTES,
+                },
+                i != 0,
+                false,
+            )?;
+            let group = resources.group(
+                device,
+                &atlas_view,
+                &atlas_sampler,
+                lightmap,
+                Some([0.0, 0.0, 1.0, 1.0]),
+                0,
+            );
+            Some((
+                Variant {
+                    resources,
+                    pipeline,
+                },
+                group,
+            ))
+        });
+        if variants.iter().all(Option::is_none) && items.iter().all(Option::is_none) {
             return None;
         }
         let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -682,9 +791,11 @@ impl World {
             label: Some("Core entity textures"),
         });
         let mut materials = HashMap::new();
-        for (name, &rect) in &atlas.sprites {
+        let entities = variants.iter().any(Option::is_some);
+        for (name, &rect) in atlas.sprites.iter().filter(|_| entities) {
             let path = name.split_once(':').map_or(name.as_str(), |(_, p)| p);
-            if !(path.starts_with("entity/") || path.starts_with("skins/")) {
+            let slot = path.starts_with("horizon/skin");
+            if !(path.starts_with("entity/") || path.starts_with("skins/") || slot) {
                 continue;
             }
             let size = (atlas.width, atlas.height);
@@ -692,7 +803,10 @@ impl World {
             if w == 0 || h == 0 {
                 continue;
             }
-            let t = texture(device, "Core entity material", [w, h]);
+            let Some(t) = try_texture(device, "Core entity material", [w, h]) else {
+                let _ = pollster::block_on(oom.pop());
+                return None;
+            };
             copy_sprite(&mut encoder, source, rect, &t, [0, 0]);
             let view = t.create_view(&Default::default());
             let sampler =
@@ -704,7 +818,8 @@ impl World {
                         .group(device, &view, &sampler, lightmap, Some(bounds), 0)
                 })
             });
-            materials.insert(key([rect.u0, rect.v0]), Material { groups });
+            let slot = slot.then_some((rect, t));
+            materials.insert(key([rect.u0, rect.v0]), Material { groups, slot });
         }
         queue.submit([encoder.finish()]);
         if pollster::block_on(oom.pop()).is_some() {
@@ -713,19 +828,23 @@ impl World {
         Some(Self {
             variants,
             materials,
+            items,
             runs: Vec::new(),
+            source: source.clone(),
         })
     }
 
     pub(super) fn prepare(
         &mut self,
         queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
         uniforms: &Uniforms,
         skin: Option<&super::entity_skin::SkinFrame>,
         posed: u32,
         cpu: &[super::Vertex],
     ) {
-        for variant in self.variants.iter().flatten() {
+        let item_variants = self.items.iter().flatten().map(|(variant, _)| variant);
+        for variant in self.variants.iter().flatten().chain(item_variants) {
             queue.write_buffer(&variant.resources.uniform, 0, uniforms.bytes());
         }
         self.runs.clear();
@@ -733,7 +852,7 @@ impl World {
             let index = usize::from(cull);
             let id = key(uv);
             self.materials.get(&id)?.groups[index].as_ref()?;
-            Some((id, index))
+            Some(Run::Entity(id, index))
         };
         if let Some(skin) = skin.filter(|_| posed != 0) {
             for job in &skin.jobs {
@@ -744,20 +863,36 @@ impl World {
                 push_run(
                     &mut self.runs,
                     job.dst / 4..(job.dst + job.count) / 4,
-                    material,
+                    material.unwrap_or(Run::Native),
                 );
             }
         }
         for (i, quad) in cpu.as_chunks::<4>().0.iter().enumerate() {
             let v = &quad[0];
             let [u, tagged_v] = v.glint_uv;
-            let material = (tagged_v.is_sign_negative()
-                && ordinary(v.layer)
-                && v.normal[3].unsigned_abs() >= 126)
-                .then(|| lookup([u, -tagged_v], v.normal[3] == -126))
-                .flatten();
+            let material = if tagged_v == super::CORE_ITEM_QUAD && v.layer == 0 {
+                // WorldSink's plain item quad: w is 0, or CULL_BACK's 1 for a culling one.
+                let index = usize::from(v.normal[3] != 0);
+                self.items[index].as_ref().map(|_| Run::Item(index))
+            } else {
+                (tagged_v.is_sign_negative()
+                    && ordinary(v.layer)
+                    && v.normal[3].unsigned_abs() >= 126)
+                    .then(|| lookup([u, -tagged_v], v.normal[3] == -126))
+                    .flatten()
+            };
             let q = posed / 4 + i as u32;
-            push_run(&mut self.runs, q..q + 1, material);
+            push_run(&mut self.runs, q..q + 1, material.unwrap_or(Run::Native));
+        }
+        // A skin slot holds whichever skin took it last: copy the ones drawn this frame.
+        let mut copied = std::collections::HashSet::new();
+        for (_, run) in &self.runs {
+            if let Run::Entity(id, _) = run
+                && copied.insert(*id)
+                && let Some((rect, image)) = &self.materials[id].slot
+            {
+                copy_sprite(encoder, &self.source, *rect, image, [0, 0]);
+            }
         }
     }
 
@@ -784,11 +919,16 @@ impl World {
                 continue;
             }
             match material {
-                Some((key, i)) => {
+                Run::Entity(key, i) => {
                     pass.set_pipeline(self.variants[*i].as_ref().unwrap().pipeline.get(false));
                     pass.set_bind_group(0, self.materials[key].groups[*i].as_ref().unwrap(), &[]);
                 }
-                None => {
+                Run::Item(i) => {
+                    let (variant, items) = self.items[*i].as_ref().unwrap();
+                    pass.set_pipeline(variant.pipeline.get(false));
+                    pass.set_bind_group(0, items, &[]);
+                }
+                Run::Native => {
                     pass.set_pipeline(native);
                     pass.set_bind_group(0, group, &[]);
                 }
@@ -851,7 +991,6 @@ pub(crate) struct Gui {
 impl Gui {
     /// `Sheets.cutoutItemSheet`: bind the stitched items image, not the GUI texture or an
     /// isolated sprite. Share the current sprite uploads with that sheet for animated icons.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -878,8 +1017,8 @@ impl Gui {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &wgpu::vertex_attr_array![0=>Float32x2,1=>Float32x2,2=>Unorm8x4,3=>Float32,4=>Float32x2],
         }, false, coverage)?;
+        let sheet = try_texture(device, "Core item sheet", size)?;
         let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let sheet = texture(device, "Core item sheet", size);
         let sampler = material_sampler(
             device,
             TextureFlags {
@@ -1157,5 +1296,16 @@ mod tests {
         )
         .validate(&stripped_extra)
         .expect("validate stripped with extra output");
+    }
+
+    #[test]
+    fn try_texture_returns_none_instead_of_panicking_on_invalid_size() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((_adapter, device, _queue)) = crate::gfx::test_gpu::optional_device() else {
+            return;
+        };
+        let too_large = device.limits().max_texture_dimension_2d.saturating_add(1);
+        assert!(try_texture(&device, "Oversized core item sheet", [too_large, 16]).is_none());
+        assert!(try_texture(&device, "Zero core item sheet", [0, 16]).is_none());
     }
 }

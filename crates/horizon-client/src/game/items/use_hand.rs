@@ -276,7 +276,9 @@ impl Game<'_> {
                     && empty_template_ran
                     && branch == UseBranch::WithoutItem
                     && self.hand == Hand::Main
-                    && self.mod_menu_at((hit.pos[0], hit.pos[1], hit.pos[2])).is_some()
+                    && self
+                        .mod_menu_at((hit.pos[0], hit.pos[1], hit.pos[2]))
+                        .is_some()
                 {
                     self.open_block_effect_menu(hit.pos);
                     result = InteractionResult::Success;
@@ -575,9 +577,21 @@ impl Game<'_> {
             let name = self.acting_player_name().to_owned();
             let (hand, mut cancel) = (self.hand, false);
             self.native_arrow_nock(player, &name, &stack, hand, has_ammo, &mut cancel);
-            if has_ammo && !cancel {
-                self.start_using_item();
+            if cancel {
+                // `ArrowNockEvent` cancelled: fail the use, as the hook's
+                // contract promises, not a consuming success. FAIL does not
+                // consume the action, so the other hand still gets its turn
+                // (as the remote prediction already models it).
+                self.use_failed = true;
+                return Ok(false);
             }
+            if !has_ammo {
+                // `BowItem.use` FAIL: no use starts and nothing is consumed,
+                // and the other hand gets its turn.
+                self.use_failed = true;
+                return Ok(false);
+            }
+            self.start_using_item();
             return Ok(true);
         }
         // Block foods attempt placement before starting consumption.
@@ -763,7 +777,9 @@ impl Game<'_> {
                 .lan
                 .as_ref()
                 .is_some_and(|host| host.hub.provenance_on())
-            && super::storage::is_shulker_box(&stack.item)
+            && self.res.behaviours().is_shulker_box(state)
+            // Another item placing this block is consumed like any other.
+            && stack.item == self.res.facts().get(state).item
             && let Some(held) = self
                 .stack_in(source_slot)
                 .filter(|held| held.count == 1 && held.item == stack.item)
@@ -977,7 +993,7 @@ impl Game<'_> {
         let ammo_use = if self.creative || count == 0 {
             0
         } else {
-            self.process_ammo_use(stack, &ammo.item)
+            self.process_ammo_use(stack, &ammo)
         };
         let ammo_count = i32::try_from(ammo.count).unwrap_or(i32::MAX);
         let first_empty = ammo_use < 0 || ammo_use > ammo_count;
@@ -1025,8 +1041,6 @@ impl Game<'_> {
                 p,
                 Some(horizon_client::mobs::Who::Player),
             );
-            // AbstractArrow's constructor asks the weapon for its piercing count.
-            let pierce = self.bow_pierce(stack, &ammo);
             // ProjectileWeaponItem.useAmmo: an amount of 0 (creative, or
             // Infinity's `ammo_use` set 0 for this ammo) draws the arrow
             // intangible, so it is CREATIVE_ONLY; the extra arrows of a
@@ -1041,6 +1055,9 @@ impl Game<'_> {
                 },
                 intangible,
             );
+            // AbstractArrow's constructor asks the weapon for its piercing count,
+            // with one of the drawn arrows as the ammo (`ArrowItem.createArrow`).
+            let pierce = self.bow_pierce(stack, &Self::one_of(&drawn));
             if let Some(a) = arrow.arrow.as_mut() {
                 a.set_item(&drawn);
                 a.set_owner(Some(horizon_client::mobs::Who::Player));
@@ -1095,7 +1112,9 @@ impl Game<'_> {
         // negative amount's split grew the stack by |amount| — except
         // i32::MIN, whose wrapping negation in vanilla `grow(-amount)`
         // stays i32::MIN and empties the stack instead.
-        if !self.creative && let Some(i) = arrow_slot {
+        if !self.creative
+            && let Some(i) = arrow_slot
+        {
             let cell = self.stack_in_mut(i);
             if let Some(s) = cell.as_mut() {
                 if ammo_use > 0 && !first_empty {
@@ -1167,7 +1186,7 @@ impl Game<'_> {
     /// `projectile_piercing` (Piercing, one entity per level).
     fn bow_pierce(&mut self, weapon: &ItemStack, ammo: &ItemStack) -> u8 {
         let ctx = horizon_client::enchant::EffectContext {
-            tool: Some(&ammo.item),
+            tool: Some(ammo),
             items: Some(world_items!(self)),
             ..Default::default()
         };

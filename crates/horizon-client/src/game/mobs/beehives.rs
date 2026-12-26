@@ -66,9 +66,7 @@ impl HiveHost for GameHive<'_, '_> {
         let kind = horizon_client::entity_nbt::kind(tag)?;
         if !self
             .game
-            .res
-            .mob_data()
-            .entity_has("minecraft:beehive_inhabitors", &kind)
+            .entity_type_is("minecraft:beehive_inhabitors", &kind)
         {
             return None;
         }
@@ -381,6 +379,7 @@ impl Game<'_> {
                 "minecraft:harvest/beehive",
                 "minecraft:harvest/beehive",
                 Some(held),
+                pos.map(|c| f64::from(c) + 0.5),
             ) {
                 self.pop_resource(pos, stack);
             }

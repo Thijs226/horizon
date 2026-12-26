@@ -29,7 +29,8 @@ reason is `resources` or `game-boot` and every `harness`, `needs`, `needs-plain`
 tests it left out. The tests left out run nowhere until a machine with the data runs the shards without the flag.
 
 A row marked `daily` (`PACKAGE TEST TARGET daily REASON`, in `daily-<package>.txt`) is a test moved out of
-`verify` into the daily run with `#[ignore = "daily"]` (tools/ci/move_to_daily.py): not a known failure, it must
+`verify` into the daily run with `#[ignore = "daily"]` (tools/ci/move_to_daily.py; horizon-client's run every night,
+each in its own process: tools/ci/daily_each.py): not a known failure, it must
 pass, and its row must name a test that still runs. A package's shard runs the daily rows of the targets it
 already runs (its library; every target for the packages in INTEGRATION_TESTS); the shard `daily-rows`
 (tools/ci/ignored_shards.py; `daily-rows-launcher` for the launcher's) runs every other daily row, one `cargo test -p PACKAGE TARGET -- --ignored --exact
@@ -41,7 +42,7 @@ own lockfile (`--locked`).
 renamed test would otherwise match nothing and pass. Every test runs, then the step fails if any did.
 `--daily-tests PACKAGE TARGET` prints the tests one target's daily rows list, one per line (the Windows daily job
 runs horizon-mod-package's with `-- --ignored --exact`).
-`--report FILE` also writes the run's verdict as JSON for the daily run's summary (tools/ci/daily_summary.py): each
+`--report FILE` also writes the run's verdict as JSON: each
 problem's package, test identity, kind, panic location and policy file, the tests that passed, and the runs that
 did not complete with why (stopped()). It is written before each run too, naming that run as in progress, so a job
 stopped at its time limit still leaves one. It holds only names and numbers this script prints anyway, never test
@@ -85,6 +86,8 @@ POLICY_PATH = "tools/ci/ignored-tests"  # as messages name it
 RETIRED = Path(__file__).with_name("ignored-tests-known-failures.txt")
 RESULT = re.compile(r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED)$")
 SUMMARY = re.compile(r"^test result: \S+\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured;")
+NEEDS_PASSED = re.compile(r"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; "
+                          r"\d+ filtered out; finished in \d+(?:\.\d+)?s")
 # Cargo's line as a test executable starts: `Running unittests src/lib.rs (…)`, `Running tests/x.rs (…)`, or a
 # target whose source lives in another package's folder (`Running ../horizon-client/tests/lan_bot.rs (…)`).
 TARGET = re.compile(r"^\s+Running (?:unittests )?\S+ \(")
@@ -105,7 +108,7 @@ LEG = re.compile(r"^(?P<package>[^#]+)#(?P<number>\d+)of(?P<count>\d+)$")
 LISTED = re.compile(r"^(\S+): test$")
 # A daily row's TARGET: the library, or one binary or integration test (cargo's --bin NAME, --test NAME).
 DAILY_TARGET = re.compile(r"^(?:lib|(?:bin|test):[\w-]+)$")
-# Why a test is a daily test (CONTRIBUTING.md "CI tiers"): slower than 2 s, or what it needs.
+# Why a test is a daily test (ignored-tests/README.md): slower than 2 s, or what it needs.
 DAILY_REASONS = ("slow", "game-boot", "resources", "child-process", "network", "wasm-fixture")
 # Who runs a `manual` row's test, never the daily shards: a person, its parent test (a child process it starts), or
 # a workflow of .github/workflows/ by file name.
@@ -228,7 +231,7 @@ def listed_entries():
     rows = []
     for path in sorted(POLICY.glob("*.txt")):
         file = f"{POLICY_PATH}/{path.name}"
-        for number, text in enumerate(path.read_text().splitlines(), 1):
+        for number, text in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             line = text.split(" # ", 1)[0].split()
             if not line or line[0].startswith("#"):
                 continue
@@ -359,13 +362,23 @@ def run_one_process_each(variable, jobs=None, report=None):
         # afterwards, and the 16 MiB minimum thread stack), keeping the
         # required harness variable itself.
         with scratch_env() as env:
+            # Keep libtest's complete parent result record: uncaptured test output can
+            # split it or expose a nested test process with the same exact identity.
+            env.pop("RUST_TEST_NOCAPTURE", None)
             process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                       errors="replace", env=env)
-            passed = False
+                                       encoding="utf-8", errors="replace", env=env)
+            selected = command[-1]
+            selected_status, last = None, ""
             for line in process.stdout:
                 print(line, end="", flush=True)
-                passed |= line.startswith("test result: ok. 1 passed;")
-            if process.wait() or not passed:
+                text = line.rstrip("\r\n")
+                if text.strip():
+                    last = text
+                for _, status in listed_result_records(text, {selected}, len(selected)):
+                    selected_status = status if selected_status is None else "duplicate"
+            # Child processes can print their own successful footer: require the selected
+            # test's passing record and the complete final libtest summary instead.
+            if process.wait() or selected_status != "ok" or not NEEDS_PASSED.fullmatch(last):
                 print(f"::error::expected 1 passing test from: {shlex.join(command)}", flush=True)
                 failed.append(command)
                 verdict["problems"].append({**entry, "kind": "failed", "panic": None, "policy": None})
@@ -776,7 +789,7 @@ def run(package, skip, number=None, count=None, only=None):
         # What the package's tests need built first (ignored_shards.PREPARE: the command verify runs too).
         if prepare := ignored_shards.PREPARE.get(package):
             built = subprocess.run(prepare, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                   errors="replace", env=env, cwd=ROOT / workspace)
+                                   encoding="utf-8", errors="replace", env=env, cwd=ROOT / workspace)
             if built.returncode:
                 print(f"{package}: building what its tests need failed (cargo exit {built.returncode})")
                 compile_diagnostics(built.stdout)
@@ -791,7 +804,7 @@ def run(package, skip, number=None, count=None, only=None):
             # List what exists, then skip every test another leg owns.
             listing = subprocess.run(
                 [*command, "--", "--list", "--include-ignored"],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", env=env,
                 cwd=ROOT / workspace,
             )
             names = {found[1] for line in listing.stdout.splitlines() if (found := LISTED.match(line))}
@@ -815,7 +828,7 @@ def run(package, skip, number=None, count=None, only=None):
             ["--include-ignored", "--exact", f"--test-threads={threads}", *skips]
         process = subprocess.run(
             [*command, "--", *selection],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", env=env,
             cwd=ROOT / workspace,
         )
         if timing:
@@ -1082,6 +1095,7 @@ def main(shards, report=None, without_data=False):
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("shards", nargs="*", metavar="SHARD")
     parser.add_argument("--needs", metavar="VARIABLE", help="the tests marked `needs VARIABLE`")
@@ -1089,7 +1103,7 @@ if __name__ == "__main__":
     each.add_argument("--one-process-each", action="store_true", help="run them, each alone in its own process")
     each.add_argument("--list", action="store_true", help="print their commands")
     parser.add_argument("--jobs", type=int, help="cargo's -j for --needs")
-    parser.add_argument("--report", metavar="FILE", help="also write the verdict as JSON for the daily summary")
+    parser.add_argument("--report", metavar="FILE", help="also write the verdict as JSON")
     parser.add_argument("--without-data", action="store_true",
                         help="leave out the tests that need the prepared vanilla data (a runner that has none)")
     parser.add_argument("--daily-tests", nargs=2, metavar=("PACKAGE", "TARGET"),

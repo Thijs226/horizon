@@ -45,6 +45,40 @@ fn entity_section_span(bounds: Aabb, bottom_y: i32) -> Option<([i32; 3], [i32; 3
         .then_some((min, max))
 }
 
+/// Whether every section `bounds` can touch is known not to be reached from the camera:
+/// `reached` answers for one section (`None` when the graph cannot say, which keeps the
+/// entity). Bounds `entity_section_span` leaves to the per-entity path are never hidden here.
+pub fn sections_unreached(
+    bounds: Aabb,
+    bottom_y: i32,
+    mut reached: impl FnMut((i32, i32, i32)) -> Option<bool>,
+) -> bool {
+    let Some((min, max)) = entity_section_span(bounds, bottom_y) else {
+        return false;
+    };
+    for x in min[0]..=max[0] {
+        for y in min[1]..=max[1] {
+            for z in min[2]..=max[2] {
+                if reached((x, y, z)) != Some(false) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// The bounds a block entity's model is culled by: its block grown by one block on every side,
+/// the margin the frustum test gives models larger than their block.
+pub fn block_entity_cull_bounds(pos: [i32; 3]) -> Aabb {
+    let lo = |c: i32| f64::from(c) - 1.0;
+    let hi = |c: i32| f64::from(c) + 2.0;
+    Aabb::new(
+        Vec3::new(lo(pos[0]), lo(pos[1]), lo(pos[2])),
+        Vec3::new(hi(pos[0]), hi(pos[1]), hi(pos[2])),
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum EntityCullDecision {
     Bypass,
@@ -191,7 +225,12 @@ impl EntityOcclusion {
     ) -> bool {
         self.sync.as_ref().is_some_and(|culler| {
             let mut occluder = sync_occluder(scene);
-            culler.hidden_camera_bounds(lo.to_array(), hi.to_array(), |pos| occluder.ready(pos))
+            let (lo, hi) = (lo.to_array(), hi.to_array());
+            if scene.world.ghosts.is_empty() {
+                culler.hidden_camera_bounds(lo, hi, |pos| occluder.ready::<false>(pos))
+            } else {
+                culler.hidden_camera_bounds(lo, hi, |pos| occluder.ready::<true>(pos))
+            }
         })
     }
 
@@ -274,25 +313,9 @@ impl EntityOcclusion {
         let Some(camera_section) = self.section_camera else {
             return false;
         };
-        let Some((min, max)) = entity_section_span(bounds, scene.world.bottom_y()) else {
-            return false;
-        };
-
-        for x in min[0]..=max[0] {
-            for y in min[1]..=max[1] {
-                for z in min[2]..=max[2] {
-                    let Some(visible) =
-                        renderer.section_occlusion_visible((x, y, z), camera_section)
-                    else {
-                        return false;
-                    };
-                    if visible {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
+        sections_unreached(bounds, scene.world.bottom_y(), |key| {
+            renderer.section_occlusion_visible(key, camera_section)
+        })
     }
 
     pub fn hidden(
@@ -352,11 +375,21 @@ impl EntityOcclusion {
     ) -> bool {
         self.sync.as_ref().is_some_and(|culler| {
             let mut occluder = sync_occluder(scene);
-            match bounds {
-                Some(bounds) => culler.hidden_bounds(bounds, |pos| occluder.ready(pos)),
-                None => vertices.is_some_and(|vertices| {
-                    culler.hidden(vertices, start, |pos| occluder.ready(pos))
-                }),
+            let ghosts = !scene.world.ghosts.is_empty();
+            match (bounds, vertices) {
+                (Some(bounds), _) if ghosts => {
+                    culler.hidden_bounds(bounds, |pos| occluder.ready::<true>(pos))
+                }
+                (Some(bounds), _) => {
+                    culler.hidden_bounds(bounds, |pos| occluder.ready::<false>(pos))
+                }
+                (None, Some(vertices)) if ghosts => {
+                    culler.hidden(vertices, start, |pos| occluder.ready::<true>(pos))
+                }
+                (None, Some(vertices)) => {
+                    culler.hidden(vertices, start, |pos| occluder.ready::<false>(pos))
+                }
+                (None, None) => false,
             }
         })
     }
@@ -382,7 +415,9 @@ impl EntityOcclusion {
         self.section_camera = at[1]
             .checked_sub(scene.world.bottom_y())
             .map(|y| (at[0] >> 4, y >> 4, at[2] >> 4));
-        let camera_facts = scene.facts.get(scene.world.block(at[0], at[1], at[2]));
+        let camera_facts = scene
+            .facts
+            .get(scene.world.drawn_block(at[0], at[1], at[2]));
         if opaque(camera_facts) {
             self.sync = None;
             self.asynchronous = None;

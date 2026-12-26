@@ -285,10 +285,10 @@ impl Game<'_> {
     /// player has infinite materials.
     pub(super) fn remote_use_block_body(&mut self, hand: Hand) -> bool {
         let before = self.with_hand(hand, |g| g.held().map(|s| s.count));
-        let swings = self.swings_started;
+        let swings = self.swings_asked;
         let done = self.remote_use_item_on(hand);
         if done
-            && self.swings_started != swings
+            && self.swings_asked != swings
             && let Some(after) = self.with_hand(hand, |g| g.held().map(|s| s.count))
             && (Some(after) != before || self.creative)
         {
@@ -302,8 +302,7 @@ impl Game<'_> {
     /// `playSound(player, ...)`: the server sends them to the others only):
     /// honeycomb waxing copper, and an axe, hoe or shovel transforming a
     /// block (stripping, scraping, removing wax, tilling, making a path).
-    /// A cushion succeeds where it may be placed and spawns on the server, a
-    /// firework rocket wherever it may be used, and the server launches it.
+    /// A firework rocket succeeds wherever it may be used, and the server launches it.
     /// Whether the item's use succeeded, which ends the click.
     /// The caller has selected Item.useOn after cooldown and adventure gates.
     pub(super) fn predict_item_on_block_body(
@@ -337,9 +336,14 @@ impl Game<'_> {
                 );
                 // The other half of a double chest: its particles, and a second
                 // sound from the clicked block.
-                if let Some(other) =
-                    old.and_then(|old| super::super::storage::chest_connected_pos(old, hit.pos))
-                {
+                if let Some(other) = old.and_then(|old| {
+                    super::super::storage::chest_connected_pos(
+                        self.res.behaviours(),
+                        old,
+                        clicked,
+                        hit.pos,
+                    )
+                }) {
                     self.level_event_at(3003, other, 0);
                     self.play_client_local_sound(
                         LevelSound::new("minecraft:item.honeycomb.wax_on", at, 1.0, 1.0)
@@ -354,15 +358,6 @@ impl Game<'_> {
                 LevelSound::new(&sound, at, 1.0, 1.0).in_source(mod_api::SoundSource::Blocks),
             );
             true
-        } else if self
-            .res
-            .items()
-            .get(&stack.item)
-            .is_some_and(|i| i.cushion_color.is_some())
-        {
-            // CushionItem.useOn on a client level: SUCCESS once
-            // `canBePlacedAt` holds, before the server's own checks.
-            self.cushion_spawn(hit).is_some()
         } else if &*stack.item == "minecraft:painting" {
             // HangingEntityItem.useOn on a client level: SUCCESS once
             // `Painting.create` finds a surviving variant, before the
@@ -412,39 +407,53 @@ impl Game<'_> {
     /// under the use's sequence until the server acknowledges it (a use the
     /// server refused goes back). Only the blocks a hand opens or flips: a
     /// wooden or copper door, trapdoor or fence gate, a lever or a button;
-    /// whatever else the use changes waits for the server. The one more
-    /// vanilla client branch: `BeehiveBlock.useItemOn`'s glass-bottle harvest
-    /// (not server-gated, unlike the shears branch, which predicts nothing)
-    /// resets the honey level and plays its fill here, so a beehive or bee
-    /// nest change the dry level produced is this client's to apply. This
-    /// stays out of `hand_operated`: on the host that set also decides a
-    /// guest's sounds are actor-excluded, and a guest's shears harvest is
-    /// the server's sound to everyone, actor included.
+    /// whatever else the use changes waits for the server. A button or a
+    /// comparator that changes more, a wire beside it, is still kept itself:
+    /// its sound plays here, and a click held down must not play it again.
+    /// The one more vanilla client branch: `BeehiveBlock.useItemOn`'s
+    /// glass-bottle harvest (not server-gated, unlike the shears branch, which
+    /// predicts nothing) resets the honey level and plays its fill here, so a
+    /// beehive or bee nest change the dry level produced is this client's to
+    /// apply. This stays out of `use_sound_is_the_users`, which the host asks
+    /// too: a guest's shears harvest is the server's sound to everyone, actor
+    /// included.
     pub(super) fn predict_use_body(
         &mut self,
         (changes, sounds): (&DryChanges, &Vec<DrySound>),
         seq: i32,
     ) {
+        let behaviours = self.res.behaviours();
         let facts = self.res.facts();
-        let predicted = |state: BlockStateId| {
-            let name = &facts.get(state).name;
-            hand_operated(name)
-                || matches!(
-                    name.trim_start_matches("minecraft:"),
-                    "beehive" | "bee_nest"
-                )
+        // A use changes the clicked block first.
+        let Some(&(clicked, used)) = changes.first() else {
+            return;
         };
-        if changes.is_empty()
-            || !changes
-                .iter()
-                .all(|(p, s)| predicted(*s) && predicted(self.world.block(p.x, p.y, p.z)))
+        let hive = |state: BlockStateId| {
+            matches!(
+                facts.get(state).name.trim_start_matches("minecraft:"),
+                "beehive" | "bee_nest"
+            )
+        };
+        let predicted = |state: BlockStateId| hand_operated(behaviours.data(state)) || hive(state);
+        let users_sound = horizon_world::level::flip::use_sound_is_the_users(behaviours.data(used));
+        let hive = hive(used);
+        if changes
+            .iter()
+            .all(|(p, s)| predicted(*s) && predicted(self.world.block(p.x, p.y, p.z)))
         {
+            self.predict_blocks(changes, seq);
+        } else if users_sound {
+            self.predict_blocks(&vec![(clicked, used)], seq);
+        } else {
             return;
         }
-        self.predict_blocks(changes, seq);
+        if !users_sound && !hive {
+            return;
+        }
         // `level.playSound(player, ...)`: the clicker hears it from its own use; the
-        // server sends it to the others only.
-        for (pos, sound, volume, pitch) in sounds {
+        // server sends it to the others only. What the use set off around the block is
+        // the server's sound to everyone.
+        for (pos, sound, volume, pitch) in sounds.iter().filter(|sound| sound.0 == clicked) {
             let at = [
                 f64::from(pos.x) + 0.5,
                 f64::from(pos.y) + 0.5,

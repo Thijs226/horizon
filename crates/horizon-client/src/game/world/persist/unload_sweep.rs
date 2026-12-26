@@ -9,9 +9,29 @@ impl Game<'_> {
     /// each family keeps (a ridden boat, an unsaved projectile) stays.
     /// `keys` are the chunks leaving.
     pub(super) fn unload_removed_entities(&mut self, keys: &HashSet<(i32, i32)>) {
-        let gone = |p: Vec3| keys.contains(&chunk_of(p));
+        // An aliased level's entities are kept by their stored chunk, whichever alias they are in.
+        let alias = self.world.chunks.alias().clone();
+        let stored = move |(x, z): (i32, i32)| alias.chunk(x, z);
+        let gone = |p: Vec3| keys.contains(&stored(chunk_of(p)));
         let mut removed: Vec<u32> = Vec::new();
         let riding = self.riding;
+        // A mob on a mod's entity is saved with the root of what it rides, wherever the mob itself is: it leaves
+        // with that root's chunk. Of the vehicles a player rides, only a boat or cart stays.
+        let on_general: HashMap<u32, bool> = if self.resident_entities.general.rows.is_empty() {
+            HashMap::new()
+        } else {
+            (self.mob_objects())
+                .filter(|m| m.extra.mount.is_some_and(|v| self.general_row(v).is_some()))
+                .filter_map(|m| {
+                    let root = root_vehicle(m.id, |id| self.save_vehicle_of(id));
+                    let [x, y, z] = self.target_position(self.level_entity(root as i32)?)?;
+                    let stays = Some(root) == riding
+                        && (self.boat_object(root).is_some() || self.cart_object(root).is_some());
+                    let leaves = gone(Vec3::new(x, y, z)) && !stays;
+                    (root != m.id).then_some((m.id, leaves))
+                })
+                .collect()
+        };
         self.boats.retain(|b| {
             let keep = !gone(b.position) || Some(b.id) == riding;
             if !keep {
@@ -19,7 +39,13 @@ impl Game<'_> {
             }
             keep
         });
-        self.crystals.retain(|c| !gone(c.position));
+        self.crystals.retain(|c| {
+            let keep = !gone(c.position);
+            if !keep {
+                removed.push(c.id);
+            }
+            keep
+        });
         self.ominous_spawners.retain(|s| {
             let keep = !gone(Vec3::new(s.position[0], s.position[1], s.position[2]));
             if !keep {
@@ -27,8 +53,15 @@ impl Game<'_> {
             }
             keep
         });
-        if self.dragon.as_ref().is_some_and(|d| gone(d.position)) {
-            self.discard_resident_dragon();
+        let dragon_ids: Vec<_> = self
+            .dragon
+            .iter()
+            .filter(|dragon| gone(dragon.position))
+            .map(|dragon| dragon.id)
+            .collect();
+        for id in dragon_ids {
+            self.remove_resident_dragon(id);
+            removed.push(id);
         }
         self.carts.retain(|c| {
             let keep = !gone(c.position) || Some(c.id) == riding;
@@ -98,6 +131,9 @@ impl Game<'_> {
             .mob_object_slots()
             .filter(|&object| {
                 let root = self.mob_at(self.mob_root(object));
+                if let Some(&leaves) = on_general.get(&root.id) {
+                    return leaves;
+                }
                 match root.extra.mount {
                     Some(v) if removed.contains(&v) => true,
                     Some(v) if self.boats.iter().any(|b| b.id == v) => false,
@@ -143,15 +179,30 @@ impl Game<'_> {
                 keep
             });
         }
+        let live = &self.persist.live;
+        let leave_items = &mut self.persist.leave_items;
         self.dropped.retain(|e| {
             let keep = !gone(e.position);
             if !keep {
                 removed.push(e.id);
+                if !e.stack.is_empty() && live.binary_search_by_key(&e.id, |l| l.0).is_ok() {
+                    leave_items.insert(e.id, e.stack.clone());
+                }
             }
             keep
         });
-        self.orbs.retain(|o| !gone(o.position));
-        // Unloaded with their chunk: PersistentEntitySectionManager.stopTracking.
+        self.orbs.retain(|o| {
+            let keep = !gone(o.position);
+            if !keep {
+                removed.push(o.id);
+            }
+            keep
+        });
+        // Unloaded with their chunk: PersistentEntitySectionManager.stopTracking,
+        // with `RemovalReason.UNLOADED_TO_CHUNK` for every entity that leaves here.
+        for id in &removed {
+            self.note_leave(*id, mod_api::LeaveReason::UnloadedToChunk, None);
+        }
         self.native_leaves_flush();
         // the ones saved with the chunk go with it (a trident too, unsaved).
         self.creatures.projectiles.retain(|p| {
@@ -162,10 +213,34 @@ impl Game<'_> {
             }
             keep
         });
-        self.falling.retain(|f| !gone(f.position));
-        self.rockets.retain(|r| !gone(r.position));
-        self.tridents.retain(|t| !gone(t.position));
-        self.tnts.retain(|t| !gone(t.position));
+        self.falling.retain(|f| {
+            let keep = !gone(f.position);
+            if !keep {
+                removed.push(f.id);
+            }
+            keep
+        });
+        self.rockets.retain(|r| {
+            let keep = !gone(r.position);
+            if !keep {
+                removed.push(r.id);
+            }
+            keep
+        });
+        self.tridents.retain(|t| {
+            let keep = !gone(t.position);
+            if !keep {
+                removed.push(t.id);
+            }
+            keep
+        });
+        self.tnts.retain(|t| {
+            let keep = !gone(t.position);
+            if !keep {
+                removed.push(t.id);
+            }
+            keep
+        });
         // A general row leaves with its chunk, its riders with it: a rider's
         // record saved inside its root's, a rider goes when its root's chunk
         // goes and stays while the root stays, whatever its own position.
@@ -206,7 +281,12 @@ impl Game<'_> {
         });
         self.persist
             .anon
-            .retain(|_, (at, _)| !keys.contains(&chunk_of(*at)));
+            .retain(|_, (at, _)| !keys.contains(&stored(chunk_of(*at))));
+        // The kinds the flush above did not reach leave at the next sweep, also
+        // through their chunk's unload.
+        for id in &removed {
+            self.note_leave(*id, mod_api::LeaveReason::UnloadedToChunk, None);
+        }
         for id in removed {
             self.forget_entity(id);
         }

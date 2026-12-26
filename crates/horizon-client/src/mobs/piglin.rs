@@ -1961,13 +1961,13 @@ impl Goal for NemesisTarget {
         m.set_ai_target(cx.w, None);
     }
 }
-/// The nemesis branch's live scan, which [`piglin_nemesis_branch`] falls
+/// The live scan shared by piglins and brutes, which [`piglin_nemesis_branch`] falls
 /// back to when no sensed nemesis stands: the nearest wither skeleton or
 /// wither in reach and in sight, targetable and not allied, ordered from
 /// the eyes. `piglin_sense`'s `NEAREST_VISIBLE_NEMESIS` memory is the
 /// sensed form of the same list; the scan covers a nemesis that appears
 /// between sensor ticks.
-fn piglin_nearest_visible_nemesis(m: &mut Mob, w: &MobWorld) -> Option<Who> {
+fn nearest_visible_nemesis(m: &mut Mob, w: &MobWorld) -> Option<Who> {
     let range = m.attrs.follow_range;
     let pos = Vec3::new(m.position.x, m.eye_y(), m.position.z);
     let id = m.id;
@@ -2005,7 +2005,7 @@ fn piglin_nemesis_branch(m: &mut Mob, w: &MobWorld) -> Option<Who> {
     {
         return Some(nemesis);
     }
-    piglin_nearest_visible_nemesis(m, w)
+    nearest_visible_nemesis(m, w)
 }
 /// `PiglinAi.findNearestValidAttackTarget`, whole and in its order: empty
 /// while a zombified piglin is near, else the `ANGRY_AT` entity attackable
@@ -2058,40 +2058,13 @@ fn brute_player_gate(m: &Mob, w: &MobWorld) -> bool {
 fn brute_nemesis_gate(m: &Mob, w: &MobWorld) -> bool {
     !angry_mob_valid(m, w) && !angry_player_valid(m, w) && !player_visible_attackable(m, w)
 }
-/// `PiglinBruteAi.findNearestValidAttackTarget`'s last branch: the
-/// nearest visible nemesis (`NEAREST_VISIBLE_NEMESIS`), a wither skeleton
-/// or the wither, in reach and in sight, as the nemesis target goal scans it.
-fn brute_nearest_visible_nemesis(m: &mut Mob, w: &MobWorld) -> Option<Who> {
-    let range = m.attrs.follow_range;
-    let pos = Vec3::new(m.position.x, m.eye_y(), m.position.z);
-    let id = m.id;
-    let teams = &w.teams;
-    let own = teams.of(Who::Mob(id));
-    w.nearby_species(
-        pos,
-        range,
-        &[Species::WitherSkeleton, Species::Wither],
-        move |s| {
-            s.id != id
-                && matches!(s.species, Species::WitherSkeleton | Species::Wither)
-                && s.targetable
-                && !s.playing_dead
-                && (own.is_none()
-                    || !crate::scoreboard::teams_allied(own, teams.of(Who::Mob(s.id))))
-        },
-    )
-    .find(|s| {
-        m.distance_sqr(s.position) <= w.reach_sqr(s.id, m, range) && m.sees(w, Who::Mob(s.id))
-    })
-    .map(|s| Who::Mob(s.id))
-}
 /// `PiglinBruteAi.findNearestValidAttackTarget`, whole and in its order:
 /// the `ANGRY_AT` entity attackable ignoring line of sight, else the
 /// nearest visible attackable player, else the nearest visible nemesis.
 fn brute_find_nearest_valid_attack_target(m: &mut Mob, w: &MobWorld) -> Option<Who> {
     brute_angry_branch(m, w)
         .or_else(|| player_visible_attackable(m, w).then_some(Who::Player))
-        .or_else(|| brute_nearest_visible_nemesis(m, w))
+        .or_else(|| nearest_visible_nemesis(m, w))
 }
 /// `PiglinBruteAi.isNearestValidAttackTarget`: the held target is the one
 /// `findNearestValidAttackTarget` now picks.
@@ -3509,11 +3482,12 @@ pub fn hoglin_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
     match who {
         Who::Player => cx
             .events
-            .push(cx.w.route_player_event(MobEvent::AttackPlayer(amount, from, m.id))),
+            .push(cx.w.route_player_event(MobEvent::AttackPlayer(amount, from, m.id, None))),
         Who::Mob(id) => cx.events.push(MobEvent::AttackMob {
             target: id,
             amount,
             source: super::Damage::mob(m.id, from),
+            motion: None,
         }),
     }
     // `HoglinBase.hurtAndThrowTarget` runs the post-attack effects once the
@@ -3591,7 +3565,12 @@ pub fn piglin_anim(m: &Mob, s: &State, p: &mut Poses) {
         p,
         s,
         pose,
-        (25.0, m.extra.using_item as f32),
+        // PiglinRenderState.maxCrossbowChageDuration and
+        // LivingEntity.getTicksUsingItem(partialTicks).
+        (
+            m.extra.ints[5].max(1) as f32,
+            m.extra.using_item as f32 + s.partial,
+        ),
         (m.main_arm_left(), m.extra.passenger),
         spear,
         Some(m),
@@ -4001,8 +3980,7 @@ mod hurt_broadcast_tests {
         let far = Who::Mob(3);
         let position = |who, _current| match who {
             Who::Mob(2) => Some(Vec3::new(2.0, 0.0, 0.0)),
-            Who::Mob(3) => Some(Vec3::new(4.0, 0.0, 0.0)),
-            Who::Player => Some(Vec3::new(4.0, 0.0, 0.0)),
+            Who::Mob(3) | Who::Player => Some(Vec3::new(4.0, 0.0, 0.0)),
             _ => None,
         };
         assert_eq!(receive_attack_target(&receiver, far, position), Some(far));
@@ -4464,6 +4442,7 @@ mod hurt_broadcast_tests {
 mod target_priority_tests {
     use super::*;
     use crate::mobs::sensor_scan_tests::kind;
+    use crate::mobs::world::with_built_test_world;
     use crate::mobs::world::{test_player, with_test_world};
     use std::sync::Arc;
 
@@ -4758,7 +4737,6 @@ mod target_priority_tests {
     #[test]
     #[ignore = "daily"]
     fn an_unreachable_target_is_given_up_after_200_ticks() {
-        use crate::mobs::world::with_built_test_world;
         use horizon_world::registry::BlockRegistry;
         fn build(world: &mut crate::world::World, registry: &BlockRegistry) {
             let stone = registry.default_state("minecraft:stone").unwrap();
@@ -4904,7 +4882,6 @@ mod target_priority_tests {
     #[test]
     #[ignore = "daily"]
     fn an_unseen_universal_anger_player_does_not_block_the_nemesis() {
-        use crate::mobs::world::with_built_test_world;
         let skeleton = mob(2, Species::WitherSkeleton, Vec3::new(-3.0, 64.0, 0.0));
         let items = crate::items::Items::empty();
         let others = [skeleton.seen(None, &items)];
@@ -4929,7 +4906,6 @@ mod target_priority_tests {
     #[test]
     #[ignore = "daily"]
     fn an_occluded_angry_player_is_still_attacked() {
-        use crate::mobs::world::with_built_test_world;
         let ran = with_built_test_world(&[], wall_build, |w, _| {
             let mut w = w.clone();
             w.player = Some(test_player(Vec3::new(5.0, 64.0, 0.0)));
@@ -4972,7 +4948,6 @@ mod target_priority_tests {
     #[test]
     #[ignore = "daily"]
     fn a_brute_switches_to_its_anger_behind_a_wall_over_the_visible_player() {
-        use crate::mobs::world::with_built_test_world;
         let zombie = mob(9, Species::ZombifiedPiglin, Vec3::new(5.0, 64.0, 0.0));
         let items = crate::items::Items::empty();
         let others = [zombie.seen(None, &items)];
@@ -5129,7 +5104,6 @@ mod target_priority_tests {
     #[test]
     #[ignore = "daily"]
     fn a_piglin_switches_to_its_anger_behind_a_wall_over_a_nemesis() {
-        use crate::mobs::world::with_built_test_world;
         let skeleton = mob(2, Species::WitherSkeleton, Vec3::new(-3.0, 64.0, 0.0));
         let zombie = mob(9, Species::ZombifiedPiglin, Vec3::new(5.0, 64.0, 0.0));
         let items = crate::items::Items::empty();
@@ -5380,7 +5354,6 @@ mod target_priority_tests {
     #[test]
     #[ignore = "daily"]
     fn reaching_the_target_erases_the_cant_reach_time_without_a_path() {
-        use crate::mobs::world::with_built_test_world;
         let ran = with_built_test_world(&[], wall_build, |w, _| {
             let mut w = w.clone();
             w.player = Some(test_player(Vec3::new(0.9, 64.0, 0.5)));
@@ -5517,7 +5490,6 @@ mod crossbow_tests {
     use super::*;
     use crate::mobs::sensor_scan_tests::kind;
     use crate::mobs::world::level_random;
-    use horizon_core::geometry::Vec3;
     use std::sync::Arc;
 
     fn piglin() -> Mob {
@@ -5526,6 +5498,50 @@ mod crossbow_tests {
         k.id = "minecraft:piglin".into();
         k.species = Species::Piglin;
         Mob::new(1, kind, Vec3::ZERO, 0.0)
+    }
+
+    /// `AnimationUtils.animateCrossbowCharge`: the pulling arm turns from 0.4
+    /// to 0.85 over the crossbow's own charge duration, a partial tick at a
+    /// time.
+    #[test]
+    fn a_loading_piglin_pulls_smoothly_over_its_crossbows_charge_time() {
+        use crate::mobs::anim::state;
+        let pull = |duration: i32, used: i32, partial: f32| {
+            let mut m = piglin();
+            m.extra.set_main_hand(Some("minecraft:crossbow".into()));
+            m.extra.flag = true;
+            m.extra.ints[5] = duration;
+            m.extra.using_item = used;
+            let mut p = Poses::from_entries(
+                [
+                    "head",
+                    "body",
+                    "right_arm",
+                    "left_arm",
+                    "right_leg",
+                    "left_leg",
+                    "right_ear",
+                    "left_ear",
+                ]
+                .map(|part| (part, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0])),
+            );
+            piglin_anim(&m, &state(&m, partial), &mut p);
+            p.get("left_arm")[4]
+        };
+        let turned = |alpha: f32| 0.4 + alpha * (0.85 - 0.4);
+        for (duration, used, partial, alpha) in [
+            (25, 5, 0.0, 5.0 / 25.0),
+            (25, 5, 0.5, 5.5 / 25.0),
+            // Quick Charge III: 10 ticks.
+            (10, 5, 0.0, 5.0 / 10.0),
+            (10, 12, 0.5, 1.0),
+        ] {
+            let got = pull(duration, used, partial);
+            assert!(
+                (got - turned(alpha)).abs() < 1.0e-5,
+                "{used}+{partial} of {duration} ticks: {got}"
+            );
+        }
     }
 
     #[test]
@@ -5551,6 +5567,8 @@ mod crossbow_tests {
             mob_drops: true,
             world_seed: 0,
             raid_at: false,
+            custom_data: None,
+            scores: Default::default(),
         };
         let mut apple = piglin();
         hold_in_offhand(

@@ -141,6 +141,7 @@ fn particle_invalid_options(
                 ParticleType::DustColorTransition => "from_color",
                 ParticleType::SculkCharge => "roll",
                 ParticleType::Shriek => "delay",
+                ParticleType::CurrentDown => "radius",
                 _ => "",
             };
             if first.is_empty() {
@@ -174,6 +175,7 @@ fn particle_needs_options(ty: horizon_client::particles::ParticleType) -> bool {
             | ParticleType::Flash
             | ParticleType::SculkCharge
             | ParticleType::Shriek
+            | ParticleType::CurrentDown
     )
 }
 
@@ -319,6 +321,7 @@ impl Game<'_> {
                 | Target::Frame(_)
                 | Target::Painting(_)
                 | Target::Cushion(_)
+                | Target::Stand(_)
         )
         .then(|| self.target_name(target));
         let hurt = self.hurt_target(target, amount, &ty, by, cause, from);
@@ -365,6 +368,12 @@ impl Game<'_> {
                 _ => self.lan_acting,
             };
             attack.player_uuid = self.player_uuid_of(guest);
+        }
+        // A projectile named as the direct entity lends its compound as a shot one does.
+        if let Some(shot @ (Target::Projectile(_) | Target::Trident(_) | Target::Rocket(_))) = by {
+            attack.direct_nbt = self
+                .predicate_nbt(|g| g.command_target_nbt(shot))
+                .map(std::sync::Arc::new);
         }
         self.with_attack(attack, |g| {
             g.hurt_target_from_source(target, amount, ty, by, cause, from)
@@ -413,7 +422,15 @@ impl Game<'_> {
             ) => {
                 attack.direct_is_living = true;
             }
-            Some(Target::Rocket(id) | Target::Hook(id)) => attack.projectile = Some(id as i32),
+            Some(target @ (Target::Rocket(id) | Target::Hook(id))) => {
+                let kind = if matches!(target, Target::Rocket(_)) {
+                    "minecraft:firework_rocket"
+                } else {
+                    "minecraft:fishing_bobber"
+                };
+                attack.projectile = Some(id as i32);
+                attack.projectile_entity = self.target_position(target).map(|at| (kind, at));
+            }
             Some(Target::Projectile(id)) => {
                 if let Some(shot) = self.creatures.projectiles.iter().find(|shot| shot.id == id) {
                     Self::set_projectile_attack(&mut attack, shot);
@@ -422,6 +439,10 @@ impl Game<'_> {
             Some(Target::Trident(id)) => {
                 if let Some(shot) = self.tridents.iter().find(|shot| shot.id == id) {
                     attack.projectile = Some(id as i32);
+                    attack.projectile_entity = Some((
+                        "minecraft:trident",
+                        [shot.position.x, shot.position.y, shot.position.z],
+                    ));
                     attack.projectile_is_arrow = true;
                     Self::set_projectile_weapon(&mut attack, Some(&shot.stack));
                 }
@@ -429,6 +450,18 @@ impl Game<'_> {
             _ => {}
         }
         attack
+    }
+
+    /// `DamageSource.getDirectEntity` of `/damage ... by`: the type of the `by`
+    /// entity (`Some(None)`: no direct entity). `None` when it has no type.
+    fn command_direct_type(&self, by: Option<Target>) -> Option<Option<String>> {
+        match by {
+            None => Some(None),
+            Some(t) => {
+                let ty = self.target_type(t);
+                (!ty.is_empty()).then_some(Some(ty))
+            }
+        }
     }
 
     fn hurt_target_from_source(
@@ -471,11 +504,6 @@ impl Game<'_> {
                 let attack = self.current_attack();
                 self.for_player(target, |g| {
                     g.with_attack(attack, |g| {
-                        // Player.hurtServer's `abilities.invulnerable`, which
-                        // `#bypasses_invulnerability` passes.
-                        if g.spectator() && !g.bypasses_invulnerability(ty) {
-                            return false;
-                        }
                         if let Some(name) = named {
                             g.note_direct_entity(ty, name);
                         }
@@ -525,13 +553,12 @@ impl Game<'_> {
                 };
                 // `DamageSource.getDirectEntity`: the command's `by` entity, which the
                 // damage type cannot name (`/damage ... trident by @s` has a player direct).
-                let direct_type = match by {
-                    None => Some(None),
-                    Some(t) => {
-                        let ty = self.target_type(t);
-                        (!ty.is_empty()).then_some(Some(ty))
-                    }
-                };
+                let direct_type = self.command_direct_type(by);
+                // Capture before as_guest changes who occupies the local player slot.
+                let direct_holder = by.and_then(|t| {
+                    self.holder_name(t)
+                        .map(|name| Box::new((name, cause.is_none_or(|c| c == t))))
+                });
                 // Keep the source in scope across the replaceable mob damage call.
                 let previous_bullet_damage =
                     std::mem::replace(&mut self.command_damage_by_shulker_bullet, bullet);
@@ -548,6 +575,7 @@ impl Game<'_> {
                                 && let Some(m) = g.mobs.iter_mut().find(|m| m.id == id)
                             {
                                 m.last_direct = Some(direct.clone());
+                                m.last_direct_holder = direct_holder;
                             }
                             hurt
                         })
@@ -563,6 +591,7 @@ impl Game<'_> {
                         && let Some(m) = self.mobs.iter_mut().find(|m| m.id == id)
                     {
                         m.last_direct = Some(direct.clone());
+                        m.last_direct_holder = direct_holder;
                     }
                     hurt
                 };
@@ -573,17 +602,27 @@ impl Game<'_> {
             Target::Boat(_) | Target::Cart(_) => {
                 self.command_damage_vehicle(target, amount, ty, by, cause.or(by), from)
             }
-            Target::Dragon(id) => self.command_damage_dragon(
-                id,
-                amount,
-                ty,
-                Self::damage_kind(&self.health_resources.damage, ty),
-                (
-                    by,
-                    cause.or(by),
-                    from.map(|[x, y, z]| horizon_core::geometry::Vec3::new(x, y, z)),
-                ),
-            ),
+            Target::Dragon(id) => {
+                // `DamageSource.getDirectEntity`: the command's `by` entity.
+                let direct_type = self.command_direct_type(by);
+                let previous = std::mem::replace(
+                    &mut self.fight.command_direct,
+                    direct_type.map(|ty| (ty, from)),
+                );
+                let hurt = self.command_damage_dragon(
+                    id,
+                    amount,
+                    ty,
+                    Self::damage_kind(&self.health_resources.damage, ty),
+                    (
+                        by,
+                        cause.or(by),
+                        from.map(|[x, y, z]| horizon_core::geometry::Vec3::new(x, y, z)),
+                    ),
+                );
+                self.fight.command_direct = previous;
+                hurt
+            }
             Target::Crystal(id) => self.command_damage_crystal(
                 id,
                 ty,
@@ -966,10 +1005,7 @@ impl Game<'_> {
         let Ok(namespaces) = std::fs::read_dir(&data) else {
             return out;
         };
-        let mut namespaces: Vec<_> = namespaces
-            .flatten()
-            .filter(|e| e.path().is_dir())
-            .collect();
+        let mut namespaces: Vec<_> = namespaces.flatten().filter(|e| e.path().is_dir()).collect();
         namespaces.sort_by_key(|e| e.file_name());
         for ns in namespaces {
             let ns = ns.file_name().to_string_lossy().into_owned();
@@ -1266,6 +1302,9 @@ impl Game<'_> {
                     Err(e) => return Err(e),
                 }
             }
+            ParticleType::BubbleColumnUp if options_text.is_empty() => {
+                ParticleOptions::bubble_column_up(0.0)
+            }
             // Every other type with options decodes its own codec
             // (`ParticleTypes.CODEC`): dust, spells, trail, vibration, sculk
             // charge, shriek, geysers. A type without options keeps the
@@ -1511,12 +1550,6 @@ impl Game<'_> {
                     "attribute.base.set" => {
                         self.write_attribute(target, attribute, AttributeWrite::Base(value_arg))
                             .ok_or_else(|| no_attribute(&name, &description))?;
-                        // onAttributeUpdated: a lowered max_health clamps health.
-                        if attribute == "minecraft:max_health"
-                            && let Some(player) = self.player.as_mut()
-                        {
-                            let _ = player.clamp_health_to_max();
-                        }
                         Ok(Some((
                             1,
                             Text::translate(
@@ -1531,13 +1564,7 @@ impl Game<'_> {
                         let v = self
                             .player
                             .as_mut()
-                            .and_then(|p| {
-                                let v = p.attributes.value(Some(key), ValueKind::Base).ok();
-                                if attribute == "minecraft:max_health" {
-                                    let _ = p.clamp_health_to_max();
-                                }
-                                v
-                            })
+                            .and_then(|p| p.attributes.value(Some(key), ValueKind::Base).ok())
                             .unwrap_or(0.0);
                         Ok(Some((
                             1,
@@ -1566,12 +1593,6 @@ impl Game<'_> {
                                     name.clone(),
                                 ],
                             ));
-                        }
-                        // onAttributeUpdated: a lowered max_health clamps health.
-                        if attribute == "minecraft:max_health"
-                            && let Some(player) = self.player.as_mut()
-                        {
-                            let _ = player.clamp_health_to_max();
                         }
                         Ok(Some((
                             1,
@@ -1901,23 +1922,24 @@ impl Game<'_> {
         match target {
             Target::Mob(id) => {
                 let m = self.mobs.iter().find(|m| m.id == id && !m.removed)?;
-                m.extra.live.read(
-                    &catalog,
-                    &m.kind.id,
-                    attribute,
-                    ValueKind::Base,
-                    || {
+                m.extra
+                    .live
+                    .read(&catalog, &m.kind.id, attribute, ValueKind::Base, || {
                         crate::entity_nbt::attribute_entries(m)
                             .into_iter()
                             .map(|(_, entry)| entry)
                             .collect()
-                    },
-                )
+                    })
             }
             Target::Stand(id) => {
                 let a = self.armor_stands.iter().find(|a| a.id == id)?;
-                a.live
-                    .read(&catalog, "minecraft:armor_stand", attribute, ValueKind::Base, Vec::new)
+                a.live.read(
+                    &catalog,
+                    "minecraft:armor_stand",
+                    attribute,
+                    ValueKind::Base,
+                    Vec::new,
+                )
             }
             _ => None,
         }
@@ -1983,6 +2005,32 @@ impl Game<'_> {
             a.live
                 .ensure_instance(&catalog, "minecraft:armor_stand", attribute, Vec::new);
         }
+        // A stand's effects put their modifiers on its live map only, so reads
+        // and modifier admission take that one.
+        let stand = match target {
+            Target::Stand(stand_id) => self.armor_stands.iter().find(|a| a.id == stand_id),
+            _ => None,
+        };
+        let live_read = |kind| {
+            stand.and_then(|a| {
+                a.live
+                    .read(&catalog, "minecraft:armor_stand", attribute, kind, Vec::new)
+            })
+        };
+        let live_value = live_read(ValueKind::Computed);
+        let live_base = live_read(ValueKind::Base);
+        let full_id = if modifier_id.contains(':') {
+            modifier_id.to_owned()
+        } else {
+            format!("minecraft:{modifier_id}")
+        };
+        let live_modifier = stand
+            .and_then(|a| {
+                a.live
+                    .modifiers(&catalog, "minecraft:armor_stand", attribute, Vec::new)
+            })
+            .and_then(|list| list.into_iter().find(|m| m.id() == full_id))
+            .map(|m| m.amount());
         let map = self
             .generic_attributes(target, attribute)
             .ok_or_else(no_attribute)?;
@@ -1999,6 +2047,12 @@ impl Game<'_> {
                 {
                     horizon_client::mobs::armor::max_absorption_of(&*seen, 0.0, bonus)
                         .ok_or_else(no_attribute)?
+                } else if let Some(v) = if id == "attribute.get" {
+                    live_value
+                } else {
+                    live_base
+                } {
+                    v
                 } else if id == "attribute.get" {
                     seen.value(key).map_err(|_| no_attribute())?
                 } else {
@@ -2050,6 +2104,7 @@ impl Game<'_> {
                     AttributeWrite::add(modifier_id, value_arg, operation_named(op), true, false)
                         .ok_or_else(no_attribute)?;
                 if taken_by_gear
+                    || live_modifier.is_some()
                     || !self
                         .write_attribute(target, attribute, write)
                         .ok_or_else(no_attribute)?
@@ -2082,11 +2137,15 @@ impl Game<'_> {
                     .live_attribute_base(target, attribute)
                     .unwrap_or(cmd_base);
                 let write = AttributeWrite::Remove(modifier_id.to_owned());
-                let removed = self.write_attribute(target, attribute, write);
+                let mut removed = self.write_attribute(target, attribute, write.clone());
+                // An effect's modifier, on the stand's live map alone.
+                if removed == Some(false) && live_modifier.is_some() {
+                    self.write_live_attributes(target, attribute, write, 0.0);
+                    removed = Some(true);
+                }
                 if removed != Some(true) {
                     if removed == Some(false) {
-                        let _ =
-                            self.write_attribute(target, attribute, AttributeWrite::Base(base));
+                        let _ = self.write_attribute(target, attribute, AttributeWrite::Base(base));
                     }
                     return Err(no_modifier());
                 }
@@ -2101,11 +2160,14 @@ impl Game<'_> {
                 )
             }
             _ => {
-                let v = worn
-                    .as_ref()
-                    .unwrap_or(map)
-                    .modifier_value(key, modifier_id)
-                    .map_err(|_| no_modifier())?;
+                let v = match live_modifier {
+                    Some(v) => v,
+                    None => worn
+                        .as_ref()
+                        .unwrap_or(map)
+                        .modifier_value(key, modifier_id)
+                        .map_err(|_| no_modifier())?,
+                };
                 (
                     "commands.attribute.modifier.value.get.success",
                     vec![
@@ -2143,6 +2205,7 @@ impl Game<'_> {
             match target {
                 Target::Player => self.stop_riding(),
                 Target::Mob(rider) => self.dismount_mob(rider),
+                Target::Stand(rider) => self.dismount_stand(rider, None, None),
                 Target::General(rider) => {
                     if let Some(vehicle) = super::super::native_entities::target_id(v) {
                         self.stop_general_riding(rider, vehicle);
@@ -2449,38 +2512,7 @@ impl Game<'_> {
         rider: u32,
     ) -> Option<(horizon_core::geometry::Vec3, Option<crate::pose::Pose>)> {
         let mob = self.mob_object(rider)?;
-        if let Some(vehicle) = self.mob_object(v).filter(|vehicle| vehicle.removed) {
-            return Some((
-                self.removed_vehicle_dismount_point(
-                    mob.position,
-                    f64::from(mob.width()),
-                    f64::from(mob.height()),
-                    vehicle.position.y,
-                ),
-                None,
-            ));
-        }
-        let removed_y = self
-            .persist
-            .removed_vehicles
-            .get(&v)
-            .map(|vehicle| vehicle.position().y)
-            .or_else(|| {
-                self.persist
-                    .removals
-                    .iter()
-                    .chain(self.persist.destroying_vehicles.iter())
-                    .find_map(|target| match *target {
-                        Target::Boat(id) if id == v => {
-                            self.boats.iter().find(|b| b.id == v).map(|b| b.position.y)
-                        }
-                        Target::Cart(id) if id == v => {
-                            self.carts.iter().find(|c| c.id == v).map(|c| c.position.y)
-                        }
-                        _ => None,
-                    })
-            });
-        if let Some(y) = removed_y {
+        if let Some(y) = self.removed_vehicle_y(v) {
             return Some((
                 self.removed_vehicle_dismount_point(
                     mob.position,

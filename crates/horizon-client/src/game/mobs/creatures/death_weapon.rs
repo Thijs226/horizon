@@ -17,6 +17,13 @@ impl Game<'_> {
         let mut attack = match shot.owner {
             Some(Who::Player) => self
                 .player_entity_id_by_connection(shot.guest)
+                // The host's shot landing in a guest's turn: the host is set aside.
+                .or_else(|| {
+                    let host = self.lan_outer_players.iter().find(|o| o.uuid.is_none())?;
+                    shot.guest
+                        .is_none()
+                        .then(|| host.player.as_ref().map(|p| p.entity_id))?
+                })
                 .map_or_else(Attack::default, |entity| self.attack_of(entity)),
             Some(Who::Mob(entity)) => self.attack_of(entity as i32),
             None => Attack::default(),
@@ -24,9 +31,22 @@ impl Game<'_> {
         Self::set_projectile_attack(&mut attack, shot);
         attack
     }
+    /// [`Attack::direct_nbt`] of the projectile `shot`: its compound while a
+    /// criterion may test `nbt`.
+    pub(in crate::game) fn projectile_attack_nbt(
+        &mut self,
+        shot: &Projectile,
+    ) -> Option<std::sync::Arc<horizon_core::nbt::Tag>> {
+        self.predicate_nbt(|g| g.projectile_nbt(shot))
+            .map(std::sync::Arc::new)
+    }
     /// The actual direct projectile's family and saved weapon, also for explicit damage sources.
     pub(in crate::game) fn set_projectile_attack(attack: &mut Attack, shot: &Projectile) {
         attack.projectile = Some(shot.id as i32);
+        attack.projectile_entity = Some((
+            shot.entity_type(),
+            [shot.position.x, shot.position.y, shot.position.z],
+        ));
         attack.projectile_is_large_fireball =
             matches!(shot.kind, ProjectileKind::LargeFireball { .. });
         attack.projectile_is_arrow = matches!(
@@ -61,7 +81,8 @@ impl Game<'_> {
         aim: Option<horizon_client::mobs::Aim>,
     ) -> bool {
         if self.combat.attack().projectile != Some(projectile.id as i32) {
-            let attack = self.projectile_attack(projectile);
+            let mut attack = self.projectile_attack(projectile);
+            attack.direct_nbt = self.projectile_attack_nbt(projectile);
             return self.with_attack(attack, |game| {
                 game.damage_projectile_with_weapon(projectile, id, amount, source, aim)
             });
@@ -175,16 +196,15 @@ impl Game<'_> {
             Who::Player => player,
             Who::Mob(id) => id,
         };
-        let victim =
-            if (crate::game::dragon::SPECIAL..crate::game::dragon::CRYSTAL_IDS).contains(&victim) {
-                self.dragon.as_ref().map_or(victim, |dragon| dragon.id)
-            } else if victim >= crate::game::dragon::CRYSTAL_IDS {
-                self.crystals
-                    .get((victim - crate::game::dragon::CRYSTAL_IDS) as usize)
-                    .map_or(victim, |crystal| crystal.id)
-            } else {
-                victim
-            };
+        let victim = if let Some(dragon) = self.dragon_part_owner_id(victim) {
+            dragon
+        } else if victim >= crate::game::dragon::CRYSTAL_IDS {
+            self.crystals
+                .get((victim - crate::game::dragon::CRYSTAL_IDS) as usize)
+                .map_or(victim, |crystal| crystal.id)
+        } else {
+            victim
+        };
         let enchanted =
             self.evaluate_weapon_damage(weapon, attacker.map(|id| (id, victim)), ctx, base);
         if trident {
@@ -240,16 +260,20 @@ impl Game<'_> {
             };
             let (direct, is_direct) = match &m.last_direct {
                 // A command or mod's explicit direct entity, which the damage type cannot name.
-                Some(Some(kind)) if source.as_ref().is_some_and(|s| s.kind == *kind) => {
-                    (source.clone(), None)
+                // Equal entity types do not imply equal score holders.
+                Some(Some(kind)) => {
+                    let holder = m.last_direct_holder.as_deref();
+                    let same = holder.map(|(_, same)| *same);
+                    let mut direct = source
+                        .as_ref()
+                        .filter(|s| same != Some(false) && s.kind == *kind)
+                        .cloned()
+                        .unwrap_or_else(|| LootEntity::new(kind));
+                    direct.scores = holder
+                        .map(|(name, _)| self.holder_scores(name))
+                        .unwrap_or_default();
+                    (Some(direct), same)
                 }
-                Some(Some(kind)) => (
-                    Some(LootEntity {
-                        kind: kind.clone(),
-                        ..LootEntity::default()
-                    }),
-                    Some(false),
-                ),
                 Some(None) => (None, Some(source.is_none())),
                 None => match projectile_entity(d.kind) {
                     Some(kind) => (
@@ -284,6 +308,8 @@ impl Game<'_> {
                 .bool_at(horizon_client::gamerules::vanilla::MOB_DROPS),
             world_seed: self.level.seed,
             raid_at: self.raid_at_mob(m),
+            custom_data: Some(self.mob_custom_data(m)),
+            scores: self.known_scores(crate::game::commands::Target::Mob(m.id)),
         };
         let raider = horizon_client::mobs::raider::is_raider(m.species());
         let to_stack = |stack: &horizon_world::loot::LootStack| {

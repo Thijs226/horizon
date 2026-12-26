@@ -14,11 +14,19 @@ pub trait CriterionContext {
     fn conditions_json(&self) -> String;
 
     /// Whether `stack` passes the item predicate under `key` in the conditions, as the game's
-    /// own triggers read an `ItemPredicate`: `items` (an id, a list or a `#tag`), `count`, the
-    /// `potion_contents` and `damage` components, and the `enchantments` and `damage`
-    /// predicates; other components and predicates aren't checked. A missing key passes, as
+    /// own triggers read an `ItemPredicate`: `items` (an id, a list or a `#tag`), `count`, and
+    /// every entry of `components` and `predicates`. A missing key passes, as
     /// an absent `Optional<ItemPredicate>` does. Tag lookups use the target player's world.
     fn item(&self, key: &str, stack: &ItemStack) -> bool;
+
+    /// Whether `entity_type` passes the entity-type predicate under `key` in the conditions,
+    /// as vanilla's `EntityTypePredicate` (`HolderSet<EntityType<?>>`) reads one: a single
+    /// entity identifier (`"minecraft:zombie"` or `"zombie"`), a list of entity identifiers or
+    /// `#tag`s, or a `#tag` (`"#minecraft:undead"`). A missing key passes, as an absent
+    /// `Optional<EntityTypePredicate>` does. Tag lookups use the target player's world.
+    fn entity_type(&self, _key: &str, _entity_type: &str) -> bool {
+        false
+    }
 }
 
 /// A mod's predicate for its advancement trigger, supplied as an `Arc<dyn CriterionTest>` to

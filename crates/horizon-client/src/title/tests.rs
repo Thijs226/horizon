@@ -1,9 +1,11 @@
 use super::*;
+use crate::gamerules::{GameRules, Rule, RuleRegistry, Value};
 use horizon_core::nbt::Tag;
 use std::{
     fs,
     sync::atomic::{AtomicUsize, Ordering},
 };
+use winit::keyboard::KeyCode;
 
 pub(super) struct Fixture {
     root: PathBuf,
@@ -101,7 +103,7 @@ fn without_a_resolver_the_friends_icon_is_inactive_and_opens_nothing() {
         .buttons(480.0, 262.0)
         .into_iter()
         .filter(|b| b.icon.is_some())
-        .map(|b| (b.label.clone(), b.enabled, b.x))
+        .map(|b| (b.label, b.enabled, b.x))
         .collect();
     // Same place and look as with one, only greyed; Language and Accessibility stay active.
     let friends = icons.iter().find(|(label, ..)| label == "Friends").unwrap();
@@ -120,15 +122,13 @@ fn without_a_resolver_the_friends_icon_is_inactive_and_opens_nothing() {
         .buttons(480.0, 262.0)
         .into_iter()
         .filter(|b| b.icon.is_some())
-        .map(|b| (b.label.clone(), b.x, b.y))
+        .map(|b| (b.label, b.x))
         .collect();
     assert_eq!(
-        with.iter()
-            .map(|(l, x, _)| (l.clone(), *x))
-            .collect::<Vec<_>>(),
+        with,
         icons
-            .iter()
-            .map(|(l, _, x)| (l.clone(), *x))
+            .into_iter()
+            .map(|(l, _, x)| (l, x))
             .collect::<Vec<_>>()
     );
     crate::net::JOINS_FRIENDS_IN_TEST.set(false);
@@ -1617,7 +1617,6 @@ fn create_world_tabs_follow_vanilla_and_their_choices_reach_the_action() {
 
 #[test]
 fn ctrl_digits_and_ctrl_tab_switch_the_create_world_tabs() {
-    use winit::keyboard::KeyCode;
     let mut f = Fixture::new();
     f.click("Singleplayer");
     assert!(matches!(f.title.mode, Mode::Create { .. }));
@@ -1762,7 +1761,6 @@ fn each_world_preset_writes_its_own_generator() {
 
 #[test]
 fn world_fields_edit_at_their_cursor() {
-    use winit::keyboard::KeyCode;
     let mut f = Fixture::new();
     f.world("World", "World");
     f.title.enter_singleplayer();
@@ -1834,7 +1832,6 @@ fn tab_walks_the_edit_server_screen_through_its_buttons() {
 
 #[test]
 fn server_fields_edit_at_their_cursor() {
-    use winit::keyboard::KeyCode;
     let mut f = Fixture::new();
     f.title.mode = Mode::Multiplayer(crate::multiplayer::Screen::Edit {
         index: None,
@@ -2336,6 +2333,72 @@ fn a_customized_world_asks_for_a_backup_before_it_opens() {
     );
 }
 
+fn make_experimental(settings: &mut Tag) {
+    let nether = Tag::compound([
+        ("type", Tag::String("minecraft:the_nether".into())),
+        (
+            "generator",
+            Tag::compound([
+                ("type", Tag::String("minecraft:noise".into())),
+                ("settings", Tag::String("minecraft:nether".into())),
+                (
+                    "biome_source",
+                    Tag::compound([("type", Tag::String("minecraft:fixed".into()))]),
+                ),
+            ]),
+        ),
+    ]);
+    if let Some(Tag::Compound(dims)) = settings.get_mut("dimensions") {
+        dims.insert("minecraft:the_nether".into(), nether);
+    }
+}
+
+#[test]
+fn an_experimental_world_opens_at_once_with_the_warning_switched_off() {
+    let mut f = Fixture::new();
+    f.world("Exp", "Exp");
+    set_world_gen(&f, "Exp", make_experimental);
+    f.title.skip_experimental_warning = true;
+    let world = only_world(&f);
+    assert_eq!(
+        f.title.play(world),
+        Action::Play {
+            folder: "Exp".into()
+        }
+    );
+    assert!(!matches!(f.title.mode, Mode::BackupBeforeUpgrade { .. }));
+}
+
+#[test]
+fn switching_the_experimental_warning_off_keeps_the_customized_question() {
+    let mut f = Fixture::new();
+    f.world("Custom", "Custom");
+    set_world_gen(&f, "Custom", |settings| {
+        if let Tag::Compound(map) = settings {
+            map.insert(
+                "legacy_custom_options".into(),
+                Tag::String("{\"seaLevel\":63}".into()),
+            );
+        }
+    });
+    f.title.skip_experimental_warning = true;
+    let world = only_world(&f);
+    assert_eq!(f.title.play(world), Action::None);
+    assert!(matches!(
+        f.title.mode,
+        Mode::BackupBeforeUpgrade {
+            stem: Some(StemIssue::Customized),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn the_experimental_warning_is_on_by_default() {
+    // Not toggled here: the switch is process-wide and other tests build titles in parallel.
+    assert!(!Fixture::new().title.skip_experimental_warning);
+}
+
 #[test]
 fn an_experimental_world_is_backed_up_then_opened_without_asking_again() {
     let mut f = Fixture::new();
@@ -2799,8 +2862,7 @@ fn optimizing_after_a_backup_starts_when_the_backup_is_done() {
     assert_eq!(chunk_version(&file), horizon_world::WORLD_DATA_VERSION);
 }
 
-#[test]
-fn cancel_stops_the_optimization() {
+fn optimizing_world() -> Fixture {
     let mut f = Fixture::new();
     f.world("World", "World");
     f.select();
@@ -2808,6 +2870,12 @@ fn cancel_stops_the_optimization() {
     f.click("Optimize World");
     f.click("I Know What I'm Doing!");
     assert!(matches!(f.title.mode, Mode::Optimize { .. }));
+    f
+}
+
+#[test]
+fn cancel_stops_the_optimization() {
+    let mut f = optimizing_world();
     assert_eq!(f.title.buttons(480.0, 262.0)[0].y, 65.0 + 150.0);
     f.click("Cancel");
     assert!(matches!(f.title.mode, Mode::Select { .. }));
@@ -2815,6 +2883,34 @@ fn cancel_stops_the_optimization() {
     assert!(!crate::save::SessionLock::is_locked(
         &f.title.saves.join("World")
     ));
+}
+
+#[test]
+fn vetoing_the_return_keeps_the_optimizer_and_lock_until_exit() {
+    let mut f = optimizing_world();
+    let world = f.title.saves.join("World");
+    f.title.gated = true;
+    f.click("Cancel");
+    let (_, pending) = f.title.take_requested().expect("return to world list");
+    f.title.reject_requested(pending);
+    assert!(matches!(f.title.mode, Mode::Optimize { .. }));
+    assert!(f.title.optimize.is_some());
+    assert!(SessionLock::is_locked(&world));
+
+    f.click("Cancel");
+    let (mode, pending) = f.title.take_requested().expect("retry");
+    f.title.apply_requested(mode, pending);
+    assert!(f.title.optimize.is_none());
+    assert!(!SessionLock::is_locked(&world));
+    let Mode::Select {
+        worlds,
+        selected: Some(i),
+    } = &f.title.mode
+    else {
+        panic!("expected the optimized world to be selected");
+    };
+    assert_eq!(worlds[*i].folder, "World");
+    assert!(!worlds[*i].locked);
 }
 
 #[test]
@@ -3309,7 +3405,6 @@ fn the_multiplayer_screens_have_their_own_ids() {
 
 #[test]
 fn creation_rules_keep_injected_registry_and_selected_values() {
-    use crate::gamerules::{GameRules, Rule, RuleRegistry, Value};
     use std::sync::Arc;
     let rule = Rule {
         name: "example:enabled".into(),
@@ -3349,7 +3444,6 @@ fn creation_rules_keep_injected_registry_and_selected_values() {
 
 #[test]
 fn recreate_rules_load_saved_values_and_default_new_rules() {
-    use crate::gamerules::{GameRules, Rule, RuleRegistry, Value};
     use std::sync::Arc;
     let fixture = Fixture::new();
     let dir = fixture.root.join("world");
@@ -3384,7 +3478,6 @@ fn recreate_rules_load_saved_values_and_default_new_rules() {
 
 #[test]
 fn vanilla_creation_rules_keep_original_nbt_bytes() {
-    use crate::gamerules::{GameRules, RuleRegistry};
     let mut fixture = Fixture::new();
     fixture
         .title
@@ -3402,7 +3495,6 @@ fn vanilla_creation_rules_keep_original_nbt_bytes() {
 
 #[test]
 fn late_registry_handoff_preserves_open_creation_edits() {
-    use crate::gamerules::{Rule, RuleRegistry, Value};
     let rule = Rule {
         name: "example:enabled".into(),
         category: "example:machines".into(),
@@ -3933,7 +4025,7 @@ fn optimize_stamps_level_data_when_the_run_opens() {
         horizon_world::DATA_VERSION,
         "level.dat is stamped at create, before the upgrader finishes"
     );
-    f.title.end_optimize(false);
+    f.title.end_optimize();
 }
 
 #[test]

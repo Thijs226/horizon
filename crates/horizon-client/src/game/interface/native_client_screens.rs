@@ -52,6 +52,42 @@ impl Game<'_> {
         let _ = self.key_pressed(KeyCode::KeyE, KeyCode::KeyE);
         vehicle || self.screen != Screen::Playing
     }
+    /// `setScreen(new PauseScreen(true))` from any screen: opens the pause menu with its
+    /// buttons, freeing the pointer and pausing single-player as Escape over the game does.
+    /// A container closes as Escape closes it. False with no local player, on the death
+    /// screen and the credits (the way to the respawn), or when a `screen_opening` listener
+    /// kept the previous screen, which then keeps its pointer too.
+    pub(in crate::game) fn open_pause_screen(&mut self) -> bool {
+        if self.player.is_none()
+            || self.title.is_some()
+            || matches!(self.screen, Screen::Dead | Screen::Win)
+        {
+            return false;
+        }
+        let before = self.screen;
+        self.set_screen(Screen::Paused);
+        let paused = self.screen == Screen::Paused;
+        if paused {
+            self.pause_focus = None;
+            self.pause_menu = true;
+            if matches!(before, Screen::Inventory | Screen::Creative) {
+                self.close_container();
+            }
+            // A lectern is a book and a server's menu: closing the book closes both.
+            if self.book.is_some() {
+                self.close_book();
+            }
+            // A mod's own screen may show the server's menu.
+            self.remote_close_open_container();
+            // `AbstractSignEditScreen.removed` sends the sign; both editors are overlays
+            // here, and one left open would keep the keys.
+            self.close_sign_editor();
+        }
+        if paused || self.screen != before {
+            self.capture(false);
+        }
+        paused
+    }
     /// `AbstractSignEditScreen`'s sign: its block position and the side the
     /// editor is on. None when no sign editor is open, or outside a world.
     pub(in crate::game) fn sign_editor(&self) -> Option<SignEditView> {
@@ -317,6 +353,151 @@ mod client_screen_tests {
 
     #[test]
     #[ignore = "daily"]
+    fn opening_the_pause_screen_shows_the_pause_menu_without_notifying_the_server() {
+        with_client_game(|game| {
+            assert!(!game.open_pause_screen(), "no world or local player");
+            let mut reader = logged_in(game);
+            assert!(game.open_pause_screen());
+            assert_eq!(game.screen, Screen::Paused);
+            assert!(game.pause_menu, "PauseScreen(true) shows its buttons");
+            assert!(!game.captured, "the pointer is freed");
+            assert!(
+                sent(&mut reader).is_empty(),
+                "the pause menu opens without telling the server"
+            );
+            // Already paused: the call still reports the pause menu open.
+            assert!(game.open_pause_screen());
+            assert_eq!(game.screen, Screen::Paused);
+        });
+    }
+
+    /// The pause menu replaces a sign editor, which sends its sign as any close of it does.
+    #[test]
+    #[ignore = "daily"]
+    fn opening_the_pause_screen_closes_the_sign_editor() {
+        with_client_game(|game| {
+            let mut reader = logged_in(game);
+            let at = (3, 64, -2);
+            game.world
+                .block_entities
+                .insert(at, BlockEntity::Sign(SignData::default()));
+            game.remote_open_sign_editor(play::OpenSignEditor {
+                pos: [3, 64, -2],
+                front: true,
+            });
+            assert!(game.sign_editor().is_some());
+            assert!(game.open_pause_screen());
+            assert!(game.sign_editor().is_none());
+            assert_eq!(game.screen, Screen::Paused);
+            let sent = sent(&mut reader);
+            assert!(matches!(&sent[..], [S::SignUpdate(_)]), "{sent:?}");
+        });
+    }
+
+    /// The server hears that its container closed, once, before the menu is up.
+    #[test]
+    #[ignore = "daily"]
+    fn opening_the_pause_screen_closes_a_servers_container() {
+        with_client_game(|game| {
+            let mut reader = logged_in(game);
+            game.handle_packet(C::OpenScreen(play::OpenScreen {
+                container: 7,
+                menu: menu_type("minecraft:generic_9x3"),
+                title: horizon_core::nbt::Tag::String("Chest".into()),
+            }))
+            .unwrap();
+            assert_eq!(game.screen, Screen::Inventory);
+            sent(&mut reader);
+            assert!(game.open_pause_screen());
+            assert_eq!(game.screen, Screen::Paused);
+            assert!(game.screen_title().is_none(), "the client menu is closed");
+            let sent = sent(&mut reader);
+            let [S::ContainerClose(close)] = &sent[..] else {
+                panic!("one container close: {sent:?}");
+            };
+            assert_eq!(close.container, 7);
+        });
+    }
+
+    /// A server's lectern is a book and a menu, closed with one packet.
+    #[test]
+    #[ignore = "daily"]
+    fn opening_the_pause_screen_closes_a_servers_lectern_once() {
+        with_client_game(|game| {
+            let mut reader = logged_in(game);
+            game.handle_packet(C::OpenScreen(play::OpenScreen {
+                container: 7,
+                menu: menu_type("minecraft:lectern"),
+                title: horizon_core::nbt::Tag::String("Lectern".into()),
+            }))
+            .unwrap();
+            assert!(game.book.is_some());
+            sent(&mut reader);
+            assert!(game.open_pause_screen());
+            assert_eq!(game.screen, Screen::Paused);
+            assert!(game.book.is_none());
+            let sent = sent(&mut reader);
+            let [S::ContainerClose(close)] = &sent[..] else {
+                panic!("one container close: {sent:?}");
+            };
+            assert_eq!(close.container, 7);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn the_death_screen_and_the_credits_keep_their_place() {
+        with_client_game(|game| {
+            let _reader = logged_in(game);
+            for screen in [Screen::Dead, Screen::Win] {
+                game.set_screen(screen);
+                assert!(!game.open_pause_screen());
+                assert_eq!(game.screen, screen);
+            }
+        });
+    }
+
+    /// Refuses the pause menu.
+    struct Keeper;
+    #[mod_api::__subscriptions]
+    impl mod_api::Hooks for Keeper {
+        fn screen_opening(
+            &self,
+            _: &dyn mod_api::ClientHost,
+            event: &mut mod_api::ScreenOpeningEvent<'_>,
+        ) -> Option<mod_api::ScreenOpening> {
+            (event.new.id == "paused").then_some(mod_api::ScreenOpening::Cancel)
+        }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_refused_pause_screen_leaves_the_pointer_and_the_editor() {
+        let mods = vec![mod_api::ModEntry::new("keeper", Box::new(Keeper))].into();
+        mod_platform::testing::with_mods(mods, || {
+            with_client_game(|game| {
+                let mut reader = logged_in(game);
+                game.world
+                    .block_entities
+                    .insert((3, 64, -2), BlockEntity::Sign(SignData::default()));
+                game.remote_open_sign_editor(play::OpenSignEditor {
+                    pos: [3, 64, -2],
+                    front: true,
+                });
+                // A splitscreen player's pointer is let go without a window to ask.
+                game.keyboard_mouse = false;
+                game.captured = true;
+                assert!(!game.open_pause_screen());
+                assert_eq!(game.screen, Screen::Playing);
+                assert!(game.captured, "the kept screen keeps its pointer");
+                assert!(game.sign_editor().is_some());
+                assert!(sent(&mut reader).is_empty());
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn opening_the_inventory_riding_a_horse_sends_the_player_command() {
         with_client_game(|game| {
             let mut reader = logged_in(game);
@@ -425,6 +606,112 @@ mod client_screen_tests {
         with_client_game(|game| {
             logged_in(game);
             assert_eq!(game.sign_editor(), None);
+        });
+    }
+
+    /// A logged-in client past its loading screen, with the editor open on a
+    /// standing sign, so the editor is the one the keys reach.
+    fn editing_a_sign(game: &mut Game<'_>) -> ConnReader {
+        let reader = logged_in(game);
+        game.remote.as_mut().unwrap().level_load.finish();
+        game.title = None;
+        game.screen = Screen::Playing;
+        game.world
+            .block_entities
+            .insert((3, 64, -2), BlockEntity::Sign(SignData::default()));
+        game.remote_open_sign_editor(play::OpenSignEditor {
+            pos: [3, 64, -2],
+            front: true,
+        });
+        reader
+    }
+
+    fn editor_lines(game: &Game<'_>) -> ([String; 4], usize, [usize; 2]) {
+        let Some(mod_api::EditorOverlayView::Sign {
+            lines,
+            line,
+            selection,
+            ..
+        }) = game.editor_overlay()
+        else {
+            panic!("the sign editor is open");
+        };
+        (lines, line, selection)
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn lines_a_mod_sets_stay_editable_and_go_out_with_the_close() {
+        with_client_game(|game| {
+            let mut reader = editing_a_sign(game);
+            // The cursor on the second line, over text that must be replaced.
+            game.sign_input(None, Some("old"));
+            game.sign_input(Some(KeyCode::ArrowDown), None);
+            sent(&mut reader);
+
+            let lines = ["Shop", "Diamonds", "", "5 each"].map(str::to_owned);
+            assert!(game.set_sign_editor_lines(lines.clone()));
+            assert_eq!(editor_lines(game), (lines, 1, [8, 8]));
+            assert!(sent(&mut reader).is_empty(), "nothing goes out yet");
+
+            game.sign_input(Some(KeyCode::Backspace), None);
+            assert!(game.close_screen());
+            let Some(S::SignUpdate(update)) = sent(&mut reader)
+                .into_iter()
+                .find(|p| matches!(p, S::SignUpdate(_)))
+            else {
+                panic!("the sign update goes out with the close");
+            };
+            assert_eq!(update.lines, ["Shop", "Diamond", "", "5 each"]);
+        });
+    }
+
+    /// `W` advances 6 pixels and `i` 2 in vanilla's font, on a 90 pixel line.
+    #[test]
+    #[ignore = "daily"]
+    fn lines_a_mod_sets_are_limited_as_typing_them_is() {
+        with_client_game(|game| {
+            let _reader = editing_a_sign(game);
+            assert!(game.set_sign_editor_lines([
+                "W".repeat(40),
+                format!("{}iWi", "W".repeat(14)),
+                "a§lb\nc\u{7f}d\u{1}é".to_owned(),
+                String::new(),
+            ]));
+            assert_eq!(
+                editor_lines(game).0,
+                [
+                    "W".repeat(15),
+                    format!("{}ii", "W".repeat(14)),
+                    "albcdé".to_owned(),
+                    String::new(),
+                ]
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn lines_are_refused_without_a_sign_editor_the_player_can_reach() {
+        with_client_game(|game| {
+            let lines = ["a", "b", "c", "d"].map(str::to_owned);
+            let mut reader = editing_a_sign(game);
+            game.link_prompt = Some("https://example.com".into());
+            assert!(!game.set_sign_editor_lines(lines.clone()), "covered");
+            game.link_prompt = None;
+            let long = ["a".to_owned(), "i".repeat(385), String::new(), String::new()];
+            assert!(!game.set_sign_editor_lines(long), "a line past the packet's limit");
+            assert!((&*game as &dyn mod_api::ClientHost).preview_loading_overlay(60_000));
+            assert!(
+                !game.set_sign_editor_lines(lines.clone()),
+                "under a preview"
+            );
+            game.loading_overlay_preview.set(None);
+            assert_eq!(editor_lines(game).0, <[String; 4]>::default());
+            assert!(game.close_screen());
+            sent(&mut reader);
+            assert!(!game.set_sign_editor_lines(lines), "closed");
+            assert!(sent(&mut reader).is_empty());
         });
     }
 }

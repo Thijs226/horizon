@@ -546,21 +546,19 @@ fn client_setup_reaches_each_listener_once_per_firing() {
 /// The process's client start is a client that is not a splitscreen guest: a dedicated
 /// server has no client, and a guest's `run` is another local player of the same process.
 #[test]
-#[ignore = "daily"]
 fn only_the_first_local_client_is_the_client_start() {
     use crate::game::execution_role::ExecutionRole;
-    use crate::game::native_entity_refs::tests::with_game;
-
-    with_game(|game| {
-        game.options.execution_role = ExecutionRole::Client;
-        game.options.split_guest = false;
-        assert!(game.options.is_client_start());
-        game.options.split_guest = true;
-        assert!(!game.options.is_client_start());
-        game.options.split_guest = false;
-        game.options.execution_role = ExecutionRole::DedicatedServer;
-        assert!(!game.options.is_client_start());
-    });
+    let mut options = crate::game::Options::parse(std::iter::empty())
+        .unwrap()
+        .unwrap();
+    options.execution_role = ExecutionRole::Client;
+    options.split_guest = false;
+    assert!(options.is_client_start());
+    options.split_guest = true;
+    assert!(!options.is_client_start());
+    options.split_guest = false;
+    options.execution_role = ExecutionRole::DedicatedServer;
+    assert!(!options.is_client_start());
 }
 
 /// A world's moments reach a listener once each and in order: the server's start
@@ -843,12 +841,9 @@ fn refused_client_context_keeps_pack_and_listeners() {
 #[ignore = "daily"]
 fn client_completion_reads_published_resources_without_world_access() {
     use crate::game::native_entity_refs::tests::with_client_game;
-    use mod_api::__private::{ModPhase, PhaseOwner};
+    use mod_api::__private::{ModPhase, PhaseOwner, contain_phase_refusals};
     use mod_api::{ClientHost, ClientResourcesReloadedEvent, Hooks, ModEntry};
-    use std::{
-        panic::{AssertUnwindSafe, catch_unwind},
-        sync::Mutex,
-    };
+    use std::sync::Mutex;
 
     struct Probe(Arc<Mutex<Vec<u64>>>);
     #[mod_api::__subscriptions]
@@ -863,14 +858,8 @@ fn client_completion_reads_published_resources_without_world_access() {
             );
             assert!(host.texture_sprites(&["minecraft:block/stone"])[0].is_some());
             let version = host.block_sprites_version();
-            let refused =
-                catch_unwind(AssertUnwindSafe(|| host.level("minecraft:overworld"))).unwrap_err();
-            let text = refused
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| refused.downcast_ref::<&str>().copied())
-                .unwrap();
-            assert!(text.contains("Reloading"), "{text}");
+            let refused = contain_phase_refusals(|| host.level("minecraft:overworld")).unwrap_err();
+            assert_eq!(refused.phase, ModPhase::Reloading);
             self.0.lock().unwrap().push(version);
         }
     }

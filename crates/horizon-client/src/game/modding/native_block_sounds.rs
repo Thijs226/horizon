@@ -490,10 +490,9 @@ mod tests {
                 game.world.set(3, 100, 3, stone).unwrap();
                 let chest = registry.default_state("minecraft:chest").unwrap();
                 game.world.set(1, 64, 1, chest).unwrap();
-                game.world.block_entities.insert(
-                    (1, 64, 1),
-                    crate::game::BlockEntity::Chest(vec![None; 27]),
-                );
+                game.world
+                    .block_entities
+                    .insert((1, 64, 1), crate::game::BlockEntity::Chest(vec![None; 27]));
                 let api_level = game.level(game.dim.id()).unwrap();
                 let chest_ref = game.block_entity(api_level, [1, 64, 1]).unwrap();
                 game.level.enabled_features = [
@@ -520,6 +519,7 @@ mod tests {
                         .block_entity_data(chest_ref)
                         .expect("resident chest data");
                     assert!(data.contains_key(&"Items".into()), "{data:?}");
+                    assert_eq!(view.block_entity_data_at([1, 64, 1]), Some(data));
                 }
                 assert_eq!(
                     mob_view.block_entity_data(chest_ref),

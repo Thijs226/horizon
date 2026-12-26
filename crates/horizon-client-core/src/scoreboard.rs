@@ -9,7 +9,7 @@ use crate::{
 };
 use horizon_core::nbt::Tag;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[path = "scoreboard_sync.rs"]
 pub mod sync;
@@ -556,7 +556,14 @@ impl Team {
         self.apply_color(bracketed(inner))
     }
     /// `PlayerTeam.getFormattedName`: prefix, name and suffix in the team colour.
+    ///
+    /// Name tags ask this of every entity on a team every frame, and reading the prefix and the
+    /// suffix costs more than the rest of the tag, so the last answers are kept
+    /// ([`kept_names`]).
     pub fn formatted_name(&self, member: Text) -> Text {
+        kept_names::formatted(self, member)
+    }
+    fn format_name(&self, member: Text) -> Text {
         let mut t = Text::empty();
         t.push(comp_text(&self.prefix));
         t.push(member);
@@ -574,6 +581,140 @@ impl Team {
             c["color"] = Value::String(color.clone());
         }
         c
+    }
+}
+
+/// Team names formatted before. An answer is kept only when the prefix and the suffix are plain
+/// literal text, so it depends on nothing but what it is kept with: no language, key binding or
+/// other state that could change under it.
+mod kept_names {
+    use super::{Comp, Team, Text};
+    use serde_json::Value;
+    use std::cell::RefCell;
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    const SLOTS: usize = 1024;
+    /// The size of a prefix, suffix and member kept together, at most (`fits`): the slots outlive
+    /// the team, outside what the scoreboard is charged for. A gradient of thirty letters fits.
+    const LARGEST: usize = 4096;
+    /// The size of the spans it draws, at most (`drawn_fits`).
+    const LARGEST_DRAWN: usize = 16 * 1024;
+
+    struct Kept {
+        prefix: Comp,
+        suffix: Comp,
+        color: Option<String>,
+        member: Text,
+        formatted: Text,
+    }
+
+    thread_local! {
+        static KEPT: RefCell<Vec<Option<Kept>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Takes the size of `c`'s tree off `left`: false once there is none left.
+    fn fits(c: &Value, left: &mut usize) -> bool {
+        let own = 32
+            + match c {
+                Value::String(s) => s.len(),
+                Value::Object(o) => o.keys().map(String::len).sum(),
+                _ => 0,
+            };
+        let Some(rest) = left.checked_sub(own) else {
+            return false;
+        };
+        *left = rest;
+        match c {
+            Value::Array(parts) => parts.iter().all(|part| fits(part, left)),
+            Value::Object(o) => o.values().all(|value| fits(value, left)),
+            _ => true,
+        }
+    }
+
+    /// [`fits`] for the spans `text` draws, their styles and hovers included: a short
+    /// translation can repeat its arguments into far more than its component's size.
+    fn drawn_fits(text: &Text, left: &mut usize) -> bool {
+        text.spans.iter().all(|span| {
+            let Some(rest) = left.checked_sub(
+                std::mem::size_of_val(span) + span.text.len() + span.style.owned_bytes(),
+            ) else {
+                return false;
+            };
+            *left = rest;
+            (span.style.hover.as_deref()).is_none_or(|hover| drawn_fits(hover, left))
+        })
+    }
+
+    /// Whether `c` draws the same whenever it is read.
+    fn literal(c: &Comp) -> bool {
+        match c {
+            Value::String(_) => true,
+            Value::Array(parts) => parts.iter().all(literal),
+            Value::Object(o) => o.iter().all(|(key, value)| match key.as_str() {
+                "extra" => literal(value),
+                "text" | "color" | "bold" | "italic" | "underlined" | "strikethrough"
+                | "obfuscated" | "shadow_color" | "insertion" | "font" => true,
+                _ => false,
+            }),
+            _ => false,
+        }
+    }
+
+    fn slot(team: &Team, member: &Text) -> usize {
+        let mut hasher = DefaultHasher::new();
+        team.name.hash(&mut hasher);
+        for span in &member.spans {
+            span.text.hash(&mut hasher);
+        }
+        hasher.finish() as usize % SLOTS
+    }
+
+    impl Kept {
+        fn answers(&self, team: &Team, member: &Text) -> bool {
+            self.color == team.color
+                && self.prefix == team.prefix
+                && self.suffix == team.suffix
+                && self.member.same_tree(member)
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn keeps(team: &Team, member: &Text) -> bool {
+        KEPT.with_borrow(
+            |kept| matches!(kept.get(slot(team, member)), Some(Some(k)) if k.answers(team, member)),
+        )
+    }
+
+    pub(super) fn formatted(team: &Team, member: Text) -> Text {
+        let slot = slot(team, &member);
+        KEPT.with_borrow_mut(|kept| {
+            if let Some(Some(k)) = kept.get(slot)
+                && k.answers(team, &member)
+            {
+                return k.formatted.clone();
+            }
+            let formatted = team.format_name(member.clone());
+            let (mut left, mut drawn_left) = (LARGEST, LARGEST_DRAWN);
+            if fits(&team.prefix, &mut left)
+                && fits(&team.suffix, &mut left)
+                && fits(&member.component_view(), &mut left)
+                && drawn_fits(&formatted, &mut drawn_left)
+                && literal(&team.prefix)
+                && literal(&team.suffix)
+            {
+                if kept.is_empty() {
+                    kept.resize_with(SLOTS, || None);
+                }
+                kept[slot] = Some(Kept {
+                    prefix: team.prefix.clone(),
+                    suffix: team.suffix.clone(),
+                    color: team.color.clone(),
+                    member,
+                    formatted: formatted.clone(),
+                });
+            }
+            formatted
+        })
     }
 }
 
@@ -851,6 +992,8 @@ pub struct Scoreboard {
     /// `teamsByName` in its iterator order (`getPlayerTeams()`).
     pub teams: Vec<Team>,
     team_order: OpenOrder,
+    /// Team name to its index in `teams`; rebuilt whenever `teams` is reordered.
+    team_index: HashMap<String, usize>,
     team_of: BTreeMap<String, String>,
 }
 impl Default for Scoreboard {
@@ -864,6 +1007,7 @@ impl Default for Scoreboard {
             display: BTreeMap::new(),
             teams: Vec::new(),
             team_order: OpenOrder::default(),
+            team_index: HashMap::new(),
             team_of: BTreeMap::new(),
         }
     }
@@ -884,6 +1028,16 @@ impl Scoreboard {
     }
     fn reorder_teams(&mut self) {
         ranked(&mut self.teams, &self.team_order, |t| &t.name);
+        self.rebuild_team_index();
+    }
+    fn rebuild_team_index(&mut self) {
+        self.team_index.clear();
+        self.team_index.extend(
+            self.teams
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (t.name.clone(), i)),
+        );
     }
     /// Charged bytes of the objectives and teams kept ([`MAX_SCOREBOARD_BYTES`]).
     /// Scores are not charged: they are bounded per objective by the board
@@ -1108,6 +1262,17 @@ impl Scoreboard {
             })
             .collect()
     }
+    /// Borrowed [`Self::list_scores`]: the HUD sidebar filters and keeps a
+    /// handful of rows every frame, so it must not clone every holder's
+    /// display and number format on a board with thousands of entries.
+    pub fn scores_for<'a>(
+        &'a self,
+        objective: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a Score)> + 'a {
+        self.holder_order.iter().filter_map(move |owner| {
+            Some((owner.as_str(), self.scores.get(owner)?.get(objective)?))
+        })
+    }
     /// A holder's scores as (objective, value) in objective order.
     pub fn holder_scores(&self, holder: &str) -> Vec<(&Objective, i32)> {
         let Some(s) = self.scores.get(holder) else {
@@ -1129,10 +1294,11 @@ impl Scoreboard {
 
     // teams
     pub fn team(&self, name: &str) -> Option<&Team> {
-        self.teams.iter().find(|t| t.name == name)
+        self.team_index.get(name).and_then(|&i| self.teams.get(i))
     }
     pub fn team_mut(&mut self, name: &str) -> Option<&mut Team> {
-        self.teams.iter_mut().find(|t| t.name == name)
+        let &i = self.team_index.get(name)?;
+        self.teams.get_mut(i)
     }
     pub fn add_team(&mut self, name: &str) -> &mut Team {
         if self.team(name).is_none() {
@@ -1165,6 +1331,7 @@ impl Scoreboard {
         // Appended in arrival order, no re-rank: re-sorting per peer add made
         // building a many-team board quadratic. The streamed order (saving,
         // spectator list) still comes from `team_order` (see `teams_streamed`).
+        self.team_index.insert(name.to_owned(), self.teams.len());
         self.teams.push(Team::new(name));
         self.team_order.insert(name);
         self.team_mut(name)
@@ -1178,7 +1345,7 @@ impl Scoreboard {
     }
     /// `removePlayerTeam`: its members no longer have a team.
     pub fn remove_team(&mut self, name: &str) {
-        let Some(at) = self.teams.iter().position(|t| t.name == name) else {
+        let Some(&at) = self.team_index.get(name) else {
             return;
         };
         let team = self.teams.remove(at);
@@ -1202,10 +1369,8 @@ impl Scoreboard {
         }
         self.remove_from_team(player);
         self.team_of.insert(player.to_owned(), team.to_owned());
-        match self.team_mut(team) {
-            Some(t) => t.players.insert(player),
-            None => false,
-        }
+        self.team_mut(team)
+            .is_some_and(|t| t.players.insert(player))
     }
     pub fn remove_from_team(&mut self, player: &str) -> bool {
         let Some(team) = self.team_of.remove(player) else {
@@ -1718,6 +1883,116 @@ mod tests {
         // removeObjective keeps the holder, now without scores.
         assert_eq!(sb.tracked(), vec!["Steve".to_owned()]);
         assert!(sb.holder_scores("Steve").is_empty());
+    }
+
+    #[test]
+    fn a_kept_team_name_follows_the_team_and_the_member() {
+        let mut sb = Scoreboard::default();
+        let team = sb.add_team("kept");
+        team.prefix = literal("[A] ");
+        let shown = |team: &Team, name: &str| {
+            let text = team.formatted_name(Text::untrusted(name));
+            text.spans
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect::<String>()
+        };
+        assert_eq!(shown(team, "Steve"), "[A] Steve");
+        assert_eq!(shown(team, "Steve"), "[A] Steve");
+        assert_eq!(shown(team, "Alex"), "[A] Alex");
+        team.prefix = literal("[B] ");
+        assert_eq!(shown(team, "Steve"), "[B] Steve");
+        team.suffix = serde_json::json!({"text": "!"});
+        assert_eq!(shown(team, "Steve"), "[B] Steve!");
+        let plain = team.formatted_name(Text::untrusted("Steve"));
+        team.color = Some("red".into());
+        assert_ne!(team.formatted_name(Text::untrusted("Steve")), plain);
+    }
+
+    #[test]
+    fn a_kept_team_name_keeps_the_members_own_origin() {
+        let mut sb = Scoreboard::default();
+        let team = sb.add_team("origins");
+        team.prefix = literal("[A] ");
+        let origin = |member: Text| {
+            let text = team.formatted_name(member);
+            text.spans
+                .iter()
+                .find(|s| s.text == "Steve")
+                .unwrap()
+                .origin()
+        };
+        assert_eq!(origin(Text::legacy("Steve")), crate::text::Origin::Local);
+        assert_eq!(
+            origin(Text::untrusted("Steve")),
+            crate::text::Origin::Remote
+        );
+    }
+
+    #[test]
+    fn only_small_team_names_are_kept() {
+        let mut sb = Scoreboard::default();
+        let team = sb.add_team("large");
+        let member = || Text::untrusted("Steve");
+        team.prefix = literal("[A] ");
+        team.formatted_name(member());
+        assert!(kept_names::keeps(team, &member()));
+        // A gradient of twenty letters still is.
+        let letter = |i| serde_json::json!({"text": "g", "color": format!("#0000{i:02x}")});
+        team.prefix = (0..20).map(letter).collect();
+        team.formatted_name(member());
+        assert!(kept_names::keeps(team, &member()));
+        // A large prefix, and a large name under a small one.
+        team.prefix = literal(&"x".repeat(5000));
+        team.formatted_name(member());
+        assert!(!kept_names::keeps(team, &member()));
+        team.prefix = literal("[A] ");
+        let long = Text::untrusted("y".repeat(5000));
+        team.formatted_name(long.clone());
+        assert!(!kept_names::keeps(team, &long));
+        // Small components that draw far more than their size: long text, and one letter with a
+        // long style, a hundred times over.
+        let long = serde_json::json!("z".repeat(600));
+        let styled = serde_json::json!({"text": "z", "insertion": "i".repeat(2500)});
+        for part in [long, styled] {
+            let wide = comp_text(&serde_json::json!({
+                "translate": "plugin.no.such.key",
+                "fallback": "%1$s".repeat(100),
+                "with": [part],
+            }));
+            let drawn: usize = wide.spans.iter().map(|s| s.text.len()).sum();
+            assert!(drawn >= 100);
+            team.formatted_name(wide.clone());
+            assert!(!kept_names::keeps(team, &wide));
+        }
+    }
+
+    #[test]
+    fn team_lookup_follows_add_remove_and_order() {
+        let mut sb = Scoreboard::default();
+        for i in 0..300 {
+            assert!(sb.try_add_team(&format!("team{i}")).is_some());
+        }
+        for i in 0..300 {
+            let name = format!("team{i}");
+            assert_eq!(sb.team(&name).map(|t| t.name.as_str()), Some(name.as_str()));
+        }
+        // Local `add_team` reorders the vec; lookups must still find each team.
+        for i in 300..330 {
+            sb.add_team(&format!("team{i}"));
+        }
+        for i in 0..330 {
+            let name = format!("team{i}");
+            assert_eq!(sb.team(&name).map(|t| t.name.as_str()), Some(name.as_str()));
+        }
+        assert!(sb.add_to_team("Steve", "team42"));
+        assert_eq!(sb.players_team("Steve").unwrap().name, "team42");
+        sb.remove_team("team42");
+        assert!(sb.team("team42").is_none());
+        assert!(sb.players_team("Steve").is_none());
+        assert_eq!(sb.team("team329").unwrap().name, "team329");
+        sb.team_mut("team329").unwrap().color = Some("red".into());
+        assert_eq!(sb.team("team329").unwrap().color.as_deref(), Some("red"));
     }
 
     #[test]

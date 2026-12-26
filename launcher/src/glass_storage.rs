@@ -234,7 +234,7 @@ impl Launcher {
                 move |value, _, cx| {
                     let _ = this.update(cx, |this, cx| {
                         let old = this.settings.cache_limit_gib.replace(value);
-                        match this.settings.save() {
+                        match this.settings.save_changes(&mut this.settings_baseline) {
                             // The cleanup reads the saved limit.
                             Ok(()) => {
                                 this.storage_trims.limit_moved(old, value);
@@ -447,7 +447,7 @@ impl Launcher {
         self.storage_counting = Some(visit);
         self.storage_revoke_error = None;
         let task = cx.background_executor().spawn(async move {
-            let counts: Vec<usize> = instances::list()
+            let counts: Vec<usize> = instances::list_with_removed()
                 .iter()
                 .map(|i| native_status::enabled(&i.home).len())
                 .filter(|n| *n > 0)
@@ -486,7 +486,7 @@ impl Launcher {
         self.native_look_again(None, None);
         let task = cx.background_executor().spawn(async move {
             let mut failure = None;
-            for instance in instances::list() {
+            for instance in instances::list_with_removed() {
                 for (id, _, _) in native_status::enabled(&instance.home) {
                     if let Err(error) = browser::java::set_enabled(&instance.home, &id, false) {
                         failure.get_or_insert((id, instance.name.clone(), error));

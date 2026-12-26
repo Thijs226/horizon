@@ -129,9 +129,10 @@ public final class VanillaTabListOracle {
      * A real SkinManager over a real MinecraftServicesSessionService whose
      * discovery lists the case's texture URIs and whose profile property key
      * accepts the signature "valid". Downloads succeed, fail or never finish
-     * by texture hash, as the case says.
+     * by texture hash, as the case says. What vanilla runs on the client's
+     * main thread goes to mainThread.
      */
-    static SkinManager skinManager(JsonObject c) throws Exception {
+    static SkinManager skinManager(JsonObject c, java.util.concurrent.Executor mainThread) throws Exception {
         var uris = new ArrayList<String>();
         for (var u : c.getAsJsonArray("validUris")) uris.add(u.getAsString());
         var endpoints = new Endpoints(Map.of("getTexture", new Endpoint(null, uris)));
@@ -163,7 +164,7 @@ public final class VanillaTabListOracle {
             }
         };
         var services = new Services(session, keys, null, null, null);
-        return new SkinManager(Path.of("skins"), services, downloader, Runnable::run);
+        return new SkinManager(Path.of("skins"), services, downloader, mainThread);
     }
 
     /** Records GuiGraphicsExtractor calls. */
@@ -287,10 +288,10 @@ public final class VanillaTabListOracle {
                 var user = alloc(net.minecraft.client.User.class);
                 put(user, net.minecraft.client.User.class, "uuid", c.get("local").isJsonNull() ? new UUID(0, 0) : UUID.fromString(c.get("local").getAsString()));
                 put(mc, Minecraft.class, "user", user);
-                var skins = skinManager(c);
+                var mainThread = new java.util.concurrent.ConcurrentLinkedQueue<Runnable>();
+                var skins = skinManager(c, mainThread::add);
                 put(mc, Minecraft.class, "skinManager", skins);
                 var profiles = new ArrayList<GameProfile>();
-                var lookups = new ArrayList<CompletableFuture<?>>();
                 for (var p : c.getAsJsonArray("players")) {
                     var o = p.getAsJsonObject();
                     var uuid = UUID.fromString(o.get("uuid").getAsString());
@@ -304,16 +305,16 @@ public final class VanillaTabListOracle {
                     }
                     var profile = new GameProfile(uuid, o.get("name").getAsString(), new PropertyMap(properties));
                     profiles.add(profile);
-                    lookups.add(skins.get(profile));
+                    skins.get(profile);
                 }
-                // Start every lookup before waiting: intentionally pending fake
-                // downloads must not add a second for each player in the list.
-                // Keep the same observation window and leave those futures pending.
-                try {
-                    CompletableFuture.allOf(lookups.toArray(CompletableFuture[]::new))
-                        .get(1, java.util.concurrent.TimeUnit.SECONDS);
-                } catch (java.util.concurrent.TimeoutException pending) {
+                // The profiles are unpacked on background threads; the textures are then registered here, one
+                // at a time: SkinManager's texture maps aren't made for several threads. Downloads the case
+                // leaves pending stay so.
+                if (net.minecraft.util.Util.backgroundExecutor().service() instanceof java.util.concurrent.ForkJoinPool pool
+                    && !pool.awaitQuiescence(60, java.util.concurrent.TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("the skin lookups did not end");
                 }
+                for (Runnable task; (task = mainThread.poll()) != null; ) task.run();
                 int profileIndex = 0;
                 for (var p : c.getAsJsonArray("players")) {
                     var o = p.getAsJsonObject();

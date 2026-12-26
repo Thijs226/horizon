@@ -1,9 +1,11 @@
 import contextlib
 import io
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tools import save_load_bench as bench
 from tools.save_load_bench import (
@@ -139,6 +141,46 @@ class DoCompareTests(unittest.TestCase):
             self.assertEqual(summary["primary_metric"], "load.ns_per_chunk")
             self.assertTrue((root / "compare.json").is_file())
 
+    def test_declared_pairs_must_all_be_acquired(self):
+        for acquired_count in (4, 5, 6):
+            with self.subTest(acquired_count=acquired_count), tempfile.TemporaryDirectory() as folder:
+                root = self.build(Path(folder) / "r", range(acquired_count),
+                                  manifest={"pairs": 5})
+                verdict, code, summary = self.compare(root)
+                self.assertEqual(summary["pairs"], list(range(acquired_count)))
+                if acquired_count == 5:
+                    self.assertEqual((verdict, code), ("WIN", 0))
+                else:
+                    self.assertEqual((verdict, code), ("INCONCLUSIVE", EXIT_INCONCLUSIVE))
+                    self.assertNotIn("metrics", summary)
+
+    def test_declared_pairs_do_not_count_stale_unacquired_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = self.build(Path(folder) / "r", range(5), branch_values={4: 120})
+            acquired = ["exit-code.txt"] + [
+                f"results/pair{pair}-{arm}.json"
+                for pair in range(4) for arm in ("base", "branch")
+            ]
+            bench.write_manifest(root, {"pairs": 5, "acquired_files": acquired})
+            verdict, code, summary = self.compare(root)
+            self.assertEqual(summary["pairs"], list(range(4)))
+            self.assertEqual((verdict, code), ("INCONCLUSIVE", EXIT_INCONCLUSIVE))
+
+            acquired += ["results/pair4-base.json", "results/pair4-branch.json"]
+            bench.write_manifest(root, {"pairs": 5, "acquired_files": acquired})
+            verdict, code, summary = self.compare(root)
+            self.assertEqual(summary["pairs"], list(range(5)))
+            self.assertEqual((verdict, code), ("NO WIN", 0))
+
+    def test_invalid_or_unfulfilled_declared_pair_count_is_inconclusive(self):
+        for declared in (True, False, None, 0, -1, 4.0, "4", [], {}, 10**100):
+            with self.subTest(declared=declared), tempfile.TemporaryDirectory() as folder:
+                root = self.build(Path(folder) / "r", range(4),
+                                  manifest={"pairs": declared})
+                verdict, code, summary = self.compare(root)
+                self.assertEqual((verdict, code), ("INCONCLUSIVE", EXIT_INCONCLUSIVE))
+                self.assertNotIn("metrics", summary)
+
     def test_non_contiguous_pair_ids_are_inconclusive_not_a_win(self):
         with tempfile.TemporaryDirectory() as folder:
             root = self.build(Path(folder) / "r", [0, 2, 4, 6])
@@ -172,6 +214,59 @@ class DoCompareTests(unittest.TestCase):
     def test_missing_job_exit_code_is_an_error(self):
         with tempfile.TemporaryDirectory() as folder:
             root = self.build(Path(folder) / "r", range(4), exit_code=None)
+            verdict, code, _summary = self.compare(root)
+            self.assertEqual((verdict, code), ("ERROR", EXIT_INCONCLUSIVE))
+
+    def test_comparison_uses_only_files_acquired_for_the_run(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = self.build(Path(folder) / "r", range(4))
+            artifacts = sorted(p.relative_to(root).as_posix() for p in (root / "results").iterdir())
+            for files, expected_runs, expected_result in (
+                ([], 0, ("ERROR", EXIT_INCONCLUSIVE)),
+                (artifacts, 8, ("ERROR", EXIT_INCONCLUSIVE)),
+                (artifacts + ["exit-code.txt"], 8, ("WIN", 0)),
+            ):
+                with self.subTest(files=files):
+                    (root / "manifest.json").write_text(json.dumps({"acquired_files": files}))
+                    verdict, code, summary = self.compare(root)
+                    self.assertEqual((verdict, code), expected_result)
+                    self.assertEqual(len(summary["runs"]), expected_runs)
+
+    def test_failed_rerun_cannot_compare_results_from_the_previous_run(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = self.build(Path(folder) / "r", range(4))
+            artifacts = sorted(p.relative_to(root).as_posix() for p in (root / "results").iterdir())
+            bench.write_manifest(root, {"acquired_files": artifacts + ["exit-code.txt"]})
+            with (
+                mock.patch.object(bench, "resolve_bench_spec", return_value=("save_codec_bench", "package", [])),
+                mock.patch.object(bench, "resolve_base_sha", return_value="new-base"),
+                mock.patch.object(bench, "local_git", return_value="new-head"),
+                mock.patch.object(bench.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "")),
+                contextlib.redirect_stdout(io.StringIO()),
+                self.assertRaisesRegex(SystemExit, "testbox warmup failed"),
+            ):
+                bench.main(["run", "--label", "rerun", "--results-dir", str(root)])
+            verdict, code, summary = self.compare(root)
+            self.assertEqual((verdict, code), ("ERROR", EXIT_INCONCLUSIVE))
+            self.assertEqual(summary["runs"], [])
+
+    def test_callgrind_uses_exact_acquired_paths(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = self.build(Path(folder) / "r", [])
+            acquired = ["exit-code.txt"]
+            for arm, ir in (("base", 200), ("branch", 190)):
+                name = f"callgrind-{arm}.json"
+                (root / "results" / name).write_text('{"output_hash": "same"}')
+                (root / "results" / f"{name}.summary").write_text(f"summary: {ir}\n")
+                (root / "results" / f"{name}.callgrind.out").write_text("summary: 100\n")
+                (root / name).write_text('{"output_hash": "same"}')
+                acquired.extend((f"results/{name}", f"results/{name}.summary"))
+            bench.write_manifest(root, {"callgrind": True, "pairs": 5, "acquired_files": acquired})
+            verdict, code, summary = self.compare(root)
+            self.assertEqual((verdict, code), ("CALLGRIND COMPLETE", 0))
+            self.assertEqual(summary["callgrind_ir"], {"base": 200, "branch": 190})
+
+            (root / "results" / "callgrind-base.json").unlink()
             verdict, code, _summary = self.compare(root)
             self.assertEqual((verdict, code), ("ERROR", EXIT_INCONCLUSIVE))
 

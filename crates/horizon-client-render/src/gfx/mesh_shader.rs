@@ -4,7 +4,6 @@
 //! 2D indirect dispatch safety, 4-band front-to-back compaction, and two-phase conservative
 //! reversed-Z Hi-Z meshlet occlusion culling.
 
-#[allow(unused_imports)]
 pub use crate::mesher::meshlet::{GpuMeshlet, MeshletDesc};
 
 /// The mesh shader feature in wgpu.
@@ -12,11 +11,8 @@ pub(in crate::gfx) const MESH_SHADER: wgpu::Features = wgpu::Features::EXPERIMEN
 
 /// Default quads emitted per mesh shader workgroup (1 lane per quad, 16 quads = 64 verts, 32 prims,
 /// halving LDS usage for ~2x higher RDNA2 CU occupancy).
+#[cfg(test)]
 pub const MESH_SLICE_QUADS: u32 = 16;
-
-/// Default workgroup size used by the direct mesh shader (1 lane per quad).
-#[allow(dead_code)]
-pub const MESH_WORKGROUP_SIZE: u32 = MESH_SLICE_QUADS;
 
 /// Pass filter selecting only opaque, non-fading quads (`fs_opaque` / `ms_vis_opaque`).
 pub const PASS_OPAQUE: u32 = 1;
@@ -43,6 +39,7 @@ const CUTOUT_SCAN_SUMS_INDIRECT_OFFSET: u64 = 96;
 const CULL_MIN_STORAGE_BUFFERS: u32 = 10;
 
 /// Margin matching `mesher/sides.rs` when testing eye-to-bucket plane orientation.
+#[cfg(test)]
 const MESHLET_MARGIN: f32 = 1.0 / 16.0;
 
 /// Distance squared (blocks^2) beyond which a single-frame camera move is treated as a teleport
@@ -191,7 +188,6 @@ pub(in crate::gfx) fn mesh_frame_allowed(inputs: &MeshGateInputs) -> bool {
 }
 
 /// Whether `device` was opened with mesh shaders.
-#[allow(dead_code)]
 pub(in crate::gfx) fn on(device: &wgpu::Device) -> bool {
     device.features().contains(MESH_SHADER)
 }
@@ -271,7 +267,7 @@ pub(in crate::gfx) fn resolve_with(
 }
 
 /// Resolves the switch from an optional `HORIZON_MESH_SHADER` value alone (setting = `Mdi`).
-#[allow(dead_code)]
+#[cfg(test)]
 pub(in crate::gfx) fn resolve(var: Option<&std::ffi::OsStr>) -> Switch {
     resolve_with(var, crate::graphics::TerrainPipelineMode::Mdi)
 }
@@ -383,7 +379,7 @@ pub(in crate::gfx) fn shader_with(cfg: MeshShaderConfig) -> String {
 }
 
 /// Assembled terrain + direct mesh shader WGSL source (`MeshShaderConfig::default()`).
-#[allow(dead_code)]
+#[cfg(test)]
 pub(in crate::gfx) fn shader() -> String {
     shader_with(MeshShaderConfig::default())
 }
@@ -394,7 +390,7 @@ pub(in crate::gfx) fn vis_shader_with(cfg: MeshShaderConfig) -> String {
 }
 
 /// Assembled terrain + Visbuffer direct mesh shader WGSL source (`MeshShaderConfig::default()`).
-#[allow(dead_code)]
+#[cfg(test)]
 pub(in crate::gfx) fn vis_shader() -> String {
     vis_shader_with(MeshShaderConfig::default())
 }
@@ -402,12 +398,6 @@ pub(in crate::gfx) fn vis_shader() -> String {
 /// GPU-side meshlet culling + compaction + Hi-Z compute shader WGSL source for `cfg`.
 pub(in crate::gfx) fn cull_shader_with(cfg: MeshShaderConfig) -> String {
     expand_mesh_wgsl(include_str!("../terrain_mesh_cull.wgsl"), cfg)
-}
-
-/// GPU-side meshlet culling + compaction + Hi-Z compute shader WGSL source.
-#[allow(dead_code)]
-pub(in crate::gfx) fn cull_shader() -> String {
-    cull_shader_with(MeshShaderConfig::default())
 }
 
 /// Computes safe 2D indirect workgroup dimensions `(wg_x, wg_y, 1)` for `total` workgroups
@@ -431,7 +421,7 @@ pub fn seen_bitset_words(resident_count: usize) -> usize {
 }
 
 /// Front-to-back distance band (`0..4` opaque, `4` cutout) matching `terrain_mesh_cull.wgsl::band_for`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn band_for_distance_sq(is_cutout: bool, dist_sq: f32) -> u32 {
     if is_cutout {
         4
@@ -447,7 +437,7 @@ pub fn band_for_distance_sq(is_cutout: bool, dist_sq: f32) -> u32 {
 }
 
 /// Number of mesh workgroup slices (`<= slice_quads` quads each) needed for `quad_count`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn meshlet_slices_for(quad_count: u8, slice_quads: u32) -> u32 {
     if quad_count == 0 {
         0
@@ -457,7 +447,7 @@ pub fn meshlet_slices_for(quad_count: u8, slice_quads: u32) -> u32 {
 }
 
 /// CPU reference matching `terrain_mesh_cull.wgsl::meshlet_facing`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn meshlet_facing(desc: &MeshletDesc, rel_eye: [f32; 3], rel_low: f32) -> bool {
     if desc.is_unbounded() {
         return true;
@@ -476,7 +466,7 @@ pub fn meshlet_facing(desc: &MeshletDesc, rel_eye: [f32; 3], rel_low: f32) -> bo
 }
 
 /// CPU reference matching `terrain_mesh_cull.wgsl::meshlet_in_frustum`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn meshlet_in_frustum(desc: &MeshletDesc, origin: [f32; 3], planes: &[[f32; 4]; 6]) -> bool {
     if desc.is_unbounded() {
         return true;
@@ -604,7 +594,7 @@ pub(in crate::gfx) fn terrain_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
 }
 
 /// Mesh-stage-compatible `@group(0)` layout.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(in crate::gfx) fn group0_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("Terrain mesh group 0"),
@@ -613,7 +603,6 @@ pub(in crate::gfx) fn group0_layout(device: &wgpu::Device) -> wgpu::BindGroupLay
 }
 
 /// Mesh-stage-compatible `@group(1)` layout for an arena page.
-#[allow(dead_code)]
 pub(in crate::gfx) fn group1_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     let entry = |binding, visibility| wgpu::BindGroupLayoutEntry {
         binding,
@@ -1007,10 +996,6 @@ impl MeshSectionStore {
         }
     }
 
-    pub fn has_gpu_page(&self, page: u32) -> bool {
-        self.gpu_pages.contains_key(&page)
-    }
-
     pub fn clear(&mut self) {
         self.table.clear();
         self.gpu_pages.clear();
@@ -1303,7 +1288,6 @@ impl MeshSectionStore {
 
     /// Uploads dirty resident meshlets once per page revision, resets `seen_bits` on page revision
     /// changes or camera teleports, and executes Phase 1 compute culling + 4-band compaction.
-    #[allow(clippy::too_many_arguments)]
     pub fn prepare_gpu_cull_pages<'a>(
         &mut self,
         device: &wgpu::Device,
@@ -1627,7 +1611,6 @@ fn create_page_bind_group(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn create_cull_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -1856,7 +1839,6 @@ pub(in crate::gfx) fn create_mesh_terrain_pipeline(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(in crate::gfx) fn create_mesh_terrain_pipeline_cached(
     device: &wgpu::Device,
     layout: Option<&wgpu::PipelineLayout>,
@@ -1891,7 +1873,6 @@ pub(in crate::gfx) fn create_mesh_terrain_pipeline_cached(
 /// Builds a direct mesh-only (`task: None`) pipeline with caller-specified color targets,
 /// depth compare/write state, and multisample state (shared by vanilla terrain, visbuffer,
 /// and future MRT / MSAA / v0.2 material pipelines).
-#[allow(clippy::too_many_arguments)]
 pub(in crate::gfx) fn create_mesh_terrain_pipeline_with(
     device: &wgpu::Device,
     label: Option<&str>,
@@ -1992,7 +1973,6 @@ impl MeshTerrain {
     /// Also returns the measured [`TerrainBackend`] recommendation so `Renderer::new` can apply
     /// `Auto (Flat)` / `Auto (MDI)` on the default path even when mesh shaders are not chosen
     /// or not offered by the adapter.
-    #[allow(clippy::too_many_arguments)]
     pub fn new_autotuned(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -2000,7 +1980,6 @@ impl MeshTerrain {
         group0: &wgpu::BindGroupLayout,
         group1: &wgpu::BindGroupLayout,
         mdi_pipeline: Option<&wgpu::RenderPipeline>,
-        flat_pipeline: Option<&wgpu::RenderPipeline>,
         multi_draw: bool,
         mut cull: Option<&mut crate::gfx::cull::Cull>,
         color_cfg: (wgpu::TextureFormat, bool),
@@ -2019,7 +1998,6 @@ impl MeshTerrain {
             group0,
             group1,
             mdi_pipeline,
-            flat_pipeline,
             multi_draw,
             cull.as_deref_mut(),
             color_cfg,
@@ -2029,20 +2007,16 @@ impl MeshTerrain {
         ) else {
             return (None, None);
         };
-        if !on(device) {
-            return (None, Some(outcome.recommended_backend));
-        }
         if mode == Switch::Auto
             && outcome.recommended_backend != super::mesh_autotune::TerrainBackend::Mesh
         {
             log::info!(
-                "Horizon terrain autotune: Auto selected {} for {} ({:?}; mdi={:?}ns, flat={:?}ns); \
+                "Horizon terrain autotune: Auto selected {} for {} ({:?}; mdi={:?}ns); \
                  keeping non-mesh terrain pipeline",
                 outcome.recommended_backend.as_str(),
                 info.name,
                 info.backend,
                 outcome.mdi_baseline_ns,
-                outcome.flat_baseline_ns,
             );
             return (None, Some(outcome.recommended_backend));
         }
@@ -2084,7 +2058,6 @@ impl MeshTerrain {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::gfx) fn new_with_config(
         device: &wgpu::Device,
         group0: &wgpu::BindGroupLayout,
@@ -2251,7 +2224,6 @@ impl MeshTerrain {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn prepare_gpu_cull_frame(
         &mut self,
         device: &wgpu::Device,
@@ -2390,6 +2362,11 @@ impl MeshTerrain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesher::{
+        OPAQUE_LAYER, TerrainVertex, UV_STEPS,
+        meshlet::build_section_meshlets,
+        packed::{PACKED_BASE, layout},
+    };
 
     #[test]
     fn mesh_dispatch_capacity_applies_per_page() {
@@ -2765,37 +2742,29 @@ mod tests {
 
     #[test]
     fn direct_mesh_vis_and_cull_shaders_validate_for_16_and_32_slices() {
+        use naga::ShaderStage::{Compute, Fragment, Mesh, Task};
+        let has_entry = |module: &naga::Module, name: &str, stage| {
+            module
+                .entry_points
+                .iter()
+                .any(|ep| ep.name == name && ep.stage == stage)
+        };
         for slice_quads in [16u32, 32u32] {
             let cfg = MeshShaderConfig::new(slice_quads);
             let mesh_mod = validate_wgsl("terrain_mesh", &shader_with(cfg));
-            let stages: Vec<_> = mesh_mod
-                .entry_points
-                .iter()
-                .map(|ep| (ep.name.as_str(), ep.stage))
-                .collect();
             assert!(
-                !stages.iter().any(|(_, s)| *s == naga::ShaderStage::Task),
+                !mesh_mod.entry_points.iter().any(|ep| ep.stage == Task),
                 "direct mesh pipeline must have no task stage"
             );
-            assert!(stages.contains(&("ms_terrain", naga::ShaderStage::Mesh)));
+            assert!(has_entry(&mesh_mod, "ms_terrain", Mesh));
 
             let vis_mod = validate_wgsl("terrain_vis_mesh", &vis_shader_with(cfg));
-            let vis_stages: Vec<_> = vis_mod
-                .entry_points
-                .iter()
-                .map(|ep| (ep.name.as_str(), ep.stage))
-                .collect();
-            assert!(vis_stages.contains(&("ms_vis_opaque", naga::ShaderStage::Mesh)));
-            assert!(vis_stages.contains(&("ms_vis_cutout", naga::ShaderStage::Mesh)));
-            assert!(vis_stages.contains(&("fs_vis_mesh_id", naga::ShaderStage::Fragment)));
-            assert!(vis_stages.contains(&("fs_vis_mesh_cutout", naga::ShaderStage::Fragment)));
+            assert!(has_entry(&vis_mod, "ms_vis_opaque", Mesh));
+            assert!(has_entry(&vis_mod, "ms_vis_cutout", Mesh));
+            assert!(has_entry(&vis_mod, "fs_vis_mesh_id", Fragment));
+            assert!(has_entry(&vis_mod, "fs_vis_mesh_cutout", Fragment));
 
             let cull_mod = validate_wgsl("terrain_mesh_cull", &cull_shader_with(cfg));
-            let cull_eps: Vec<_> = cull_mod
-                .entry_points
-                .iter()
-                .map(|ep| (ep.name.as_str(), ep.stage))
-                .collect();
             for ep in [
                 "cs_cull_meshlets_phase1",
                 "cs_finalize_meshlets",
@@ -2806,7 +2775,7 @@ mod tests {
                 "cs_hiz_test_meshlets",
             ] {
                 assert!(
-                    cull_eps.contains(&(ep, naga::ShaderStage::Compute)),
+                    has_entry(&cull_mod, ep, Compute),
                     "missing compute entry point {ep}"
                 );
             }
@@ -2967,8 +2936,6 @@ mod tests {
 
     #[test]
     fn meshlet_table_stages_rebased_gpu_meshlets_per_page() {
-        use crate::mesher::packed::PACKED_BASE;
-
         let mut table = MeshletTable::new();
         let m0 = MeshletDesc::new(0, 16, 2, 0, 0, [0, 0, 0, 4, 4, 4]);
         let m1 = MeshletDesc::new(16, 24, 3, MeshletDesc::FLAG_CUTOUT, 10, [4, 4, 4, 8, 8, 8]);
@@ -3020,6 +2987,39 @@ mod tests {
         crate::gfx::test_gpu::request_device(adapter, &desc)
     }
 
+    struct TestCamera {
+        globals: wgpu::Buffer,
+        planes: [[f32; 4]; 6],
+        view_proj: [[f32; 4]; 4],
+    }
+
+    fn downward_camera(device: &wgpu::Device, queue: &wgpu::Queue, label: &str) -> TestCamera {
+        // Camera at origin looking -Y with -Z as up (FOV 90 deg, aspect 1.0).
+        let proj = crate::gfx::world_projection(90.0, 1.0, 256.0);
+        let view = glam::Mat4::look_at_rh(glam::Vec3::ZERO, glam::Vec3::NEG_Y, glam::Vec3::NEG_Z);
+        let view_proj = proj * view;
+        let frustum = crate::gfx::Frustum::from_view_projection(view_proj);
+        let planes = frustum.planes().map(|p| p.to_array());
+
+        let mut globals: crate::gfx::Globals = bytemuck::Zeroable::zeroed();
+        globals.view_proj = view_proj.to_cols_array_2d();
+        globals.fog = [1000.0, 2000.0, 1000.0, 2000.0];
+        globals.filtering = [0.0, 16.0, 0.0, 0.0];
+        globals.world_view = [1.0, 0.0, 0.0, 0.0];
+        let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: std::mem::size_of::<crate::gfx::Globals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&globals_buf, 0, bytemuck::bytes_of(&globals));
+        TestCamera {
+            globals: globals_buf,
+            planes,
+            view_proj: globals.view_proj,
+        }
+    }
+
     fn read_buffer_u32(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -3062,11 +3062,6 @@ mod tests {
 
     #[test]
     fn direct_mesh_pipeline_and_hiz_occlusion_hardware_parity() {
-        use crate::mesher::packed::{PACKED_BASE, layout};
-        use crate::mesher::{
-            OPAQUE_LAYER, TerrainVertex, UV_STEPS, meshlet::build_section_meshlets,
-        };
-
         let _gpu = crate::gfx::test_gpu::lock();
         let Some(adapter) = mesh_shader_adapter() else {
             return;
@@ -3100,25 +3095,7 @@ mod tests {
         .expect("MeshTerrain initialized");
         assert!(terrain.uses_hiz());
 
-        // Camera at origin looking -Y with -Z as up (FOV 90 deg, aspect 1.0).
-        let proj = crate::gfx::world_projection(90.0, 1.0, 256.0);
-        let view = glam::Mat4::look_at_rh(glam::Vec3::ZERO, glam::Vec3::NEG_Y, glam::Vec3::NEG_Z);
-        let view_proj = proj * view;
-        let frustum = crate::gfx::Frustum::from_view_projection(view_proj);
-        let planes = frustum.planes().map(|p| p.to_array());
-
-        let mut globals: crate::gfx::Globals = bytemuck::Zeroable::zeroed();
-        globals.view_proj = view_proj.to_cols_array_2d();
-        globals.fog = [1000.0, 2000.0, 1000.0, 2000.0];
-        globals.filtering = [0.0, 16.0, 0.0, 0.0];
-        globals.world_view = [1.0, 0.0, 0.0, 0.0];
-        let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Mesh test globals"),
-            size: std::mem::size_of::<crate::gfx::Globals>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&globals_buf, 0, bytemuck::bytes_of(&globals));
+        let camera = downward_camera(&device, &queue, "Mesh test globals");
 
         let make_white = |label: &str, layers: u32| {
             let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -3175,7 +3152,7 @@ mod tests {
             &device,
             "Mesh test group0",
             &g0_layout,
-            &globals_buf,
+            &camera.globals,
             &sprite_views,
             &sampler,
             &lightmap_view,
@@ -3343,8 +3320,8 @@ mod tests {
                 &mut enc,
                 |p| (p == 0).then_some(&group1),
                 cam,
-                planes,
-                view_proj.to_cols_array_2d(),
+                camera.planes,
+                camera.view_proj,
                 [0.0; 4],
                 [64.0, 64.0],
                 false,
@@ -3447,8 +3424,8 @@ mod tests {
             &mut enc,
             |p| (p == 0).then_some(&group1),
             cam,
-            planes,
-            view_proj.to_cols_array_2d(),
+            camera.planes,
+            camera.view_proj,
             [0.0; 4],
             [64.0, 64.0],
             false,
@@ -3568,10 +3545,7 @@ mod tests {
 
     #[test]
     fn direct_mesh_full_framebuffer_and_visbuffer_hardware_parity() {
-        use crate::mesher::packed::{FULL, PACKED_BASE, layout};
-        use crate::mesher::{
-            OPAQUE_LAYER, TerrainVertex, UV_STEPS, meshlet::build_section_meshlets,
-        };
+        use crate::mesher::packed::FULL;
 
         let _gpu = crate::gfx::test_gpu::lock();
         let Some(adapter) = mesh_shader_adapter() else {
@@ -3692,24 +3666,7 @@ mod tests {
 
         // Camera at origin looking -Y with -Z up (FOV 90 deg, aspect 1.0):
         // at world y = -8.0, visible frustum covers x in [-8, +8], z in [-8, +8].
-        let proj = crate::gfx::world_projection(90.0, 1.0, 256.0);
-        let view = glam::Mat4::look_at_rh(glam::Vec3::ZERO, glam::Vec3::NEG_Y, glam::Vec3::NEG_Z);
-        let view_proj = proj * view;
-        let frustum = crate::gfx::Frustum::from_view_projection(view_proj);
-        let planes = frustum.planes().map(|p| p.to_array());
-
-        let mut globals: crate::gfx::Globals = bytemuck::Zeroable::zeroed();
-        globals.view_proj = view_proj.to_cols_array_2d();
-        globals.fog = [1000.0, 2000.0, 1000.0, 2000.0];
-        globals.filtering = [0.0, 16.0, 0.0, 0.0];
-        globals.world_view = [1.0, 0.0, 0.0, 0.0];
-        let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Mesh parity globals"),
-            size: std::mem::size_of::<crate::gfx::Globals>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&globals_buf, 0, bytemuck::bytes_of(&globals));
+        let camera = downward_camera(&device, &queue, "Mesh parity globals");
 
         // 2x2 sprite array with 2 layers:
         // - layer 0: solid white (alpha = 255)
@@ -3806,7 +3763,7 @@ mod tests {
             &device,
             "Mesh parity group0",
             &g0_layout,
-            &globals_buf,
+            &camera.globals,
             &sprite_views,
             &sampler,
             &lightmap_view,
@@ -3925,8 +3882,10 @@ mod tests {
             rect_opaque(0.75, 0.125, uv_max, 0, 0xC4A8),
         ]);
         // 2x4-block extent exceeds 1 block, forcing `pack_quad` to return `None` -> `FULL` spilled record.
-        let spill_v = |x, z| TerrainVertex {
-            pos: [x, 2.25, z],
+        // A flat top, still in the up slice, but with more than two x positions: neither a
+        // record nor a box quad fits it.
+        let spill_v = |x: f32, z: f32| TerrainVertex {
+            pos: [x - x * z * 1.2e-7, 2.25, z],
             uv: [0, 0],
             layer: OPAQUE_LAYER,
             light: 0xF0F0,
@@ -4304,8 +4263,8 @@ mod tests {
                     &mut enc,
                     |p| page_groups.get(p as usize),
                     glam::DVec3::ZERO,
-                    planes,
-                    view_proj.to_cols_array_2d(),
+                    camera.planes,
+                    camera.view_proj,
                     [0.0; 4],
                     [W as f32, H as f32],
                     false,
@@ -4738,11 +4697,6 @@ mod tests {
 
     #[test]
     fn deterministic_cutout_intra_band_order_across_phase1_and_scrambled_phase2() {
-        use crate::mesher::packed::{PACKED_BASE, layout};
-        use crate::mesher::{
-            OPAQUE_LAYER, TerrainVertex, UV_STEPS, meshlet::build_section_meshlets,
-        };
-
         let _gpu = crate::gfx::test_gpu::lock();
         let Some(adapter) = mesh_shader_adapter() else {
             return;
@@ -4777,24 +4731,7 @@ mod tests {
         .expect("MeshTerrain initialized");
         assert!(terrain.uses_hiz());
 
-        let proj = crate::gfx::world_projection(90.0, 1.0, 256.0);
-        let view = glam::Mat4::look_at_rh(glam::Vec3::ZERO, glam::Vec3::NEG_Y, glam::Vec3::NEG_Z);
-        let view_proj = proj * view;
-        let frustum = crate::gfx::Frustum::from_view_projection(view_proj);
-        let planes = frustum.planes().map(|p| p.to_array());
-
-        let mut globals: crate::gfx::Globals = bytemuck::Zeroable::zeroed();
-        globals.view_proj = view_proj.to_cols_array_2d();
-        globals.fog = [1000.0, 2000.0, 1000.0, 2000.0];
-        globals.filtering = [0.0, 16.0, 0.0, 0.0];
-        globals.world_view = [1.0, 0.0, 0.0, 0.0];
-        let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Cutout order test globals"),
-            size: std::mem::size_of::<crate::gfx::Globals>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&globals_buf, 0, bytemuck::bytes_of(&globals));
+        let camera = downward_camera(&device, &queue, "Cutout order test globals");
 
         let make_white = |label: &str, layers: u32| {
             let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -4851,7 +4788,7 @@ mod tests {
             &device,
             "Cutout order test group0",
             &g0_layout,
-            &globals_buf,
+            &camera.globals,
             &sprite_views,
             &sampler,
             &lightmap_view,
@@ -5093,8 +5030,8 @@ mod tests {
                 &mut enc,
                 |p| (p == 0).then_some(&group1),
                 glam::DVec3::ZERO,
-                planes,
-                view_proj.to_cols_array_2d(),
+                camera.planes,
+                camera.view_proj,
                 [0.0; 4],
                 [64.0, 64.0],
                 false,
@@ -5220,7 +5157,6 @@ mod tests {
             {
                 let _rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("Clear depth for empty Hi-Z"),
-                    color_attachments: &[],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view: &depth_view,
                         depth_ops: Some(wgpu::Operations {
@@ -5293,10 +5229,7 @@ mod tests {
     fn pack_material_mesh_hardware_parity() {
         use crate::gfx::native_material::{SURFACE_FORMAT, TerrainShape};
         use crate::gfx::native_pack::NativePack;
-        use crate::mesher::packed::{FULL, PACKED_BASE, layout};
-        use crate::mesher::{
-            OPAQUE_LAYER, TerrainVertex, UV_STEPS, meshlet::build_section_meshlets,
-        };
+        use crate::mesher::packed::FULL;
         use horizon_shader_api::{Pack, check};
         use std::collections::BTreeMap;
 
@@ -5408,6 +5341,7 @@ mod tests {
             msaa: false,
             sprite_tags: &[],
             sprite_materials: &[],
+            sprite_textures: &[],
             entities: &empty_layout,
             retained_entities: &empty_layout,
             weather_groups: [&empty_layout, &empty_layout],
@@ -5415,6 +5349,7 @@ mod tests {
             entity_maps: [None, None],
             looks: None,
             mesh: Some(&mesh_shape),
+            indirect: true,
         };
         let (mut pack, _) = NativePack::new(
             &device,
@@ -5466,24 +5401,7 @@ mod tests {
         });
         queue.write_buffer(&index_buf, 0, bytemuck::cast_slice(&quad_indices));
 
-        let proj = crate::gfx::world_projection(90.0, 1.0, 256.0);
-        let view = glam::Mat4::look_at_rh(glam::Vec3::ZERO, glam::Vec3::NEG_Y, glam::Vec3::NEG_Z);
-        let view_proj = proj * view;
-        let frustum = crate::gfx::Frustum::from_view_projection(view_proj);
-        let planes = frustum.planes().map(|p| p.to_array());
-
-        let mut globals: crate::gfx::Globals = bytemuck::Zeroable::zeroed();
-        globals.view_proj = view_proj.to_cols_array_2d();
-        globals.fog = [1000.0, 2000.0, 1000.0, 2000.0];
-        globals.filtering = [0.0, 16.0, 0.0, 0.0];
-        globals.world_view = [1.0, 0.0, 0.0, 0.0];
-        let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Pack parity globals"),
-            size: std::mem::size_of::<crate::gfx::Globals>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&globals_buf, 0, bytemuck::bytes_of(&globals));
+        let camera = downward_camera(&device, &queue, "Pack parity globals");
 
         let make_1x1_white = |label: &str| {
             let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -5529,7 +5447,7 @@ mod tests {
             &device,
             "Pack parity group0",
             &g0_layout,
-            &globals_buf,
+            &camera.globals,
             &sprite_views,
             &sampler,
             &lightmap_view,
@@ -5624,8 +5542,10 @@ mod tests {
             rect_opaque(0.75, 0.875, uv_max, uv_max, 0xD4B8),
             rect_opaque(0.75, 0.125, uv_max, 0, 0xC4A8),
         ]);
-        let spill_v = |x, z| TerrainVertex {
-            pos: [x, 2.25, z],
+        // A flat top, still in the up slice, but with more than two x positions: neither a
+        // record nor a box quad fits it.
+        let spill_v = |x: f32, z: f32| TerrainVertex {
+            pos: [x - x * z * 1.2e-7, 2.25, z],
             uv: [0, 0],
             layer: OPAQUE_LAYER,
             light: 0xF0F0,
@@ -5859,8 +5779,8 @@ mod tests {
                     &mut enc,
                     |p| (p == 0).then_some(&page0_group),
                     glam::DVec3::ZERO,
-                    planes,
-                    view_proj.to_cols_array_2d(),
+                    camera.planes,
+                    camera.view_proj,
                     [0.0, 0.0, 0.0, 0.0],
                     [W as f32, H as f32],
                     false,

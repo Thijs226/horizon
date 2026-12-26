@@ -3,9 +3,11 @@
 //! carry). Both read into one [`Pack`].
 use crate::manifest::{MANIFEST, Manifest};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     io::{Read, Seek, Write},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, SystemTime},
 };
 
 /// A packaged pack's extension.
@@ -14,8 +16,13 @@ pub const EXTENSION: &str = "hshader";
 pub const MAX_WGSL: u64 = 256 << 10;
 const MAX_OTHER: u64 = 1 << 20;
 pub const MAX_TOTAL: u64 = 8 << 20;
+/// Bytes of the `[[resource]]` files (`.bin`) of a pack together, beside `MAX_TOTAL` for the
+/// rest: room for the noise volumes, star catalogues and lookup tables a pack ships whole.
+pub const MAX_DATA: u64 = 64 << 20;
 /// Files in a `.hshader`.
 const MAX_ENTRIES: usize = 512;
+/// Subfolder nesting depth inside a pack folder (also stops symlink loops).
+const MAX_DEPTH: usize = 16;
 /// Files a pack may hold beside its manifest and WGSL.
 const EXTRAS: [&str; 5] = [
     "README.md",
@@ -61,6 +68,43 @@ pub fn is_pack(path: &Path) -> bool {
         || (path.is_file() && path.extension().is_some_and(|e| e == EXTENSION))
 }
 
+/// Whether `name` is a `[[resource]]` file, counted against [`MAX_DATA`], not [`MAX_TOTAL`].
+fn is_data(name: &str) -> bool {
+    name.ends_with(".bin")
+}
+
+/// What a pack's files add up to so far: its data files and the rest, each against its cap.
+#[derive(Default)]
+struct Totals {
+    data: u64,
+    rest: u64,
+}
+
+impl Totals {
+    /// The bytes `name` may still take: its own cap, or what is left of its total's.
+    fn room(&self, name: &str) -> u64 {
+        if is_data(name) {
+            MAX_DATA - self.data
+        } else {
+            MAX_OTHER.max(MAX_WGSL).min(MAX_TOTAL - self.rest)
+        }
+    }
+
+    /// Counts `size` bytes of `name`; why the pack is over a cap, if it is.
+    fn add(&mut self, name: &str, size: u64) -> Result<(), String> {
+        let (total, max, what) = if is_data(name) {
+            (&mut self.data, MAX_DATA, "its .bin files are")
+        } else {
+            (&mut self.rest, MAX_TOTAL, "the pack is")
+        };
+        *total += size;
+        if *total > max {
+            return Err(format!("{what} over {} MiB", max >> 20));
+        }
+        Ok(())
+    }
+}
+
 /// Every file of the `.hshader` at `path`, by its path in the package.
 fn read_zip(path: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -72,8 +116,7 @@ fn read_zip(path: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
     // The pack's total is counted while reading, not after (from_files): a zip's sizes are its
     // own claim, and 511 files of 1 MiB of zeros take 561 KiB zipped, so checking afterwards
     // let one upload hold 1 GiB of the registry's memory.
-    let per_file = MAX_OTHER.max(MAX_WGSL);
-    let mut total = 0u64;
+    let mut totals = Totals::default();
     let mut files = BTreeMap::new();
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
@@ -81,20 +124,18 @@ fn read_zip(path: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
             continue;
         }
         let name = entry.name().map_err(|e| e.to_string())?.into_owned();
-        let room = per_file.min(MAX_TOTAL - total);
+        let room = totals.room(&name);
         let mut bytes = Vec::new();
         (&mut entry)
             .take(room + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| format!("{name}: {e}"))?;
-        if bytes.len() as u64 > room {
-            return Err(if room < per_file {
-                format!("the pack is over {} MiB", MAX_TOTAL >> 20)
-            } else {
-                format!("{name} is over {} KiB", per_file >> 10)
-            });
+        let size = bytes.len() as u64;
+        let per_file = MAX_OTHER.max(MAX_WGSL);
+        if !is_data(&name) && size > per_file {
+            return Err(format!("{name} is over {} KiB", per_file >> 10));
         }
-        total += bytes.len() as u64;
+        totals.add(&name, size)?;
         if files.insert(name.clone(), bytes).is_some() {
             return Err(format!("{name} is in the package twice"));
         }
@@ -115,39 +156,108 @@ fn manifest_text(reader: impl Read) -> Result<String, String> {
     Ok(text)
 }
 
-fn parse_manifest(reader: impl Read) -> Result<Manifest, String> {
-    Manifest::parse(&manifest_text(reader)?)
+/// The file a pack's manifest is read from: its own in a folder, the package itself else.
+fn manifest_file(path: &Path) -> PathBuf {
+    if path.is_dir() {
+        path.join(MANIFEST)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// The text of the manifest of the pack at `path`, a folder or a `.hshader`.
+fn read_manifest_text(path: &Path) -> Result<String, String> {
+    let file = std::fs::File::open(manifest_file(path)).map_err(|e| e.to_string())?;
+    if path.is_dir() {
+        manifest_text(file)
+    } else {
+        let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+        manifest_text(zip.by_name(MANIFEST).map_err(|e| e.to_string())?)
+    }
+}
+
+/// A manifest parsed before, by the length and modification time its file had then.
+struct Parsed {
+    stamp: (u64, SystemTime),
+    /// Whether the file was old enough that a later edit has another modification time.
+    settled: bool,
+    manifest: Result<Arc<Manifest>, String>,
+    /// The `id` it declares, also where the manifest is refused.
+    id: Option<String>,
+}
+
+/// Every manifest [`Pack::cached_manifest`] parsed, by its pack's path.
+static PARSED: Mutex<Option<HashMap<PathBuf, Arc<Parsed>>>> = Mutex::new(None);
+
+/// The manifest of the pack at `path`, parsed again only when its file changed. A file that
+/// can't be read is no answer to keep: the next call tries it again.
+fn parsed(path: &Path) -> Result<Arc<Parsed>, String> {
+    let known = || PARSED.lock().unwrap_or_else(PoisonError::into_inner);
+    // Before the read: a file written meanwhile has another stamp at the next call.
+    let stamp = std::fs::metadata(manifest_file(path))
+        .and_then(|m| Ok((m.len(), m.modified()?)))
+        .map_err(|e| {
+            if let Some(known) = known().as_mut() {
+                known.remove(path);
+            }
+            e.to_string()
+        })?;
+    if let Some(kept) = known().as_ref().and_then(|known| known.get(path))
+        && kept.settled
+        && kept.stamp == stamp
+    {
+        return Ok(kept.clone());
+    }
+    let read_at = SystemTime::now();
+    let text = read_manifest_text(path)?;
+    let manifest = Manifest::parse(&text).map(Arc::new);
+    let id = match &manifest {
+        Ok(manifest) => Some(manifest.id.clone()),
+        Err(_) => declared_id(&text),
+    };
+    let parsed = Arc::new(Parsed {
+        stamp,
+        // The coarsest file systems count in steps of two seconds.
+        settled: read_at
+            .duration_since(stamp.1)
+            .is_ok_and(|age| age > Duration::from_secs(2)),
+        manifest,
+        id,
+    });
+    known()
+        .get_or_insert_default()
+        .insert(path.to_path_buf(), parsed.clone());
+    Ok(parsed)
+}
+
+/// The `id` a manifest's text declares, whether or not this build takes the manifest.
+fn declared_id(text: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Declared {
+        id: String,
+    }
+    let declared: Declared = toml::from_str(text).ok()?;
+    Some(declared.id)
 }
 
 impl Pack {
+    /// [`Pack::read_manifest`], kept until the length or the modification time of its file
+    /// changes: for callers that ask again and again, as the game does while it draws. Parsing
+    /// a large pack's takes milliseconds.
+    pub fn cached_manifest(path: &Path) -> Result<Arc<Manifest>, String> {
+        parsed(path)?.manifest.clone()
+    }
+
     /// Reads only the manifest, without loading or validating shader source.
     pub fn read_manifest(path: &Path) -> Result<Manifest, String> {
-        if path.is_dir() {
-            let file = std::fs::File::open(path.join(MANIFEST)).map_err(|e| e.to_string())?;
-            parse_manifest(file)
-        } else {
-            let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-            let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
-            Self::read_zip_manifest(&mut zip)
-        }
+        Manifest::parse(&read_manifest_text(path)?)
     }
 
     /// The `id` the manifest at `path` declares, whether or not this build takes the manifest:
-    /// a pack for another API line still says which pack it is.
+    /// a pack for another API line still says which pack it is. Kept as
+    /// [`Pack::cached_manifest`]'s is.
     pub fn declared_id(path: &Path) -> Option<String> {
-        #[derive(serde::Deserialize)]
-        struct Declared {
-            id: String,
-        }
-        let text = if path.is_dir() {
-            manifest_text(std::fs::File::open(path.join(MANIFEST)).ok()?)
-        } else {
-            let mut zip = zip::ZipArchive::new(std::fs::File::open(path).ok()?).ok()?;
-            manifest_text(zip.by_name(MANIFEST).ok()?)
-        }
-        .ok()?;
-        let declared: Declared = toml::from_str(&text).ok()?;
-        Some(declared.id)
+        parsed(path).ok()?.id.clone()
     }
 
     /// What the manifest of the `.hshader` at `path` declares, whether or not this build takes
@@ -162,6 +272,8 @@ impl Pack {
             }
             let max = if name.ends_with(".wgsl") {
                 MAX_WGSL
+            } else if is_data(name) {
+                MAX_DATA
             } else {
                 MAX_OTHER
             };
@@ -180,7 +292,9 @@ impl Pack {
     pub fn read_zip_manifest<R: Read + Seek>(
         zip: &mut zip::ZipArchive<R>,
     ) -> Result<Manifest, String> {
-        parse_manifest(zip.by_name(MANIFEST).map_err(|e| e.to_string())?)
+        Manifest::parse(&manifest_text(
+            zip.by_name(MANIFEST).map_err(|e| e.to_string())?,
+        )?)
     }
 
     /// Reads `path`: a `.hshader` file, or a folder (its hidden files and
@@ -188,7 +302,7 @@ impl Pack {
     pub fn read(path: &Path) -> Result<Pack, String> {
         let files = if path.is_dir() {
             let mut files = BTreeMap::new();
-            read_dir(path, "", &mut files, &mut 0)?;
+            read_dir(path, "", &mut files, &mut Totals::default(), 0)?;
             files
         } else {
             read_zip(path)?
@@ -209,13 +323,12 @@ impl Pack {
             std::str::from_utf8(text).map_err(|_| format!("{MANIFEST}: not UTF-8"))?,
         )?;
         let used = manifest.files();
-        let mut total = 0;
+        let mut totals = Totals::default();
         for (name, bytes) in &files {
             if !plain_path(name) {
                 return Err(format!("{name:?} is not a plain path"));
             }
             let size = bytes.len() as u64;
-            total += size;
             let max = if name.ends_with(".wgsl") {
                 if !used.contains(&name.as_str()) {
                     return Err(format!("{name} is not used by any stage or in shared"));
@@ -226,28 +339,47 @@ impl Pack {
                 MAX_WGSL
             } else if name == MANIFEST
                 || EXTRAS.contains(&name.as_str())
-                || manifest.textures.iter().any(|t| &t.file == name)
+                || manifest.textures.iter().any(|t| t.file() == Some(name))
             {
                 MAX_OTHER
+            } else if manifest
+                .kept
+                .resources
+                .iter()
+                .any(|r| r.file.as_ref() == Some(name))
+            {
+                MAX_DATA
             } else {
                 return Err(format!(
-                    "{name}: a pack holds only {MANIFEST}, .wgsl files, its [[textures]] and {}",
+                    "{name}: a pack holds only {MANIFEST}, .wgsl files, its [[textures]], its \
+                     [[resource]] files and {}",
                     EXTRAS.join(", ")
                 ));
             };
             if size > max {
-                return Err(format!("{name} is over {} KiB", max >> 10));
+                return Err(if max == MAX_DATA {
+                    format!("{name} is over {} MiB", max >> 20)
+                } else {
+                    format!("{name} is over {} KiB", max >> 10)
+                });
             }
+            totals.add(name, size)?;
         }
-        if total > MAX_TOTAL {
-            return Err(format!("the pack is over {} MiB", MAX_TOTAL >> 20));
-        }
-        if let Some(t) = manifest
+        if let Some(file) = manifest
             .textures
             .iter()
-            .find(|t| !files.contains_key(&t.file))
+            .filter_map(|t| t.file())
+            .find(|file| !files.contains_key(*file))
         {
-            return Err(format!("{}: named in {MANIFEST} but missing", t.file));
+            return Err(format!("{file}: named in {MANIFEST} but missing"));
+        }
+        let mut data = manifest
+            .kept
+            .resources
+            .iter()
+            .filter_map(|r| r.file.as_ref());
+        if let Some(file) = data.find(|f| !files.contains_key(*f)) {
+            return Err(format!("{file}: named in {MANIFEST} but missing"));
         }
         if let Some(missing) = used.iter().find(|f| !files.contains_key(**f)) {
             return Err(format!("{missing}: named in {MANIFEST} but missing"));
@@ -300,13 +432,18 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// A folder's files, refused once they add up to more than [`MAX_TOTAL`] (`total` so far).
+/// A folder's files, refused once they add up to more than [`MAX_TOTAL`], their `.bin` files
+/// to more than [`MAX_DATA`] (`totals` so far), or they nest deeper than [`MAX_DEPTH`] levels.
 fn read_dir(
     dir: &Path,
     prefix: &str,
     files: &mut BTreeMap<String, Vec<u8>>,
-    total: &mut u64,
+    totals: &mut Totals,
+    depth: usize,
 ) -> Result<(), String> {
+    if depth > MAX_DEPTH {
+        return Err(format!("over {MAX_DEPTH} folder levels deep"));
+    }
     let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -317,16 +454,14 @@ fn read_dir(
         let path = entry.path();
         let rel = format!("{prefix}{name}");
         if path.is_dir() {
-            read_dir(&path, &format!("{rel}/"), files, total)?;
+            read_dir(&path, &format!("{rel}/"), files, totals, depth + 1)?;
         } else {
             let size = entry.metadata().map_err(|e| format!("{rel}: {e}"))?.len();
-            if size > MAX_TOTAL {
-                return Err(format!("{rel} is over {} MiB", MAX_TOTAL >> 20));
+            let max = if is_data(&rel) { MAX_DATA } else { MAX_TOTAL };
+            if size > max {
+                return Err(format!("{rel} is over {} MiB", max >> 20));
             }
-            *total += size;
-            if *total > MAX_TOTAL {
-                return Err(format!("the pack is over {} MiB", MAX_TOTAL >> 20));
-            }
+            totals.add(&rel, size)?;
             if files.len() >= MAX_ENTRIES {
                 return Err(format!("over {MAX_ENTRIES} files in the package"));
             }

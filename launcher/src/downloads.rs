@@ -17,10 +17,13 @@
 //! | BUFFER | 131072 | buffer per stream, clamped to 64–256 KiB |
 //!
 //! An initial URL must use HTTPS (plain http only on the loopback, for test fixtures); redirect
-//! targets must use HTTPS. Retry-After delays are capped at 60 seconds. Each destination
-//! directory is swept once before use for stale or mismatched partials (and legacy partials
-//! whose owning process has exited).
-use crate::i18n::tr;
+//! targets must use HTTPS. Retry-After delays are capped at 60 seconds. The first retry after an
+//! early reset or 5xx is prompt (small jitter); repeated failures and timeouts use bounded
+//! exponential backoff, and file slots are released while waiting. Metadata automatic retries
+//! stop after 60 seconds of wall time; explicit Retry-After waits are always honored. Each
+//! destination directory is swept once before use for stale or mismatched partials (and legacy
+//! partials whose owning process has exited).
+use crate::i18n::{tr, trf};
 use futures_util::{stream, StreamExt};
 use reqwest::{header, Client, Response, StatusCode, Url};
 use serde::{Deserialize, Serialize};
@@ -42,6 +45,8 @@ use tokio::{
 
 pub const CANCELLED: &str = "Download cancelled. Download again to go on where it stopped.";
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+const METADATA_RETRY_WALL: Duration = Duration::from_secs(60);
+const PROMPT_RETRY_JITTER_MS: u64 = 10;
 const PARTIAL_PREFIX: &str = ".horizon-partial-";
 const PARTIAL_DATA_SUFFIX: &str = ".part";
 const PARTIAL_META_SUFFIX: &str = ".meta";
@@ -131,6 +136,12 @@ struct Counters {
     file_micros: AtomicU64,
     #[cfg(test)]
     readbacks: AtomicU64,
+    /// Stands in for a file system that refuses to set a file's length.
+    #[cfg(test)]
+    set_len_error: Mutex<Option<std::io::ErrorKind>>,
+    /// Stands in for a disk with room for this many bytes of one stream.
+    #[cfg(test)]
+    disk_room: Mutex<Option<u64>>,
 }
 #[derive(Clone, Debug)]
 pub struct Progress {
@@ -175,6 +186,10 @@ struct Failure {
     retry: bool,
     after: Duration,
     range: bool,
+    /// The disk or the user's quota is full.
+    full: bool,
+    /// A transient failure before any body arrived: its first retry need not back off.
+    prompt: bool,
 }
 impl Failure {
     fn permanent(message: impl ToString) -> Self {
@@ -183,11 +198,14 @@ impl Failure {
             retry: false,
             after: Duration::ZERO,
             range: false,
+            full: false,
+            prompt: false,
         }
     }
-    fn transient(message: impl ToString) -> Self {
+    fn transient_prompt(message: impl ToString) -> Self {
         Self {
             retry: true,
+            prompt: true,
             ..Self::permanent(message)
         }
     }
@@ -200,17 +218,22 @@ impl Failure {
 }
 impl From<std::io::Error> for Failure {
     fn from(e: std::io::Error) -> Self {
-        Self::permanent(e)
+        use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+        Self {
+            full: matches!(e.kind(), StorageFull | QuotaExceeded),
+            ..Self::permanent(e)
+        }
     }
 }
 impl From<reqwest::Error> for Failure {
     fn from(e: reqwest::Error) -> Self {
+        let retry =
+            e.is_timeout() || e.is_connect() || e.is_body() || e.is_decode() || e.is_request();
         Self {
-            retry: e.is_timeout()
-                || e.is_connect()
-                || e.is_body()
-                || e.is_decode()
-                || e.is_request(),
+            retry,
+            // A timeout is a hung or slow peer and keeps its exponential backoff; an immediate
+            // transport drop before a response is worth retrying right away.
+            prompt: retry && !e.is_timeout(),
             ..Self::permanent(e.without_url())
         }
     }
@@ -221,6 +244,64 @@ struct Connection<'a> {
     _host: OwnedSemaphorePermit,
     _count: Count<'a>,
 }
+/// One artifact's file slot. It can be released while that artifact waits between retries and
+/// reacquired before the next attempt, so a flaky file does not block other files.
+struct SlotGate {
+    semaphore: Arc<Semaphore>,
+    metrics: Arc<Metrics>,
+    /// Serializes acquire/release so concurrent segment workers share one permit.
+    operation: tokio::sync::Mutex<()>,
+    permit: Mutex<Option<OwnedSemaphorePermit>>,
+}
+impl SlotGate {
+    fn new(semaphore: Arc<Semaphore>, metrics: Arc<Metrics>) -> Self {
+        Self {
+            semaphore,
+            metrics,
+            operation: tokio::sync::Mutex::new(()),
+            permit: Mutex::new(None),
+        }
+    }
+    async fn acquire(&self, cancel: &AtomicBool) -> Result<(), Failure> {
+        let _operation = self.operation.lock().await;
+        if self
+            .permit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            return Ok(());
+        }
+        let permit = cancellable(cancel, self.semaphore.clone().acquire_owned())
+            .await?
+            .unwrap();
+        *self.permit.lock().unwrap_or_else(|e| e.into_inner()) = Some(permit);
+        self.metrics.counters.active.fetch_add(1, Relaxed);
+        Ok(())
+    }
+    async fn release(&self) {
+        let _operation = self.operation.lock().await;
+        self.release_held();
+    }
+    fn release_held(&self) {
+        let mut permit = self.permit.lock().unwrap_or_else(|e| e.into_inner());
+        let held = permit.take();
+        if held.is_some() {
+            self.metrics.counters.active.fetch_sub(1, Relaxed);
+        }
+        drop(held);
+    }
+}
+impl Drop for SlotGate {
+    fn drop(&mut self) {
+        let permit = self.permit.get_mut().unwrap_or_else(|e| e.into_inner());
+        let held = permit.take();
+        if held.is_some() {
+            self.metrics.counters.active.fetch_sub(1, Relaxed);
+        }
+        drop(held);
+    }
+}
 impl Downloader {
     pub fn new(mut config: Config) -> Result<Self, String> {
         config.files = config.files.clamp(1, 1024);
@@ -229,7 +310,7 @@ impl Downloader {
         config.segments = config.segments.clamp(1, 16);
         config.minimum_segment = config.minimum_segment.max(1);
         config.buffer = config.buffer.clamp(64 << 10, 256 << 10);
-        let direct = build_client(&config, None).map_err(|e| e.message)?;
+        let direct = build_client(&config, None, None).map_err(|e| e.message)?;
         Ok(Self {
             network: Arc::new(Semaphore::new(config.connections)),
             files: Arc::new(Semaphore::new(config.files)),
@@ -273,27 +354,40 @@ impl Downloader {
     }
     /// A pool is tied to its route. Changing Settings must never reuse an old proxy tunnel.
     fn client_for_proxy(&self, proxy: Option<String>) -> Result<Client, Failure> {
+        let cert_path = crate::proxy::cert_config();
+
+        if proxy.is_none() && cert_path.is_none() {
+            return Ok(self
+                .clients
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .direct
+                .clone());
+        }
+
+        // Include the certificate file's mtime and size so replacing the file's contents
+        // at the same path invalidates the cached client.
+        let cert_meta = cert_path.as_ref().and_then(|p| {
+            std::fs::metadata(p)
+                .ok()
+                .map(|m| (m.modified().ok(), m.len()))
+        });
+        let key = format!("{:?}|{:?}|{:?}", proxy, cert_path, cert_meta);
+
         {
             let clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-            match &proxy {
-                None => return Ok(clients.direct.clone()),
-                Some(spec) => {
-                    if let Some((kept, client)) = &clients.proxy {
-                        if spec == kept {
-                            return Ok(client.clone());
-                        }
-                    }
+            if let Some((kept_key, client)) = &clients.proxy {
+                if kept_key == &key {
+                    return Ok(client.clone());
                 }
             }
         }
-        let client = build_client(&self.config, proxy.as_deref())?;
+
+        let client = build_client(&self.config, proxy.as_deref(), cert_path.as_deref())?;
+
         let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((spec, kept)) = &clients.proxy {
-            if Some(spec) == proxy.as_ref() {
-                return Ok(kept.clone());
-            }
-        }
-        clients.proxy = proxy.map(|spec| (spec, client.clone()));
+        clients.proxy = Some((key, client.clone()));
+
         Ok(client)
     }
     async fn request(
@@ -370,15 +464,22 @@ impl Downloader {
                     .and_then(|s| s.to_str().ok())
                     .map(|s| retry_after(s, SystemTime::now()))
                     .unwrap_or_default();
+                let retry = status == StatusCode::TOO_MANY_REQUESTS
+                    || status == StatusCode::REQUEST_TIMEOUT
+                    || status.is_server_error();
                 return Err(Failure {
                     message: format!("{url} answered {status}"),
-                    retry: status == StatusCode::TOO_MANY_REQUESTS
-                        || status == StatusCode::REQUEST_TIMEOUT
-                        || status.is_server_error(),
+                    retry,
+                    // A 429 without Retry-After is a rate limit and keeps its backoff; an early
+                    // server error can be retried promptly once.
+                    prompt: retry
+                        && status != StatusCode::TOO_MANY_REQUESTS
+                        && (status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT),
                     after,
                     range: range.is_some()
                         && (status == StatusCode::RANGE_NOT_SATISFIABLE
                             || status == StatusCode::BAD_REQUEST),
+                    full: false,
                 });
             }
             return Ok(Connection {
@@ -394,19 +495,33 @@ impl Downloader {
         &self,
         attempt: u32,
         after: Duration,
+        prompt: bool,
         cancel: &AtomicBool,
+        slot: Option<&SlotGate>,
     ) -> Result<(), Failure> {
         self.metrics.counters.retried.fetch_add(1, Relaxed);
         let mut random = [0; 8];
         let _ = getrandom::fill(&mut random);
-        let jitter = u64::from_ne_bytes(random) % 251;
-        cancellable(
-            cancel,
-            tokio::time::sleep(after.min(MAX_RETRY_AFTER).max(Duration::from_millis(
-                (250u64.saturating_mul(1u64 << attempt.min(7)) + jitter).min(30_000),
-            ))),
-        )
-        .await
+        let random = u64::from_ne_bytes(random);
+        let jitter = random % 251;
+        let backoff = Duration::from_millis(
+            (250u64.saturating_mul(1u64 << attempt.min(7)) + jitter).min(30_000),
+        );
+        let delay = if after > Duration::ZERO {
+            after.min(MAX_RETRY_AFTER).max(backoff)
+        } else if attempt == 0 && prompt {
+            Duration::from_millis(random % (PROMPT_RETRY_JITTER_MS + 1))
+        } else {
+            backoff
+        };
+        if let Some(slot) = slot {
+            slot.release().await;
+        }
+        cancellable(cancel, tokio::time::sleep(delay)).await?;
+        if let Some(slot) = slot {
+            slot.acquire(cancel).await?;
+        }
+        Ok(())
     }
     /// A failed stream retains only bytes flushed to disk. Reusing them requires a strong ETag.
     ///
@@ -419,6 +534,7 @@ impl Downloader {
         partial: &PartialPaths,
         target: PieceTarget<'_>,
         cancel: &AtomicBool,
+        slot: Option<&SlotGate>,
     ) -> Result<Option<(u64, String)>, Failure> {
         let (bounds, mut validator, mut copied, save_single_meta) = match target {
             PieceTarget::Single {
@@ -545,6 +661,19 @@ impl Downloader {
                         if expected.is_some_and(|n| received + chunk.len() as u64 > n) {
                             return Err(Failure::range("Response exceeds expected length"));
                         }
+                        #[cfg(test)]
+                        {
+                            let room = *self.metrics.counters.disk_room.lock().unwrap();
+                            if let Some(room) = room.filter(|&r| received + chunk.len() as u64 > r)
+                            {
+                                writer
+                                    .write_all(&chunk[..(room - received) as usize])
+                                    .await?;
+                                return Err(
+                                    std::io::Error::from(std::io::ErrorKind::StorageFull).into()
+                                );
+                            }
+                        }
                         writer.write_all(&chunk).await?;
                         if let Some(hash) = &mut hasher {
                             hash.update(&chunk);
@@ -556,7 +685,7 @@ impl Downloader {
                             .fetch_add(chunk.len() as u64, Relaxed);
                     }
                     if expected.is_some_and(|n| received != n) {
-                        return Err(Failure::transient("Truncated response"));
+                        return Err(Failure::transient_prompt("Truncated response"));
                     }
                     Ok(())
                 };
@@ -570,7 +699,7 @@ impl Downloader {
             match result {
                 Ok(digest) => return Ok(digest),
                 Err(e) if e.retry && attempt < self.config.retries => {
-                    self.pause(attempt, e.after, cancel).await?;
+                    self.pause(attempt, e.after, e.prompt, cancel, slot).await?;
                 }
                 Err(e) => return Err(e),
             }
@@ -583,6 +712,7 @@ impl Downloader {
         partial: &PartialPaths,
         cancel: &AtomicBool,
         mut saved_meta: Option<PartialMeta>,
+        slot: Option<&SlotGate>,
     ) -> Result<Option<(u64, String)>, Failure> {
         if let Some(size) = artifact.size.filter(|&size| {
             size >= self.config.threshold
@@ -596,7 +726,7 @@ impl Downloader {
                     .await
                 {
                     Err(e) if e.retry && attempt < self.config.retries => {
-                        self.pause(attempt, e.after, cancel).await?;
+                        self.pause(attempt, e.after, e.prompt, cancel, slot).await?;
                         attempt += 1;
                     }
                     result => break result,
@@ -627,8 +757,19 @@ impl Downloader {
                                 && m.etag == validator
                                 && existing_len == Some(size)
                         });
-                        let (chunk, meta_state, completed_set) =
-                            if let Some(meta) = resumed_meta.cloned() {
+                        // Bytes one stream left behind are resumed below, not truncated here.
+                        let single_part = saved_meta.as_ref().is_some_and(|m| {
+                            m.chunk.is_none() && validator.is_some() && m.etag == validator
+                        }) && existing_len
+                            .is_some_and(|len| len > 0 && len <= size);
+                        // Segments are written into a file that already has its whole length.
+                        if !single_part
+                            && (resumed_meta.is_some()
+                                || self.preallocate(&partial.data, size).await?)
+                        {
+                            let (chunk, meta_state, completed_set) = if let Some(meta) =
+                                resumed_meta.cloned()
+                            {
                                 let chunk = meta.chunk.unwrap();
                                 let done: HashSet<u64> = meta.completed.iter().copied().collect();
                                 (chunk, meta, done)
@@ -638,14 +779,6 @@ impl Downloader {
                                     .config
                                     .minimum_segment
                                     .max(size.div_ceil((self.config.segments * 4) as u64));
-                                fs::OpenOptions::new()
-                                    .create(true)
-                                    .write(true)
-                                    .truncate(true)
-                                    .open(&partial.data)
-                                    .await?
-                                    .set_len(size)
-                                    .await?;
                                 let meta = PartialMeta {
                                     sha1: artifact.sha1.to_ascii_lowercase(),
                                     size: Some(size),
@@ -654,56 +787,57 @@ impl Downloader {
                                     completed: Vec::new(),
                                 };
                                 if validator.is_some() {
-                                    save_meta(&partial.meta, &meta).await;
+                                    save_meta(&partial.meta, &meta);
                                 } else {
                                     let _ = fs::remove_file(&partial.meta).await;
                                 }
                                 (chunk, meta, HashSet::new())
                             };
-                        let state = Arc::new(tokio::sync::Mutex::new(meta_state));
-                        let remaining: Vec<u64> = (0..size.div_ceil(chunk))
-                            .filter(|i| !completed_set.contains(i))
-                            .collect();
-                        let mut work = stream::iter(remaining.into_iter().map(|i| {
-                            let state = state.clone();
-                            let validator = validator.as_deref();
-                            async move {
-                                self.piece(
-                                    artifact,
-                                    partial,
-                                    PieceTarget::Segment {
-                                        start: i * chunk,
-                                        end: ((i + 1) * chunk).min(size) - 1,
-                                        total: size,
-                                        validator,
-                                    },
-                                    cancel,
-                                )
-                                .await?;
-                                if validator.is_some() {
-                                    let mut guard = state.lock().await;
-                                    guard.completed.push(i);
-                                    guard.completed.sort_unstable();
-                                    guard.completed.dedup();
-                                    save_meta(&partial.meta, &guard).await;
+                            let state = Arc::new(tokio::sync::Mutex::new(meta_state));
+                            let remaining =
+                                (0..size.div_ceil(chunk)).filter(|i| !completed_set.contains(i));
+                            let mut work = stream::iter(remaining.map(|i| {
+                                let state = state.clone();
+                                let validator = validator.as_deref();
+                                async move {
+                                    self.piece(
+                                        artifact,
+                                        partial,
+                                        PieceTarget::Segment {
+                                            start: i * chunk,
+                                            end: ((i + 1) * chunk).min(size) - 1,
+                                            total: size,
+                                            validator,
+                                        },
+                                        cancel,
+                                        slot,
+                                    )
+                                    .await?;
+                                    if validator.is_some() {
+                                        let mut guard = state.lock().await;
+                                        guard.completed.push(i);
+                                        guard.completed.sort_unstable();
+                                        guard.completed.dedup();
+                                        save_meta(&partial.meta, &guard);
+                                    }
+                                    Ok::<(), Failure>(())
                                 }
-                                Ok::<(), Failure>(())
+                            }))
+                            .buffer_unordered(self.config.segments);
+                            let mut segmented_result = Ok(());
+                            while let Some(res) = work.next().await {
+                                if let Err(e) = res {
+                                    segmented_result = Err(e);
+                                    break;
+                                }
                             }
-                        }))
-                        .buffer_unordered(self.config.segments);
-                        let mut segmented_result = Ok(());
-                        while let Some(res) = work.next().await {
-                            if let Err(e) = res {
-                                segmented_result = Err(e);
-                                break;
+                            match segmented_result {
+                                Ok(()) => return Ok(None),
+                                Err(e) if e.range => {
+                                    saved_meta = None;
+                                }
+                                Err(e) => return Err(e),
                             }
-                        }
-                        match segmented_result {
-                            Ok(()) => return Ok(None),
-                            Err(e) if e.range => {
-                                saved_meta = None;
-                            }
-                            Err(e) => return Err(e),
                         }
                     }
                 }
@@ -736,6 +870,7 @@ impl Downloader {
                             initial_copied: disk_len,
                         },
                         cancel,
+                        slot,
                     )
                     .await
                 {
@@ -751,6 +886,7 @@ impl Downloader {
                                     initial_copied: 0,
                                 },
                                 cancel,
+                                slot,
                             )
                             .await;
                     }
@@ -768,6 +904,7 @@ impl Downloader {
                     initial_copied: 0,
                 },
                 cancel,
+                slot,
             )
             .await
         {
@@ -781,10 +918,42 @@ impl Downloader {
                         initial_copied: 0,
                     },
                     cancel,
+                    slot,
                 )
                 .await
             }
             result => result,
+        }
+    }
+    /// Give the empty file at `path` its final length. False where the file system can't
+    /// (the download is then written in one stream).
+    async fn preallocate(&self, path: &Path, size: u64) -> Result<bool, Failure> {
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .await?;
+        #[cfg(test)]
+        let refused = *self.metrics.counters.set_len_error.lock().unwrap();
+        #[cfg(not(test))]
+        let refused = None::<std::io::ErrorKind>;
+        let sized = match refused {
+            Some(kind) => Err(kind.into()),
+            None => file.set_len(size).await,
+        };
+        match sized {
+            Ok(()) => Ok(true),
+            // EOPNOTSUPP and ENOSYS are `Unsupported`, EINVAL `InvalidInput`.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e.into()),
         }
     }
     pub async fn download(&self, artifact: &Artifact, cancel: &AtomicBool) -> Result<(), String> {
@@ -819,8 +988,10 @@ impl Downloader {
                 }
             };
             let _unique = cancellable(cancel, lock.acquire()).await?.unwrap();
-            let _file = cancellable(cancel, self.files.acquire()).await?.unwrap();
-            let _active = Count::new(&self.metrics.counters.active);
+            // After the path's lock: a retry gives its slot up and must get it back, so a second
+            // download of the same file may not wait for that lock with the slot.
+            let slot = SlotGate::new(self.files.clone(), self.metrics.clone());
+            slot.acquire(cancel).await?;
             let parent = artifact
                 .path
                 .parent()
@@ -872,7 +1043,7 @@ impl Downloader {
                 fs::create_dir_all(parent).await?;
             }
             let streaming = self
-                .transfer(artifact, &partial, cancel, saved_meta)
+                .transfer(artifact, &partial, cancel, saved_meta, Some(&slot))
                 .await?;
             let verified = match streaming {
                 Some((size, digest)) => {
@@ -938,6 +1109,25 @@ impl Downloader {
                 self.metrics.counters.failed.fetch_add(1, Relaxed);
                 Err(if e.message == CANCELLED {
                     e.message
+                } else if let Some(size) = artifact.size.filter(|_| e.full) {
+                    format!(
+                        "{} ({}: {})",
+                        trf(
+                            "Not enough disk space in {folder}: {size} MB more is needed. Free some space and try again.",
+                            &[
+                                (
+                                    "folder",
+                                    &artifact.path.parent().unwrap_or(Path::new(".")).display().to_string(),
+                                ),
+                                (
+                                    "size",
+                                    &still_needed(artifact, size).div_ceil(1 << 20).to_string(),
+                                ),
+                            ],
+                        ),
+                        artifact.url,
+                        e.message,
+                    )
                 } else {
                     format!(
                         "{}: {} (after {:.2}s)",
@@ -997,8 +1187,11 @@ impl Downloader {
             metrics: self.metrics.clone(),
             remaining: artifacts.len() as u64,
         };
+        // Every artifact waits for its file slot inside `one`, which releases the slot while a
+        // retry pauses; bounding this stream by `files` again would let retrying files block
+        // queued ones even while the slot is free.
         let work = stream::iter(artifacts.iter().map(|a| self.one(a, cancel)))
-            .buffer_unordered(self.config.files);
+            .buffer_unordered(artifacts.len().max(1));
         tokio::pin!(work);
         while let Some(result) = work.next().await {
             pending.remaining -= 1;
@@ -1027,6 +1220,7 @@ impl Downloader {
     }
     /// Metadata is small and must be parsed before dependent work can be queued.
     pub async fn metadata(&self, url: &str, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
+        let started = Instant::now();
         let operation = async {
             for attempt in 0..=self.config.retries {
                 let result = async {
@@ -1062,7 +1256,14 @@ impl Downloader {
                 match result {
                     Ok(body) => return Ok(body),
                     Err(e) if e.retry && attempt < self.config.retries => {
-                        if let Err(cancel_err) = self.pause(attempt, e.after, cancel).await {
+                        // Bound automatic metadata retries so a black-holed host cannot stretch
+                        // the default retries into minutes; explicit Retry-After stays honored.
+                        if e.after.is_zero() && started.elapsed() >= METADATA_RETRY_WALL {
+                            return Err(e.message);
+                        }
+                        if let Err(cancel_err) =
+                            self.pause(attempt, e.after, e.prompt, cancel, None).await
+                        {
                             return Err(cancel_err.message);
                         }
                     }
@@ -1184,9 +1385,14 @@ fn parse_meta(bytes: &[u8], sha1: &str, size: Option<u64>) -> Option<PartialMeta
     }
     Some(meta)
 }
-async fn save_meta(path: &Path, meta: &PartialMeta) {
+/// Renamed into place so the meta stays whole. Synchronous, as the file is tiny: a task of its
+/// own would outlive a cancelled download and could write over, or bring back, its successor's meta.
+fn save_meta(path: &Path, meta: &PartialMeta) {
     if let Ok(bytes) = serde_json::to_vec(meta) {
-        let _ = fs::write(path, bytes).await;
+        let next = path.with_extension("meta.next");
+        if std::fs::write(&next, bytes).is_ok() {
+            let _ = std::fs::rename(next, path);
+        }
     }
 }
 fn sweep_partials(parent: &Path) {
@@ -1225,7 +1431,10 @@ fn sweep_partials_at(parent: &Path, now: SystemTime, max_age: Duration) {
         }
         // Deterministic resumable partials (.horizon-partial-<32-hex>.{part,meta}).
         if let Some(rest) = name.strip_prefix(PARTIAL_PREFIX) {
-            if let Some(key) = rest.strip_suffix(PARTIAL_DATA_SUFFIX) {
+            // A meta that `save_meta` staged and never renamed.
+            if rest.ends_with(".meta.next") {
+                let _ = std::fs::remove_file(entry.path());
+            } else if let Some(key) = rest.strip_suffix(PARTIAL_DATA_SUFFIX) {
                 if key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
                     partials.entry(key.to_owned()).or_default().0 = Some(entry.path());
                 }
@@ -1467,7 +1676,11 @@ struct Clients {
     direct: Client,
     proxy: Option<(String, Client)>,
 }
-fn build_client(config: &Config, proxy: Option<&str>) -> Result<Client, Failure> {
+fn build_client(
+    config: &Config,
+    proxy: Option<&str>,
+    cert_path: Option<&str>,
+) -> Result<Client, Failure> {
     let mut builder = Client::builder()
         .user_agent(concat!("horizon-launcher/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(config.connect_timeout)
@@ -1475,6 +1688,17 @@ fn build_client(config: &Config, proxy: Option<&str>) -> Result<Client, Failure>
         .pool_max_idle_per_host(config.per_host)
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy();
+
+    // A certificate that has gone missing or bad leaves the default roots, as for the ureq
+    // agents (`proxy.rs`); Settings shows what is wrong with it.
+    if let Some(bytes) = cert_path.and_then(|path| std::fs::read(path).ok()) {
+        for der in crate::proxy::parse_certs(&bytes) {
+            if let Ok(cert) = reqwest::Certificate::from_der(&der) {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+    }
+
     if let Some(proxy) = proxy {
         let url = Url::parse(proxy).map_err(Failure::permanent)?;
         if !matches!(
@@ -1546,6 +1770,19 @@ impl Drop for BatchPending {
     }
 }
 
+/// How much of `artifact`'s `size` bytes its partial file does not hold yet: an estimate, for
+/// the full-disk message.
+fn still_needed(artifact: &Artifact, size: u64) -> u64 {
+    let folder = artifact.path.parent().unwrap_or(Path::new("."));
+    let partial = PartialPaths::for_artifact(folder, artifact).data;
+    // A pre-sized partial is sparse: count the blocks it has, not its length.
+    #[cfg(unix)]
+    let held =
+        std::fs::metadata(partial).map_or(0, |m| std::os::unix::fs::MetadataExt::blocks(&m) * 512);
+    #[cfg(not(unix))]
+    let held = std::fs::metadata(partial).map_or(0, |m| m.len());
+    size.saturating_sub(held)
+}
 #[cfg(test)]
 #[path = "downloads/tests.rs"]
 mod tests;

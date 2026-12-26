@@ -1102,7 +1102,7 @@ mod tests {
                 event: &mut mod_api::RegisterCommandsEvent<'_>,
             ) {
                 event.commands.extend([
-                    ModCommand::new("vopcheck <msg:greedy_string>"),
+                    ModCommand::new("vopcheck <msg:text>"),
                     ModCommand::new("vopmenu"),
                 ]);
             }
@@ -1359,6 +1359,12 @@ mod tests {
                     let _ = capture_log(|| game.console_vop(&state, "vop close"));
 
                     // P1-2: advancement grants while vop is acting succeed and never queue public announcements.
+                    game.adv.tree = Arc::new(horizon_client::advancements::Tree::load_with(
+                        &game.options.resources.join("data"),
+                        &horizon_world::loot::PackOverlay::NONE,
+                    ));
+                    game.adv.loaded = true;
+                    game.sync_advancement_registries();
                     let adv_out = capture_log(|| {
                         game.console_vop(
                             &state,

@@ -2,8 +2,33 @@
 
 use super::*;
 
+fn synced_enchantment_tags(
+    registries: &Dynamic,
+) -> Option<std::collections::HashMap<String, Vec<Arc<str>>>> {
+    let entries = registries.registries.get("minecraft:enchantment")?;
+    let tags = registries.tags.get("minecraft:enchantment")?;
+    Some(
+        tags.iter()
+            .map(|(tag, ids)| {
+                let members = ids
+                    .iter()
+                    .filter_map(|&id| usize::try_from(id).ok())
+                    .filter_map(|id| entries.get(id))
+                    .map(|(name, _)| Arc::from(name.as_str()))
+                    .collect();
+                (tag.clone(), members)
+            })
+            .collect(),
+    )
+}
+
 impl Game<'_> {
-    pub(super) fn set_registries_body(&mut self, registries: Arc<Dynamic>) -> Result<()> {
+    /// Build the remote enchantment table from the same registry snapshot's
+    /// definitions and enchantment tags.
+    pub(in crate::game) fn synced_enchantments(
+        &self,
+        registries: &Dynamic,
+    ) -> Result<Option<Arc<horizon_client::enchant::Enchantments>>> {
         let entries: Vec<(&str, serde_json::Value)> = registries
             .registries
             .get("minecraft:enchantment")
@@ -16,12 +41,45 @@ impl Game<'_> {
                 ))
             })
             .collect();
-        let enchantments = self
+        let tags = synced_enchantment_tags(registries);
+        Ok(self
             .stations()
             .enchantments
-            .with_entries(entries.iter().map(|(n, v)| (*n, v)))
-            .map_err(|why| format!("enchantment registry: {why}"))?
-            .map(Arc::new);
+            .with_entries_and_tags(entries.iter().map(|(n, v)| (*n, v)), tags)?
+            .map(Arc::new))
+    }
+
+    pub(super) fn set_registries_body(&mut self, mut registries: Arc<Dynamic>) -> Result<()> {
+        let older = self
+            .remote
+            .as_ref()
+            .is_some_and(|r| !r.session.server_version().is_pinned_layout());
+        // By registry, how many entries gave way to the game's own, and the first one's error.
+        let mut own = std::collections::BTreeMap::<&str, (usize, String)>::new();
+        // A refused entry leaves nothing applied.
+        while let Err(error) = self.apply_registries(registries.clone()) {
+            let root = self.res.core.item_data.root();
+            let Some((kind, replaced)) = older
+                .then(|| horizon_client::net::with_own_entry(&registries, &*error, root))
+                .flatten()
+            else {
+                return Err(error);
+            };
+            own.entry(kind).or_insert_with(|| (0, error.to_string())).0 += 1;
+            registries = Arc::new(replaced);
+        }
+        for (kind, (count, first)) in own {
+            log::warn!(
+                "Can't read {count} entries of the server's {kind} registry, using the game's own: {first}"
+            );
+        }
+        Ok(())
+    }
+    fn apply_registries(&mut self, registries: Arc<Dynamic>) -> Result<()> {
+        registries.check_dimensions()?;
+        let enchantments = self
+            .synced_enchantments(&registries)
+            .map_err(|why| format!("enchantment registry: {why}"))?;
         let banners = self.stations().banners.synced(&registries).map(Arc::new);
         let items = self.server_items(&registries);
         let files = Arc::new(horizon_client::lan::data::world::Definitions::received(
@@ -110,8 +168,7 @@ impl Game<'_> {
             r.painting_variants = painting_variants;
             let bits = ceil_log2(biomes.len());
             let column = r.chunk_format.layout();
-            let noise_biomes =
-                !r.session.server_version().is_pinned_layout();
+            let noise_biomes = !r.session.server_version().is_pinned_layout();
             r.chunk_format = Arc::new(
                 ChunkFormat::new(&r.dimension, biomes, bits)
                     .with_noise_biomes(noise_biomes)
@@ -120,6 +177,7 @@ impl Game<'_> {
             r.registries = registries;
             r.resolve_clocks();
         }
+        self.refresh_prediction_epoch();
         self.sync_enchantment_registries();
         self.invalidate_tagged_shader_ids();
         Ok(())
@@ -131,6 +189,7 @@ impl Game<'_> {
         keep_world: bool,
         reason: horizon_client::level_loading::Reason,
     ) {
+        self.world.end_all_ghosts();
         // Every level has the sea level its server says (`CommonPlayerSpawnInfo.seaLevel`): the
         // table may still hold a local world's (a superflat Overworld's).
         if let Ok(key) = horizon_core::LevelKey::parse(&spawn.dimension) {
@@ -210,6 +269,7 @@ impl Game<'_> {
         r.creative_drops = 0;
         self.ambience.moodiness = 0.0;
         r.position_sender = Default::default();
+        r.local_position_base = None;
         r.predictions.clear();
         self.set_mode_id(spawn.game_type);
         // handleLogin / handleRespawn: `MultiPlayerGameMode.setLocalMode(gameType,
@@ -253,6 +313,8 @@ impl Game<'_> {
             self.clear_client_particles();
             if let Some(r) = self.remote.as_mut() {
                 r.entities.clear();
+                r.entity_uuids.clear();
+                r.glowing.clear();
                 r.general_entities.clear();
                 r.entity_mirror.clear();
                 r.passenger_vehicles.clear();
@@ -262,6 +324,7 @@ impl Game<'_> {
                 r.vehicle_step = None;
                 r.head_lerps.clear();
                 r.pending_items.clear();
+                r.discarded.clear();
                 // The entity ids are the old world's; the new dimension's
                 // player entities re-map to their profiles on AddEntity.
                 r.level_players.clear();
@@ -348,11 +411,33 @@ impl Game<'_> {
             .collect();
         self.forget_remote_columns(&mut gone, true)
     }
+    pub(super) fn set_remote_chunk_cache_radius_body(&mut self, distance: i32) {
+        self.streaming.radius = self.streaming_render_distance(Some(distance));
+        let Some(r) = self.remote.as_mut() else {
+            return;
+        };
+        let old_range = storage_range(r.view_distance);
+        let new_range = storage_range(distance);
+        let center = r.chunk_center;
+        r.view_distance = distance;
+        if old_range != new_range {
+            // ClientChunkCache.updateViewRadius: a new storage of that size.
+            self.drop_remote_chunks_out_of_range(center, distance);
+            let columns: Vec<(i32, i32)> = self.world.chunks.keys().copied().collect();
+            if let Some(r) = self.remote.as_mut() {
+                r.chunk_slots.rebuild(distance, &columns);
+            }
+        }
+    }
     /// Every column goes with the client level. Returns the positions it
     /// freed (`forget_remote_columns`).
     pub(super) fn forget_all_remote_columns_body(&mut self) -> Vec<(i32, i32)> {
         let mut gone = self.world.chunks.keys().copied().collect();
-        self.forget_remote_columns(&mut gone, false)
+        let freed = self.forget_remote_columns(&mut gone, false);
+        if let Some(r) = self.remote.as_mut() {
+            r.chunk_slots.clear();
+        }
+        freed
     }
     /// Forgets the `gone` columns (and empties the set): their chunks (freed on a thread
     /// of their own when there are many), their sections in the renderer and their block
@@ -384,6 +469,8 @@ impl Game<'_> {
         if self.release_when_settled && !freed_at.is_empty() {
             self.release_last_unload = Some(std::time::Instant::now());
         }
+        self.streaming
+            .light_backlog_first(&mut self.world, gone.iter().copied());
         let freed =
             horizon_client::streaming::Streaming::take_remote_columns(&mut self.world, gone);
         self.streaming.forget_columns(&mut self.world, gone);
@@ -399,6 +486,10 @@ impl Game<'_> {
         let gone_chunks: Vec<(i32, i32)> = gone.iter().copied().collect();
         self.world.block_entities.unload_chunks(&gone_chunks);
         if let Some(r) = self.remote.as_mut() {
+            let view_distance = r.view_distance;
+            for &pos in &freed_at {
+                r.chunk_slots.remove(view_distance, pos);
+            }
             r.attachments.retain(|holder, _| match *holder {
                 Holder::Chunk([x, z]) => !gone.contains(&(x, z)),
                 Holder::BlockEntity([x, _, z]) => !gone.contains(&(x >> 4, z >> 4)),
@@ -449,5 +540,41 @@ impl Game<'_> {
                 icon,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod synced_enchantment_tests {
+    use super::synced_enchantment_tags;
+    use horizon_protocol::packets::configuration::{RegistryTags, TagEntry, UpdateTags};
+    use horizon_protocol::registry::Dynamic;
+    use std::sync::Arc;
+
+    #[test]
+    fn synced_enchantment_tags_resolve_ids_from_same_snapshot() {
+        let mut registries = Dynamic::default();
+        assert!(synced_enchantment_tags(&registries).is_none());
+        registries.registries.insert(
+            "minecraft:enchantment".into(),
+            vec![
+                ("minecraft:sharpness".into(), None),
+                ("minecraft:smite".into(), None),
+            ],
+        );
+        assert!(synced_enchantment_tags(&registries).is_none());
+        registries.add_tags(&UpdateTags {
+            registries: vec![RegistryTags {
+                registry: "minecraft:enchantment".into(),
+                tags: vec![TagEntry {
+                    name: "horizon:enchantment/minecraft/sharpness/exclusive_set".into(),
+                    ids: vec![1, -1, 9],
+                }],
+            }],
+        });
+        let tags = synced_enchantment_tags(&registries).unwrap();
+        assert_eq!(
+            tags["horizon:enchantment/minecraft/sharpness/exclusive_set"],
+            vec![Arc::<str>::from("minecraft:smite")]
+        );
     }
 }

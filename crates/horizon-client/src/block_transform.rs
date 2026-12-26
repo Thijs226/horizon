@@ -3,7 +3,7 @@
 //! provider is evaluated against the clicked block and the block above.
 //! `tools/test_block_transformer_parity.py` compares every block state with
 //! vanilla.
-use crate::{Result, items::Items};
+use crate::{Result, items::Items, lan::data::world::Refused};
 use horizon_client_core::identifier::parse_identifier;
 use horizon_core::{
     noise::{Noise, NoiseStack},
@@ -132,8 +132,142 @@ pub struct Transform {
     pub damage: u32,
 }
 
+impl Transform {
+    /// A validated `BlockTransformData`; none where its provider doesn't bind.
+    fn bind(t: &Value, registry: &BlockRegistry, named: &HashMap<&str, &Value>) -> Option<Self> {
+        let text = |k: &str, d: &str| t[k].as_str().unwrap_or(d).to_owned();
+        Some(Self {
+            provider: provider(&t["block_state_provider"], registry, named, &mut 65536, 0)?,
+            disallowed_faces: t["disallowed_faces"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|f| f.as_str().unwrap().to_owned())
+                .collect(),
+            sound: sound_id(&t["sound"]).unwrap_or_else(|| "minecraft:empty".into()),
+            particle: text("particle", "none"),
+            loot: t["loot"].as_str().and_then(parse_identifier),
+            drop_strategy: text("drop_strategy", "from_middle"),
+            update_from_neighbors: t["update_from_neighbors"].as_bool().unwrap_or(true),
+            transform_type: text("transform_type", "single_block"),
+            consume_on_use: t["consume_on_use"].as_bool().unwrap_or(true),
+            damage: t["item_damage_per_use"].as_u64().unwrap_or(0) as u32,
+        })
+    }
+
+    fn allows(&self, face: &str) -> bool {
+        !self.disallowed_faces.iter().any(|f| f == face)
+    }
+}
+
 pub struct Transformers {
     transformers: HashMap<String, Vec<Transform>>,
+}
+
+/// NeoForge's `neoforge:block_transform_appenders`: extra transforms appended
+/// to a `minecraft:block_transformer` entry, tried after that entry's own list
+/// and before `neoforge:transformables`.
+#[derive(Default)]
+pub struct BlockTransformAppenders {
+    by_transformer: HashMap<String, Vec<Transform>>,
+}
+
+impl BlockTransformAppenders {
+    /// Add one `BlockTransformData`, read as an entry of the `transformer`
+    /// registry entry is.
+    pub fn insert(
+        &mut self,
+        registry: &BlockRegistry,
+        providers: &HashMap<&str, &Value>,
+        transformer: &str,
+        data: &Value,
+    ) -> std::result::Result<(), String> {
+        validate_entries(std::slice::from_ref(data))?;
+        let transform =
+            Transform::bind(data, registry, providers).ok_or("invalid block_state_provider")?;
+        self.by_transformer
+            .entry(transformer.to_owned())
+            .or_default()
+            .push(transform);
+        Ok(())
+    }
+
+    /// The first appended transform for `id` that allows the clicked face and
+    /// provides a state.
+    pub fn apply<'a>(
+        &'a self,
+        items: &Items,
+        registry: &BlockRegistry,
+        id: &str,
+        face: &str,
+        around: &dyn Around,
+    ) -> Option<(&'a Transform, BlockState)> {
+        if self.by_transformer.is_empty() {
+            return None;
+        }
+        let mut rng = LegacyRandom::new(around.random_seed());
+        self.by_transformer.get(id)?.iter().find_map(|transform| {
+            if !transform.allows(face) {
+                return None;
+            }
+            let state = transform
+                .provider
+                .state(items, registry, around, &mut rng)?;
+            Some((transform, state))
+        })
+    }
+}
+
+/// NeoForge's `neoforge:transformables`: at most one transform for a source block and a
+/// transformer, tried after the transformer's own list.
+#[derive(Default)]
+pub struct Transformables {
+    by_block: HashMap<String, HashMap<String, Transform>>,
+}
+
+impl Transformables {
+    /// Add one `transform_data`, read as an entry of the `transformer` registry entry is.
+    pub fn insert(
+        &mut self,
+        registry: &BlockRegistry,
+        providers: &HashMap<&str, &Value>,
+        block: &str,
+        transformer: &str,
+        data: &Value,
+    ) -> std::result::Result<(), String> {
+        validate_entries(std::slice::from_ref(data))?;
+        let transform =
+            Transform::bind(data, registry, providers).ok_or("invalid block_state_provider")?;
+        self.by_block
+            .entry(block.to_owned())
+            .or_default()
+            .insert(transformer.to_owned(), transform);
+        Ok(())
+    }
+
+    /// The clicked block's own transform for `id`, where it allows the clicked face and
+    /// provides a state.
+    pub fn apply<'a>(
+        &'a self,
+        items: &Items,
+        registry: &BlockRegistry,
+        id: &str,
+        face: &str,
+        around: &dyn Around,
+    ) -> Option<(&'a Transform, BlockState)> {
+        if self.by_block.is_empty() {
+            return None;
+        }
+        let transform = self.by_block.get(&around.state([0; 3]).name)?.get(id)?;
+        if !transform.allows(face) {
+            return None;
+        }
+        let mut rng = LegacyRandom::new(around.random_seed());
+        let state = transform
+            .provider
+            .state(items, registry, around, &mut rng)?;
+        Some((transform, state))
+    }
 }
 
 /// What the transformer reads of the world: the block state at an offset from
@@ -567,12 +701,17 @@ fn provider(
     }
 }
 
-/// `BlockTransformer.DIRECT_CODEC` and the non-holder fields of `BlockTransformData.CODEC`.
+/// `BlockTransformer.DIRECT_CODEC`.
 pub(crate) fn validate(value: &Value) -> std::result::Result<(), String> {
     let list = value
         .as_array()
         .filter(|a| (1..=200).contains(&a.len()))
         .ok_or("expected 1..=200 transforms")?;
+    validate_entries(list)
+}
+
+/// The non-holder fields of `BlockTransformData.CODEC`.
+fn validate_entries(list: &[Value]) -> std::result::Result<(), String> {
     for t in list {
         if !(t["block_state_provider"].is_object()
             || t["block_state_provider"]
@@ -952,11 +1091,11 @@ impl Transformers {
         let overlay = &horizon_world::loot::PackOverlay::NONE;
         let transforms = read(root, overlay, "block_transformer")?;
         let providers = read(root, overlay, "worldgen/block_state_provider")?;
-        Self::from_entries(
+        Ok(Self::from_entries(
             registry,
             transforms.iter().map(|(id, v, _)| (id.as_str(), v)),
             providers.iter().map(|(id, v, _)| (id.as_str(), v)),
-        )
+        )?)
     }
 
     /// Resolve every branch before publishing the transform table. A missing
@@ -965,36 +1104,17 @@ impl Transformers {
         registry: &BlockRegistry,
         entries: impl Iterator<Item = (&'a str, &'a Value)>,
         providers: impl Iterator<Item = (&'a str, &'a Value)>,
-    ) -> Result<Self> {
+    ) -> std::result::Result<Self, Refused> {
         let named = providers.collect();
         let mut transformers = HashMap::new();
         for (id, list) in entries {
-            validate(list).map_err(|why| format!("block_transformer {id}: {why}"))?;
+            validate(list).map_err(|why| Refused::new("block_transformer", id, why))?;
             let mut transforms = Vec::new();
             for (i, t) in list.as_array().unwrap().iter().enumerate() {
-                let text = |k: &str, d: &str| t[k].as_str().unwrap_or(d).to_owned();
-                let provider =
-                    provider(&t["block_state_provider"], registry, &named, &mut 65536, 0)
-                        .ok_or_else(|| {
-                            format!("block_transformer {id}[{i}]: invalid block_state_provider")
-                        })?;
-                transforms.push(Transform {
-                    provider,
-                    disallowed_faces: t["disallowed_faces"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(|f| f.as_str().unwrap().to_owned())
-                        .collect(),
-                    sound: sound_id(&t["sound"]).unwrap_or_else(|| "minecraft:empty".into()),
-                    particle: text("particle", "none"),
-                    loot: t["loot"].as_str().and_then(parse_identifier),
-                    drop_strategy: text("drop_strategy", "from_middle"),
-                    update_from_neighbors: t["update_from_neighbors"].as_bool().unwrap_or(true),
-                    transform_type: text("transform_type", "single_block"),
-                    consume_on_use: t["consume_on_use"].as_bool().unwrap_or(true),
-                    damage: t["item_damage_per_use"].as_u64().unwrap_or(0) as u32,
-                });
+                transforms.push(Transform::bind(t, registry, &named).ok_or_else(|| {
+                    let why = format!("invalid block_state_provider in entry {i}");
+                    Refused::new("block_transformer", id, why)
+                })?);
             }
             transformers.insert(id.to_owned(), transforms);
         }
@@ -1017,7 +1137,7 @@ impl Transformers {
             .get(id)?
             .iter()
             .enumerate()
-            .filter(|(_, t)| !t.disallowed_faces.iter().any(|f| f == face))
+            .filter(|(_, t)| t.allows(face))
             .find_map(|(i, t)| Some((i, t, t.provider.state(items, registry, around, &mut rng)?)))
     }
 
@@ -1221,5 +1341,92 @@ mod tests {
             .2;
         assert_eq!(snow.name, "minecraft:snow");
         assert_eq!(snow.properties.get("layers").map(String::as_str), Some("4"));
+    }
+
+    #[test]
+    fn appenders_match_a_tag_predicate_and_keep_list_order() {
+        let registry = test_registry();
+        let mut items = Items::empty();
+        items.block_tags.insert(
+            "fixture:appendable".into(),
+            ["minecraft:dirt".into()].into_iter().collect(),
+        );
+        let default_state = |name: &str| {
+            registry
+                .state(registry.default_state(name).unwrap())
+                .unwrap()
+                .clone()
+        };
+        let probe = Probe {
+            pos: [0, 64, 0],
+            biome: "minecraft:plains",
+            origin: default_state("minecraft:dirt"),
+            above: default_state("minecraft:air"),
+        };
+        let providers = HashMap::new();
+        let mut appenders = BlockTransformAppenders::default();
+        appenders
+            .insert(
+                &registry,
+                &providers,
+                "minecraft:axe",
+                &json!({
+                    "block_state_provider": {
+                        "type": "minecraft:rule_based",
+                        "rules": [{
+                            "if_true": {
+                                "type": "minecraft:matching_blocks",
+                                "blocks": "#fixture:appendable"
+                            },
+                            "then": {"id": "minecraft:stone"}
+                        }]
+                    },
+                    "sound": "minecraft:item.axe.strip",
+                    "item_damage_per_use": 1
+                }),
+            )
+            .unwrap();
+        appenders
+            .insert(
+                &registry,
+                &providers,
+                "minecraft:axe",
+                &json!({"block_state_provider": {"id": "minecraft:emerald_block"}}),
+            )
+            .unwrap();
+        let (transform, state) = appenders
+            .apply(&items, &registry, "minecraft:axe", "up", &probe)
+            .expect("the tag predicate matches dirt");
+        assert_eq!(state.name, "minecraft:stone");
+        assert_eq!(transform.sound, "minecraft:item.axe.strip");
+        assert_eq!(transform.damage, 1);
+
+        let stone = Probe {
+            origin: default_state("minecraft:stone"),
+            ..probe
+        };
+        assert_eq!(
+            appenders
+                .apply(&items, &registry, "minecraft:axe", "up", &stone)
+                .unwrap()
+                .1
+                .name,
+            "minecraft:emerald_block"
+        );
+        assert!(
+            BlockTransformAppenders::default()
+                .apply(&items, &registry, "minecraft:axe", "up", &stone)
+                .is_none()
+        );
+        assert!(
+            appenders
+                .insert(
+                    &registry,
+                    &providers,
+                    "minecraft:axe",
+                    &json!({"sound": "minecraft:item.axe.strip"}),
+                )
+                .is_err()
+        );
     }
 }

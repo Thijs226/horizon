@@ -1415,7 +1415,7 @@ struct Perch {
 impl Perch {
     fn reset_look(&mut self, m: &mut Mob) {
         let angle = std::f64::consts::TAU * m.random.next_double();
-        self.rel = [angle.cos(), angle.sin()];
+        self.rel = [jmath::cos(angle), jmath::sin(angle)];
         self.look_time = reduced(80 + m.random.next_int_bound(20).unwrap_or(0));
     }
 }
@@ -2316,7 +2316,6 @@ mod consume_tests {
     #[ignore = "daily"]
     fn a_sheltered_fox_never_sleeps_in_a_fixed_time_dimension() {
         use crate::mobs::sensor_scan_tests::kind;
-        use crate::mobs::world::with_built_test_world;
         use std::sync::Arc;
         let shade =
             |world: &mut crate::world::World, registry: &horizon_world::registry::BlockRegistry| {
@@ -2410,7 +2409,7 @@ mod seek_shelter_tests {
     /// in a fixed-time dimension (bright outside is then never true).
     fn seeks_shelter(others: &[Seen], end: bool) -> Option<bool> {
         let mut out = None;
-        let ran = with_built_test_world(others, village_with_shade, |w, types| {
+        with_built_test_world(others, village_with_shade, |w, types| {
             let mut world = w.clone();
             if end {
                 world.dimension_type =
@@ -2430,7 +2429,6 @@ mod seek_shelter_tests {
             };
             out = Some(goal.can_use(&mut fox, &mut cx));
         });
-        let _ = ran;
         out
     }
 
