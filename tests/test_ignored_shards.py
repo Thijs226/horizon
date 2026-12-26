@@ -1,4 +1,7 @@
 """The ignored-tests matrix names every leg of a split package, and only those."""
+import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,6 +23,47 @@ class ShardMatrix(unittest.TestCase):
             legs = ignored_shards.LEGS.get(package, 1)
             owned = [entry for entry in entries if entry.split("#")[0] == package]
             self.assertEqual(len(owned), legs)
+
+    def test_embedded_documentation_selects_the_same_matrix_as_its_rust_owners(self):
+        embedded = "docs/parity/random-chance-seeded.jsonl"
+        embedders = ("crates/horizon-client/src/advancements/tests.rs",
+                     "crates/horizon-client/src/game/interface/advancements/mod.rs")
+        unrelated = "docs/unrelated.md"
+        launcher_asset = "docs/media/nether.webp"
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+
+            def git(*args):
+                return subprocess.run(["git", "-c", "user.name=Shard Test", "-c", "user.email=test@example.com",
+                                       "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
+                                      cwd=root, check=True, capture_output=True, text=True).stdout.strip()
+
+            git("init", "-q")
+            for path in (embedded, *embedders, unrelated, launcher_asset, "Cargo.lock"):
+                file = root / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text("before\n")
+            git("add", ".")
+            git("commit", "-qm", "fixture")
+
+            def matrix(*paths):
+                base = git("rev-parse", "HEAD")
+                for path in paths:
+                    (root / path).write_text("after\n")
+                git("add", *paths)
+                git("commit", "-qm", "change")
+                head = git("rev-parse", "HEAD")
+                result = subprocess.run([sys.executable, str(ignored_shards.ROOT / "tools/ci/ignored_shards.py"),
+                                         "--matrix", base, head], cwd=root, check=True, capture_output=True, text=True)
+                self.assertTrue(result.stdout.startswith("matrix="), result.stdout)
+                return json.loads(result.stdout.removeprefix("matrix="))["shard"]
+
+            direct = matrix(*embedders)
+            self.assertTrue(set(ignored_shards.expand(["horizon-client", "horizon-client-lib"])).issubset(direct))
+            for paths, want in [((embedded,), direct), ((unrelated,), []), ((launcher_asset,), []),
+                                (("Cargo.lock",), ignored_shards.expand(ignored_shards.SHARDS))]:
+                with self.subTest(paths=paths):
+                    self.assertEqual(matrix(*paths), want)
 
 
 class BuildDependencySelection(unittest.TestCase):
