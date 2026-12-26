@@ -1135,6 +1135,9 @@ impl Game<'_> {
                         self.dismount_cart_mob_at(rider, c);
                     }
                 }
+                for stand in self.stands_riding(c.id) {
+                    self.dismount_stand(stand, Some(c), None);
+                }
                 if c.hurt_time == 0 {
                     c.hurt_dir = -c.hurt_dir;
                     c.hurt_time = 10;
@@ -1433,10 +1436,13 @@ impl Game<'_> {
             Vec::new()
         } else {
             let (teams, own) = (self.mob_teams(), self.team_with_owner(id, || None));
+            // `Entity.startRiding` and `Entity.push` both refuse what carries the cart.
+            let carriers = self.vehicle_carriers(id);
             near.iter()
                 .map(|&j| &self.mobs[j as usize])
                 .filter(|m| {
                     offered_pickup(m.pushable(), m.species(), m.alive())
+                        && !carriers.contains(&m.id)
                         && pushable_by(own, teams.of(Who::Mob(m.id)), true)
                 })
                 .map(|m| m.id)
@@ -1504,6 +1510,8 @@ impl Game<'_> {
         vertical_collision: bool,
     ) -> bool {
         let mut picked_up = false;
+        // `Entity.startRiding` and `Entity.push` both refuse what carries the cart.
+        let carriers = self.vehicle_carriers(c.id);
         if c.kind == CartKind::Rideable && !self.cart_is_vehicle(c.id) {
             let hitbox = c
                 .bounds()
@@ -1515,6 +1523,7 @@ impl Game<'_> {
                 .find(|m| {
                     !m.removed
                         && m.extra.mount != Some(c.id)
+                        && !carriers.contains(&m.id)
                         && hitbox.intersects(m.bounds())
                         && offered_pickup(m.pushable(), m.species(), m.alive())
                         && pushable_by(own, teams.of(Who::Mob(m.id)), true)
@@ -1569,7 +1578,7 @@ impl Game<'_> {
                         m.species(),
                         &*m.kind.id == "minecraft:player",
                         m.extra.mount.is_some(),
-                        m.extra.mount == Some(c.id),
+                        m.extra.mount == Some(c.id) || carriers.contains(&m.id),
                     )
                 };
                 if !(player
@@ -1581,7 +1590,7 @@ impl Game<'_> {
                 }
                 pushed = true;
                 // `Entity.push(cart)` is a no-op for this cart's own
-                // passenger (`isPassengerOfSameVehicle`), which the
+                // passenger or carrier (`isPassengerOfSameVehicle`), which the
                 // pickup above may just have boarded: vanilla still
                 // counts the push, so the move does not continue, but
                 // no impulse passes either way.
@@ -2044,13 +2053,25 @@ impl Game<'_> {
         });
         (Vec3::new(c.position.x, top, c.position.z), fit)
     }
-    /// `MinecartItem.useOn`: a cart on the clicked rail.
+    /// The cart type `AbstractMinecart.createMinecart` makes from a minecart item: the one
+    /// its entity data names (`TypedEntityData.getType`), None for no type or one that is
+    /// no `AbstractMinecart`.
+    pub(super) fn cart_item_kind(&self, stack: &ItemStack) -> Option<CartKind> {
+        CartKind::from_id(&stack.item)?;
+        CartKind::from_id(&self.vehicle_item_type(stack)?)
+    }
+    /// `MinecartItem.useOn`: a cart on the clicked rail. An item that makes no cart is its
+    /// FAIL there, which ends the click, so the off hand gets no turn.
     pub(super) fn place_minecart(&mut self, hit: &Hit, stack: &ItemStack) -> bool {
-        let Some(kind) = CartKind::from_id(&stack.item) else {
+        if CartKind::from_id(&stack.item).is_none() {
             return false;
-        };
+        }
         let Some(rail) = self.rail(None, hit.pos[0], hit.pos[1], hit.pos[2]) else {
             return false;
+        };
+        let Some(kind) = self.cart_item_kind(stack) else {
+            self.use_failed = true;
+            return true;
         };
         let offset = if rail.shape.is_slope() { 0.5 } else { 0.0 };
         let at = Vec3::new(

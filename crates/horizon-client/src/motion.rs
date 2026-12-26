@@ -160,6 +160,31 @@ pub fn native_player_stays_on_ground_surface(
     crate::native_client_hooks::player_stays_on_ground_surface(context, entity, staying);
 }
 
+pub fn powder_snow_walkable(context: &LoopContext, id: u32, pos: BlockPos, can_walk: &mut bool) {
+    if let Some(epoch) = context.prediction_epoch {
+        native_powder_snow_walkable(
+            context,
+            mod_api::EntityRef::new(mod_api::WorldEpoch::new(epoch), id),
+            pos,
+            can_walk,
+        );
+    }
+}
+
+/// Whether `entity` can walk on the powder snow block at `pos`
+/// (`PowderSnowBlock.canEntityWalkOnPowderSnow`; beyond NeoForge: there is no
+/// counterpart). Mods may change `can_walk`. Fires on replayed ticks too, so a
+/// listener must be a pure function of its inputs.
+#[inline(never)]
+pub fn native_powder_snow_walkable(
+    context: &LoopContext,
+    entity: mod_api::EntityRef,
+    pos: BlockPos,
+    can_walk: &mut bool,
+) {
+    crate::native_client_hooks::powder_snow_walkable(context, entity, pos, can_walk);
+}
+
 /// The current a fluid block pushes with (`FlowingFluid.getFlow`) is about to push an entity
 /// (beyond NeoForge: there is no counterpart). Mods may change it. Fires on replayed ticks too, so a
 /// listener must be a pure function of its inputs.
@@ -643,6 +668,8 @@ pub struct PlayerMotion {
     /// `Entity.isInPowderSnow` / `wasInPowderSnow`.
     pub in_powder_snow: bool,
     pub was_in_powder_snow: bool,
+    /// Last powder snow contact, retained for the next tick's lift after movement.
+    pub powder_snow_contact: Option<BlockPos>,
     /// `Entity.DATA_TICKS_FROZEN`.
     pub ticks_frozen: i32,
     /// Leather boots on the feet (`PowderSnowBlock.canEntityWalkOnPowderSnow`).
@@ -925,7 +952,10 @@ impl PlayerMotion {
         present: bool,
     ) -> Result<()> {
         self.set_modifier_unclamped(attribute, id, amount, operation, present)?;
-        if attribute == "minecraft:max_health" {
+        if matches!(
+            attribute,
+            "minecraft:max_health" | "minecraft:max_absorption"
+        ) {
             self.clamp_health_to_max()?;
         }
         Ok(())
@@ -950,13 +980,18 @@ impl PlayerMotion {
             present,
         )
     }
-    /// `LivingEntity.onAttributeUpdated` for `max_health`: a health above the
-    /// new maximum drops to it (#8573: health_boost ending at 24/24 leaves 20).
+    /// `LivingEntity.onAttributeUpdated`: a health above the new `max_health`
+    /// drops to it (#8573: health_boost ending at 24/24 leaves 20), and golden
+    /// hearts above the new `max_absorption` drop to that. Without anything
+    /// that raises it that maximum is 0, so Absorption takes its hearts along.
     pub fn clamp_health_to_max(&mut self) -> Result<()> {
         let max = self.attribute("minecraft:max_health")? as f32;
-        let health = self.health.health();
-        if health > max {
+        if self.health.health() > max {
             self.set_health(max, false)?;
+        }
+        let max = self.attribute("minecraft:max_absorption")? as f32;
+        if self.health.absorption() > max {
+            self.set_health(max, true)?;
         }
         Ok(())
     }
@@ -1210,11 +1245,24 @@ impl MotionWorld<'_, '_, '_> {
             false,
         )
     }
+    fn player_powder_snow_subject<'a>(
+        player: &PlayerMotion,
+        loop_context: &'a LoopContext,
+    ) -> crate::collisions::PowderSnowSubject<'a> {
+        player.powder_snow_subject().with_walkable(
+            loop_context,
+            player.entity_id as u32,
+            powder_snow_walkable,
+        )
+    }
     fn collisions(&self) -> SceneCollisions<'_, '_> {
         SceneCollisions {
             world: self.scene,
             binding: self.collision_binding,
-            subject: Some(self.player.powder_snow_subject()),
+            subject: Some(Self::player_powder_snow_subject(
+                self.player,
+                self.loop_context,
+            )),
         }
     }
     fn movement_collisions(
@@ -1519,6 +1567,11 @@ impl MotionWorld<'_, '_, '_> {
             .border
             .as_ref()
             .is_some_and(|b| b.distance_to_border(pos.x, pos.z) <= f64::from(width) * 0.5 + 1.0)
+        {
+            return false;
+        }
+        if self.loop_context.prediction_epoch.is_some()
+            && mod_api::__private::listened(mod_api::HookId::PowderSnowWalkable)
         {
             return false;
         }
@@ -2951,12 +3004,13 @@ impl MotionWorld<'_, '_, '_> {
         self.player.velocity = fall_flying_movement(v, self.player.pitch, self.player.yaw, gravity);
         let movement = self.player.velocity;
         self.move_self(gate, movement)?;
-        // LivingEntity.handleFallFlyingCollisions: the fall-damage sound plays
-        // on both sides (a glider's own travel is client-side, and the sound
-        // must reach its own ears, #8906), only the server hurts, and it
-        // compares the horizontal speed before `updateFallFlyingMovement`
-        // with the delta `Entity.move` leaves (the collided axes zeroed).
-        if self.player.collision.horizontal {
+        // LivingEntity.travelFallFlying only calls handleFallFlyingCollisions
+        // when `!this.level().isClientSide()`. On the server it compares the
+        // horizontal speed before `updateFallFlyingMovement` with the delta
+        // `Entity.move` leaves (the collided axes zeroed), plays
+        // `getFallDamageSound((int) dmg)` (which `Player.playSound` broadcasts
+        // excluding the glider), and deals `fly_into_wall` damage.
+        if !self.player.client_side && self.player.collision.horizontal {
             let v = self.player.velocity;
             let after_h = (v.x * v.x + v.z * v.z).sqrt();
             let dmg = fly_into_wall_damage(move_h, after_h);
@@ -2976,31 +3030,28 @@ impl MotionWorld<'_, '_, '_> {
                         volume: 1.0,
                         pitch: 1.0,
                     }));
-                // Only the server hurts; the sound is shared.
-                if !self.player.client_side {
-                    let id = self
-                        .resources
-                        .health
-                        .damage
-                        .id("minecraft:fly_into_wall")
-                        .ok_or("missing fly_into_wall damage type")?;
-                    let rules = self.scene.health_rules;
-                    self.player.hurt(
-                        &mut crate::health::DamageLevel::of(
-                            self.scene,
-                            self.assets.registry,
-                            self.tag_items,
-                            self.block_registries,
-                            self.damage_hooks,
-                        ),
-                        self.health,
-                        rules,
-                        id,
-                        dmg,
-                    )?;
-                    if self.player.server_copy {
-                        self.player.wall_hit_events = Some(first..self.player.events.len());
-                    }
+                let id = self
+                    .resources
+                    .health
+                    .damage
+                    .id("minecraft:fly_into_wall")
+                    .ok_or("missing fly_into_wall damage type")?;
+                let rules = self.scene.health_rules;
+                self.player.hurt(
+                    &mut crate::health::DamageLevel::of(
+                        self.scene,
+                        self.assets.registry,
+                        self.tag_items,
+                        self.block_registries,
+                        self.damage_hooks,
+                    ),
+                    self.health,
+                    rules,
+                    id,
+                    dmg,
+                )?;
+                if self.player.server_copy {
+                    self.player.wall_hit_events = Some(first..self.player.events.len());
                 }
             }
         }
@@ -3437,7 +3488,10 @@ impl EntityMoveWorld for MotionWorld<'_, '_, '_> {
         let mut collisions = SceneCollisions {
             world: self.scene,
             binding: self.collision_binding,
-            subject: Some(self.player.powder_snow_subject()),
+            subject: Some(Self::player_powder_snow_subject(
+                self.player,
+                self.loop_context,
+            )),
         };
         self.player.ground.set_with_movement(
             below,
@@ -4208,6 +4262,7 @@ impl crate::block_contact::InsideWalk for PlayerInside<'_, '_, '_, '_> {
                 } else {
                     self.m.powder_snow_inside(p)?;
                 }
+                self.m.player.powder_snow_contact = Some(p);
                 effects.apply(mod_api::InsideEffect::Freeze);
                 effects.apply(mod_api::InsideEffect::Extinguish);
                 // The burning player melts the snow it is told about, at the

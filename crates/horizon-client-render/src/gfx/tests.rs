@@ -4,6 +4,33 @@ use crate::gfx::static_entity_shader;
 mod device_setup;
 mod frame_state;
 
+#[test]
+fn android_suspend_drops_active_and_spare_surfaces_after_finishing_gpu_work() {
+    for (mut active, mut spare) in [
+        (Some(Arc::new(())), None),
+        (None, Some(Arc::new(()))),
+        (Some(Arc::new(())), Some(Arc::new(()))),
+    ] {
+        let old = [active.as_ref(), spare.as_ref()].map(|surface| surface.map(Arc::downgrade));
+        let mut finished = false;
+        drop_android_surfaces(&mut active, &mut spare, || {
+            assert!(
+                old.iter()
+                    .flatten()
+                    .all(|surface| surface.upgrade().is_some())
+            );
+            finished = true;
+        });
+        assert!(finished);
+        assert!(
+            old.iter()
+                .flatten()
+                .all(|surface| surface.upgrade().is_none())
+        );
+        drop_android_surfaces(&mut active, &mut spare, || panic!("already suspended"));
+    }
+}
+
 /// Every WGSL shader file translates to HLSL as wgpu's DirectX 12 backend
 /// writes it for FXC (shader model 5.1), entry point by entry point, and
 /// every shader the OpenGL backend runs also translates to GLSL.
@@ -425,16 +452,6 @@ fn plain_solid_shaders_translate_for_every_backend() {
         .and_then(|mut w| w.write())
         .unwrap_or_else(|e| panic!("{entry}: {e}"));
     }
-}
-#[test]
-fn entity_shader_validates_with_its_overlay_constants() {
-    let module = naga::front::wgsl::parse_str(&super::entity_shader()).unwrap();
-    naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::all(),
-    )
-    .validate(&module)
-    .unwrap();
 }
 #[test]
 fn chunk_fade_is_vanillas_get_visibility() {

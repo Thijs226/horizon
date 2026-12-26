@@ -298,9 +298,11 @@ fn asynchronous_terrain_rejections_keep_old_poi_until_the_repair_is_durable() {
     save.flush().unwrap();
     assert!(save.writes_finished().unwrap());
     let error = save.ensure_durable().unwrap_err().to_string();
-    assert!(error.contains("region record 1,0"), "{error}");
+    assert_eq!(error.matches("region record 1,0").count(), 1, "{error}");
     assert_eq!(save.failed_chunk_writes(), HashSet::from([(1, 0)]));
-    assert_eq!(save.pending_writes(), 1);
+    assert_eq!(save.pending_writes(), 2);
+    let pending_poi = save.read_record("poi", 1, 0).unwrap();
+    assert_ne!(pending_poi, old_poi);
     let on_disk = open();
     assert_eq!(on_disk.read_record("poi", 1, 0).unwrap(), old_poi);
     for x in [0, 1, 2] {
@@ -321,7 +323,7 @@ fn asynchronous_terrain_rejections_keep_old_poi_until_the_repair_is_durable() {
     let reopened = open();
     let stored = reopened.load(1, 0, registry(), biomes()).unwrap();
     assert_eq!(stored.get(1, 70, 2), 1);
-    assert_ne!(reopened.read_record("poi", 1, 0).unwrap(), old_poi);
+    assert_eq!(reopened.read_record("poi", 1, 0).unwrap(), pending_poi);
 }
 
 #[test]
@@ -508,6 +510,42 @@ pub(super) fn streaming(save: Arc<SaveDir>) -> crate::streaming::Streaming {
     let mut streaming = crate::streaming::Streaming::new(generator, context, 1);
     streaming.radius = 4;
     streaming
+}
+
+/// The chunks a pregeneration is past reach the generator of a saved world.
+#[test]
+fn a_saved_world_forgets_the_starts_its_generator_keeps() {
+    struct Starts(Mutex<HashSet<(i32, i32)>>);
+    impl ChunkGenerator for Starts {
+        type Worker = ();
+        fn worker(&self) {}
+        fn proto(&self, _: &mut (), x: i32, z: i32) -> crate::streaming::Proto {
+            Box::new((x, z))
+        }
+        fn finish(&self, _: crate::streaming::Proto) -> Chunk {
+            Chunk::empty(0, 0)
+        }
+        fn forget_starts_of(&self, which: &dyn Fn(i32, i32) -> bool) {
+            self.0.lock().unwrap().retain(|&(x, z)| !which(x, z));
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let generator = Persistent {
+        inner: Arc::new(Starts(Mutex::new(HashSet::from([(1, 2), (3, 4)])))),
+        save: Arc::new(SaveDir::new(
+            root.path().join("world"),
+            LevelShape::OVERWORLD,
+        )),
+        registry: Arc::new(crate::assets::Assets {
+            registry: registry(),
+            properties: tables().heightmaps,
+            material_states: [BlockStateId(0); 6],
+            blocks_fluid_flow: Default::default(),
+        }),
+        biomes: biomes().clone(),
+    };
+    generator.forget_starts_of(&|x, _| x == 1);
+    assert_eq!(*generator.inner.0.lock().unwrap(), HashSet::from([(3, 4)]));
 }
 
 #[test]

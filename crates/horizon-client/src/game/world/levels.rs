@@ -129,6 +129,34 @@ const IDLE_TICKS: u32 = 300;
 /// Ticks between an autosave that failed and its next try.
 pub(in crate::game) const AUTOSAVE_RETRY_TICKS: u32 = 20;
 
+/// Gives back the room a level's entity lists kept from a crowd, in place (`Game`) or parked.
+macro_rules! trim_entity_lists {
+    ($level:ident, $($projectiles:ident).+, $($knots:ident).+, $($general:ident).+) => {{
+        $level.mobs.trim();
+        $level.dropped.trim();
+        $level.orbs.trim();
+        $level.armor_stands.trim();
+        $level.item_frames.trim();
+        $level.paintings.trim();
+        $level.boats.trim();
+        $level.carts.trim();
+        $level.others.trim();
+        $level.tnts.trim();
+        $level.cushions.trim();
+        $level.falling.trim();
+        $level.rockets.trim();
+        $level.tridents.trim();
+        $level.ominous_spawners.trim();
+        $level.breath_clouds.trim();
+        $level.crystals.trim();
+        $level.fangs.list.trim();
+        $level.$($projectiles).+.trim();
+        $level.$($knots).+.trim();
+        $level.$($general).+.rows.trim();
+    }};
+}
+pub(super) use trim_entity_lists;
+
 /// A level that is not in place: every per-level field of `Game`.
 pub(super) struct Parked {
     pub(super) world: World,
@@ -220,6 +248,16 @@ pub(super) struct Parked {
 }
 
 impl Parked {
+    /// [`Game::trim_room`] for a level that is not in place.
+    pub(super) fn trim_room(&mut self) {
+        let level = self;
+        trim_entity_lists!(level, projectiles, knots, general);
+        level.block_ticks.trim();
+        level.world.block_entities.trim();
+        level.random_tick_sections.trim();
+        level.portal_sections.trim();
+        level.travel_sections.trim();
+    }
     resident_owners!(
         define_resident_access,
         self,

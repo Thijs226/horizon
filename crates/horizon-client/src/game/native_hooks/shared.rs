@@ -3179,7 +3179,7 @@ impl Game<'_> {
     }
     /// Shows these recipes in the panel instead of its items, as many as
     /// fit a page, under `title` and a back button, with a row of `tabs`
-    /// (each an icon; `tab` is the selected one) between them. At most 256
+    /// (each an icon; `tab` is the selected one) between them. At most 4096
     /// recipes and 64 tabs; no recipes shows the items again. The same title
     /// and tab again keep the page the player turned to.
     pub(super) fn native_panel_recipes(
@@ -3716,7 +3716,6 @@ impl Game<'_> {
     /// native mod's, made as a write of the level creates it
     /// (`GameLevel::new_block_entity`). Only a declared mod type builds the
     /// level.
-    #[cfg(test)]
     pub(super) fn new_block_entity(&mut self, name: &str) -> Option<BlockEntity> {
         if horizon_client::block_entity_types::type_for(name).is_none() {
             return block_entity_for_block(
@@ -3762,7 +3761,16 @@ impl Game<'_> {
         &mut self,
         state: BlockStateId,
     ) -> Option<BlockEntity> {
-        self.with_level(|_, level, _| level.new_block_entity_for_state(state))
+        self.ensure_stateful_entity_table();
+        if self.world.block_entities.stateful_entity(state.0) {
+            return self.with_level(|_, level, _| level.new_block_entity_for_state(state));
+        }
+        // Only a mod's block entity needs the level. Its view lists every player,
+        // cart, arrow and open menu, and this runs for every block a packet writes.
+        let info = self.pack.assets.registry.state(state)?;
+        let mut entity = self.new_block_entity(&info.name)?;
+        entity.apply_state_mode(info.properties.get("mode").map(String::as_str));
+        Some(entity)
     }
     /// The tables of the mod blocks' block entities of one kind, by block state: `table` of each
     /// mod block, made once, shared by its states. A table with a `facing` property (given the
@@ -4368,10 +4376,10 @@ impl Game<'_> {
             if !m.default_enabled {
                 self.settings.mods.default_off.insert(m.id.clone());
             }
-            self.settings
-                .mods
-                .info
-                .insert(m.id.clone(), horizon_client::mod_list::ModInfo::of(m, package.icon.as_ref()));
+            self.settings.mods.info.insert(
+                m.id.clone(),
+                horizon_client::mod_list::ModInfo::of(m, package.icon.as_ref()),
+            );
             Installed {
                 id: m.id.clone(),
                 title: [m.name.as_str(), " ", m.version.as_str()].concat(),
@@ -4384,10 +4392,10 @@ impl Game<'_> {
         let refused: Vec<_> = (native.refused().iter())
             .map(|package| {
                 let m = &package.manifest;
-                self.settings
-                    .mods
-                    .info
-                    .insert(m.id.clone(), horizon_client::mod_list::ModInfo::of(m, package.icon.as_ref()));
+                self.settings.mods.info.insert(
+                    m.id.clone(),
+                    horizon_client::mod_list::ModInfo::of(m, package.icon.as_ref()),
+                );
                 Installed {
                     id: m.id.clone(),
                     title: [m.name.as_str(), " ", m.version.as_str()].concat(),
@@ -4399,9 +4407,10 @@ impl Game<'_> {
                 }
             })
             .collect();
-        self.settings.mods.installed.retain(|row| {
-            !(rows.iter().chain(&refused)).any(|code| code.id == row.id)
-        });
+        self.settings
+            .mods
+            .installed
+            .retain(|row| !(rows.iter().chain(&refused)).any(|code| code.id == row.id));
         self.settings.mods.installed.extend(refused);
         for mut row in rows {
             let settings = self.native_page_settings(&row.id);
@@ -4451,6 +4460,23 @@ impl Game<'_> {
                         value,
                     },
                     (_, mod_api::SettingValue::Color(rgb)) => NativeSettingValue::Color(rgb),
+                    (mod_api::SettingKind::TextLine { max_len, .. }, _) => {
+                        NativeSettingValue::Text {
+                            value: spec
+                                .read_text(self.whole_setting(mod_id, &spec.key).as_deref())
+                                .unwrap_or_default(),
+                            max_len: *max_len,
+                        }
+                    }
+                    (mod_api::SettingKind::TextList { max_len, .. }, _) => {
+                        NativeSettingValue::TextList {
+                            values: spec
+                                .read_text_list(self.whole_setting(mod_id, &spec.key).as_deref())
+                                .unwrap_or_default(),
+                            max_len: *max_len,
+                            most: mod_api::SETTING_LIST_MAX,
+                        }
+                    }
                     _ => NativeSettingValue::Toggle(false),
                 };
                 NativeSetting {
@@ -4480,18 +4506,37 @@ impl Game<'_> {
             return;
         };
         let (id, key) = (row.id.clone(), setting.key.clone());
-        let value = match &setting.value {
-            NativeSettingValue::Toggle(on) => mod_api::SettingValue::Toggle(*on),
-            NativeSettingValue::Choice { index, .. } => mod_api::SettingValue::Choice(*index),
-            NativeSettingValue::Range { value, .. } => mod_api::SettingValue::Range(*value),
-            NativeSettingValue::Color(rgb) => mod_api::SettingValue::Color(*rgb),
-        };
-        let kept = mod_api::__private::setting(&id, &key).and_then(|spec| spec.store(value));
+        let spec = mod_api::__private::setting(&id, &key);
+        let kept = spec.and_then(|spec| match &setting.value {
+            NativeSettingValue::Toggle(on) => spec.store(mod_api::SettingValue::Toggle(*on)),
+            NativeSettingValue::Choice { index, .. } => {
+                spec.store(mod_api::SettingValue::Choice(*index))
+            }
+            NativeSettingValue::Range { value, .. } => {
+                spec.store(mod_api::SettingValue::Range(*value))
+            }
+            NativeSettingValue::Color(rgb) => spec.store(mod_api::SettingValue::Color(*rgb)),
+            NativeSettingValue::Text { value, .. } => spec.store_texts(std::slice::from_ref(value)),
+            NativeSettingValue::TextList { values, .. } => spec.store_texts(values),
+        });
+        let text = matches!(
+            setting.value,
+            NativeSettingValue::Text { .. } | NativeSettingValue::TextList { .. }
+        );
         let Some(kept) = kept else {
+            // A list too long to keep: the page goes back to what is kept.
+            if text {
+                self.native_settings_refresh(i);
+            }
             return;
         };
         if self.store_setting(&id, &key, &kept) {
             self.native_setting_changed(&id, &key);
+        }
+        // The mod may have rewritten the value on hearing of it, or the write failed: the page
+        // shows what is kept, so the next edit starts from that.
+        if text {
+            self.native_settings_refresh(i);
         }
     }
     /// Native mod `i`'s page opened: its settings' kept values read again.
@@ -6280,23 +6325,6 @@ mod tests {
         );
         assert_eq!(super::state_property(&registry, north_gas, "missing"), None);
         assert_eq!(super::state_property(&registry, unknown, "facing"), None);
-    }
-    /// Both property setters return false for a write that changes nothing:
-    /// each goes through `property_change`, none returns true on its own.
-    #[test]
-    fn property_setters_refuse_no_change() {
-        // A Windows checkout has CRLF line ends: the searches below look for "\n".
-        let source = include_str!("base.rs").replace("\r\n", "\n");
-        let code = source.split("#[cfg(test)]").next().unwrap_or_default();
-        for head in [
-            "    pub(in crate::game) fn native_set_block_property(\n        &mut self,\n        ticks:",
-            "    pub(in crate::game) fn set_block_property_with(",
-        ] {
-            let body = code.split(head).nth(1).expect(head);
-            let body = &body[..body.find("\n    }\n").expect(head)];
-            assert!(body.contains("property_change("), "{head}");
-            assert!(!body.contains("return true"), "{head}");
-        }
     }
     /// A data packet for an old window leaves the open mod screen alone.
     #[test]

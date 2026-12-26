@@ -79,9 +79,9 @@ per part, side by side, each on a size that fits it:
 | --- | --- | --- |
 | `verify (which parts run)` (`verify-scope`): `tools/ci/rust_changes.py`'s answers for the launcher and Rust parts, so a change that doesn't reach a part never starts its runner | 2 vCPU | yes |
 | `verify (tree and Python tests)` (`verify-tree`) | 8 vCPU: the Python tests run one module per process (`tools/ci/unittest_parallel.py`) | yes |
-| `verify (format and lint)` (`verify-lint`), when `verify-scope` finds a Rust change (always on main's pushes) | 16 vCPU: clippy keeps them busy | yes, without Clippy's own lints; `QUEUE_LINT=off` leaves it out |
+| `verify (format and lint)` (`verify-lint`), when `verify-scope` finds a Rust change (always on main's pushes) | 8 vCPU: clippy kept 16% of 16 busy | yes, without Clippy's own lints; `QUEUE_LINT=off` leaves it out |
 | `verify (server build lint)` (`verify-server`), when `verify-scope` finds a Rust change | 4 vCPU: its clippy keeps about two cores busy | no |
-| `verify (launcher)` (`verify-launcher`), when `verify-scope` (`rust_changes.py --launcher`) says the change reaches it | 8 vCPU | yes, its tests |
+| `verify (launcher)` (`verify-launcher`), when `verify-scope` (`rust_changes.py --launcher`) says the change reaches it | 4 vCPU: it kept 29% of 8 busy | yes, its tests |
 | `verify (Rust tests)` (`verify-test`), when `verify-scope` finds a Rust change | 16 vCPU: a cold build folder compiles the workspace | yes |
 | `verify (mod API)` (`verify-mod-api`), when `verify-scope` says the change can reach the mod API: the comparison and the surface report run on pull requests only; elsewhere it builds the generator to warm its disk | 4 vCPU: the generator and the comparison use one core; only its compiles use more (8 vCPU ran at ~13%) | yes |
 | `verify (native and wasm mods)` (`verify-extension-pair`), runs a wasm mod beside a native one (`tools/ci/extension_pair.sh`) on main's pushes and try runs. Pull requests use the separate `extension_pair` selector in `rust_changes.py` for the mod crates, `cargo horizon-mod`, guest stack, selected core files and build inputs. A client hook can select `mod_api` alone. | 8 vCPU | no |
@@ -190,7 +190,8 @@ last built, and nothing it builds reaches that disk or the next session (`commit
 the job's end; a session with sudo could ask otherwise, as a [try run](#try-runs) of unreviewed code already could). The settings match verify-test's (runner
 size, checkout path, toolchain, rustflags, no incremental compilation), so `cargo test --locked --workspace --lib --bins
 --tests` rebuilds only the workspace crates the session's tree changed and those above them (plus
-`horizon-mod-host`, which embeds the commit). The CLI copies changed files with their laptop dates, so a `cargo` wrapper
+`horizon-mod-host`, which embeds the commit, and horizon-client's unit tests, which verify-test builds with
+`HORIZON_SKIP_DAILY_TESTS=1`: see [the daily tests](#the-daily-tests)). The CLI copies changed files with their laptop dates, so a `cargo` wrapper
 in `~/.local/bin` first dates files that differ from `HEAD` and predate the session now: an edit made before main's
 last build would otherwise look already built. The sync also dates now every file that differs from the dispatched
 `testbox/*` ref, changed or not, so before the session's first build the same wrapper gives main's dates back to what
@@ -202,6 +203,9 @@ otherwise rewrite, and so date now, every file whose restored date the index did
 A session ends after its idle timeout or at the job's 120-minute limit, whichever comes first. The idle timeout
 (`--idle-timeout`) counts minutes with neither a `testbox run` nor an open SSH connection to the runner: a command
 still running, a copy over SSH or a forgotten interactive session keeps the session alive, and billed, until the limit.
+`testbox.yml` caps it at 10 minutes, whatever the command asked for: a session left idle for longer costs more than
+warming up a new one, which starts from main's build again.
+A job left in the background (`nohup`) does not count as activity: keep its `testbox run` open.
 Billing stops with the session, so the limit costs nothing in normal use and only caps a session that keeps running.
 It is 120 rather than 60 because a release build starts cold (verify-test's disk holds only the test build): a cold
 release build of the game, the server and the bots took 9 minutes on 2026-11-22, and comparing a branch with its base
@@ -426,6 +430,9 @@ pull request, the merge queue or a Nightly. It takes the data by the fuzzer's ru
   above, write access is the guard against a branch that edits the workflow file itself.
 - **One process per test.** `tools/ci/daily_each.py` runs the program the build job made: a test that crashes, hangs or
   fills the memory costs its own result only. One that fails runs once more, alone, before it counts.
+- **Built here only.** `verify` and `tools/pr_ready.py` (except its Parity step) set `HORIZON_SKIP_DAILY_TESTS=1`:
+  horizon-client's daily tests are then type-checked but not built (`crates/horizon-test-macros`), and one run from such
+  a build fails and names the variable. Everything else builds them, a plain `cargo test` too.
 - **Skipped tests.** Rows with the reason `wasm-fixture` need a compiled guest that no workflow builds. The log, the run's
   summary and the issue name them with that reason. One whose test is gone makes the run red, like any other row.
 - **What leaves the runner.** One JSON file per job with test names, panic locations in tracked sources and counts. What

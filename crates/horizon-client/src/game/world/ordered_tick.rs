@@ -215,6 +215,18 @@ impl Game<'_> {
     /// block that joined before `cut` and has not ticked this tick.
     pub(super) fn run_ordered_ticks(&mut self, cut: JoinSeq, late: bool) -> Result<()> {
         let _span = horizon_client::spans::guard("ordered_ticks");
+        // A landing falling block sends each player tracking it a packet: they reach a player's
+        // network thread together at the pass's end, not one wake at a time.
+        let holding = horizon_client::lan::Holding::start();
+        let result = self.tick_in_join_order(cut, late);
+        drop(holding);
+        if let Some(host) = &self.lan {
+            horizon_client::lan::flush_all(host.hub.guests.iter().map(|g| &g.sender));
+        }
+        result
+    }
+
+    fn tick_in_join_order(&mut self, cut: JoinSeq, late: bool) -> Result<()> {
         self.native_ordered_entity_sizes();
         let mut first_error = None;
         let mut followed = None;

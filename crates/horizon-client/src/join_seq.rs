@@ -453,6 +453,10 @@ impl<T> Default for ResidentList<T> {
 }
 
 impl<T: Joined> ResidentList<T> {
+    /// [`JoinList::trim`].
+    pub fn trim(&mut self) {
+        self.0.trim();
+    }
     /// Bind save visibility without activating membership producers.
     pub fn bind_visibility(&mut self, sink: &visibility::Visibility) {
         self.0.bind_visibility(sink);
@@ -781,6 +785,10 @@ impl<T, const DIRECT: bool> JoinList<T, DIRECT> {
     /// Gives back the room of rows that have left; the rows, their order and their numbers stay.
     pub fn shrink_to_fit(&mut self) {
         self.0.shrink_to_fit();
+    }
+    /// Gives back the room of a crowd that has left ([`horizon_core::room`]).
+    pub fn trim(&mut self) {
+        self.0.trim();
     }
     /// Move a batch back without changing its join numbers or order.
     pub fn append(&mut self, other: &mut Self) {

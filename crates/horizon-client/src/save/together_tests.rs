@@ -617,6 +617,50 @@ fn a_close_does_not_write_what_was_refused_past_an_edit_on_its_way() {
     assert!(disk.load_entities(0, 0).is_empty());
 }
 
+/// The record that an edit writes says that its mobs saved their effects' modifiers, so
+/// those that an earlier build wrote into it are marked one by one.
+#[test]
+fn an_edit_marks_the_effects_that_an_earlier_build_left_in_the_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(tmp.path().to_path_buf(), LevelShape::OVERWORLD);
+    let pig = |marked: bool| {
+        let mut fields = vec![
+            ("id", Tag::String("minecraft:pig".into())),
+            ("UUID", Tag::IntArray(vec![0, 0, 0, 1])),
+            ("active_effects", Tag::List(vec![])),
+        ];
+        if marked {
+            let mark = crate::entity_nbt::EFFECTS_WITHOUT_MODIFIERS;
+            fields.push((mark, Tag::Byte(1)));
+        }
+        Tag::compound(fields)
+    };
+    let mut old = entity_record((0, 0), vec![pig(false)]);
+    let Tag::Compound(root) = &mut old.tag else {
+        unreachable!();
+    };
+    root.remove(&EFFECT_MODIFIERS_SAVED.into()).unwrap();
+    save.write_records_fenced(
+        "entities",
+        vec![((0, 0), Some(old))],
+        writes::Wait::All,
+        None,
+    )
+    .unwrap();
+    let edit = EntityEdit {
+        remove: HashSet::new(),
+        add: vec![cart(2, 5)],
+    };
+    queue_job(&save, HashMap::from([((0, 0), edit)]), false);
+    save.flush().unwrap();
+    let record = save.read_record("entities", 0, 0).unwrap();
+    assert_eq!(record.tag.get(EFFECT_MODIFIERS_SAVED), Some(&Tag::Byte(1)));
+    assert_eq!(
+        sorted(save.load_entities(0, 0)),
+        vec![pig(true), cart(2, 5)]
+    );
+}
+
 #[test]
 fn a_whole_record_cannot_pass_an_edit_waiting_for_submission() {
     let dir = tempfile::tempdir().unwrap();
@@ -670,4 +714,47 @@ fn a_whole_record_cannot_pass_an_edit_waiting_for_submission() {
     let disk = SaveDir::new(level, crate::save::LevelShape::OVERWORLD);
     assert!(disk.try_load_entities(a.0, a.1).unwrap().is_empty());
     assert_eq!(disk.load_entities(b.0, b.1), [cart(2, 4)]);
+}
+
+/// A mod's entity, whose mob riders have a list of their own.
+fn robot(id: i32, riders: Vec<Tag>, mobs: Vec<Tag>) -> Tag {
+    let mut robot = entity(id, "robot", vec![], riders);
+    if let Tag::Compound(fields) = &mut robot {
+        fields.insert("id".into(), Tag::String("mymod:robot".into()));
+        if !mobs.is_empty() {
+            fields.insert("HorizonMobPassengers".into(), Tag::List(mobs));
+        }
+    }
+    robot
+}
+
+#[test]
+fn riders_of_a_mods_entity_stay_in_the_list_they_were_in() {
+    let mob = |id, riders| entity(id, "mob", vec![], riders);
+    let inner = |mobs| robot(2, vec![mob(7, vec![])], mobs);
+    let tree = robot(
+        1,
+        vec![inner(vec![mob(3, vec![]), mob(4, vec![])])],
+        vec![mob(5, vec![mob(6, vec![])]), mob(8, vec![])],
+    );
+    // Only a mod's entity has that list: elsewhere the key is data nobody reads.
+    let mut cart = mob(9, vec![]);
+    if let Tag::Compound(fields) = &mut cart {
+        let other = Tag::List(vec![mob(3, vec![])]);
+        fields.insert("HorizonMobPassengers".into(), other);
+    }
+    let mut ids = HashSet::new();
+    tree_uuids(&tree, &mut ids);
+    assert_eq!(ids, (1..=8).map(uuid).collect());
+    let mut ids = HashSet::new();
+    tree_uuids(&cart, &mut ids);
+    assert_eq!(ids, HashSet::from([uuid(9)]));
+    let edit = EntityEdit {
+        remove: HashSet::from([uuid(3), uuid(5)]),
+        add: vec![],
+    };
+    let stored = vec![tree, cart.clone()];
+    let (_, full) = edited(&[StoredEdit { stored, edit }]).remove(0);
+    let left = robot(1, vec![inner(vec![mob(4, vec![])])], vec![mob(8, vec![])]);
+    assert_eq!(full, [left, cart, mob(6, vec![])]);
 }

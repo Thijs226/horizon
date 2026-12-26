@@ -801,10 +801,12 @@ impl Game<'_> {
                         }
                     }
                 }
+                // Nothing below adds or removes a mob, so one lookup serves the whole packet.
+                let mob_at = self.remote_mob_slot(p.id);
                 // Entity.DATA_SHARED_FLAGS_ID, DATA_CUSTOM_NAME and
                 // DATA_CUSTOM_NAME_VISIBLE: server NPCs and holograms rely on
                 // these instead of saved NBT.
-                if let Some(m) = self.mob_index.get_mut(&mut self.mobs, p.id as u32) {
+                if let Some(m) = mob_at.map(|i| &mut self.mobs[i]) {
                     for (index, _, value) in &p.values {
                         match (index, value) {
                             (0, Value::Byte(flags)) => {
@@ -865,8 +867,8 @@ impl Game<'_> {
                         }
                     });
                 }
-                self.remote_mob_data(p.id, &p.values);
-                if let Some(m) = self.mob_index.get_mut(&mut self.mobs, p.id as u32)
+                self.remote_mob_data(mob_at, &p.values);
+                if let Some(m) = mob_at.map(|i| &mut self.mobs[i])
                     && m.species() == horizon_client::mobs::Species::Creeper
                 {
                     for (index, _, value) in &p.values {
@@ -879,7 +881,7 @@ impl Game<'_> {
                         }
                     }
                 }
-                if let Some(m) = self.mob_index.get_mut(&mut self.mobs, p.id as u32) {
+                if let Some(m) = mob_at.map(|i| &mut self.mobs[i]) {
                     for (index, _, value) in &p.values {
                         match (index, value) {
                             // Entity.DATA_TICKS_FROZEN: isFullyFrozen shakes it.
@@ -897,10 +899,8 @@ impl Game<'_> {
                 }
                 // LivingEntity.DATA_LIVING_ENTITY_FLAGS: for another player
                 // too, remote_mob_data's apply reads index 8 above.
-                let mannequin = self
-                    .mobs
-                    .iter()
-                    .any(|m| m.id == p.id as u32 && &*m.kind.id == "minecraft:mannequin");
+                let mannequin =
+                    mob_at.is_some_and(|i| &*self.mobs[i].kind.id == "minecraft:mannequin");
                 let other = mannequin
                     || self.remote.as_ref().is_some_and(|r| {
                         r.level_players.contains_key(&p.id) && r.entity_id != p.id
@@ -912,7 +912,7 @@ impl Game<'_> {
                         if let (14, Value::OptPos(bed)) = (index, value) {
                             let code = bed.map_or(0, |b| self.bed_facing(b));
                             let at = bed.and_then(|head| self.sleeping_position(head));
-                            if let Some(m) = self.mob_index.get_mut(&mut self.mobs, p.id as u32) {
+                            if let Some(m) = mob_at.map(|i| &mut self.mobs[i]) {
                                 m.extra.ints[1] = code;
                                 if bed.is_some() {
                                     // setPosToBed leaves the server's position alone
@@ -929,14 +929,14 @@ impl Game<'_> {
                         // Avatar.DATA_PLAYER_MAIN_HAND (HumanoidArm: 0 left, 1
                         // right): the arm a swing of the main hand moves.
                         if let (15, Value::Id(arm)) = (index, value)
-                            && let Some(m) = self.mob_index.get_mut(&mut self.mobs, p.id as u32)
+                            && let Some(m) = mob_at.map(|i| &mut self.mobs[i])
                         {
                             m.extra.main_hand_left = *arm == 0;
                         }
                         // Avatar.DATA_PLAYER_MODE_CUSTOMISATION: the skin layers
                         // the player shows (PlayerModelPart bits).
                         if let (16, Value::Byte(bits)) = (index, value)
-                            && let Some(m) = self.mob_index.get_mut(&mut self.mobs, p.id as u32)
+                            && let Some(m) = mob_at.map(|i| &mut self.mobs[i])
                         {
                             m.extra.hidden_model_parts = !(*bits as u8) & 0x7F;
                         }
@@ -1097,7 +1097,7 @@ impl Game<'_> {
                         .remote
                         .as_ref()
                         .is_some_and(|r| r.level_players.contains_key(&p.id)))
-                    && let Some(m) = self.mob_index.get_mut(&mut self.mobs, p.id as u32)
+                    && let Some(m) = mob_at.map(|i| &mut self.mobs[i])
                 {
                     for (index, _, value) in &p.values {
                         if let (0, Value::Byte(flags)) = (index, value) {
@@ -2412,7 +2412,7 @@ impl Game<'_> {
             C::OpenBook(p) => self.remote_open_book(p.hand),
             // handleSetSpawn: ClientLevel.setRespawnData, which spawn compasses point at.
             C::SetDefaultSpawnPosition(p) => {
-                let [x, y, z] = border_adjusted_spawn(self.border.geometry(), p.pos.pos, |x, z| {
+                let height = |x, z| {
                     self.world.motion_blocking(x, z, |s| {
                         horizon_world::heightmap::HeightmapType::MotionBlocking.is_opaque(
                             horizon_world::worldgen::terrain::TerrainBlockStates::heightmap_state(
@@ -2421,9 +2421,17 @@ impl Game<'_> {
                             ),
                         )
                     })
-                });
-                self.spawn = (p.pos.dimension == "minecraft:overworld")
-                    .then(|| Vec3::new(f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5));
+                };
+                let border = self.border.geometry();
+                let [x, y, z] = received_spawn(border, self.dim.id(), &p.pos, height);
+                self.spawn = Some(Vec3::new(
+                    f64::from(x) + 0.5,
+                    f64::from(y),
+                    f64::from(z) + 0.5,
+                ));
+                if let Some(r) = self.remote.as_mut() {
+                    r.spawn_dimension = Some(p.pos.dimension);
+                }
                 // 1.20.2 handleSetSpawn notified ReceivingLevelScreen here; the later
                 // LEVEL_CHUNKS_LOAD_START game event did not exist yet.
                 if let Some(r) = self.remote.as_mut()
@@ -2504,6 +2512,21 @@ impl Game<'_> {
     }
 }
 
+/// The spawn to keep from a packet received in `level`. This level's border and
+/// terrain say nothing about another level's, so a spawn there stays as sent; the
+/// server sends it again when the player enters its level.
+fn received_spawn(
+    border: &horizon_core::geometry::border::BorderGeometry,
+    level: &str,
+    spawn: &play::GlobalPos,
+    motion_blocking: impl Fn(i32, i32) -> i32,
+) -> [i32; 3] {
+    if spawn.dimension != level {
+        return spawn.pos;
+    }
+    border_adjusted_spawn(border, spawn.pos, motion_blocking)
+}
+
 /// `Level.getWorldBorderAdjustedRespawnData` for a block position: inside the border it
 /// stands; outside, it becomes the border-centre column --
 /// `BlockPos.containing(centerX, 0, centerZ)`, each centre floored -- at its
@@ -2525,8 +2548,25 @@ fn border_adjusted_spawn(
 
 #[cfg(test)]
 mod tests {
-    use super::border_adjusted_spawn;
+    use super::{border_adjusted_spawn, received_spawn};
     use horizon_client::worldborder::WorldBorder;
+
+    /// A small border here moves this level's spawn, never another level's.
+    #[test]
+    fn a_spawn_in_another_level_ignores_this_levels_border() {
+        let mut border = WorldBorder::default();
+        border.set_center([0.5, 0.5]);
+        border.set_size(20.0);
+        let kept = |dimension: &str| {
+            let spawn = horizon_protocol::packets::play::GlobalPos {
+                dimension: dimension.into(),
+                pos: [500, 70, -900],
+            };
+            received_spawn(border.geometry(), "minecraft:overworld", &spawn, |_, _| 64)
+        };
+        assert_eq!(kept("minecraft:the_nether"), [500, 70, -900]);
+        assert_eq!(kept("minecraft:overworld"), [0, 64, 0]);
+    }
 
     /// `ClientLevel.setRespawnData`: a default spawn inside the border is stored as sent;
     /// outside it, the border-centre column at its MOTION_BLOCKING height -- the loaded

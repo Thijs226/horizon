@@ -22,6 +22,7 @@
   "crates": {
     "horizon-assets": "engine",
     "horizon-game-discovery": "engine",
+    "horizon-test-macros": "engine",
     "horizon-bench": "engine",
     "horizon-client": "engine",
     "horizon-client-core": "engine",
@@ -62,6 +63,7 @@
     "horizon-mcp": "platform",
     "horizon-mod-api-gen": "engine",
     "horizon-mod-deps": "platform",
+    "horizon-modrinth": "platform",
     "horizon-optifine": "platform",
     "horizon-pack-formats": "platform",
     "horizon-platform": "platform",
@@ -85,6 +87,7 @@
     "horizon-official": "horizon",
     "horizon-inventory": "horizon",
     "horizon-official-servers": "horizon",
+    "horizon-pack-browser": "horizon",
     "horizon-perf-share": "horizon",
     "horizon-relay": "horizon",
     "horizon-release-sign": "horizon",

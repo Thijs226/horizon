@@ -17,6 +17,7 @@ mod gravity_floating_tests;
 mod ground_claim_tests;
 mod heard_packet_tests;
 mod impulse_grace_tests;
+mod insta_mine_drain_tests;
 mod joined_tests;
 mod lag_credit_tests;
 mod latency_tick_tests;
@@ -1681,6 +1682,43 @@ fn a_level_nobody_watches_keeps_no_fresh_entity_backlog() {
         assert!(held <= 1, "tick {tick}: {held} copies of the arrow kept");
         let _ = hub.tick_level(&mut ctx);
     }
+}
+
+/// A crowd goes and its viewer leaves before the tracker's wait for its room is over: the
+/// level runs no tracker tick from then on, and the room still goes.
+#[test]
+fn a_level_nobody_watches_gives_back_a_crowds_room() {
+    use crate::lan::entity::{KEPT_ROOM, ROOM_WAIT};
+
+    let (mut hub, _rx) = hub_with_a_guest();
+    let crowd: Vec<EntityState> = (0..KEPT_ROOM as i32 + 100)
+        .map(|n| EntityState {
+            id: 50 + n,
+            uuid: 50 + n as u128,
+            kind: "minecraft:arrow".into(),
+            position: [0.5, 64.0, 0.5],
+            ..EntityState::default()
+        })
+        .collect();
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    let border = crate::worldborder::WorldBorder::default();
+    let mut next_entity = 50 + crowd.len() as u32;
+    let mut ctx = make_ctx(&mut world, &mut next_entity, &border);
+    ctx.entities = &crowd;
+    let _ = hub.tick_level(&mut ctx);
+    ctx.entities = &crowd[..1];
+    let _ = hub.tick_level(&mut ctx);
+    let room = |hub: &Hub| hub.entities["minecraft:overworld"].room();
+    assert!(room(&hub) > KEPT_ROOM);
+
+    hub.guests
+        .update(0, |g| g.dimension = "minecraft:the_nether".into());
+    ctx.entities = &[];
+    for _ in 0..ROOM_WAIT {
+        let _ = hub.tick_level(&mut ctx);
+    }
+    assert!(room(&hub) < 10, "{} slots kept", room(&hub));
+    assert!(hub.tracks(50), "the entity still there stays tracked");
 }
 
 /// The blocks the guest was sent as `ClientboundBlockUpdatePacket`s, in order, with the

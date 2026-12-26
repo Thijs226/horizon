@@ -427,19 +427,99 @@ def _walk(data, key: str):
     return cur
 
 
+def _json_container_end(text: str, start: int):
+    """Scan one candidate container, including malformed/nested values, once."""
+    closers = []
+    in_string = escaped = False
+    for i in range(start, len(text)):
+        char = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char == "{":
+            closers.append("}")
+        elif char == "[":
+            closers.append("]")
+        elif char in "}]":
+            if not closers or closers.pop() != char:
+                return None  # a mismatched closer does not end the candidate
+            if not closers:
+                return i + 1
+    return None
+
+
+def _json_quoted_first_token(line: str, separators: str) -> bool:
+    """An incomplete quoted token could be truncated JSON; a complete one needs a separator."""
+    try:
+        _, end = json.JSONDecoder().raw_decode(line)
+    except json.JSONDecodeError:
+        return True
+    suffix = line[end:].lstrip()
+    return not suffix or suffix[0] in separators
+
+
+def _json_array_first_line(line: str) -> bool:
+    """Distinguish a possible JSON array from bracket-prefixed diagnostic text."""
+    if not line or line[0] in "{[]":
+        return True
+    if line[0] == '"':
+        return _json_quoted_first_token(line, ",]")
+    # A complete primitive must end at a separator or the end of the line.
+    # Otherwise "[false alarm" or an unclosed timestamp is just a log line.
+    number = r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"
+    if re.match(rf"(?:true|false|null|{number})[ \t]*(?:[,\]]|$)", line):
+        return True
+    # Still treat an unfinished primitive at end of line as a truncated
+    # candidate; its nested fragments must not become top-level reports.
+    token = line.rstrip()
+    return (any(word.startswith(token) for word in ("true", "false", "null"))
+            or token == "-"
+            or bool(re.fullmatch(r"-?(?:0|[1-9][0-9]*)(?:\.|(?:\.[0-9]+)?[eE][+-]?)", token)))
+
+
 def _find_json(text: str):
     text = text.strip()
     try:
         return json.loads(text)
     except json.JSONDecodeError:
-        for line in reversed(text.splitlines()):
-            line = line.strip()
-            if line.startswith("{"):
-                try:
-                    return json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-    return None
+        pass
+
+    # Logs can surround a pretty-printed JSON report as well as a compact one.
+    # Scan complete line-bounded containers in order, never their inner objects.
+    result = None
+    end = 0
+    for match in re.finditer(r"(?m)^[ \t]*([\{\[])", text):
+        start = match.start(1)
+        if start < end:
+            continue
+        opening = match.group(1)
+        # A plain log line such as "{debug ..." or "[INFO ..." isn't a report.
+        line_end = text.find("\n", start + 1)
+        first_line = text[start + 1:len(text) if line_end < 0 else line_end].lstrip()
+        if first_line and opening == "{":
+            if first_line[0] not in '"}' or (
+                first_line[0] == '"' and not _json_quoted_first_token(first_line, ":")
+            ):
+                continue
+        if opening == "[" and not _json_array_first_line(first_line):
+            continue
+        end = _json_container_end(text, start)
+        if end is None:
+            break  # a truncated or mismatched outer container cannot supply a nested report
+        line_end = text.find("\n", end)
+        if opening != "{" or text[end:len(text) if line_end < 0 else line_end].strip():
+            continue
+        try:
+            result = json.loads(text[start:end])
+        except json.JSONDecodeError:
+            continue
+    return result
 
 
 def _json_value(candidates, key):
@@ -518,7 +598,13 @@ def analyze(results_dir: Path, cfg: dict) -> dict:
         pair, side, repeat = int(m.group(1)), m.group(2), int(m.group(3))
         stem = path.name[: -len(".out")]
         exit_file = runs_dir / f"{stem}.exit"
-        rc = int(exit_file.read_text().strip()) if exit_file.is_file() else None
+        try:
+            if not exit_file.is_file():
+                raise ValueError("expected a regular file")
+            rc = int(exit_file.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError) as exc:
+            print(f"invalid run status in {exit_file}: {exc}", file=sys.stderr)
+            rc = None
         entry = {"stem": stem, "repeat": repeat, "exit": rc}
         # Failed executions are invalid evidence, never faster samples:
         # their metric/checksum are not accepted at all.
