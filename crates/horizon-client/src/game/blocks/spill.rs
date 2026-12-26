@@ -1398,13 +1398,27 @@ impl Game<'_> {
             live: Some(&live),
             ..roll
         };
-        let mut drops = items.block_drops(
-            registry,
-            state,
-            roll,
-            &mut random,
-            Some((&mut sequences, self.level.seed)),
-        );
+        let mut roll_drops = || {
+            items.block_drops(
+                registry,
+                state,
+                roll,
+                &mut random,
+                Some((&mut sequences, self.level.seed)),
+            )
+        };
+        let mut drops = if horizon_world::loot::current_native_loot_place().is_none() {
+            // A roll outside a captured place (an Enderman's carried block, a
+            // mob's block break, `/loot mine`) still has an ORIGIN: the block
+            // position, with the live level answering every field.
+            let place = horizon_world::loot::LootPlace {
+                origin,
+                ..Default::default()
+            };
+            horizon_world::loot::with_native_loot_place(place, roll_drops)
+        } else {
+            roll_drops()
+        };
         self.world.random = random;
         self.rand_sequences = sequences;
         self.search_drop_maps(&mut drops, origin, keep_empty);

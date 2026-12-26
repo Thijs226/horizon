@@ -2,7 +2,7 @@
 use super::*;
 use crate::game::minecarts::{CartKind, Minecart};
 use horizon_client::save::PendingContainerLoot;
-use horizon_core::{geometry::Vec3, nbt::Tag, position::BlockPos};
+use horizon_core::{geometry::Vec3, nbt::Tag, position::BlockPos, random::RandomSource};
 use horizon_world::loot::{LootData, PackOverlay};
 use std::sync::{Arc, Mutex};
 
@@ -954,16 +954,25 @@ fn random_selection_streams() {
             seed,
         };
         let mut slots = vec![None; 27];
-        fill_with_random(
+        let mut roll_random = container_roll_random(&pending, &loot, sequences, 123);
+        let rolled = roll_container(
             &pending,
-            &mut slots,
             &loot,
+            &mut roll_random,
             random,
-            sequences,
-            123,
             Default::default(),
-            |_| {},
         );
+        if let Some(items) = rolled {
+            place_container(
+                &mut slots,
+                &loot,
+                &mut roll_random,
+                random,
+                sequences,
+                123,
+                items,
+            );
+        }
         slots
             .iter()
             .enumerate()

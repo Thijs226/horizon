@@ -342,10 +342,14 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
 
-    #[derive(Debug)]
     struct ChunkSource<'a> {
         chunks: &'a ChunkMap,
         registry: &'a BlockRegistry,
+    }
+    impl std::fmt::Debug for ChunkSource<'_> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("ChunkSource").finish_non_exhaustive()
+        }
     }
     impl LocationSource for ChunkSource<'_> {
         fn block(&self, pos: [i32; 3]) -> Option<LootBlockState> {

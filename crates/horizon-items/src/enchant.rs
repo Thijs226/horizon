@@ -1670,28 +1670,27 @@ fn asks_context(c: &Value) -> bool {
 
 /// A `location_check`'s HolderSet (the block, fluid, biome and structure
 /// sets a `LocationPredicate` names) against the item tables the context
-/// carries: block and fluid tags resolve there. A biome or structure tag
-/// has no table here and resolves to nothing, so the check fails on it, as
-/// an unknown tag does; a bare id or list still names its entries.
+/// carries: block, fluid, biome and structure tags resolve there, as
+/// `Items::holder_set` does for loot rolls. An unknown tag resolves to
+/// nothing, so the check fails on it; a bare id or list still names its
+/// entries.
 fn location_holder_set(items: Option<&Items>, registry: &str, value: &Value) -> Vec<String> {
+    let namespaced = horizon_world::datafix::dynamic::namespaced;
     let members = |tag: &str| -> Vec<String> {
+        let tag = horizon_core::identifier::full(tag);
         let tags = match registry {
             "block" => items.map(|i| &i.block_tag_order),
             "fluid" => items.map(|i| &i.fluid_tag_order),
+            "worldgen/biome" => items.map(|i| &i.biome_tag_order),
+            "worldgen/structure" => items.map(|i| &i.structure_tag_order),
             _ => None,
         };
-        tags.and_then(|t| t.get(tag.trim_start_matches('#')))
-            .cloned()
-            .unwrap_or_default()
+        tags.and_then(|t| t.get(&*tag)).cloned().unwrap_or_default()
     };
     match value {
-        Value::String(s) if s.starts_with('#') => members(s),
-        Value::String(s) => vec![s.clone()],
-        Value::Array(a) => a
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect(),
+        Value::String(s) if s.starts_with('#') => members(s.trim_start_matches('#')),
+        Value::String(s) => vec![namespaced(s)],
+        Value::Array(a) => a.iter().filter_map(Value::as_str).map(namespaced).collect(),
         _ => Vec::new(),
     }
 }
@@ -3100,6 +3099,55 @@ pub mod tests {
             ..Default::default()
         };
         assert!(e.condition(&origin_check, 1, &ctx, &mut r));
+    }
+
+    /// `LocationCheck.test` with a live level resolves biome and structure
+    /// `#tag`s from the item tables, as a loot roll does.
+    #[test]
+    fn location_check_live_resolves_biome_and_structure_tags() {
+        #[derive(Debug)]
+        struct Live;
+        impl horizon_world::loot::LocationSource for Live {
+            fn biome(&self, _: [i32; 3]) -> Option<String> {
+                Some("minecraft:jungle".to_owned())
+            }
+            fn structures(&self, _: [i32; 3]) -> Option<Vec<horizon_world::loot::LootStructure>> {
+                Some(vec![horizon_world::loot::LootStructure {
+                    name: "minecraft:village_plains".to_owned(),
+                    piece: true,
+                }])
+            }
+        }
+        let mut items = Items::for_tests(HashMap::new());
+        items.biome_tag_order = [(
+            "minecraft:is_jungle".to_owned(),
+            vec!["minecraft:jungle".to_owned()],
+        )]
+        .into_iter()
+        .collect();
+        items.structure_tag_order = [(
+            "minecraft:villages".to_owned(),
+            vec!["minecraft:village_plains".to_owned()],
+        )]
+        .into_iter()
+        .collect();
+        let e = sample();
+        let mut r = LegacyRandom::new(1);
+        let ctx = EffectContext {
+            items: Some(&items),
+            origin: Some([0.5, 64.0, 0.5]),
+            live: Some(&Live),
+            ..Default::default()
+        };
+        let biome_tag = json!({"type":"minecraft:location_check","offsetX":1,
+            "predicate":{"biomes":"#minecraft:is_jungle"}});
+        let biome_other = json!({"type":"minecraft:location_check","offsetX":1,
+            "predicate":{"biomes":"#minecraft:is_taiga"}});
+        let structure_tag = json!({"type":"minecraft:location_check","offsetX":1,
+            "predicate":{"structures":"#minecraft:villages"}});
+        assert!(e.condition(&biome_tag, 1, &ctx, &mut r));
+        assert!(!e.condition(&biome_other, 1, &ctx, &mut r));
+        assert!(e.condition(&structure_tag, 1, &ctx, &mut r));
     }
 
     /// A `damage_protection` effect gated on `location_check` fires only

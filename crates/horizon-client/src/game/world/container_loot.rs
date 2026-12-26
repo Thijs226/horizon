@@ -1,10 +1,7 @@
 //! First-access loot shared by blocks and chest vehicles.
 use super::Game;
 use horizon_client::{containers::BlockEntity, save::PendingContainerLoot};
-use horizon_core::{
-    nbt::Tag,
-    random::{LegacyRandom, RandomSource},
-};
+use horizon_core::{nbt::Tag, random::LegacyRandom};
 
 #[derive(Clone, Copy)]
 pub(super) enum LootTarget {
@@ -292,25 +289,9 @@ impl Game<'_> {
         let mut random = self.world.random.clone();
         let mut sequences = std::mem::take(&mut self.rand_sequences);
         let listened = mod_api::__private::listened(mod_api::HookId::ContainerLootFilled);
-        if listened {
-            let context = horizon_world::loot::ContainerLootContext {
-                biome: Some(&biome),
-                luck,
-                entity: entity.as_ref(),
-                place: Some(&place),
-                live: None,
-            };
-            fill_with_random(
-                &pending,
-                &mut slots,
-                &loot,
-                &mut random,
-                &mut sequences,
-                self.level.seed,
-                context,
-                |items| self.container_fill_hook(&table, target, origin, player, items),
-            );
-        } else {
+        let mut roll_random =
+            container_roll_random(&pending, &loot, &mut sequences, self.level.seed);
+        let rolled = {
             let live = crate::game::loot_location::live_location!(self);
             let context = horizon_world::loot::ContainerLootContext {
                 biome: Some(&biome),
@@ -319,15 +300,20 @@ impl Game<'_> {
                 place: Some(&place),
                 live: Some(&live),
             };
-            fill_with_random(
-                &pending,
+            roll_container(&pending, &loot, &mut roll_random, &mut random, context)
+        };
+        if let Some(mut items) = rolled {
+            if listened {
+                self.container_fill_hook(&table, target, origin, player, &mut items);
+            }
+            place_container(
                 &mut slots,
                 &loot,
+                &mut roll_random,
                 &mut random,
                 &mut sequences,
                 self.level.seed,
-                context,
-                |_| {},
+                items,
             );
         }
         self.world.random = random;
@@ -437,62 +423,79 @@ pub(super) fn take_block_pending(
     pending
 }
 
+/// The random a container roll uses: explicit seed, named sequence, then level random.
+enum ContainerRollRandom {
+    Seed(LegacyRandom),
+    Sequence(horizon_core::random::XoroshiroRandom, String),
+    Level,
+}
+
 /// Vanilla LootContext.Builder: explicit seed, named sequence, then level random.
-fn fill_with_random(
+fn container_roll_random(
     pending: &PendingContainerLoot,
-    slots: &mut [Option<horizon_client::items::ItemStack>],
     loot: &horizon_world::loot::LootData,
-    level_random: &mut LegacyRandom,
     sequences: &mut horizon_client::random_sequences::RandomSequences,
     world_seed: i64,
-    context: horizon_world::loot::ContainerLootContext<'_>,
-    mut hook: impl FnMut(&mut Vec<horizon_world::loot::LootStack>),
-) {
+) -> ContainerRollRandom {
     if let Some(seed) = pending.seed_value().filter(|seed| *seed != 0) {
-        unpack_slots(
-            pending,
-            slots,
-            loot,
-            &mut LegacyRandom::new(seed),
-            context,
-            &mut hook,
-        );
+        ContainerRollRandom::Seed(LegacyRandom::new(seed))
     } else if let Some(id) = loot.random_sequence(&pending.table_id()) {
-        unpack_slots(
-            pending,
-            slots,
-            loot,
-            sequences.get(id, world_seed),
-            context,
-            &mut hook,
-        );
+        ContainerRollRandom::Sequence(sequences.get(id, world_seed).clone(), id.to_owned())
     } else {
-        unpack_slots(pending, slots, loot, level_random, context, &mut hook);
+        ContainerRollRandom::Level
     }
 }
 
-/// The single roll/placement implementation used by Game and its mutable level adapter.
-fn unpack_slots<R: RandomSource + Clone>(
+/// Rolls the table with `context` (which may borrow the live level), before
+/// the hook runs and placement continues from the same random.
+fn roll_container(
     pending: &PendingContainerLoot,
+    loot: &horizon_world::loot::LootData,
+    random: &mut ContainerRollRandom,
+    level_random: &mut LegacyRandom,
+    context: horizon_world::loot::ContainerLootContext<'_>,
+) -> Option<Vec<horizon_world::loot::LootStack>> {
+    match random {
+        ContainerRollRandom::Seed(r) => loot.roll_container_with(&pending.table_id(), r, context),
+        ContainerRollRandom::Sequence(r, _) => {
+            loot.roll_container_with(&pending.table_id(), r, context)
+        }
+        ContainerRollRandom::Level => {
+            loot.roll_container_with(&pending.table_id(), level_random, context)
+        }
+    }
+}
+
+/// Places the rolled stacks into `slots`, continuing the roll's random.
+fn place_container(
     slots: &mut [Option<horizon_client::items::ItemStack>],
     loot: &horizon_world::loot::LootData,
-    random: &mut R,
-    context: horizon_world::loot::ContainerLootContext<'_>,
-    mut hook: impl FnMut(&mut Vec<horizon_world::loot::LootStack>),
+    random: &mut ContainerRollRandom,
+    level_random: &mut LegacyRandom,
+    sequences: &mut horizon_client::random_sequences::RandomSequences,
+    world_seed: i64,
+    items: Vec<horizon_world::loot::LootStack>,
 ) {
     // `LootTable.fill` (`getAvailableSlots`): what the player's advancement rewards added, or
     // was put in while the table was missing, keeps its slot, and the roll fills the free ones.
-    let Some(mut items) = loot.roll_container_with(&pending.table_id(), random, context) else {
-        return;
-    };
-    hook(&mut items);
     let mut placed = vec![None; slots.len()];
     let free = slots
         .iter()
         .enumerate()
         .filter_map(|(i, s)| s.is_none().then_some(i))
         .collect();
-    loot.place_container_loot(items, &mut placed, free, random);
+    match random {
+        ContainerRollRandom::Seed(r) => {
+            loot.place_container_loot(items, &mut placed, free, r);
+        }
+        ContainerRollRandom::Sequence(r, id) => {
+            loot.place_container_loot(items, &mut placed, free, r);
+            *sequences.get(id.as_str(), world_seed) = r.clone();
+        }
+        ContainerRollRandom::Level => {
+            loot.place_container_loot(items, &mut placed, free, level_random);
+        }
+    }
     for (slot, stack) in slots.iter_mut().zip(placed) {
         if let Some(stack) = stack {
             *slot = Some(horizon_client::structure_blocks::loot_item_with_components(
@@ -598,28 +601,38 @@ impl super::GameLevel<'_> {
             // The null-player access still rolls with vanilla's ORIGIN (the
             // vehicle's position); only the entity and luck are absent.
             let place = self.unpack_place([p.x, p.y, p.z], pos, None, biome.clone(), None);
-            fill_with_random(
-                &pending,
-                &mut slots,
-                &loot,
-                &mut random,
-                &mut sequences,
-                self.seed,
-                horizon_world::loot::ContainerLootContext {
+            let listened = mod_api::__private::listened(mod_api::HookId::ContainerLootFilled);
+            let mut roll_random = container_roll_random(&pending, &loot, &mut sequences, self.seed);
+            let rolled = {
+                let live = crate::game::loot_location::LevelLocation { level: self };
+                let context = horizon_world::loot::ContainerLootContext {
                     biome: biome.as_deref(),
                     place: Some(&place),
+                    live: Some(&live),
                     ..Default::default()
-                },
-                |items| {
+                };
+                roll_container(&pending, &loot, &mut roll_random, &mut random, context)
+            };
+            if let Some(mut items) = rolled {
+                if listened {
                     self.container_fill_hook(
                         &pending.table_id(),
                         target,
                         [p.x, p.y, p.z],
                         player,
-                        items,
-                    )
-                },
-            );
+                        &mut items,
+                    );
+                }
+                place_container(
+                    &mut slots,
+                    &loot,
+                    &mut roll_random,
+                    &mut random,
+                    &mut sequences,
+                    self.seed,
+                    items,
+                );
+            }
             self.world.random = random;
             *self.rand_sequences = sequences;
             self.provenance_loot_slots(&mut slots, [pos.0, pos.1, pos.2]);
@@ -693,28 +706,38 @@ impl super::GameLevel<'_> {
             biome.clone(),
             Some(block_entity),
         );
-        fill_with_random(
-            &pending,
-            &mut slots,
-            &loot,
-            &mut random,
-            &mut sequences,
-            self.seed,
-            horizon_world::loot::ContainerLootContext {
+        let listened = mod_api::__private::listened(mod_api::HookId::ContainerLootFilled);
+        let mut roll_random = container_roll_random(&pending, &loot, &mut sequences, self.seed);
+        let rolled = {
+            let live = crate::game::loot_location::LevelLocation { level: self };
+            let context = horizon_world::loot::ContainerLootContext {
                 biome: biome.as_deref(),
                 place: Some(&place),
+                live: Some(&live),
                 ..Default::default()
-            },
-            |items| {
+            };
+            roll_container(&pending, &loot, &mut roll_random, &mut random, context)
+        };
+        if let Some(mut items) = rolled {
+            if listened {
                 self.container_fill_hook(
                     &pending.table_id(),
                     target,
                     [key.0 as f64 + 0.5, key.1 as f64 + 0.5, key.2 as f64 + 0.5],
                     player,
-                    items,
-                )
-            },
-        );
+                    &mut items,
+                );
+            }
+            place_container(
+                &mut slots,
+                &loot,
+                &mut roll_random,
+                &mut random,
+                &mut sequences,
+                self.seed,
+                items,
+            );
+        }
         self.world.random = random;
         *self.rand_sequences = sequences;
         self.provenance_loot_slots(&mut slots, [key.0, key.1, key.2]);

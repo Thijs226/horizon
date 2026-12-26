@@ -2661,8 +2661,17 @@ pub fn evaluate_location_check_with(
             match place.and_then(|p| p.block.as_ref()) {
                 Some(state) => (
                     Some(state.clone()),
-                    place.and_then(|p| p.block_entity.clone()),
-                    place.and_then(|p| p.block_entity_components.clone()),
+                    // The captured state wins, but a block entity the place did
+                    // not carry (a mob death on a chest, a block captured without
+                    // its entity) still reads the live level at the origin.
+                    place
+                        .and_then(|p| p.block_entity.clone())
+                        .or_else(|| live.and_then(|l| pos.and_then(|p| l.block_entity(p)))),
+                    place
+                        .and_then(|p| p.block_entity_components.clone())
+                        .or_else(|| {
+                            live.and_then(|l| pos.and_then(|p| l.block_entity_components(p)))
+                        }),
                 ),
                 None => (
                     live.and_then(|l| pos.and_then(|p| l.block(p))),
@@ -7973,6 +7982,29 @@ mod location_check_live_tests {
         });
         assert!(check(stone, &p, Some(&live)));
         assert!(!check(dirt, &p, Some(&live)));
+    }
+
+    #[test]
+    fn origin_captured_state_keeps_live_block_entity_facts() {
+        let mut p = place();
+        p.block = Some(block("minecraft:chest", &[("facing", "north")]));
+        let live = FakeLive {
+            block: Some(block("minecraft:chest", &[("facing", "north")])),
+            block_entity: Some(Tag::Compound(
+                [("id".into(), Tag::String("minecraft:chest".into()))]
+                    .into_iter()
+                    .collect(),
+            )),
+            ..FakeLive::default()
+        };
+        let condition = serde_json::json!({
+            "type": "minecraft:location_check",
+            "predicate": {"block": {
+                "blocks": "minecraft:chest",
+                "nbt": "{id:\"minecraft:chest\"}"
+            }}
+        });
+        assert!(check(condition, &p, Some(&live)));
     }
 
     #[test]
