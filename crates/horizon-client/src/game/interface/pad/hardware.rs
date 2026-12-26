@@ -23,6 +23,7 @@ mod trigger_effects;
 mod triggers;
 
 use grips::Grips;
+use steam_sdl::rumble;
 
 /// How long quitting waits for the pads' motors to stop: a pad that hangs isn't waited for.
 const LAST_STOP: Duration = Duration::from_millis(200);
@@ -39,6 +40,8 @@ pub(super) struct Devices {
     known: Vec<gilrs::GamepadId>,
     /// The pad last touched; only its input counts.
     active: Option<gilrs::GamepadId>,
+    sdl_only: bool,
+    sdl_motor: rumble::Motor,
     /// The pads whose first input the log has named.
     heard: Vec<gilrs::GamepadId>,
     /// Vibration for a pad without an output of its own.
@@ -280,7 +283,7 @@ fn is_dualshock(pad: &gilrs::Gamepad) -> bool {
 /// but never lose one (docs/layers.md#mod-points-stay-put).
 #[cfg(windows)]
 fn is_xbox_pad(pad: &gilrs::Gamepad) -> bool {
-    !is_dualsense(pad)
+    !is_dualsense(pad) && !rumble::supported(pad.vendor_id(), pad.product_id())
 }
 
 #[cfg(not(windows))]
@@ -492,6 +495,8 @@ impl Pads {
     /// their lightbar (`PadRouter::play_light`); adaptive triggers have no output path there yet.
     pub(in crate::game) fn release_hardware(&mut self) {
         if self.devices.started {
+            self.devices.sdl_motor.stop();
+            self.devices.sdl_only = false;
             // Its ids mean nothing to the next reader; the router's outlive this.
             if let Some(id) = self.devices.gilrs.take().and(self.played.pad()) {
                 self.played.gone(id);
@@ -525,6 +530,7 @@ impl Pads {
     /// Drain gilrs' events and read the active pad (opening gilrs the first time).
     pub(super) fn read(&mut self) -> PadState {
         self.start();
+        self.devices.sdl_only = false;
         self.peaks = [[0.0; 2]; 2];
         self.seen = gamepad::Seen::default();
         steam_sdl::pump();
@@ -532,6 +538,7 @@ impl Pads {
             if let Some((state, name, vendor, product)) =
                 steam_sdl::state_any(&mut self.seen, &mut self.peaks)
             {
+                self.devices.sdl_only = rumble::supported(Some(vendor), Some(product));
                 self.device = Some(Device {
                     name,
                     vendor: Some(vendor),
@@ -653,6 +660,10 @@ impl Pads {
             && let Some((state, name, vendor, product)) =
                 steam_sdl::state_any(&mut self.seen, &mut self.peaks)
         {
+            self.devices.sdl_only = rumble::supported(Some(vendor), Some(product));
+            self.devices.xbox = false;
+            self.devices.dualsense = false;
+            self.devices.dualshock = false;
             self.device = Some(Device {
                 name,
                 vendor: Some(vendor),
@@ -719,6 +730,7 @@ impl Pads {
         }
         // Another pad, or none: its A going away isn't a release.
         if self.devices.active != active {
+            self.devices.sdl_motor.stop();
             self.menu.drop_held();
             self.radial.cancel();
             // The output follows the pad in use: a new one must not keep writing to the old.
@@ -1093,11 +1105,30 @@ impl PadRouter {
         let pulses = std::mem::take(&mut pads.devices.routed_rumbles);
         let last = std::mem::replace(&mut pads.devices.routed_pad, id);
         if last != id || pads.devices.vibration_off {
+            pads.devices.sdl_motor.stop();
             self.rumbles.stop(|pad| Some(pad) == last);
         }
         let Some(id) = id else {
             return;
         };
+        if let Some(gilrs) = &mut self.gilrs
+            && gilrs
+                .connected_gamepad(id)
+                .is_some_and(|p| rumble::supported(p.vendor_id(), p.product_id()))
+        {
+            if !pads.devices.vibration_off {
+                #[cfg(windows)]
+                pads.devices
+                    .sdl_motor
+                    .resume(&mut self.rumbles, gilrs, Some(id));
+                for (_, pulse) in pulses {
+                    pads.devices
+                        .sdl_motor
+                        .play_mapped(&mut self.rumbles, gilrs, id, pulse);
+                }
+            }
+            return;
+        }
         // With impulse motors disabled, use native grip feedback even for
         // P1: its game queued the pulse here rather than using the open link.
         // Sending a four-channel Windows state with two channels zero produced much weaker
@@ -1441,6 +1472,7 @@ impl Game<'_> {
     /// Controllers are turned off: dropping the pads' outputs frees their triggers (and the
     /// Xbox pad's handle).
     pub(super) fn pad_output_off(&mut self) {
+        self.pad.devices.sdl_motor.stop();
         self.pad.devices.output = None;
         self.pad.devices.drop_xbox_output();
         self.pad.devices.shown = None;
@@ -1469,6 +1501,20 @@ impl Game<'_> {
         self.pad_show();
         self.pad.devices.rumbles.retain_playing(Instant::now());
         self.pad.devices.vibration_off = !self.settings.controller.vibration;
+        if self.pad.devices.vibration_off || !self.pad_has_window() {
+            self.pad.devices.sdl_motor.stop();
+        } else {
+            let source = self.pad.source();
+            let solo = self.pad.feed.is_none() && self.pad.devices.sdl_only;
+            self.pad.devices.sdl_motor.follow(source, solo);
+            #[cfg(windows)]
+            if let Some(gilrs) = self.pad.devices.gilrs.as_mut() {
+                self.pad
+                    .devices
+                    .sdl_motor
+                    .resume(&mut self.pad.devices.rumbles, gilrs, source);
+            }
+        }
         if self.pad.devices.vibration_off {
             self.pad.devices.rumbles.stop(|_| true);
         }
@@ -1662,6 +1708,7 @@ impl Game<'_> {
 
     /// Release the pads' outputs (the game is quitting).
     pub(in crate::game) fn pad_close_output(&mut self) {
+        self.pad.devices.sdl_motor.stop();
         self.pad.devices.haptics = None;
         self.pad.devices.output = None;
         self.pad.devices.drop_xbox_output();
@@ -1695,6 +1742,38 @@ impl Game<'_> {
                 );
             }
         };
+        // A routed guest queues its pulse for PadRouter, which owns its pad.
+        if self.pad.feed.is_none() && self.pad.devices.sdl_only {
+            if self.pad_has_window() && self.pad.devices.sdl_motor.play(None, pulse) {
+                describe("SDL gamepad");
+            } else {
+                describe("SDL output unavailable");
+            }
+            return;
+        }
+        if let (Some(gilrs), Some(id)) = (&self.pad.devices.gilrs, self.pad.devices.active)
+            && gilrs
+                .connected_gamepad(id)
+                .is_some_and(|p| rumble::supported(p.vendor_id(), p.product_id()))
+        {
+            if !self.pad_has_window() {
+                return;
+            }
+            if let Some(gilrs) = self.pad.devices.gilrs.as_mut() {
+                let sdl = self.pad.devices.sdl_motor.play_mapped(
+                    &mut self.pad.devices.rumbles,
+                    gilrs,
+                    id,
+                    pulse,
+                );
+                describe(if sdl {
+                    "SDL gamepad"
+                } else {
+                    "same-pad force feedback"
+                });
+            }
+            return;
+        }
         let level = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         if let Some(haptics) = self
             .pad

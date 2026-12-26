@@ -1603,7 +1603,7 @@ impl Game<'_> {
         };
         self.award_recipes(recipes);
         for recipe in recipes {
-            self.trigger_recipe_crafted(recipe, &items);
+            self.trigger_recipe_crafted("minecraft:recipe_crafted", recipe, &items);
         }
     }
 }

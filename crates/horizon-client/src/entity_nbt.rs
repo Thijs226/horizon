@@ -4326,7 +4326,7 @@ mod cushion_tests;
 /// (`yRot` = the 2D data value times 90, `xRot` 0); one on a floor or a
 /// ceiling looks straight down or up (`xRot` = -90 times the axis step).
 /// `facing` is the 3D data value (down, up, north, south, west, east).
-fn frame_rotation(facing: u8) -> [f32; 2] {
+pub fn frame_rotation(facing: u8) -> [f32; 2] {
     match facing {
         0 => [0.0, 90.0],
         1 => [0.0, -90.0],

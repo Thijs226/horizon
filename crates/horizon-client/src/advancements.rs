@@ -792,7 +792,13 @@ pub trait World {
     fn block_property_values(&self, _block: &str, _property: &str) -> Option<Vec<String>> {
         None
     }
+    /// The fluid at `pos`, `minecraft:empty` where it is dry. `None` where the
+    /// level is not loaded.
     fn fluid(&self, pos: [i32; 3]) -> Option<String>;
+    /// `FluidState`'s properties at `pos`.
+    fn fluid_properties(&self, _pos: [i32; 3]) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
     fn can_see_sky(&self, pos: [i32; 3]) -> bool;
     fn light(&self, pos: [i32; 3]) -> i32;
     fn smokey(&self, pos: [i32; 3]) -> bool;
@@ -1299,22 +1305,9 @@ pub fn block(v: &Value, pos: [i32; 3], w: &dyn World) -> bool {
     if !id_matches(&v["blocks"], "block", &name, w) {
         return false;
     }
-    if let Some(state) = v["state"].as_object() {
-        for (k, want) in state {
-            let have = props.get(k).cloned().unwrap_or_default();
-            let ok = match want {
-                Value::String(s) => have == *s,
-                Value::Bool(b) => have == b.to_string(),
-                Value::Number(n) => have == n.to_string(),
-                Value::Object(bounds) => w
-                    .block_property_values(&name, k)
-                    .is_some_and(|domain| state_ranges::matches(bounds, &have, &domain)),
-                _ => false,
-            };
-            if !ok {
-                return false;
-            }
-        }
+    let domain = |property: &str| w.block_property_values(&name, property);
+    if !state_properties(&v["state"], &props, &domain) {
+        return false;
     }
     // `matchesBlockEntity`: the block entity's data holds the pattern
     // (`NbtPredicate.matches`, `NbtUtils.compareNbt`); no block entity fails.
@@ -1327,6 +1320,41 @@ pub fn block(v: &Value, pos: [i32; 3], w: &dyn World) -> bool {
         }
     }
     true
+}
+/// `StatePropertiesPredicate.matches`: the state has each listed property, with
+/// the value, or one in the bounds, compared over the property's own values
+/// (`domain`). `ExactMatcher` reads a number as `Integer.parseInt`: `05` is 5.
+fn state_properties(
+    state: &Value,
+    props: &BTreeMap<String, String>,
+    domain: &dyn Fn(&str) -> Option<Vec<String>>,
+) -> bool {
+    state.as_object().into_iter().flatten().all(|(k, want)| {
+        let Some(have) = props.get(k) else {
+            return false;
+        };
+        let number = horizon_core::text::parse_java_integer;
+        match want {
+            Value::String(s) => {
+                have == s || number(have).is_some_and(|have| number(s) == Some(have))
+            }
+            Value::Bool(b) => *have == b.to_string(),
+            Value::Number(n) => *have == n.to_string(),
+            Value::Object(bounds) => {
+                domain(k).is_some_and(|domain| state_ranges::matches(bounds, have, &domain))
+            }
+            _ => false,
+        }
+    })
+}
+/// The values of a fluid state's property: water's and lava's `level` runs from
+/// 1 to 8, and `source` and a modded fluid's `falling` are booleans.
+fn fluid_property_values(property: &str) -> Option<Vec<String>> {
+    match property {
+        "level" => Some((1..=8).map(|level: u8| level.to_string()).collect()),
+        "source" | "falling" => Some(vec!["true".into(), "false".into()]),
+        _ => None,
+    }
 }
 /// `LocationPredicate`.
 pub fn location(v: &Value, p: [f64; 3], w: &dyn World) -> bool {
@@ -1377,11 +1405,19 @@ pub fn location(v: &Value, p: [f64; 3], w: &dyn World) -> bool {
     if !v["block"].is_null() && !block(&v["block"], pos, w) {
         return false;
     }
-    if !v["fluid"].is_null() {
+    // `FluidPredicate.matches`.
+    let fluid = &v["fluid"];
+    if !fluid.is_null() {
         let Some(f) = w.fluid(pos) else {
             return false;
         };
-        if !id_matches(&v["fluid"]["fluids"], "fluid", &f, w) {
+        if !id_matches(&fluid["fluids"], "fluid", &f, w)
+            || !state_properties(
+                &fluid["state"],
+                &w.fluid_properties(pos),
+                &fluid_property_values,
+            )
+        {
             return false;
         }
     }
@@ -2015,9 +2051,14 @@ pub fn item_entity(
         && item(&v["item"], stack, w)
 }
 
-/// `RecipeCraftedTrigger.TriggerInstance.matches`: each ingredient predicate
-/// takes a different one of the stacks used, in order.
-pub fn recipe_ingredients(v: &Value, used: &[ItemView], w: &dyn World) -> bool {
+/// `RecipeCraftedTrigger.TriggerInstance.matches`: the recipe is one of
+/// `recipes`, and the stacks used meet `ingredients`.
+pub fn recipe_crafted(conditions: &Value, recipe: &str, used: &[ItemView], w: &dyn World) -> bool {
+    id_matches(&conditions["recipes"], "recipe", recipe, w)
+        && recipe_ingredients(&conditions["ingredients"], used, w)
+}
+/// Each ingredient predicate takes a different one of the stacks used, in order.
+fn recipe_ingredients(v: &Value, used: &[ItemView], w: &dyn World) -> bool {
     let Some(preds) = v.as_array() else {
         return true;
     };

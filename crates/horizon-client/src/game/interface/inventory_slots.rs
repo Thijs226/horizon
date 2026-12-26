@@ -480,7 +480,7 @@ impl Game<'_> {
             // The whole id: the advancements' `recipe_crafted` criteria name
             // `minecraft:x`, and the crafting copy names the recipe bare.
             let recipe = horizon_client::crafting::qualified(recipe);
-            self.trigger_recipe_crafted(&recipe, ingredients);
+            self.trigger_recipe_crafted("minecraft:recipe_crafted", &recipe, ingredients);
         }
         let recipes: Vec<String> = crafts
             .iter()

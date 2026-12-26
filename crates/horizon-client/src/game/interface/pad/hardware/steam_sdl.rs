@@ -7,6 +7,7 @@ use horizon_client::gamepad::{Button, PadState, Seen};
 use sdl3::event::Event;
 use sdl3::gamepad::{Axis, Button as SdlButton, Gamepad};
 use sdl3::joystick::{Joystick, JoystickId};
+pub(super) mod rumble;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -24,6 +25,8 @@ struct SteamSdl {
     unmatched: HashSet<gilrs::GamepadId>,
     reported: HashSet<gilrs::GamepadId>,
     solo: Vec<(JoystickId, Gamepad, Option<Joystick>)>,
+    /// When the newest pulse sent to each controller ends (`rumble::Motor::stop_with`).
+    pulses: HashMap<JoystickId, Instant>,
     selected: Option<JoystickId>,
     solo_scan: Option<Instant>,
     histories: HashMap<JoystickId, History>,
@@ -67,6 +70,7 @@ impl SteamSdl {
             unmatched: HashSet::new(),
             reported: HashSet::new(),
             solo: Vec::new(),
+            pulses: HashMap::new(),
             selected: None,
             solo_scan: None,
             histories: HashMap::new(),

@@ -1209,6 +1209,8 @@ mod tests {
             game.target_rotation(Target::Painting(painting)),
             [0.0, -45.0]
         );
+        // Facing 2 (north), as the save above has it (#28902).
+        assert_eq!(game.target_rotation(Target::Frame(frame)), [180.0, 0.0]);
         assert_eq!(game.target_rotation(Target::Dragon(dragon_id)), [90.0, 0.0]);
         // A relative turn under `at @s` keeps the turned angles, and the
         // rotation selector arguments match them.

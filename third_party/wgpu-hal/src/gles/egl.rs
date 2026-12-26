@@ -9,6 +9,8 @@ use wgpu_sync::{Lazy, MappedMutexGuard, Mutex, MutexGuard, RwLock};
 const CONTEXT_LOCK_TIMEOUT_SECS: u64 = 6;
 
 const EGL_CONTEXT_FLAGS_KHR: i32 = 0x30FC;
+const EGL_CONTEXT_RELEASE_BEHAVIOR_KHR: i32 = 0x2097;
+const EGL_CONTEXT_RELEASE_BEHAVIOR_NONE_KHR: i32 = 0;
 const EGL_CONTEXT_OPENGL_DEBUG_BIT_KHR: i32 = 0x0001;
 const EGL_CONTEXT_OPENGL_ROBUST_ACCESS_EXT: i32 = 0x30BF;
 const EGL_PLATFORM_WAYLAND_KHR: u32 = 0x31D8;
@@ -506,10 +508,6 @@ impl Inner {
         let mut context_attributes = vec![];
         let mut gl_context_attributes = vec![];
         let mut gles_context_attributes = vec![];
-        gl_context_attributes.push(khronos_egl::CONTEXT_MAJOR_VERSION);
-        gl_context_attributes.push(3);
-        gl_context_attributes.push(khronos_egl::CONTEXT_MINOR_VERSION);
-        gl_context_attributes.push(3);
         if supports_opengl && force_gles_minor_version != wgt::Gles3MinorVersion::Automatic {
             log::warn!("Ignoring specified GLES minor version as OpenGL is used");
         }
@@ -535,6 +533,14 @@ impl Inner {
             } else {
                 log::debug!("\tEGL context: -debug");
             }
+        }
+
+        // Horizon patch: the context is released after every use, and by default each
+        // release flushes. There is one context, so its commands stay in order, and submit
+        // and present flush on their own.
+        if display_extensions.contains("EGL_KHR_context_flush_control") {
+            context_attributes.push(EGL_CONTEXT_RELEASE_BEHAVIOR_KHR);
+            context_attributes.push(EGL_CONTEXT_RELEASE_BEHAVIOR_NONE_KHR);
         }
 
         if khr_context_flags != 0 {
@@ -626,13 +632,31 @@ impl Inner {
                 }
             };
 
+            // Horizon patch: the newest core version the driver grants, as on WGL. NVIDIA
+            // returns exactly the version asked for, so 3.3 alone had no indirect draws.
+            let create_desktop_context = || {
+                let mut result = Err(khronos_egl::Error::BadMatch);
+                for (major, minor) in super::GL_VERSIONS {
+                    let mut attributes = vec![
+                        khronos_egl::CONTEXT_MAJOR_VERSION,
+                        major,
+                        khronos_egl::CONTEXT_MINOR_VERSION,
+                        minor,
+                    ];
+                    attributes.extend(&gl_context_attributes);
+                    result = create_context(khronos_egl::OPENGL_API, &attributes);
+                    if result.is_ok() {
+                        break;
+                    }
+                }
+                result
+            };
+
             let result = if supports_opengl {
-                create_context(khronos_egl::OPENGL_API, &gl_context_attributes).or_else(
-                    |gl_error| {
-                        log::debug!("Failed to create desktop OpenGL context: {gl_error}, falling back to OpenGL ES");
-                        create_context(khronos_egl::OPENGL_ES_API, &gles_context_attributes)
-                    },
-                )
+                create_desktop_context().or_else(|gl_error| {
+                    log::debug!("Failed to create desktop OpenGL context: {gl_error}, falling back to OpenGL ES");
+                    create_context(khronos_egl::OPENGL_ES_API, &gles_context_attributes)
+                })
             } else {
                 create_context(khronos_egl::OPENGL_ES_API, &gles_context_attributes)
             };

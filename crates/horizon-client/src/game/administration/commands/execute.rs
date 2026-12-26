@@ -320,6 +320,14 @@ impl Game<'_> {
                         ]
                     })
             }
+            // A frame's rotation is its facing's (`ItemFrame.setDirection`), as its save has it.
+            Target::Frame(id) => self
+                .item_frames
+                .iter()
+                .find(|f| f.id == id)
+                .map_or([0.0; 2], |f| {
+                    horizon_client::entity_nbt::frame_rotation(f.facing)
+                }),
             _ => [0.0; 2],
         }
     }

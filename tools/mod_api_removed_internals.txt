@@ -990,3 +990,6 @@ horizon_client_render::font::split_at  #28648
 # A hit's direct entity is named in the hit's own `PendingAttacker` entry (`direct_name`).
 horizon_client::game::combat::CombatTracker::pending_direct  #28736
 horizon_client::game::memory::shared  #28806
+# A crafter fires `trigger_recipe_crafted`, the player's own path, and `advancements::recipe_crafted` tests it.
+horizon_client::game::machines::crafter::Game<'_>::trigger_crafter_recipe_crafted  kind=method  #28909
+horizon_client::game::machines::crafter::recipe_matches  #28909
