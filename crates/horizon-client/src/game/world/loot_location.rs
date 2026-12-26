@@ -82,14 +82,17 @@ impl LocationSource for LiveLocation<'_, '_> {
         let entity = self.world.block_entities.get(&key)?;
         let state = self.world.block(pos[0], pos[1], pos[2]);
         let name = self.res.facts().get(state).name.to_string();
-        Some(crate::save::full_block_entity_data(
+        let source = self.world.block_entity_source(key);
+        let mut tag = crate::save::full_block_entity_data(
             key,
             entity,
             &name,
-            self.world.block_entity_source(key),
+            source,
             self.world.block_name(key),
             self.world.block_lock(key),
-        ))
+        );
+        crate::save::write_stored_block_entity_components(&mut tag, entity, source);
+        Some(tag)
     }
     fn block_entity_components(&self, pos: [i32; 3]) -> Option<Tag> {
         let tag = self.block_entity(pos)?;
@@ -253,14 +256,17 @@ impl LocationSource for LevelLocation<'_, '_> {
         let entity = self.level.world.block_entities.get(&key)?;
         let state = self.level.world.block(pos[0], pos[1], pos[2]);
         let name = self.level.facts.get(state).name.to_string();
-        Some(crate::save::full_block_entity_data(
+        let source = self.level.world.block_entity_source(key);
+        let mut tag = crate::save::full_block_entity_data(
             key,
             entity,
             &name,
-            self.level.world.block_entity_source(key),
+            source,
             self.level.world.block_name(key),
             self.level.world.block_lock(key),
-        ))
+        );
+        crate::save::write_stored_block_entity_components(&mut tag, entity, source);
+        Some(tag)
     }
     fn block_entity_components(&self, pos: [i32; 3]) -> Option<Tag> {
         let tag = self.block_entity(pos)?;
