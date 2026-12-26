@@ -687,8 +687,10 @@ mod tests {
         let mut uploads = crate::gfx::upload::Uploads::new(&device);
         let expected = |index: usize| {
             frames[index]
-                .chunks_exact(16 * 4)
-                .zip(control.chunks_exact(16 * 4))
+                .as_chunks::<64>()
+                .0
+                .iter()
+                .zip(control.as_chunks::<64>().0.iter())
                 .flat_map(|(left, right)| left.iter().chain(right).copied())
                 .collect::<Vec<_>>()
         };

@@ -500,7 +500,10 @@ fn abandoned_hud_animation_frame_replays_hotbar_at_same_tick() {
             builder.with_x11().with_any_thread(true);
         }
         let event_loop = builder.build().expect("offscreen event loop");
-        #[allow(deprecated)]
+        #[expect(
+            deprecated,
+            reason = "synchronous offscreen test creates a hidden window without running an application event loop"
+        )]
         let window = Arc::new(
             event_loop
                 .create_window(
