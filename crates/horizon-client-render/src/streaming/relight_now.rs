@@ -31,7 +31,7 @@ impl Streaming {
         world: &mut World,
         x: i32,
         z: i32,
-        sections: Vec<Light>,
+        mut sections: Vec<Light>,
         sky_sources: Option<[i16; 256]>,
         snapshot: u64,
     ) {
@@ -98,6 +98,7 @@ impl Streaming {
         } else {
             Self::mark_light_changes(world, &changed);
         }
+        self.replay_light_edits(world, x, z, snapshot);
     }
 
     /// Forgets the edits every light job in flight has seen.
@@ -216,8 +217,9 @@ pub(super) mod tests {
         pub(in crate::streaming) fn land(&mut self, InFlight { key, light }: InFlight) {
             self.streaming.lighting.remove(&key);
             assert!(self.streaming.light_snapshots.contains_key(&key));
+            let snapshot = self.streaming.light_snapshots.remove(&key).unwrap();
             self.streaming
-                .apply_lit(&mut self.world, key.0, key.1, light);
+                .apply_lit(&mut self.world, key.0, key.1, light, None, snapshot);
         }
 
         /// A block changes in a tick, and the next update lights the edit.
