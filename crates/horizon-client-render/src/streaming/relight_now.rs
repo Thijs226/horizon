@@ -37,7 +37,6 @@ impl Streaming {
     ) {
         // Before the snapshot goes: edits are logged only while a job has one.
         self.light_backlog_first(world, [(x, z)]);
-        let snapshot = self.light_snapshots.remove(&(x, z)).unwrap_or(u64::MAX);
         let raced = self
             .light_log
             .iter()
@@ -102,11 +101,38 @@ impl Streaming {
     }
 
     /// Forgets the edits every light job in flight has seen.
-    fn prune_light_log(&mut self) {
+    pub(super) fn prune_light_log(&mut self) {
         match self.light_snapshots.values().copied().min() {
             Some(oldest) => self.light_log.retain(|(sequence, _)| *sequence > oldest),
             None => self.light_log.clear(),
         }
+    }
+
+    /// Replays edits logged after a light job's snapshot over its result. The job was made from
+    /// older blocks, so its light must not erase a later edit's result in the surrounding columns.
+    fn replay_light_edits(&mut self, world: &mut World, x: i32, z: i32, snapshot: u64) {
+        let positions: Vec<(i32, i32, i32)> = self
+            .light_log
+            .iter()
+            .filter(|(sequence, (bx, _, bz))| {
+                *sequence > snapshot && ((*bx >> 4) - x).abs() <= 1 && ((*bz >> 4) - z).abs() <= 1
+            })
+            .map(|(_, position)| *position)
+            .collect();
+        if !positions.is_empty() {
+            let mut changed = LightChanges::default();
+            crate::light::relight(
+                &mut world.chunks,
+                &self.light_tables,
+                self.sky_light,
+                &positions,
+                true,
+                &mut changed,
+            );
+            Self::mark_light_changes(world, &changed);
+            Self::relight_beside_unlit(world, &changed);
+        }
+        self.prune_light_log();
     }
 }
 

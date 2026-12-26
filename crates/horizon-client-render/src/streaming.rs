@@ -3461,6 +3461,7 @@ impl Streaming {
                     if world.dirty_light.contains(&(x, z)) {
                         self.lighting.remove(&(x, z));
                         self.light_snapshots.remove(&(x, z));
+                        self.prune_light_log();
                         continue;
                     }
                     self.lighting.remove(&(x, z));
