@@ -154,6 +154,23 @@ class MemorySwarmBenchTests(unittest.TestCase):
                 # eight successful records with matching checksums remain.
                 self.assertEqual(self.run_compare(root), (0, wins))
 
+    def test_require_win_needs_complete_pairs_in_both_orders(self):
+        cli = Path(bench.__file__).with_name("memory_compare.py")
+        cases = (
+            ("base-first", (2, 3, 4, 5, 10, 11, 12, 13)),
+            ("branch-first", (0, 1, 6, 7, 8, 9, 14, 15)),
+        )
+        for order, missing in cases:
+            with self.subTest(order=order), tempfile.TemporaryDirectory() as tmp:
+                root = self.write_results(Path(tmp), pairs=8, missing=missing)
+                result = subprocess.run(
+                    [sys.executable, cli, "--require-win", root],
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("adjacent pairs: 4", result.stdout)
+                self.assertIn("VERDICT: no signal", result.stdout)
+
     def test_compare_no_win_without_complete_hash(self):
         # 4 winning pairs but no run prints a hash: no identity evidence,
         # so no win.
@@ -193,6 +210,22 @@ class MemorySwarmBenchTests(unittest.TestCase):
                                                 capture_output=True, encoding="utf-8", timeout=20)
                         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                         self.assertIn("base: Ir=1000\nbranch: Ir=900\nIr delta: -10.00%", result.stdout)
+
+    def test_callgrind_only_cannot_satisfy_require_win(self):
+        cli = Path(bench.__file__).with_name("memory_compare.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "callgrind-base.txt").write_text("==42== I refs: 1,000\n", encoding="utf-8")
+            for count in (900, 1000, 1200):
+                (root / "callgrind-branch.txt").write_text(f"==43== I refs: {count:,}\n", encoding="utf-8")
+                for flags in (("--callgrind-only", "--require-win"), ("--require-win", "--callgrind-only")):
+                    with self.subTest(count=count, flags=flags):
+                        result = subprocess.run([sys.executable, cli, *flags, root], cwd=root,
+                                                capture_output=True, encoding="utf-8", timeout=20)
+                        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                        self.assertIn("--callgrind-only", result.stderr)
+                        self.assertIn("--require-win", result.stderr)
+                        self.assertNotIn("Ir delta:", result.stdout)
 
     def test_compare_callgrind_only_accepts_parent_without_run_records(self):
         cli = Path(bench.__file__).with_name("memory_compare.py")

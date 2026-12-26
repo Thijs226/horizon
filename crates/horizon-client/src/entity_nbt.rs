@@ -27,6 +27,7 @@ mod mob_death;
 mod refs;
 mod saved_attributes;
 pub use refs::who_by_uuid;
+pub use saved_attributes::{EFFECTS_WITHOUT_MODIFIERS, mark_effects_without_modifiers};
 
 use {
     horizon_core::nbt::{Compound, JavaString, Tag},
@@ -182,6 +183,33 @@ fn hidden_effect_from_nbt(effect: &'static str, tag: &Tag) -> crate::effects::Ef
 /// Entity type ID (`id`).
 pub fn kind(tag: &Tag) -> Option<String> {
     horizon_client_core::identifier::normalize_id(&text(tag.get("id"))?)
+}
+/// Where a mod's entity keeps the mobs that ride it. It stands beside `Passengers`, which holds its other riders.
+pub const MOB_PASSENGERS: &str = horizon_world::datafix::MOB_PASSENGERS;
+/// The keys of `tag`, a saved entity, under which the entities that ride it are saved. Whoever looks for an entity in
+/// a record, or takes one out of it, goes through all of them. Only a mod's entity has [`MOB_PASSENGERS`]: on any other
+/// the key is data no load reads.
+pub fn rider_keys(tag: &Tag) -> &'static [&'static str] {
+    const KEYS: [&str; 2] = ["Passengers", MOB_PASSENGERS];
+    let mobs = matches!(tag.get(MOB_PASSENGERS), Some(Tag::List(_)))
+        && kind(tag).is_some_and(|kind| !kind.starts_with("minecraft:"));
+    &KEYS[..1 + usize::from(mobs)]
+}
+/// The entities that ride `tag`, a saved entity, itself: those of all its [`rider_keys`].
+pub fn riders(tag: &Tag) -> impl Iterator<Item = &Tag> {
+    let lists = rider_keys(tag).iter().filter_map(|key| tag.get(key));
+    lists.flat_map(|list| match list {
+        Tag::List(riders) => riders.as_slice(),
+        _ => &[],
+    })
+}
+/// Runs `run` for each of [`riders`].
+pub fn for_each_rider(tag: &mut Tag, mut run: impl FnMut(&mut Tag)) {
+    for key in rider_keys(tag) {
+        if let Some(Tag::List(riders)) = tag.get_mut(key) {
+            riders.iter_mut().for_each(&mut run);
+        }
+    }
 }
 /// The clamp `Entity.load` applies to every saved position: ±3.0000512E7 on x
 /// and z, ±2.0E7 on y.
@@ -1950,7 +1978,7 @@ pub fn put_live_attributes(map: &mut Compound, live: &crate::living_attributes::
     }
 }
 /// `AttributeInstance.Packed` of the attributes with a base or permanent
-/// modifier finalizeSpawn set (or a command or a load did), with their ids.
+/// modifier finalizeSpawn set (or a command, a load or an effect did), with their ids.
 pub fn attribute_entries(m: &Mob) -> Vec<(String, Tag)> {
     use crate::mobs::finalize::{self, Attr, Op};
     let Some(a) = m.extra.attributes.as_deref() else {
@@ -1975,13 +2003,16 @@ pub fn attribute_entries(m: &Mob) -> Vec<(String, Tag)> {
                 ])
             })
             .collect();
-        if modifiers.is_empty() && !a.bases.iter().any(|(b, _)| *b == attr) {
+        if modifiers.is_empty()
+            && !a.bases.iter().any(|(b, _)| *b == attr)
+            && !a.made.contains(&attr)
+        {
             continue;
         }
         let id = format!("minecraft:{}", attr.name());
         let mut entry = vec![
             ("id", string(&id)),
-            ("base", Tag::Double(finalize::base_value(m, attr).to_bits())),
+            ("base", Tag::Double(finalize::made_base(m, attr).to_bits())),
         ];
         if !modifiers.is_empty() {
             entry.push(("modifiers", Tag::List(modifiers)));
@@ -2400,6 +2431,8 @@ fn mob_from_nbt_at(
                     || !Attr::ALL.iter().any(|a| a.id() == id))
         });
     }
+    // Before Health: an earlier build saved the hearts of a Health Boost with it.
+    saved_attributes::restore_effect_modifiers(&mut m, tag);
     m.health = float(tag.get("Health")).map_or(m.attrs.max_health, |h| h as f32);
     // setHealth clamps it to the max health the save left, before anything
     // later in the load (a wolf's taming) changes that.
@@ -4293,7 +4326,7 @@ mod cushion_tests;
 /// (`yRot` = the 2D data value times 90, `xRot` 0); one on a floor or a
 /// ceiling looks straight down or up (`xRot` = -90 times the axis step).
 /// `facing` is the 3D data value (down, up, north, south, west, east).
-fn frame_rotation(facing: u8) -> [f32; 2] {
+pub fn frame_rotation(facing: u8) -> [f32; 2] {
     match facing {
         0 => [0.0, 90.0],
         1 => [0.0, -90.0],
@@ -4415,7 +4448,7 @@ pub fn armor_stand_to_nbt(a: &ArmorStand, uuid: [i32; 4], raw: Option<&Tag>) -> 
         put(
             &mut tag,
             "CustomName",
-            crate::scoreboard::json_to_tag(&name.component()),
+            crate::scoreboard::component_tag(&name.component()),
         );
     }
     put(&mut tag, "Health", Tag::Float(a.health.to_bits()));
@@ -5211,6 +5244,7 @@ pub fn apply_item_components(m: &mut Mob, stack: &crate::items::ItemStack) {
             .and_then(item_from_nbt)
     {
         m.extra.set_body_stack(Some(body));
+        crate::mobs::finalize::guarantee_equipped_drop(m, horizon_items::equipment::BODY);
     }
     if let Some(name) = stack.custom_name() {
         m.custom_name = Some(name);

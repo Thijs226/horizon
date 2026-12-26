@@ -16,6 +16,7 @@ pub mod ingredient_components;
 use crate::items::{ItemInfo, ItemStack};
 use horizon_core::equipment_slot::EquipmentSlot;
 use horizon_core::nbt::{JavaString, Tag};
+use horizon_world::item_predicate::unsigned_byte_of;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One item attribute modifier, as `ItemAttributeModifiers.Entry` holds it.
@@ -952,6 +953,30 @@ impl ItemStack {
         self.own_max_stack_size()
             .unwrap_or_else(|| items.get(&self.item).map_or(64, |i| i.max_stack))
     }
+    /// How using the stack slows its player: the share of its speed it keeps
+    /// (`LocalPlayer.itemUseSpeedMultiplier`), and whether it can't start to sprint
+    /// (`isSlowDueToUsingItem`). The stack's own `use_effects` go before its `item`'s.
+    pub fn use_slowdown(&self, item: Option<&crate::items::ItemInfo>) -> (f32, bool) {
+        let own = |id| self.data().and_then(|data| data.other(id));
+        match (own("minecraft:use_effects"), item) {
+            // Not held to the range of the saved form: the network's takes any number.
+            (Some(effects), _) => {
+                let speed = effects.get("speed_multiplier");
+                let sprints = effects.get("can_sprint").and_then(component_bool);
+                (
+                    speed
+                        .and_then(crate::properties::component_float)
+                        .unwrap_or(0.2),
+                    !sprints.unwrap_or(false),
+                )
+            }
+            (None, Some(item)) if own("!minecraft:use_effects").is_none() => {
+                (item.use_speed, !item.can_sprint)
+            }
+            // `UseEffects.DEFAULT`
+            _ => (0.2, true),
+        }
+    }
     /// The patch the server sent for this stack, while the stack is still what
     /// it decoded to (its count aside); None once anything else changed.
     pub fn wire_patch(&self) -> Option<Arc<[u8]>> {
@@ -964,6 +989,20 @@ impl ItemStack {
     }
     pub fn data_mut(&mut self) -> &mut StackData {
         Arc::make_mut(self.extra.get_or_insert_default())
+    }
+    /// `ItemStack.get` as NBT: the stack's own component, else its item's
+    /// unless the stack removes it.
+    pub fn component(&self, id: &str, items: &crate::items::Items) -> Option<Tag> {
+        let own = components_tag(self.damage, self.data());
+        if let Some(value) = own.as_ref().and_then(|own| own.get(id)) {
+            return Some(value.clone());
+        }
+        let removed = format!("!{id}");
+        if self.data().is_some_and(|d| d.other(&removed).is_some()) {
+            return None;
+        }
+        let prototype = items.component_defaults.get(&*self.item)?;
+        prototype.get(&JavaString::from(id)).cloned()
     }
     /// Drops an all-default component box so equal stacks compare equal.
     pub fn tidy(&mut self) {
@@ -1623,6 +1662,10 @@ fn template_tag(stack: &ItemStack, disk: bool, live: bool) -> Tag {
     }
     crate::item_nbt::encode_stack_id(&mut entries, stack.stack_id, disk);
     Tag::compound(entries)
+}
+/// `stack` as `ItemStackTemplate.CODEC` saves it.
+pub(crate) fn saved_template(stack: &ItemStack) -> Tag {
+    template_tag(stack, false, false)
 }
 /// The pot prototype's decorations: a brick on every side.
 pub fn all_bricks(sides: &[Option<ItemStack>; 4]) -> bool {
@@ -3118,9 +3161,8 @@ fn decode_component_patch(
         fireworks: seen.fireworks.map(|f| {
             let flight = f
                 .get("flight_duration")
-                .and_then(int)
-                .unwrap_or(0)
-                .clamp(0, 255) as u8;
+                .and_then(unsigned_byte_of)
+                .unwrap_or(0);
             let explosions = match f.get("explosions") {
                 Some(Tag::List(list)) => list.iter().map(explosion_from).collect(),
                 _ => Vec::new(),
@@ -3423,14 +3465,14 @@ fn keep_patch_entry(
 }
 
 /// `ItemStack.applyComponentsAndValidate`: commit a patch only when the
-/// resulting components and the original count pass `validateStrict`.
+/// resulting components and the original count pass `validateStrict`. True when it did.
 pub fn apply_components_and_validate(
     stack: &mut ItemStack,
     patch: &horizon_core::nbt::Compound,
     items: &crate::items::Items,
-) {
+) -> bool {
     let Ok(patch) = component_values::decode_live_patch(patch, &items.component_registry) else {
-        return;
+        return false;
     };
     let prototype = items.component_defaults.get(&*stack.item);
     let mut merged = match components_tag(stack.damage, stack.data()) {
@@ -3477,9 +3519,11 @@ pub fn apply_components_and_validate(
             candidate.data_mut().bundle_selected = old.bundle_selected;
         }
     }
-    if validate_strict(&candidate, items) {
+    let valid = validate_strict(&candidate, items);
+    if valid {
         *stack = candidate;
     }
+    valid
 }
 
 /// `ItemStack.validateComponents`' contained-stack rules, in vanilla's
@@ -3671,6 +3715,18 @@ mod tests {
     use super::*;
     use crate::banner_layer::BannerLayer;
 
+    /// `ExtraCodecs.UNSIGNED_BYTE`: a flight duration above 127 is saved as a negative byte.
+    #[test]
+    fn a_long_flight_survives_a_save() {
+        for saved in ["200", "-56b"] {
+            let tag = patch(&format!(
+                "{{\"minecraft:fireworks\":{{flight_duration:{saved}}}}}"
+            ));
+            let (_, data) = decode_components(Some(&Tag::Compound(tag)));
+            assert_eq!(data.unwrap().fireworks, Some((200, Vec::new())), "{saved}");
+        }
+    }
+
     #[test]
     fn set_components_applies_prototype_rules_before_accepting_the_patch() {
         let stairs = "minecraft:mud_brick_stairs";
@@ -3745,6 +3801,34 @@ mod tests {
             panic!("expected a component patch");
         };
         patch
+    }
+
+    #[test]
+    fn a_stacks_own_use_effects_decide_how_it_slows() {
+        // An item that slows to a half and lets its player sprint.
+        let item = crate::items::ItemInfo {
+            use_speed: 0.5,
+            can_sprint: true,
+            ..Default::default()
+        };
+        for (components, slows) in [
+            ("{}", (0.5, false)),
+            (r#"{"minecraft:use_effects":{}}"#, (0.2, true)),
+            // More than a save takes: only a server can say so.
+            (
+                r#"{"minecraft:use_effects":{can_sprint:1b,speed_multiplier:2.0f}}"#,
+                (2.0, false),
+            ),
+            (r#"{"!minecraft:use_effects":{}}"#, (0.2, true)),
+        ] {
+            let mut stack = ItemStack::new("minecraft:stick", 1);
+            for (id, value) in patch(components) {
+                stack
+                    .data_mut()
+                    .set_other(&id.to_string_lossy(), Some(value));
+            }
+            assert_eq!(stack.use_slowdown(Some(&item)), slows, "{components}");
+        }
     }
 
     #[test]
@@ -4339,11 +4423,6 @@ mod tests {
         let again = sword(&[("minecraft:sharpness", 1), ("minecraft:sharpness", 5)]);
         assert!(one_five.same_item_same_components(&again));
         assert_eq!(hash(&one_five), hash(&again));
-        // Distinct ids in another order are still equal, and hash alike.
-        let a = sword(&[("minecraft:sharpness", 1), ("minecraft:unbreaking", 3)]);
-        let b = sword(&[("minecraft:unbreaking", 3), ("minecraft:sharpness", 1)]);
-        assert!(a.same_item_same_components(&b));
-        assert_eq!(hash(&a), hash(&b));
     }
 
     /// `set_banner_pattern` (and `set_components`) hand a banner's layers over

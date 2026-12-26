@@ -161,7 +161,10 @@ impl Game<'_> {
         let (id, end) = (g.entity_id as u32, g.position);
         let vanished = self.staff_vanished(g.uuid);
         self.entity_section_walked(id, end, moves.iter().map(|m| m.delta()));
-        let g = self.lan.as_ref().unwrap().hub.guest(conn).unwrap();
+        let hub = &self.lan.as_ref().unwrap().hub;
+        let g = hub.guest(conn).unwrap();
+        // After the section hooks: a mod may take hold of the player in one.
+        let held_up = hub.held_up(g);
         if g.spectator() {
             // ServerPlayer.doTick runs the player's whole tick for a spectator
             // too, unless its box touches an unloaded chunk
@@ -191,6 +194,8 @@ impl Game<'_> {
                 // Entity.baseTick's clocks (hurtTime, invulnerableTime) run too.
                 player.health.advance_clock();
                 let _ = player.peaceful_regeneration(&game.loop_context, rules);
+                // LivingEntity.tick: refreshDirtyAttributes, after aiStep.
+                let _ = player.refresh_attributes();
                 let _ = player.food_tick(
                     &game.loop_context,
                     crate::game::entity::damage_level_of!(game),
@@ -365,7 +370,11 @@ impl Game<'_> {
                     {
                         fall_ended.get_or_insert((at, !w.player.health.dead_or_dying()));
                     }
-                    if !touching {
+                    if held_up {
+                        // A mod carries it: neither its way down nor its landing is a fall.
+                        w.player.fall_distance = 0.0;
+                        fall_ended.get_or_insert((at, !w.player.health.dead_or_dying()));
+                    } else if !touching {
                         w.check_fall_damage(moved[1], on_ground, state, pos)?;
                     }
                     // `Entity.move`'s emission for the move the client reported
@@ -460,6 +469,9 @@ impl Game<'_> {
             // ends with updatePlayerPose — or, for a passenger, the rideTick
             // path that clears a swim (arismoko/horizon#4509 / arismoko/horizon#3308).
             let _ = if riding {
+                // Entity.rideTick runs the passenger's whole tick, its
+                // refreshDirtyAttributes too.
+                let _ = w.player.refresh_attributes();
                 w.passenger_pose_tick()
             } else {
                 w.server_player_pose_tick()

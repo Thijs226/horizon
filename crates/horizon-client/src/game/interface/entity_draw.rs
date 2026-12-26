@@ -286,6 +286,9 @@ impl Game<'_> {
             && !super::native_thing_draw::post_listened()
             && !self.remote.as_ref().is_some_and(|r| !r.glowing.is_empty());
         let falling_forward = self.camera_orientation() * -glam::Vec3::Z;
+        // Blocks that fall together are mostly one state: keep the last one's tint instead of
+        // looking its model up for each.
+        let last_tint = std::cell::Cell::new(None);
         move |f, out| {
             let p = f.model_origin(alpha, |state, x, z| tables.offset(state, x, z)) - camera;
             let o = p.as_vec3();
@@ -323,7 +326,17 @@ impl Game<'_> {
             if !super::falling_block_visible(f.state, self.world.block(x, y, z)) {
                 return;
             }
-            let Some((_, tint)) = self.falling_block_face_sprite(f.state) else {
+            let tint = match last_tint.get() {
+                Some((state, tint)) if state == f.state => tint,
+                _ => {
+                    let tint = self
+                        .falling_block_face_sprite(f.state)
+                        .map(|(_, tint)| tint);
+                    last_tint.set(Some((f.state, tint)));
+                    tint
+                }
+            };
+            let Some(tint) = tint else {
                 return;
             };
             let light = self.world.light(x, y + 1, z);

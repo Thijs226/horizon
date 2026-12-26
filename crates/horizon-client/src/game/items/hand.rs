@@ -317,10 +317,11 @@ impl Game<'_> {
             .swing
             .swinging()
             .then(|| (self.swing.attack_hand() == Hand::Main) != self.settings.main_hand_left);
-        let swing_stab = self.swing.current.is_some_and(|c| c.animation.kind == 2);
+        let animation = self.swing.current.map(|c| c.animation).unwrap_or_default();
         if let Some(m) = self.player_model.as_mut() {
             m.extra.swing_right_arm = swing_right_arm;
-            m.extra.swing_stab = swing_stab;
+            m.extra.swing_stab = animation.kind == 2;
+            m.anim.swing_animation = animation;
         }
     }
     /// `LivingEntity.swing` with `getModifiedSwingDuration`: the item's
@@ -340,6 +341,7 @@ impl Game<'_> {
         if self.native_entity_swing_event(hand) {
             return false;
         }
+        self.swings_asked += 1;
         let effects = &self.potions.effects;
         let dig_speed = effects
             .amplifier("haste")
@@ -365,12 +367,34 @@ impl Game<'_> {
         }
         true
     }
-    /// `swing(hand)` for the hand that acts, with the default animation.
+    /// `ItemStack.getAttackAnimation` of the held item: how the arm moves for a blow, or for a
+    /// block it breaks.
+    pub(super) fn attack_animation(&self) -> SwingAnimation {
+        self.swing_animation(self.held(), "minecraft:attack_animation")
+    }
+    fn swing_animation(&self, stack: Option<&ItemStack>, component: &str) -> SwingAnimation {
+        stack.map_or(SwingAnimation::DEFAULT, |stack| {
+            SwingAnimation::of(&self.pack.item_renderer.models, stack, component)
+        })
+    }
+    /// Runs a right click. Before any use, `Minecraft.startUseItem` asks the hand's stack how it
+    /// swings (`ItemStack.getInteractAnimation`).
+    pub(super) fn with_use_animations<T>(&mut self, click: impl FnOnce(&mut Self) -> T) -> T {
+        let own = [self.stack_in(self.selected), self.offhand.as_ref()]
+            .map(|stack| self.swing_animation(stack, "minecraft:interact_animation"));
+        let prior = self.click_animations.replace(own);
+        let out = click(self);
+        self.click_animations = prior;
+        out
+    }
+    /// `swing(hand)` for the hand that acts: in a right click the way its stack asks for.
     pub(super) fn swing_arm(&mut self) {
         if self.fake_action.suppress_swing() {
             return;
         }
-        self.swing_hand(self.hand, SwingAnimation::DEFAULT);
+        if let Some(own) = self.click_animations {
+            self.swing_hand(self.hand, own[usize::from(self.hand == Hand::Off)]);
+        }
     }
     /// `swing_arm` for a use whose result is `SwingSource.PREDICTED`: the
     /// player's client swings by itself, so a server keeps it to the others.
@@ -497,8 +521,8 @@ impl Game<'_> {
     fn pickable_mobs(&self) -> impl Iterator<Item = (usize, &horizon_client::mobs::Mob)> {
         // The camera root vehicle and the passenger links are resolved once
         // for the whole filter, not once per mob.
-        let parents = self.vehicle_parents();
         let camera_root = self.camera_root_vehicle();
+        let parents = self.vehicle_parents(camera_root);
         self.mobs.iter().enumerate().filter(move |(_, m)| {
             !m.removed
                 && !m.extra.spectator
@@ -717,16 +741,23 @@ impl Game<'_> {
     /// `0.0` differs from vanilla's unanswered `0.0` only in this flag.
     fn destroy_progress_parts(&mut self, pos: [i32; 3]) -> (f32, bool) {
         let state = self.world.block(pos[0], pos[1], pos[2]);
-        let vanilla = self.vanilla_destroy_progress(pos, state);
         if !crate::game::api_values::block_state::block_listens(
             mod_api::HookId::DestroyProgress,
             state,
         ) {
-            return (vanilla, false);
+            return (self.vanilla_destroy_progress(pos, state), false);
         }
         let mut answered = None;
         let player = self.own_entity_id() as u32;
-        self.native_destroy_progress(player, pos, state, vanilla, &mut answered);
+        // The part scales the real block's progress. Declining the override
+        // leaves the guest digging the block shown by the adapter.
+        let (vanilla, baseline) = if let Some(shown) = self.shown_mining_state(state) {
+            self.mining_progress(pos, state, shown)
+        } else {
+            let rate = self.vanilla_destroy_progress(pos, state);
+            (rate, rate)
+        };
+        self.native_destroy_progress(player, pos, state, baseline, &mut answered);
         match answered {
             Some(progress) if progress.is_finite() => (progress.max(0.0), true),
             Some(_) => (0.0, true),
@@ -734,13 +765,32 @@ impl Game<'_> {
         }
     }
     /// `BlockBehaviour.getDestroyProgress`'s own rule, before any block part.
+    /// Only a substituted block with a listening part asks mining_progress
+    /// directly for both the displayed rate and the real block's baseline.
     fn vanilla_destroy_progress(
         &mut self,
         pos: [i32; 3],
         state: horizon_world::registry::BlockStateId,
     ) -> f32 {
-        self.destroy_progress_for_state(pos, state)
+        let shown = self.shown_mining_state(state);
+        // An older client sends only START when the displayed block breaks
+        // instantly. Use its hardness and tool rules throughout the dig, but
+        // keep the real state for hooks and the eventual break.
+        self.mining_progress(pos, state, shown.unwrap_or(state)).0
     }
+
+    fn shown_mining_state(
+        &self,
+        state: horizon_world::registry::BlockStateId,
+    ) -> Option<horizon_world::registry::BlockStateId> {
+        self.lan_acting
+            .and_then(|conn| {
+                let guest = self.lan.as_ref()?.hub.guest(conn)?;
+                guest.sender.client_release()
+            })
+            .and_then(|version| shown_instead(version, state))
+    }
+
     /// `BlockBehaviour.getDestroyProgress`'s own rule (before any block part) for a supplied
     /// `state` at `pos`, using the acting player's selected hotbar slot (never the offhand),
     /// efficiency, effects, mining modifiers, and harvest / break-speed hooks.
@@ -749,22 +799,46 @@ impl Game<'_> {
         pos: [i32; 3],
         state: horizon_world::registry::BlockStateId,
     ) -> f32 {
+        self.mining_progress(pos, state, state).0
+    }
+
+    fn mining_progress(
+        &mut self,
+        pos: [i32; 3],
+        state: horizon_world::registry::BlockStateId,
+        shown: horizon_world::registry::BlockStateId,
+    ) -> (f32, f32) {
+        use horizon_items::mining::{destroy_progress, destroy_speed};
         let facts = self.res.facts().get(state);
-        if facts.hardness == -1.0 {
-            return 0.0;
+        let hardness = facts.hardness;
+        let shown_hardness = self.res.facts().get(shown).hardness;
+        if hardness == -1.0 || shown_hardness == -1.0 {
+            return (0.0, 0.0);
         }
         let selected = self.stack_in(self.selected);
-        let mut harvest =
+        let original =
             !facts.requires_tool || self.items().correct_for_drops(selected, &facts.name);
-        let hardness = facts.hardness;
+        let mut harvest = original;
         self.mod_harvest_check(pos, state, &mut harvest);
         let block_break_speed = self.block_break_speed();
-        let facts = self.res.facts().get(state);
         let selected = self.stack_in(self.selected);
-        let tool_speed = self.items().mining_speed(selected, &facts.name);
+        let tool_speed = self
+            .items()
+            .mining_speed(selected, &self.res.facts().get(state).name);
+        let visible = self.res.facts().get(shown);
+        let shown_harvest = if state != shown && harvest == original {
+            !visible.requires_tool || self.items().correct_for_drops(selected, &visible.name)
+        } else {
+            harvest
+        };
+        let shown_tool = if state == shown {
+            tool_speed
+        } else {
+            self.items().mining_speed(selected, &visible.name)
+        };
         let player = horizon_items::mining::DestroySpeedModifiers {
             // Vanilla reads the attribute (recomputing a dirty one) only then.
-            mining_efficiency: if tool_speed > 1.0 {
+            mining_efficiency: if tool_speed > 1.0 || shown_tool > 1.0 {
                 self.mining_efficiency()
             } else {
                 0.0
@@ -777,7 +851,8 @@ impl Game<'_> {
                 .then(|| self.submerged_mining_speed()),
             on_ground: self.player.as_ref().is_none_or(|p| p.ground.on_ground),
         };
-        let mut speed = horizon_items::mining::destroy_speed(tool_speed, &player);
+        let original_speed = destroy_speed(tool_speed, &player);
+        let mut speed = original_speed;
         let mut canceled = false;
         if mod_api::__private::listened(mod_api::HookId::PlayerBreakSpeed) {
             let _guard = DestroyProgressHookGuard::enter();
@@ -791,9 +866,23 @@ impl Game<'_> {
             );
         }
         if canceled {
-            return 0.0;
+            return (0.0, 0.0);
         }
-        horizon_items::mining::destroy_progress(hardness, harvest, speed)
+        let real = destroy_progress(hardness, harvest, speed);
+        if state == shown {
+            return (real, real);
+        }
+        // A mod's override applies to both rates. Otherwise each block keeps
+        // its own tool speed and harvest requirement.
+        let shown_speed = if speed == original_speed {
+            destroy_speed(shown_tool, &player)
+        } else {
+            speed
+        };
+        (
+            destroy_progress(shown_hardness, shown_harvest, shown_speed),
+            real,
+        )
     }
     /// `EntityFluidInteraction`: compare the eyes with the camera fluid surface.
     fn mining_eyes_in_water(&self) -> bool {
@@ -892,7 +981,7 @@ impl Game<'_> {
             return Ok(());
         }
         let before = [self.stack_in(self.selected).cloned(), self.offhand.clone()];
-        let swings = self.swings_started;
+        let swings = self.swings_asked;
         let using = self.using.is_some();
         let Some(hand) = self.use_item()? else {
             return Ok(());
@@ -904,7 +993,7 @@ impl Game<'_> {
             Hand::Main => (&before[0], self.stack_in(self.selected).cloned()),
             Hand::Off => (&before[1], self.offhand.clone()),
         };
-        let swung = self.swings_started != swings;
+        let swung = self.swings_asked != swings;
         let spent = match (before, &after) {
             (Some(a), Some(b)) => a.count != b.count || a.item != b.item || self.creative,
             _ => false,
@@ -1373,12 +1462,6 @@ struct GameHands<'g, 'a> {
     error: Option<Box<dyn std::error::Error>>,
 }
 impl GameHands<'_, '_> {
-    /// The main-hand spear's `kinetic_weapon`.
-    fn attack_kinetic(&self) -> Option<horizon_client::spear::Kinetic> {
-        self.game
-            .held()
-            .and_then(|s| horizon_client::spear::Kinetic::of(&s.item))
-    }
     fn keep(&mut self, r: Result<()>) {
         if let Err(e) = r
             && self.error.is_none()
@@ -1458,8 +1541,7 @@ impl HandWorld for GameHands<'_, '_> {
         self.game.holds_piercing_weapon()
     }
     fn attack_animation(&mut self) -> SwingAnimation {
-        self.attack_kinetic()
-            .map_or(SwingAnimation::DEFAULT, |k| k.attack_animation())
+        self.game.attack_animation()
     }
     fn interact_animation(&mut self, _: Hand) -> SwingAnimation {
         SwingAnimation::DEFAULT
@@ -1539,6 +1621,26 @@ impl HandWorld for GameHands<'_, '_> {
         self.game.heights.item_used(hand);
     }
     fn release_using(&mut self) {}
+}
+
+fn shown_instead(
+    version: horizon_protocol::adapter::ServerVersion,
+    state: horizon_world::registry::BlockStateId,
+) -> Option<horizon_world::registry::BlockStateId> {
+    let ids = version.ids()?;
+    let id = i32::try_from(state.0).ok()?;
+    if ids.block_state.down(id).is_some() {
+        return None;
+    }
+    let old = horizon_protocol::adapter::ids::down_or_substitute(
+        ids.block_state,
+        ids.substitutes.block_state,
+        id,
+    )?;
+    let shown = ids.block_state.up(old)?;
+    Some(horizon_world::registry::BlockStateId(
+        shown.try_into().ok()?,
+    ))
 }
 
 #[cfg(test)]

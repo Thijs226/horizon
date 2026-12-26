@@ -2021,6 +2021,22 @@ impl Game<'_> {
         );
     }
 
+    pub(super) fn send_far_pearl_hit(
+        &mut self,
+        uuid: u128,
+        to: Vec3,
+        on_cooldown: bool,
+        impact: super::native_projectiles::PearlImpact,
+    ) {
+        let dim = self.dim;
+        self.regions.tasks.entity(
+            uuid,
+            move |w| w.take_far_pearl_hit(uuid, dim, to, on_cooldown, Some(impact)),
+            None,
+            self.regions.abandoned.as_deref(),
+        );
+    }
+
     /// The pearl of the player `uuid` this game holds landed at `to` in level `dim`, in another game: as
     /// `ThrownEnderpearl.onHit` does for an owner it can take, 5% an endermite where they stood (when monsters
     /// spawn), 5 damage, and the teleport, handed on when `to` is another game's ground.
@@ -2030,6 +2046,17 @@ impl Game<'_> {
         dim: Dim,
         to: horizon_core::geometry::Vec3,
         on_cooldown: bool,
+    ) {
+        self.take_far_pearl_hit(uuid, dim, to, on_cooldown, None);
+    }
+
+    fn take_far_pearl_hit(
+        &mut self,
+        uuid: u128,
+        dim: Dim,
+        mut to: Vec3,
+        on_cooldown: bool,
+        impact: Option<super::native_projectiles::PearlImpact>,
     ) {
         use horizon_core::random::RandomSource;
         let Some(conn) = self
@@ -2042,15 +2069,36 @@ impl Game<'_> {
         };
         let taken = self
             .as_guest(conn, |g| {
-                let Some(from) = g.player.as_ref().and_then(|pl| {
-                    horizon_client::projectiles::owner_can_take_pearl(
-                        !pl.health.dead_or_dying(),
-                        g.sleeping.is_some(),
-                    )
-                    .then_some(pl.position)
-                }) else {
+                let Some(from) = g.player.as_ref().map(|pl| pl.position) else {
                     return false;
                 };
+                let mut damage = 5.0;
+                if let Some(impact) = impact
+                    && let Some(owner) = g.native_acting_player().map(|p| p.entity())
+                {
+                    let before = g.dim;
+                    let (target, amount, cancel) =
+                        g.pearl_teleport_event(owner, impact, from, to, damage);
+                    if cancel
+                        || g.dim != before
+                        || g.native_acting_player().map(|p| p.entity()) != Some(owner)
+                        || g.player.as_ref().is_none_or(|p| p.position != from)
+                    {
+                        return false;
+                    }
+                    if target.iter().all(|v| v.is_finite()) {
+                        to = Vec3::new(target[0], target[1], target[2]);
+                    }
+                    damage = amount;
+                }
+                if !g.player.as_ref().is_some_and(|p| {
+                    horizon_client::projectiles::owner_can_take_pearl(
+                        !p.health.dead_or_dying(),
+                        g.sleeping.is_some(),
+                    )
+                }) {
+                    return false;
+                }
                 if g.world.random.next_float() < 0.05
                     && g.ui
                         .rules
@@ -2062,7 +2110,11 @@ impl Game<'_> {
                 if on_cooldown {
                     g.portals.player.cooldown = super::nether_portal::PLAYER_DELAY;
                 }
-                g.hurt_player_by("minecraft:ender_pearl", 5.0);
+                if damage >= 0.0 {
+                    g.hurt_player_by("minecraft:ender_pearl", damage);
+                }
+                // Vanilla moves first. Finish the handoff even on lethal damage
+                // so the player or their drops end up at the landing spot.
                 true
             })
             .unwrap_or(false);

@@ -428,15 +428,10 @@ impl Running {
         if let Some((sequence, record)) = older {
             // It is still there although its turn is over: its write failed.
             self.older.insert(key, sequence);
-            return Ok(
-                match record
-                    .as_ref()
-                    .and_then(|record| record.tag.get("Entities"))
-                {
-                    Some(Tag::List(list)) => list.clone(),
-                    _ => Vec::new(),
-                },
-            );
+            return Ok(record
+                .as_ref()
+                .and_then(|record| record_entities(&record.tag))
+                .unwrap_or_default());
         }
         stored_entities(target, key)
     }
@@ -475,9 +470,7 @@ impl Running {
 
 fn tree_uuids(tag: &Tag, out: &mut HashSet<Uuid>) {
     out.extend(crate::entity_nbt::uuid(tag));
-    if let Some(Tag::List(riders)) = tag.get("Passengers") {
-        riders.iter().for_each(|rider| tree_uuids(rider, out));
-    }
+    crate::entity_nbt::riders(tag).for_each(|rider| tree_uuids(rider, out));
 }
 
 /// `tag` without the entities in `gone`, which go to `out`. What rode one of them goes to `freed`: it is still in the
@@ -488,23 +481,24 @@ fn without(
     freed: &mut Vec<Tag>,
     out: &mut Vec<Tag>,
 ) -> Option<Tag> {
-    let mut riders = Vec::new();
-    if let Tag::Compound(fields) = &mut tag
-        && let Some(Tag::List(list)) = fields.remove(&"Passengers".into())
-    {
-        riders = (list.into_iter())
-            .filter_map(|rider| without(rider, gone, freed, out))
-            .collect();
+    let leaves = crate::entity_nbt::uuid(&tag).is_some_and(|uuid| gone.contains(&uuid));
+    for &key in crate::entity_nbt::rider_keys(&tag) {
+        if let Tag::Compound(fields) = &mut tag
+            && let Some(Tag::List(list)) = fields.remove(&key.into())
+        {
+            let riders: Vec<Tag> = (list.into_iter())
+                .filter_map(|rider| without(rider, gone, freed, out))
+                .collect();
+            if leaves {
+                freed.extend(riders);
+            } else if !riders.is_empty() {
+                fields.insert(key.into(), Tag::List(riders));
+            }
+        }
     }
-    if crate::entity_nbt::uuid(&tag).is_some_and(|uuid| gone.contains(&uuid)) {
-        freed.extend(riders);
+    if leaves {
         out.push(tag);
         return None;
-    }
-    if !riders.is_empty()
-        && let Tag::Compound(fields) = &mut tag
-    {
-        fields.insert("Passengers".into(), Tag::List(riders));
     }
     Some(tag)
 }
@@ -602,12 +596,9 @@ fn stored_entities(target: &Target<'_>, (x, z): (i32, i32)) -> Result<Vec<Tag>> 
             return Ok(Vec::new());
         };
         upgrade_record(Folder::Entities, &mut record, || None)?;
-        if let Tag::Compound(mut fields) = record.tag
-            && let Some(Tag::List(list)) = fields.remove(&"Entities".into())
-        {
-            return Ok(list);
-        }
-        Err(format!("the entities of chunk {x},{z} cannot be read").into())
+        // The record written from these says that they have their effects' modifiers.
+        record_entities(&record.tag)
+            .ok_or_else(|| format!("the entities of chunk {x},{z} cannot be read").into())
     };
     list().or_else(|error| {
         // As a load of it: a damaged record has no entities, and any other that does not read stays as it is.
@@ -804,6 +795,7 @@ impl SaveDir {
             })),
         };
         let write = writes::Submission {
+            receipt: None,
             batch: (Folder::Entities, Vec::new()),
             poi: Vec::new(),
             reply: None,

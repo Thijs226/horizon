@@ -778,12 +778,17 @@ pub enum Item {
 }
 /// The Extras page: headers (language keys) and items.
 pub fn rows() -> Vec<Result<Item, &'static str>> {
-    use Item::*;
     // Fullbright, Dynamic lights and Hide block-break particles change the picture: they
     // are on the graphics screen's Quality page (`graphics_ui::rows`), not here. The Cosmetics
     // group comes last, from the cosmetics' own section (`pages::Place::Extras`) while they are
     // offered.
-    vec![
+    rows_for(crate::pack_browser::available())
+}
+
+/// [`rows`] parameterized by whether a pack browser provider is registered.
+pub(crate) fn rows_for(pack_browser_available: bool) -> Vec<Result<Item, &'static str>> {
+    use Item::*;
+    let mut out = vec![
         Err("horizon.extras.header.look"),
         Ok(SpyglassPolarLook),
         // The own name tag's row (horizon-name-tag, a section: `horizon_hooks::pages`).
@@ -802,9 +807,12 @@ pub fn rows() -> Vec<Result<Item, &'static str>> {
         Ok(MusicPage),
         Err("horizon.extras.header.menus"),
         Ok(WheelCyclesSettings),
-        Ok(PackBrowser),
-        Ok(TitleBannerMode),
-    ]
+    ];
+    if pack_browser_available {
+        out.push(Ok(PackBrowser));
+    }
+    out.push(Ok(TitleBannerMode));
+    out
 }
 impl Item {
     /// The language key of the caption (`horizon.*`, assets/horizon/lang).
@@ -1417,7 +1425,6 @@ mod tests {
             lateral_px: f64,
             vertical_px: f64,
             roll_deg: f64,
-            forwards: [f32; 3],
         }
 
         let look = |pitch: f32, on: bool| LookOptions {
@@ -1463,39 +1470,15 @@ mod tests {
                 lateral_px: lateral.tan() / (tan_half * aspect) * (W / 2.0),
                 vertical_px: vertical.tan() / tan_half * (H / 2.0),
                 roll_deg: roll.to_degrees(),
-                forwards: forward_1,
             }
         };
 
         let pitches = [0.0f32, 45.0, 60.0, 80.0, 82.82, 89.0, 89.9, 90.0];
-        let mut table = String::from(
-            "pitch | factor | yaw_deg base | yaw_deg on | lateral_px base | lateral_px on | roll_deg base | roll_deg on\n",
-        );
-        let mut forwards_table = String::from("pitch | forwards base | forwards on\n");
         let mut sideways = Vec::new();
         for pitch in pitches {
             let off = measure(pitch, look(pitch, false), (100.0, 0.0));
             let on = measure(pitch, look(pitch, true), (100.0, 0.0));
             let factor = yaw_scale(pitch, true);
-            table += &format!(
-                "{pitch} | {factor} | {:.4} | {:.4} | {:.2} | {:.2} | {:.4} | {:.4}\n",
-                off.rotation.y_rot,
-                on.rotation.y_rot,
-                off.lateral_px,
-                on.lateral_px,
-                off.roll_deg,
-                on.roll_deg,
-            );
-            forwards_table += &format!(
-                "{pitch} | {:.4},{:.4},{:.4} | {:.4},{:.4},{:.4}\n",
-                off.forwards[0],
-                off.forwards[1],
-                off.forwards[2],
-                on.forwards[0],
-                on.forwards[1],
-                on.forwards[2],
-            );
-
             // Off, a look built as it was before this option existed - the scale at vanilla's
             // 1.0 - turns exactly the same way, bit for bit.
             let legacy = measure(
@@ -1539,7 +1522,7 @@ mod tests {
                 sideways.push((pitch, factor, on.lateral_px));
             }
             if pitch >= 89.9 {
-                assert!(!on.lateral_px.is_nan() && on.lateral_px.is_finite());
+                assert!(on.lateral_px.is_finite());
                 assert_eq!(factor, MAX, "pitch {pitch}");
             }
         }
@@ -1560,6 +1543,11 @@ mod tests {
                 "pitch {pitch}: {px} px sideways against {horizon} at the horizon"
             );
         }
-        println!("{table}{forwards_table}");
+    }
+
+    #[test]
+    fn pack_browser_row_follows_provider_availability() {
+        assert!(!rows_for(false).contains(&Ok(Item::PackBrowser)));
+        assert!(rows_for(true).contains(&Ok(Item::PackBrowser)));
     }
 }

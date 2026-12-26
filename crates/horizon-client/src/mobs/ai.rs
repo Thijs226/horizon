@@ -1988,15 +1988,10 @@ fn apply_entity_write(
                 && m.species() != Species::Wither
                 && m.can_be_affected(id)
             {
-                m.extra.effects.push(crate::mobs::StoredEffect {
-                    id,
-                    duration,
-                    amplifier: i32::from(amplifier),
-                    registry_index: mod_api::__private::effect_index(effect),
-                    show_icon: true,
-                    pass_slot: None,
-                });
-                m.bump_effects_revision();
+                let mut incoming =
+                    crate::effects::EffectInstance::new(id, duration, i32::from(amplifier));
+                incoming.registry_index = mod_api::__private::effect_index(effect);
+                m.add_effect_instance(id, incoming);
             }
         }
     }
@@ -2464,7 +2459,10 @@ fn decide_mob_air(m: &mut Mob, w: &MobWorld) -> Option<MobAirDecision> {
     let water_breathing =
         m.has_effect("minecraft:water_breathing") || m.has_effect("minecraft:conduit_power");
     let nautilus = m.has_effect("minecraft:breath_of_the_nautilus");
-    let drowns = submerged && !can_breathe_under_water(m, w) && !water_breathing && !nautilus;
+    let drowns = submerged
+        && !can_breathe_under_water(m, w.entity_type_tags())
+        && !water_breathing
+        && !nautilus;
     let held = submerged && nautilus && !water_breathing;
     let max = m.max_air_supply();
     // `decreaseAirSupply` runs, and draws, only while the mob drowns.
@@ -2586,8 +2584,11 @@ pub fn type_breathes_under_water(
 /// `LivingEntity.canBreatheUnderwater`: the world's `can_breathe_under_water` tag
 /// ([`type_breathes_under_water`]), and the two overrides — a baby happy ghast and a
 /// sulfur cube with a block in its body breathe under water too.
-pub fn can_breathe_under_water(m: &Mob, w: &MobWorld) -> bool {
-    type_breathes_under_water(&m.kind, w.entity_type_tags())
+pub fn can_breathe_under_water(
+    m: &Mob,
+    tags: &std::collections::HashMap<String, std::collections::HashSet<String>>,
+) -> bool {
+    type_breathes_under_water(&m.kind, tags)
         || m.species() == Species::HappyGhast && m.is_baby()
         || m.species() == Species::SulfurCube && crate::mobs::sulfur_cube::has_body(m)
 }
@@ -4906,6 +4907,8 @@ pub(crate) fn tick_effects(
                 m.extra.effects[pos] = super::StoredEffect::from_instance(effect, &hidden);
                 m.extra.effects[pos].pass_slot = Some(slot);
                 m.bump_effects_revision();
+                // onEffectUpdated: the promoted effect's own modifiers.
+                super::finalize::add_effect_modifiers(m, effect, hidden.amplifier);
                 if !structural_edit {
                     revision = m.effects_revision;
                 }

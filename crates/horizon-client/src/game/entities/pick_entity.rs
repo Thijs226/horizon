@@ -3,13 +3,14 @@
 //! the server answers with `Entity.getPickResult`.
 use super::{Game, interact_location, lan_actions::guest_within_entity_range, ray_box};
 use horizon_client::{
+    fast_hash::FxHashMap,
     items::ItemStack,
     mobs::{Mob, Species, sulfur_cube},
     save::uuid_text,
 };
 use horizon_core::geometry::Vec3;
 use mod_api::{BlockPos, CrosshairTarget, EntityRef};
-use std::{cell::OnceCell, collections::HashMap};
+use std::cell::OnceCell;
 
 /// `Entity.canBePickedFromInside`, with `SulfurCube`'s override: a sulfur
 /// cube carrying a block cannot be picked when the view ray starts inside
@@ -170,58 +171,60 @@ impl Game<'_> {
         }
     }
 
-    /// Every known passenger→vehicle link as one map, in the same priority
-    /// `pick_vehicle_parent` scans them, so a pick over many candidates pays
-    /// one build instead of a list scan per chain step.
-    pub(super) fn vehicle_parents(&self) -> HashMap<u32, u32> {
-        let mut parents: HashMap<u32, u32> = HashMap::new();
-        let link = |parents: &mut HashMap<u32, u32>, child: u32, parent: u32| {
-            if child != 0 && parent != 0 && child != parent {
+    /// Every known passenger→vehicle link, in the priority `pick_vehicle_parent` scans them.
+    fn vehicle_links(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        let remote = self.remote.as_ref();
+        let own = remote
+            .filter(|r| r.entity_id > 0)
+            .and_then(|r| Some((r.entity_id as u32, self.riding?)));
+        let seats = remote.into_iter().flat_map(|r| {
+            r.passenger_vehicles
+                .iter()
+                .map(|(&child, seat)| (child, seat.vehicle))
+        });
+        let mobs = self
+            .mobs
+            .iter()
+            .filter_map(|m| Some((m.id, m.extra.mount?)));
+        let stands = self
+            .armor_stands
+            .iter()
+            .filter_map(|a| Some((a.id, a.vehicle?)));
+        let interactions = self
+            .interactions
+            .iter()
+            .filter_map(|(&id, i)| Some((u32::try_from(id).ok()?, i.vehicle?)));
+        let displays = self
+            .text_displays
+            .iter()
+            .filter_map(|(&id, d)| Some((u32::try_from(id).ok()?, d.vehicle?)));
+        let rows = self.resident_entities.general.rows.iter().filter_map(|row| {
+            let vehicle = row.mount?;
+            let removed = self
+                .persist
+                .removals
+                .contains(&crate::game::commands::Target::General(row.id));
+            (!removed).then_some((row.id, vehicle))
+        });
+        own.into_iter()
+            .chain(seats)
+            .chain(mobs)
+            .chain(stands)
+            .chain(interactions)
+            .chain(displays)
+            .chain(rows)
+            .filter(|&(child, parent)| child != 0 && parent != 0 && child != parent)
+    }
+
+    /// The links as one map, so a pick over many candidates pays one build instead of a list
+    /// scan per chain step, for asking which entities have `root` as their root vehicle. With
+    /// nothing riding `root` that is `root` alone, which an empty map answers: most frames, and
+    /// several picks a frame ask.
+    pub(super) fn vehicle_parents(&self, root: Option<u32>) -> FxHashMap<u32, u32> {
+        let mut parents = FxHashMap::default();
+        if root.is_some_and(|root| self.vehicle_links().any(|(_, parent)| parent == root)) {
+            for (child, parent) in self.vehicle_links() {
                 parents.entry(child).or_insert(parent);
-            }
-        };
-        if let Some(r) = self.remote.as_ref() {
-            if r.entity_id > 0
-                && let Some(vehicle) = self.riding
-            {
-                link(&mut parents, r.entity_id as u32, vehicle);
-            }
-            for (&child, seat) in &r.passenger_vehicles {
-                link(&mut parents, child, seat.vehicle);
-            }
-        }
-        for m in &self.mobs {
-            if let Some(vehicle) = m.extra.mount {
-                link(&mut parents, m.id, vehicle);
-            }
-        }
-        for a in &self.armor_stands {
-            if let Some(vehicle) = a.vehicle {
-                link(&mut parents, a.id, vehicle);
-            }
-        }
-        for (&id, i) in &self.interactions {
-            if let Ok(id) = u32::try_from(id)
-                && let Some(vehicle) = i.vehicle
-            {
-                link(&mut parents, id, vehicle);
-            }
-        }
-        for (&id, d) in &self.text_displays {
-            if let Ok(id) = u32::try_from(id)
-                && let Some(vehicle) = d.vehicle
-            {
-                link(&mut parents, id, vehicle);
-            }
-        }
-        for row in self.resident_entities.general.rows.iter() {
-            if let Some(vehicle) = row.mount
-                && !self
-                    .persist
-                    .removals
-                    .contains(&crate::game::commands::Target::General(row.id))
-            {
-                link(&mut parents, row.id, vehicle);
             }
         }
         parents
@@ -247,7 +250,7 @@ impl Game<'_> {
         move |id| {
             let (root, parents) = chain.get_or_init(|| {
                 let root = self.camera_root_vehicle();
-                let parents = root.map(|_| self.vehicle_parents()).unwrap_or_default();
+                let parents = self.vehicle_parents(root);
                 (root, parents)
             });
             id != 0
@@ -264,17 +267,29 @@ impl Game<'_> {
         // Only `entity_size` resizes the client's copy. Without a listener, don't
         // look each of them up: several picks a frame visit every falling block.
         let resized = mod_api::__private::listened(mod_api::HookId::EntitySize);
+        // Every pick visits every falling block, several times a frame: one whose position is
+        // out of the ray's reach is passed over before its box is made, and the camera's
+        // vehicle chain is walked only for a block the ray meets. A mod's size listener is
+        // asked about each block, as it was, and a block it resized can reach further.
+        let far = |at: Vec3| {
+            (at.x - eye[0]).abs() > reach + 2.0
+                || (at.y - eye[1]).abs() > reach + 2.0
+                || (at.z - eye[2]).abs() > reach + 2.0
+        };
         self.falling
             .iter()
-            .filter(|f| f.id != 0 && !in_chain(f.id))
+            .filter(|f| f.id != 0 && (resized || f.size_answer.is_some() || !far(f.position)))
             .filter_map(|f| {
                 let bounds = if resized {
+                    if in_chain(f.id) {
+                        return None;
+                    }
                     self.client_falling_block_bounds(f)
                 } else {
                     f.bounds()
                 };
                 let distance = ray_box(eye, direction, reach, bounds)?;
-                (distance < reach).then_some((&**f, distance))
+                (distance < reach && (resized || !in_chain(f.id))).then_some((&**f, distance))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
     }
