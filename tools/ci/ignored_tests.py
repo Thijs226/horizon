@@ -362,6 +362,9 @@ def run_one_process_each(variable, jobs=None, report=None):
         # afterwards, and the 16 MiB minimum thread stack), keeping the
         # required harness variable itself.
         with scratch_env() as env:
+            # Keep libtest's complete parent result record: uncaptured test output can
+            # split it or expose a nested test process with the same exact identity.
+            env.pop("RUST_TEST_NOCAPTURE", None)
             process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                        encoding="utf-8", errors="replace", env=env)
             selected = command[-1]

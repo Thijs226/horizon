@@ -107,6 +107,44 @@ class IgnoredTestsHomeTest(unittest.TestCase):
 
 
 class NeedsFooterTest(unittest.TestCase):
+    def test_inherited_nocapture_does_not_expose_test_body_output(self):
+        test = "fixture::expected"
+        selected = f"test {test} ... ok"
+        good = ("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; "
+                "8 filtered out; finished in 0.00s")
+        # Captured libtest output is a complete parent record. In no-capture mode
+        # printing during the test splits that record, and a nested invocation can
+        # expose another passing record with the parent's exact test name.
+        cases = (
+            ("printing", [f"test {test} ... diagnostic from the body", "ok", good]),
+            ("nested", [selected, good, selected, good]),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            for label, uncaptured in cases:
+                for setting in ("1", "0"):
+                    with self.subTest(label=label, setting=setting):
+                        script = (
+                            "import os; "
+                            "assert os.environ['RUST_TEST_THREADS'] == '1'; "
+                            "assert os.environ['HORIZON_FAKE_NEEDS'] == 'fixture'; "
+                            f"print({chr(10).join(uncaptured)!r} if "
+                            "os.environ.get('RUST_TEST_NOCAPTURE', '0') != '0' else "
+                            f"{chr(10).join([selected, good])!r})"
+                        )
+                        command = [sys.executable, "-c", script, "-p", "horizon-core", "--exact", test]
+                        report = Path(directory) / f"{label}-{setting}.json"
+                        with patch.dict(os.environ, HORIZON_FAKE_NEEDS="fixture",
+                                        RUST_TEST_NOCAPTURE=setting, RUST_TEST_THREADS="1"), \
+                                patch.object(ignored_tests, "needs_commands", return_value=[command]), \
+                                contextlib.redirect_stdout(io.StringIO()):
+                            result = ignored_tests.run_one_process_each("HORIZON_FAKE_NEEDS", report=report)
+                            self.assertEqual(os.environ["RUST_TEST_NOCAPTURE"], setting)
+                            self.assertEqual(os.environ["RUST_TEST_THREADS"], "1")
+                        self.assertEqual(result, 0)
+                        verdict = json.loads(report.read_text(encoding="utf-8"))
+                        self.assertEqual(verdict["passed"], [{"package": "horizon-core", "test": test}])
+                        self.assertEqual(verdict["problems"], [])
+
     def test_exact_selected_result_and_complete_final_footer_are_required(self):
         test = "fixture::expected"
         selected = f"test {test} ... ok"
