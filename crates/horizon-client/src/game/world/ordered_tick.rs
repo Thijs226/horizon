@@ -67,6 +67,19 @@ impl OrderedTicks {
     pub(super) fn tick_key(&self, join: JoinSeq) -> JoinSeq {
         self.restarts.restarted.get(&join).copied().unwrap_or(join)
     }
+
+    /// The stands an earlier shulker reaches tick after the mobs. They take
+    /// the projectile batch's place in the join-order suffix: an orb, TNT or
+    /// falling block that joined after one waits for the stand's late tick.
+    pub(in crate::game) fn hold_after_late_stands(
+        &mut self,
+        joins: &std::collections::HashSet<JoinSeq>,
+    ) {
+        if let Some(join) = joins.iter().copied().min() {
+            let slot = &mut self.suffix_min[Batch::Projectiles as usize];
+            *slot = (*slot).min(join);
+        }
+    }
 }
 
 /// The batches of the other kinds, in the order they tick.

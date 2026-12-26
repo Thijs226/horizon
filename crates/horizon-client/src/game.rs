@@ -5644,6 +5644,7 @@ impl Game<'_> {
             // `entityTickList.forEach`); the rest tick here, ahead of a
             // later shulker's push.
             late_stands = self.late_armor_stand_joins();
+            self.ordered.hold_after_late_stands(&late_stands);
             horizon_client::spans::time("tick_armor_stands", || {
                 self.tick_armor_stands_if(|a| !late_stands.contains(&a.join))
             })?;

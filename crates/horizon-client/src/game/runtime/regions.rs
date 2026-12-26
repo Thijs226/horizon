@@ -3357,6 +3357,7 @@ impl Game<'_> {
         self.handle_vehicle_portals();
         self.ordered_before(super::ordered_tick::Batch::ArmorStands)?;
         let late_stands = self.late_armor_stand_joins();
+        self.ordered.hold_after_late_stands(&late_stands);
         self.tick_armor_stands_if(|a| !late_stands.contains(&a.join))?;
         self.tick_cushions();
         self.ordered_before(super::ordered_tick::Batch::Boats)?;

@@ -5756,6 +5756,101 @@ mod stand_shulker_join_order_tests {
             a.velocity.y
         );
     }
+
+    /// Regression (#29308): a waiting stand joined before a TNT, which joined
+    /// before a later arrow. Vanilla ticks them in that join order, so the
+    /// projectile batch's drain must not tick the TNT ahead of the stand.
+    #[test]
+    #[ignore = "daily"]
+    fn tnt_joining_between_a_waiting_stand_and_a_later_arrow_ticks_after_the_stand() {
+        use mod_api::{EntityTickListenedEvent, EntityTickPreEvent, Flow, Hooks, ServerHost};
+        use std::sync::{Arc, Mutex};
+
+        struct TickOrder(Arc<Mutex<Vec<u32>>>);
+        #[mod_api::__subscriptions]
+        impl Hooks for TickOrder {
+            fn entity_tick_listened(
+                &self,
+                _host: &mut dyn ServerHost,
+                event: &mut EntityTickListenedEvent,
+            ) {
+                event.listened = true;
+            }
+            fn entity_tick_pre(
+                &self,
+                _host: &mut dyn ServerHost,
+                event: &mut EntityTickPreEvent<'_>,
+            ) -> Flow {
+                self.0.lock().unwrap().push(event.entity);
+                Flow::Continue
+            }
+        }
+
+        let ticked = Arc::new(Mutex::new(Vec::new()));
+        let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+            "waiting_stand_tick_order",
+            Box::new(TickOrder(ticked.clone())),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            let mut resources = None;
+            let mut game = super::loaded_stand_game(&mut resources);
+            game.options.dedicated = Some(Vec::new());
+            assert!(game.run_command("fill 0 199 0 15 199 15 stone"));
+            assert!(game.run_command("setblock 8 203 8 stone"));
+            // Join order: shulker, waiting stand, TNT, arrow.
+            assert!(
+                game.run_command("summon minecraft:shulker 8.5 202.0 8.5 {AttachFace:1b,NoAI:1b}")
+            );
+            assert!(game.run_command(
+                "summon minecraft:armor_stand 8.5 200.03 8.5 {Health:20f,Motion:[0.0d,-0.026d,0.0d]}"
+            ));
+            assert!(game.run_command("summon minecraft:tnt 4.5 200.0 4.5 {fuse:80,NoGravity:1b}"));
+            assert!(game.run_command(
+                "summon minecraft:arrow 12.5 201.0 12.5 {NoGravity:1b,Motion:[0d,0d,0d]}"
+            ));
+            let shulker_join = game
+                .mobs
+                .iter()
+                .find(|m| m.species() == horizon_client::mobs::Species::Shulker)
+                .expect("the shulker")
+                .join;
+            let stand_join = game.armor_stands[0].join;
+            let tnt_join = game.tnts[0].join;
+            let arrow_join = game.creatures.projectiles[0].join;
+            assert!(
+                shulker_join < stand_join && stand_join < tnt_join && tnt_join < arrow_join,
+                "join order: shulker {shulker_join:?}, stand {stand_join:?}, tnt {tnt_join:?}, arrow {arrow_join:?}"
+            );
+            assert!(
+                game.late_armor_stand_joins().contains(&stand_join),
+                "the earlier shulker reaches the stand, so it waits for the mobs"
+            );
+            let (stand_id, tnt_id, arrow_id) = (
+                game.armor_stands[0].id,
+                game.tnts[0].id,
+                game.creatures.projectiles[0].id,
+            );
+            game.tick_world(true).unwrap();
+            let ticked = ticked.lock().unwrap();
+            let stand_at = ticked
+                .iter()
+                .position(|&id| id == stand_id)
+                .expect("the waiting stand ticked");
+            let tnt_at = ticked
+                .iter()
+                .position(|&id| id == tnt_id)
+                .expect("the TNT ticked");
+            assert!(
+                ticked.iter().any(|&id| id == arrow_id),
+                "the later arrow ticked in the same tick"
+            );
+            assert!(
+                stand_at < tnt_at,
+                "the waiting stand ticks before the TNT that joined after it: {ticked:?}"
+            );
+        });
+    }
 }
 
 #[cfg(test)]
