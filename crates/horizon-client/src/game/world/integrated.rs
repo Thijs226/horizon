@@ -168,7 +168,7 @@ impl Flags {
     }
 
     /// The debug entries' server lines, only when they answer the current request.
-    fn debug(&self) -> super::debug_lines::ServerDebug {
+    fn debug_flags(&self) -> super::debug_lines::ServerDebug {
         let wanted = self
             .debug_at
             .lock()
@@ -427,7 +427,7 @@ impl Integrated {
     }
     /// The debug entries' server lines of the last tick, when they answer the current request.
     pub(super) fn debug(&self) -> super::debug_lines::ServerDebug {
-        self.flags.debug()
+        self.flags.debug_flags()
     }
     /// `MinecraftServer.isCurrentlySaving`.
     pub fn is_saving(&self) -> bool {
