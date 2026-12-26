@@ -7,6 +7,9 @@
 //! writer, and no region waits for another.
 //!
 //! The ask reaches a region at the start of its next tick, wherever it is in its own schedule.
+//! A routine autosave spaces those writes across a bounded window taken from the last provenance
+//! checkpoint cost, so they do not all hit the writer while that checkpoint is still publishing.
+//! Explicit saves, durable flushes and shutdown stay immediate.
 //! A region's save that fails (an entity pass of its own outstanding) is tried again at the end of its next tick.
 //! An entity handed to another region while a round runs ([`Parcel`](super::region_entities::Parcel)) is in
 //! exactly one save of it. Its parcel carries the last round its sender wrote it in. A region that has not written
@@ -59,6 +62,9 @@ pub(super) struct SaveRounds {
     /// A region's game: the save it was asked for and has not run yet (with whether it waits for the disk), and
     /// the last one it ran.
     pub(super) due: Option<(u64, bool)>,
+    /// A region's game: earliest start of a routine, non-flushing save. `None` means the due save
+    /// may run at once (explicit save, durable flush, shutdown, or no stagger).
+    pub(super) due_at: Option<std::time::Instant>,
     pub(super) saved: u64,
     /// A region's game: whether the last round it ran waited for the disk.
     saved_flush: bool,
@@ -82,6 +88,10 @@ impl SaveRounds {
             let max_saved = self_saved.max(other_saved);
             self.saved = min_saved;
             self.saved_flush = self_saved_flush && other_saved_flush;
+            let self_due = self.due;
+            let other_due = other.due;
+            let self_due_at = self.due_at;
+            let other_due_at = other.due_at;
             self.due = match (self.due, other.due) {
                 (Some((r1, f1)), Some((r2, f2))) => Some((r1.max(r2), f1 || f2)),
                 (Some(d), None) | (None, Some(d)) => Some(d),
@@ -93,6 +103,13 @@ impl SaveRounds {
                     self.due.is_some_and(|(_, f)| f) || self_saved_flush || other_saved_flush;
                 self.due = Some((due_round, due_flush));
             }
+            self.due_at = merge_absorbed_due_at(
+                self.due,
+                self_due,
+                self_due_at,
+                other_due,
+                other_due_at,
+            );
             self.resave |= other.resave;
             self.last_save_error = None;
         } else {
@@ -110,6 +127,7 @@ impl SaveRounds {
             self.saved = parent.saved;
             self.saved_flush = parent.saved_flush;
             self.due = parent.due;
+            self.due_at = parent.due_at;
         } else {
             self.saved = parent.completed;
             self.saved_flush = parent.completed > 0 && parent.flush == parent.completed;
@@ -148,11 +166,26 @@ impl Game<'_> {
     }
 
     /// A region's game: the server's [`Game::save_ask`] taken in, run at the end of its next tick.
-    pub(super) fn take_save_ask(&mut self, (asked, flush): (u64, u64)) {
+    pub(super) fn take_save_ask(&mut self, ask: (u64, u64)) {
+        self.take_save_ask_at(ask, None);
+    }
+
+    /// Like [`Game::take_save_ask`], with an optional earliest start for a routine save.
+    /// A flush, an explicit save (`not_before == None`) or a parcel waiting on this round
+    /// clears any stagger. Repeated asks keep the earlier deadline so a newer round cannot
+    /// push the write past the bounded window.
+    pub(super) fn take_save_ask_at(
+        &mut self,
+        (asked, flush): (u64, u64),
+        not_before: Option<std::time::Instant>,
+    ) {
+        let held = self.regions.crossing.has_parcels();
         let mine = &mut self.regions.saves;
         if asked > mine.saved {
+            let pending = mine.due.is_some();
             let flush = flush > mine.saved || mine.due.is_some_and(|(_, f)| f);
             mine.due = Some((asked, flush));
+            mine.due_at = merge_ask_due_at(pending, mine.due_at, not_before, flush || held);
         }
     }
 
@@ -160,25 +193,62 @@ impl Game<'_> {
     /// `wait` is true (`save-all flush`), waits boundedly until every active region finishes that
     /// save round (or fails / is abandoned / times out). Periodic autosaves (`wait == false`)
     /// stay fire-and-forget.
-    pub(super) fn dispatch_region_save_ask(&mut self, wait: bool) {
+    ///
+    /// `stagger` spaces routine writes across [`routine_save_window`] of the last checkpoint
+    /// cost. Explicit saves, durable flushes and shutdown pass `stagger = false`.
+    pub(super) fn dispatch_region_save_ask_paced(&mut self, wait: bool, stagger: bool) {
         let save = self.save_ask();
         if save.0 == 0 {
             return;
         }
-        for set in self.regions.resident.values_mut() {
+        let window = if stagger && save.1 < save.0 {
+            routine_save_window(self.last_checkpoint_write())
+        } else {
+            std::time::Duration::ZERO
+        };
+        let started = std::time::Instant::now();
+        let mut ranked: Vec<(String, super::region_map::RegionId)> = Vec::new();
+        if !window.is_zero() {
+            for (&dim, set) in &self.regions.resident {
+                for slot in &set.games {
+                    if !slot.stopped {
+                        ranked.push((dim.id().to_owned(), slot.uid));
+                    }
+                }
+            }
+            ranked.sort_unstable();
+        }
+        let count = ranked.len();
+        for (&dim, set) in &mut self.regions.resident {
             for slot in &mut set.games {
                 if slot.stopped {
                     continue;
                 }
+                let due_at = if window.is_zero() {
+                    None
+                } else {
+                    ranked
+                        .iter()
+                        .position(|(d, uid)| d == dim.id() && *uid == slot.uid)
+                        .map(|rank| started + routine_save_delay(rank, count, window))
+                };
+                slot.save_not_before = due_at;
                 if save.0 > slot.save_sent {
                     slot.save_sent = save.0;
-                    slot.post(move |w| w.take_save_ask(save));
+                    slot.post(move |w| w.take_save_ask_at(save, due_at));
                 }
             }
         }
         if wait {
             self.wait_for_region_saves(save.0);
         }
+    }
+
+    fn last_checkpoint_write(&self) -> Option<std::time::Duration> {
+        self.lan
+            .as_ref()
+            .and_then(|host| host.hub.provenance())
+            .and_then(|sink| sink.last_checkpoint_write())
     }
 
     /// Whether every region has written its part of save round `round`. One that stopped has written its last. One that
@@ -357,6 +427,9 @@ impl Game<'_> {
         let Some((round, flush)) = self.regions.saves.due else {
             return RegionSaveStep::Ok;
         };
+        if self.routine_save_deferred(flush) {
+            return RegionSaveStep::Ok;
+        }
         match self.save_region(flush) {
             Ok(()) => {
                 if !self.region_write_allowed() {
@@ -368,6 +441,7 @@ impl Game<'_> {
                 self.regions.saves.saved = round;
                 self.regions.saves.saved_flush = flush;
                 self.regions.saves.due = None;
+                self.regions.saves.due_at = None;
                 self.regions.saves.last_save_error = None;
                 // The parcels held for this round are taken in now that it is written without them.
                 self.release_held_parcels();
@@ -431,6 +505,7 @@ impl Game<'_> {
             if self.regions.worker {
                 let saves = &mut self.regions.saves;
                 saves.due = Some((saves.saved, flush));
+                saves.due_at = None;
             }
         }
     }
@@ -570,14 +645,98 @@ impl Game<'_> {
         }
         Ok(())
     }
+
+    /// A routine save still inside its stagger window waits, unless a flush, a held parcel or
+    /// the deadline itself says otherwise.
+    fn routine_save_deferred(&self, flush: bool) -> bool {
+        if flush || self.regions.crossing.has_parcels() {
+            return false;
+        }
+        self.regions
+            .saves
+            .due_at
+            .is_some_and(|at| std::time::Instant::now() < at)
+    }
+}
+
+/// Longest window routine region writes may be spaced across, even when the last checkpoint
+/// took longer.
+pub(super) const MAX_ROUTINE_SAVE_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Window used to space routine writes: the last checkpoint write, clamped to
+/// [`MAX_ROUTINE_SAVE_WINDOW`]. Missing or zero cost leaves writes immediate.
+pub(super) fn routine_save_window(checkpoint_write: Option<std::time::Duration>) -> std::time::Duration {
+    match checkpoint_write {
+        Some(cost) if !cost.is_zero() => cost.min(MAX_ROUTINE_SAVE_WINDOW),
+        _ => std::time::Duration::ZERO,
+    }
+}
+
+/// Delay of rank `rank` among `count` regions across `window`. Rank 0 starts at once; the last
+/// rank starts before the window ends.
+pub(super) fn routine_save_delay(
+    rank: usize,
+    count: usize,
+    window: std::time::Duration,
+) -> std::time::Duration {
+    if count <= 1 || window.is_zero() {
+        return std::time::Duration::ZERO;
+    }
+    window.mul_f64(rank as f64 / count as f64)
+}
+
+/// Merge an incoming save ask's deadline with one already pending.
+fn merge_ask_due_at(
+    pending: bool,
+    current: Option<std::time::Instant>,
+    not_before: Option<std::time::Instant>,
+    immediate: bool,
+) -> Option<std::time::Instant> {
+    if immediate || not_before.is_none() {
+        return None;
+    }
+    if pending && current.is_none() {
+        return None;
+    }
+    match (current, not_before) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (None, due) => due,
+        (due, None) => due,
+    }
+}
+
+/// After absorbing two region games, keep the earlier routine deadline unless the merged
+/// save must flush.
+fn merge_absorbed_due_at(
+    merged_due: Option<(u64, bool)>,
+    self_due: Option<(u64, bool)>,
+    self_due_at: Option<std::time::Instant>,
+    other_due: Option<(u64, bool)>,
+    other_due_at: Option<std::time::Instant>,
+) -> Option<std::time::Instant> {
+    if merged_due.is_none_or(|(_, flush)| flush) {
+        return None;
+    }
+    let left = self_due.and(self_due_at);
+    let right = other_due.and(other_due_at);
+    match (self_due, other_due, left, right) {
+        (Some(_), Some(_), Some(a), Some(b)) => Some(a.min(b)),
+        (Some(_), None, at, _) | (None, Some(_), _, at) => at,
+        (Some(_), Some(_), None, _) | (Some(_), Some(_), _, None) => None,
+        _ => None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::SaveRounds;
+    use super::{
+        merge_absorbed_due_at, merge_ask_due_at, routine_save_delay, routine_save_window,
+        SaveRounds, MAX_ROUTINE_SAVE_WINDOW,
+    };
     use horizon_client::save::{LevelShape, SaveDir, WriteFenced};
     use horizon_core::nbt::Tag;
     use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
 
     #[test]
     #[ignore = "daily"]
@@ -723,6 +882,157 @@ mod tests {
             on_disk,
             vec![replacement],
             "replacement region's newer entities must survive an abandoned write attempt"
+        );
+    }
+
+    #[test]
+    fn routine_autosave_window_uses_bounded_checkpoint_cost() {
+        assert_eq!(routine_save_window(None), Duration::ZERO);
+        assert_eq!(routine_save_window(Some(Duration::ZERO)), Duration::ZERO);
+        assert_eq!(
+            routine_save_window(Some(Duration::from_millis(1))),
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            routine_save_window(Some(Duration::from_millis(200))),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            routine_save_window(Some(Duration::from_secs(30))),
+            MAX_ROUTINE_SAVE_WINDOW
+        );
+        assert_eq!(
+            routine_save_window(Some(Duration::MAX)),
+            MAX_ROUTINE_SAVE_WINDOW
+        );
+    }
+
+    #[test]
+    fn routine_autosave_writes_are_spaced_inside_the_checkpoint_window() {
+        let window = Duration::from_millis(200);
+        assert_eq!(routine_save_delay(0, 4, window), Duration::ZERO);
+        assert_eq!(
+            routine_save_delay(1, 4, window),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            routine_save_delay(2, 4, window),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            routine_save_delay(3, 4, window),
+            Duration::from_millis(150)
+        );
+        assert_eq!(routine_save_delay(0, 1, window), Duration::ZERO);
+        assert_eq!(
+            routine_save_delay(3, 4, Duration::ZERO),
+            Duration::ZERO
+        );
+        let huge = routine_save_window(Some(Duration::from_secs(30)));
+        let last = routine_save_delay(7, 8, huge);
+        assert!(last < huge);
+        assert!(last <= MAX_ROUTINE_SAVE_WINDOW);
+    }
+
+    #[test]
+    fn explicit_and_flush_asks_clear_a_routine_stagger() {
+        let now = Instant::now();
+        let later = now + Duration::from_millis(80);
+        assert_eq!(
+            merge_ask_due_at(false, None, Some(later), false),
+            Some(later)
+        );
+        // Explicit save: no not_before.
+        assert_eq!(merge_ask_due_at(true, Some(later), None, false), None);
+        // Durable flush.
+        assert_eq!(
+            merge_ask_due_at(true, Some(later), Some(later), true),
+            None
+        );
+        // A pending immediate save is never re-deferred by a later routine ask.
+        assert_eq!(merge_ask_due_at(true, None, Some(later), false), None);
+    }
+
+    #[test]
+    fn newer_routine_rounds_keep_the_earlier_deadline() {
+        let early = Instant::now() + Duration::from_millis(20);
+        let late = early + Duration::from_millis(80);
+        assert_eq!(
+            merge_ask_due_at(true, Some(early), Some(late), false),
+            Some(early)
+        );
+        assert_eq!(
+            merge_ask_due_at(true, Some(late), Some(early), false),
+            Some(early)
+        );
+    }
+
+    #[test]
+    fn save_rounds_keep_the_earlier_stagger_and_drop_it_on_flush() {
+        let early = Instant::now() + Duration::from_millis(15);
+        let late = early + Duration::from_millis(40);
+        let mut a = SaveRounds {
+            saved: 1,
+            due: Some((2, false)),
+            due_at: Some(late),
+            ..SaveRounds::default()
+        };
+        let mut b = SaveRounds {
+            saved: 1,
+            due: Some((2, false)),
+            due_at: Some(early),
+            ..SaveRounds::default()
+        };
+        a.absorb(&mut b, true);
+        assert_eq!(a.due, Some((2, false)));
+        assert_eq!(a.due_at, Some(early));
+
+        let mut c = SaveRounds {
+            saved: 1,
+            due: Some((2, false)),
+            due_at: Some(late),
+            ..SaveRounds::default()
+        };
+        let mut d = SaveRounds {
+            saved: 1,
+            due: Some((3, true)),
+            due_at: Some(early),
+            ..SaveRounds::default()
+        };
+        c.absorb(&mut d, true);
+        assert_eq!(c.due, Some((3, true)));
+        assert_eq!(c.due_at, None, "a flush absorb writes immediately");
+
+        let mut child = SaveRounds::default();
+        let parent = SaveRounds {
+            saved: 4,
+            due: Some((5, false)),
+            due_at: Some(early),
+            ..SaveRounds::default()
+        };
+        child.inherit_from(&parent, true);
+        assert_eq!(child.due, Some((5, false)));
+        assert_eq!(child.due_at, Some(early));
+
+        assert_eq!(
+            merge_absorbed_due_at(
+                Some((2, false)),
+                Some((2, false)),
+                Some(late),
+                Some((2, false)),
+                Some(early)
+            ),
+            Some(early)
+        );
+        assert_eq!(
+            merge_absorbed_due_at(
+                Some((2, true)),
+                Some((2, false)),
+                Some(late),
+                Some((2, true)),
+                Some(early)
+            ),
+            None
         );
     }
 }

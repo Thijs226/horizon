@@ -1012,6 +1012,8 @@ pub(super) struct Slot {
     pub(super) entity_types: Vec<(String, u32)>,
     /// The last save request posted to it ([`Game::save_ask`]).
     pub(super) save_sent: u64,
+    /// Earliest start of the last routine save posted to this region. `None` is immediate.
+    pub(super) save_not_before: Option<std::time::Instant>,
     /// The last save round this region reported as completed.
     pub(super) save_saved: u64,
     /// Whether `stop_regions` already ran `stop_region` and parked this slot for shutdown.
@@ -1076,6 +1078,7 @@ impl Slot {
             entities: 0,
             entity_types: Vec::new(),
             save_sent: 0,
+            save_not_before: None,
             save_saved,
             stopped: false,
             keep: false,
@@ -1289,6 +1292,7 @@ pub(super) fn region_is_spent(w: &Game<'_>) -> bool {
         && !has_queued_transfers
         && !w.player_beds.iter().any(|(d, _)| *d == w.dim)
         && !w.streaming.busy()
+        && w.regions.saves.due.is_none()
 }
 
 impl Game<'_> {
@@ -1849,6 +1853,17 @@ impl Game<'_> {
         w: &mut Game<'_>,
         chunks: &[ChunkPos],
     ) -> horizon_client::random_sequences::RandomSequences {
+        // A routine save may still be inside its stagger window: write it now so landing does
+        // not drop the round.
+        if w.regions.saves.due.is_some() {
+            w.regions.saves.due_at = None;
+            if let super::region_saves::RegionSaveStep::Failed(e) = w.try_save_region_if_due() {
+                log::warn!(
+                    "a region of {} did not save before landing: {e}",
+                    w.dim.id()
+                );
+            }
+        }
         // What the region remembers of entities that died there dies with them, before it is handed back: a
         // stale record would outlive its id and be inherited by whichever entity reuses it.
         w.prune_entity_memory();
@@ -2438,7 +2453,8 @@ impl Game<'_> {
             }
             if save.0 > slot.save_sent {
                 slot.save_sent = save.0;
-                slot.post(move |w| w.take_save_ask(save));
+                let due_at = slot.save_not_before;
+                slot.post(move |w| w.take_save_ask_at(save, due_at));
             }
             let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut away_out)
                 .into_iter()
@@ -2470,7 +2486,7 @@ impl Game<'_> {
             if first || std::mem::take(&mut slot.fresh) {
                 w.copy_tick_settings_from(self);
             }
-            w.take_save_ask(save);
+            w.take_save_ask_at(save, slot.save_not_before);
             slot.save_sent = save.0;
             w.refill_entity_ids(&pool);
             // The chunks kept loaded whatever the distance (`/forceload`, a mod's ticket) in the sections this
@@ -2498,7 +2514,7 @@ impl Game<'_> {
         for slot in set.games.iter_mut().filter(|s| s.fresh && s.game.is_some()) {
             if let Some(w) = slot.game.as_deref_mut() {
                 w.copy_tick_settings_from(self);
-                w.take_save_ask(save);
+                w.take_save_ask_at(save, slot.save_not_before);
                 sync_region_forced(&self.streaming, &set.shared, slot.uid, w);
                 // What split off with it may be ground a join waits on.
                 self.serve_waiting_joins(w, slot.uid, &set.shared, &joins);

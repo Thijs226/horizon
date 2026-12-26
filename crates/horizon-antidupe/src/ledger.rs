@@ -15,7 +15,7 @@ use std::{
     ops::Range,
     path::Path,
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 // StackId's value equality deliberately ignores identity. Every key below uses raw IDs.
@@ -2613,6 +2613,11 @@ impl Sink for Ledger {
             Flush::Shutdown => inner.save(true),
             _ => {}
         }
+    }
+
+    fn last_checkpoint_write(&self) -> Option<Duration> {
+        let inner = self.inner.lock().unwrap();
+        inner.writer.save_costs().1.map(|cost| cost.write)
     }
 }
 
