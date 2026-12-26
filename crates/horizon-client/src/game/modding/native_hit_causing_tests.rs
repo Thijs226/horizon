@@ -8,12 +8,15 @@ use super::native_item_places::tests::open_to_lan;
 use super::native_sound_refs::tests::guest;
 use super::{
     dragon::FightWho,
+    explosion::{ExplosionCause, ExplosionSource},
     potions::{PotionOwner, Victim},
 };
 use horizon_client::health::Attack;
 use horizon_client::items::ItemStack;
+use horizon_client::join_seq::JoinSeq;
 use horizon_client::mobs::{Mob, Who};
 use horizon_client::motion::PlayerMotion;
+use horizon_client::projectiles::{Hit, Projectile, ProjectileKind};
 use horizon_client::text::Text;
 use horizon_core::geometry::Vec3;
 use mod_api::{Flow, Hooks, LevelRandomHost, LivingIncomingDamageEvent, ModEntry};
@@ -284,5 +287,113 @@ fn a_mods_hit_on_a_guest_lends_its_causing_player_also_from_their_turn() {
             });
         }),
         [Some((GUEST, 13.0))]
+    );
+}
+
+/// The host's splash potion hitting a guest on the real PvP path: the splash
+/// runs in the guest's turn, where `potion_owner` used to lose the host's id.
+#[test]
+#[ignore = "daily"]
+fn a_hosts_splash_potion_on_the_hit_path_lends_them_to_a_guest() {
+    let seen = seen_by(|game| {
+        game.mobs.clear();
+        let mut stack = ItemStack::new("minecraft:splash_potion", 1);
+        stack.data_mut().potion = Some("minecraft:harming".into());
+        let potion = Projectile::new(
+            ProjectileKind::Potion(Box::new(stack), false),
+            Vec3::new(AT[0], AT[1], AT[2]),
+            Some(Who::Player),
+        );
+        let hit = Hit::Entity {
+            who: Who::Mob(GUEST),
+            at: Vec3::new(AT[0], AT[1], AT[2]),
+        };
+        let victim = game
+            .projectile_pvp_victim(&potion, hit)
+            .expect("the host's potion hit a guest");
+        game.projectile_hits_player(&potion, hit, victim).unwrap();
+    });
+    assert!(
+        seen.contains(&Some(HOST)),
+        "the guest's hit names the host, got {seen:?}"
+    );
+}
+
+/// A lingering harming cloud whose mob joined first: the dose waits for the
+/// mob loop (`run_cloud_doses`), not `cloud_affect`.
+#[test]
+#[ignore = "daily"]
+fn a_queued_cloud_dose_lends_its_owner_to_a_hit_on_a_mob() {
+    let seen = seen_by(|game| {
+        game.world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+        );
+        game.update_chunk_tickets();
+        game.mobs[0].join = JoinSeq::next();
+        let mut stack = ItemStack::new("minecraft:lingering_potion", 1);
+        stack.data_mut().potion = Some("minecraft:harming".into());
+        let owner = game.potion_owner(Some(Who::Player), None);
+        game.splash(
+            &stack,
+            Vec3::new(AT[0], AT[1], AT[2]),
+            None,
+            None,
+            3,
+            &owner,
+            true,
+            Vec3::ZERO,
+        );
+        let last = game.breath_clouds.len() - 1;
+        game.breath_clouds
+            .update(last, |cloud| cloud.join = JoinSeq::next());
+        let health = game.mobs[0].health;
+        for _ in 0..10 {
+            game.tick_potion_clouds();
+        }
+        assert_eq!(
+            game.mobs[0].health, health,
+            "the earlier mob's dose waits for the mob loop"
+        );
+        game.tick_mobs().unwrap();
+        assert!(
+            game.mobs[0].health < health,
+            "the queued dose hurt the cow"
+        );
+    });
+    assert_eq!(seen, [Some(HOST)]);
+}
+
+/// A TNT minecart the host lit, exploding when its fuse ends, hurting a guest.
+#[test]
+#[ignore = "daily"]
+fn a_tnt_minecart_the_host_lit_lends_them_to_a_hit_on_a_guest() {
+    let seen = seen_by(|game| {
+        game.mobs.clear();
+        game.world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+        );
+        // `MinecartTNT.explode` names the igniter as an explicit cause; the
+        // fuse running out is not that player's attack.
+        let cause = ExplosionCause {
+            entity: (HOST.0, Text::literal("host")),
+            player: true,
+            guest: None,
+            species: None,
+        };
+        game.server_explode_from_cause(
+            AT,
+            4.0,
+            super::explosion::BlockInteraction::Keep,
+            false,
+            ExplosionSource::default().with_entity(90, "minecraft:tnt_minecart"),
+            Some(Some(cause)),
+        )
+        .unwrap();
+    });
+    assert!(
+        seen.contains(&Some(HOST)),
+        "the guest's blast names the host, got {seen:?}"
     );
 }

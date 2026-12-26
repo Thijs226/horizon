@@ -2283,6 +2283,19 @@ impl Game<'_> {
             None => None,
         }
     }
+    /// [`Self::player_entity_id_by_connection`], and the host while a guest's
+    /// turn has set them aside (`lan_outer_players`). A hit that lands in the
+    /// victim's turn still names the host thrower or igniter.
+    pub(super) fn player_entity_id_including_outer(&self, conn: Option<u32>) -> Option<i32> {
+        self.player_entity_id_by_connection(conn).or_else(|| {
+            conn.is_none().then_some(())?;
+            let host = self
+                .lan_outer_players
+                .iter()
+                .find(|outer| outer.uuid.is_none())?;
+            Some(host.player.as_ref()?.entity_id)
+        })
+    }
     fn killer_uuid(&mut self, conn: Option<u32>) -> Option<u128> {
         match conn {
             // During that guest's own turn, the player in place has their UUID.

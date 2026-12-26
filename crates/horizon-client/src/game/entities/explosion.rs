@@ -2258,7 +2258,18 @@ impl Game<'_> {
                     io::Error::other("an explicit explosion cause needs its direct entity")
                 })?;
                 let direct = (id, self.explosion_entity_name(id, kind));
-                self.with_explosion_cause(cause, direct, blast)
+                // A TNT minecart (and any other explicit player cause) names
+                // who lit it, but the fuse running out is not that player's
+                // attack. Lend theirs so a guest hurt in their own turn still
+                // hears them as `HitHost::causing`.
+                if cause.as_ref().is_some_and(|cause| cause.player) {
+                    let player = cause.as_ref().expect("a player cause");
+                    let mut attack = self.attack_of(player.entity.0 as i32);
+                    attack.player_uuid = self.player_uuid_of(player.guest);
+                    self.with_attack(attack, |g| g.with_explosion_cause(cause, direct, blast))
+                } else {
+                    self.with_explosion_cause(cause, direct, blast)
+                }
             }
         }
     }

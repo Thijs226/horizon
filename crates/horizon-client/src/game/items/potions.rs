@@ -2264,7 +2264,7 @@ impl Game<'_> {
                 attacker: None,
                 guest,
                 entity: thrower
-                    .and_then(|_| self.player_entity_id_by_connection(guest))
+                    .and_then(|_| self.player_entity_id_including_outer(guest))
                     .unwrap_or(0),
             };
             self.splash(&stack, at, mob, block, age, &owner, silent, motion);
@@ -2998,7 +2998,7 @@ impl Game<'_> {
                     attacker: None,
                     player: true,
                     guest,
-                    entity: self.player_entity_id_by_connection(guest).unwrap_or(0),
+                    entity: self.player_entity_id_including_outer(guest).unwrap_or(0),
                 }
             }
             Some(Who::Mob(id)) => PotionOwner {
