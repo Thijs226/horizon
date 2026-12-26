@@ -3168,13 +3168,13 @@ pub fn is_pacified(m: &Mob) -> bool {
     m.extra.ints[0] > 0
 }
 /// `HoglinAi.findNearestValidAttackTarget`'s guard and its `StartAttacking`
-/// placement: an adult, not pacified and not breeding (`isBreeding` is a
-/// present `BREED_TARGET`), outside the retreat activity, may take the
-/// nearest visible attackable player. A hoglin walking to its partner
-/// therefore does not acquire a nearby player.
+/// placement: not pacified and not breeding (`isBreeding` is a present
+/// `BREED_TARGET`), outside the retreat activity, a hoglin of either age
+/// may take the nearest visible attackable player. Vanilla never asks
+/// `isBaby` here. A hoglin walking to its partner therefore does not
+/// acquire a nearby player.
 fn hoglin_seeks_player(m: &Mob) -> bool {
-    !m.is_baby()
-        && !is_pacified(m)
+    !is_pacified(m)
         && m.extra.piglin.breed_target.is_none()
         && m.extra.piglin.activity != Activity::Avoid
 }
@@ -4011,6 +4011,7 @@ mod hurt_broadcast_tests {
 
     /// `HoglinAi.findNearestValidAttackTarget` is empty while pacified or
     /// breeding: a hoglin with a `BREED_TARGET` does not take a player.
+    /// Age is not part of that guard: a baby at idle seeks a player too.
     #[test]
     fn a_breeding_hoglin_seeks_no_player() {
         let mut m = mob(1, Species::Hoglin, Vec3::ZERO);
@@ -4020,6 +4021,43 @@ mod hurt_broadcast_tests {
         m.extra.piglin.breed_target = None;
         m.extra.ints[0] = 1;
         assert!(!hoglin_seeks_player(&m), "pacified");
+    }
+
+    /// Vanilla 26.4.1 `HoglinAi.findNearestValidAttackTarget` never asks
+    /// `isBaby`: a baby hoglin takes the nearest visible attackable player
+    /// unless it is pacified, breeding, or retreating.
+    #[test]
+    fn a_baby_hoglin_seeks_a_player_unless_pacified_breeding_or_retreating() {
+        let mut baby = mob(1, Species::Hoglin, Vec3::ZERO);
+        baby.extra.age = -24000;
+        assert!(baby.is_baby(), "age -24000 is a baby hoglin");
+        assert!(
+            hoglin_seeks_player(&baby),
+            "a baby hoglin at idle seeks a nearby player"
+        );
+        baby.extra.piglin.breed_target = Some(2);
+        assert!(
+            !hoglin_seeks_player(&baby),
+            "a breeding baby seeks no player"
+        );
+        baby.extra.piglin.breed_target = None;
+        baby.extra.ints[0] = 1;
+        assert!(
+            !hoglin_seeks_player(&baby),
+            "a pacified baby seeks no player"
+        );
+        baby.extra.ints[0] = 0;
+        baby.extra.piglin.activity = Activity::Avoid;
+        assert!(
+            !hoglin_seeks_player(&baby),
+            "a retreating baby does not start a new player hunt"
+        );
+        let mut adult = mob(2, Species::Hoglin, Vec3::ZERO);
+        adult.extra.piglin.activity = Activity::Avoid;
+        assert!(
+            !hoglin_seeks_player(&adult),
+            "a retreating adult does not start a new player hunt"
+        );
     }
 
     /// `PiglinBruteAi.wasHurtBy` is `PiglinAi.maybeRetaliate`, which calls the adult piglins
@@ -6962,3 +7000,7 @@ mod hoglin_hurt_target_tests {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "baby_hoglin_attack_tests.rs"]
+mod baby_hoglin_attack_tests;
