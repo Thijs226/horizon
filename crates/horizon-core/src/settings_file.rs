@@ -9,7 +9,7 @@ static SAVES: AtomicU32 = AtomicU32::new(0);
 /// Stage and sync the complete settings before replacing the destination. Where
 /// replacement would break a shared file, retain the synced copy until the update succeeds.
 pub fn write(path: &Path, text: &str) -> io::Result<()> {
-    write_with(path, text, prepare_replacement, |from, to| {
+    write_with(path, text, stage, prepare_replacement, |from, to| {
         fs::rename(from, to)
     })
 }
@@ -17,6 +17,7 @@ pub fn write(path: &Path, text: &str) -> io::Result<()> {
 fn write_with(
     path: &Path,
     text: &str,
+    stage_local: impl FnOnce(&Path) -> io::Result<(std::path::PathBuf, File)>,
     prepare: impl FnOnce(&File, &Metadata, &File) -> io::Result<bool>,
     rename: impl Fn(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
@@ -40,11 +41,11 @@ fn write_with(
         }
         Err(e) => return Err(e),
     };
-    let (beside, file, local) = match stage(target.parent().unwrap_or(Path::new(".")), &target) {
+    let (beside, file, local) = match stage_local(target.parent().unwrap_or(Path::new("."))) {
         Ok((path, file)) => (path, file, true),
         // A writable file in a directory closed to new files still has to save.
-        Err(e) if old.is_some() && e.kind() == ErrorKind::PermissionDenied => {
-            let (path, file) = stage(&std::env::temp_dir(), &target)?;
+        Err(_) if old.is_some() => {
+            let (path, file) = stage(&std::env::temp_dir())?;
             (path, file, false)
         }
         Err(e) => return Err(e),
@@ -55,22 +56,31 @@ fn write_with(
         && old
             .as_ref()
             .is_none_or(|(old, metadata)| prepare(old, metadata, &file).unwrap_or(false));
+    let existing = old.is_some();
+    drop(old);
     write_synced(file, text).inspect_err(|_| {
         let _ = fs::remove_file(&beside);
     })?;
+    let recovery = |e: io::Error| {
+        io::Error::new(
+            e.kind(),
+            format!("{e}. Settings saved at {}", beside.display()),
+        )
+    };
     if replace {
         match retry_sharing(|| rename(&beside, &target)) {
             Ok(()) => return Ok(()),
-            Err(e) if old.is_none() => {
-                let _ = fs::remove_file(&beside);
-                return Err(e);
-            }
-            // A bind mount or Windows reader can deny replacement but allow writes.
+            Err(e) if !existing => return Err(recovery(e)),
             Err(_) => {}
         }
     }
-    let (old, _) = old.ok_or(ErrorKind::NotFound)?;
-    finish_in_place(old, &beside, text)
+    // A concurrent save may have replaced the file since we checked its permissions.
+    // Reopen the current destination and retain the synced copy until it is updated.
+    retry_sharing(|| File::options().write(true).open(&target))
+        .and_then(|file| write_synced(file, text))
+        .map_err(recovery)?;
+    let _ = fs::remove_file(beside);
+    Ok(())
 }
 
 /// Resolve the final name of a missing file, including chains of relative and absolute links.
@@ -91,21 +101,6 @@ fn first_save_target(path: &Path) -> io::Result<std::path::PathBuf> {
     ))
 }
 
-fn finish_in_place(old: File, beside: &Path, text: &str) -> io::Result<()> {
-    // Keep using the opened inode, not a path that could have changed since validation.
-    // Never remove the complete copy on a failed or interrupted in-place save.
-    write_synced(old, text).map_err(|e| {
-        io::Error::new(
-            e.kind(),
-            format!("{e}. Settings saved at {}", beside.display()),
-        )
-    })?;
-    // The destination is committed and synced. A stale stage is undesirable, but reporting
-    // failure here would lie to callers about the completed save.
-    let _ = fs::remove_file(beside);
-    Ok(())
-}
-
 fn retry_sharing<T>(operation: impl Fn() -> io::Result<T>) -> io::Result<T> {
     #[cfg(windows)]
     for _ in 0..3 {
@@ -119,7 +114,7 @@ fn retry_sharing<T>(operation: impl Fn() -> io::Result<T>) -> io::Result<T> {
     operation()
 }
 
-fn stage(location: &Path, target: &Path) -> io::Result<(std::path::PathBuf, File)> {
+fn stage(location: &Path) -> io::Result<(std::path::PathBuf, File)> {
     let mut options = File::options();
     options.create_new(true).write(true);
     #[cfg(unix)]
@@ -128,7 +123,7 @@ fn stage(location: &Path, target: &Path) -> io::Result<(std::path::PathBuf, File
         options.mode(0o600);
     }
     for _ in 0..128 {
-        let beside = location.join(beside_name(target, SAVES.fetch_add(1, Ordering::Relaxed)));
+        let beside = location.join(beside_name(SAVES.fetch_add(1, Ordering::Relaxed)));
         match options.open(&beside) {
             Ok(file) => return Ok((beside, file)),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
@@ -138,9 +133,8 @@ fn stage(location: &Path, target: &Path) -> io::Result<(std::path::PathBuf, File
     Err(ErrorKind::AlreadyExists.into())
 }
 
-fn beside_name(target: &Path, save: u32) -> String {
-    let name = target.file_name().unwrap_or_default().to_string_lossy();
-    format!(".{name}.{}.{save}.new", std::process::id())
+fn beside_name(save: u32) -> String {
+    format!(".settings.{}.{save}.new", std::process::id())
 }
 
 fn write_synced(mut file: File, text: &str) -> io::Result<()> {
@@ -445,6 +439,7 @@ mod tests {
         write_with(
             &path,
             "new",
+            stage,
             |_, _, _| Err(ErrorKind::Unsupported.into()),
             |from, to| fs::rename(from, to),
         )
@@ -457,19 +452,15 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_destination_falls_back_only_for_an_existing_file() {
+    fn a_busy_destination_still_saves_an_existing_file() {
         let dir = scratch("busy-target");
         let path = dir.join("options.txt");
-        let save = || {
-            write_with(&path, "new settings", prepare_replacement, |_, _| {
-                Err(ErrorKind::ResourceBusy.into())
-            })
-        };
-        assert_eq!(save().unwrap_err().kind(), ErrorKind::ResourceBusy);
-        assert!(!path.exists());
         fs::write(&path, "old").unwrap();
         let original = fs::metadata(&path).unwrap();
-        save().unwrap();
+        write_with(&path, "new settings", stage, prepare_replacement, |_, _| {
+            Err(ErrorKind::ResourceBusy.into())
+        })
+        .unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "new settings");
         assert_eq!(fs::metadata(&path).unwrap().ino(), original.ino());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
@@ -477,39 +468,64 @@ mod tests {
     }
 
     #[test]
-    fn in_place_save_keeps_the_opened_destination_if_its_name_changes() {
-        let dir = scratch("opened-fallback");
-        let target = dir.join("options.txt");
-        let previous_name = dir.join("original.txt");
-        let beside = dir.join("stage.new");
-        fs::write(&target, "old\n").unwrap();
-        let original = File::options().write(true).open(&target).unwrap();
-        fs::rename(&target, &previous_name).unwrap();
-        fs::write(&target, "unrelated\n").unwrap();
-        fs::write(&beside, "new\n").unwrap();
-        finish_in_place(original, &beside, "new\n").unwrap();
-        assert_eq!(fs::read_to_string(&previous_name).unwrap(), "new\n");
-        assert_eq!(fs::read_to_string(&target).unwrap(), "unrelated\n");
-        assert!(!beside.exists());
-        fs::remove_dir_all(&dir).unwrap();
+    fn a_failed_first_save_names_the_complete_recovery_file() {
+        let dir = scratch("failed-first");
+        let path = dir.join("options.txt");
+        let err = write_with(&path, "first", stage, prepare_replacement, |_, _| {
+            Err(ErrorKind::ResourceBusy.into())
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ResourceBusy);
+        assert!(!path.exists());
+        let copy = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        assert!(err.to_string().contains(&copy.display().to_string()));
+        assert_eq!(fs::read_to_string(copy).unwrap(), "first");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn a_committed_in_place_save_does_not_fail_if_stage_cleanup_fails() {
-        let dir = scratch("cleanup-failure");
-        let file = dir.join("options.txt");
-        let other = dir.join("other-name.txt");
-        let beside = dir.join("stage.new");
-        fs::write(&file, "old\n").unwrap();
-        fs::hard_link(&file, &other).unwrap();
-        // A directory cannot be unlinked by remove_file, whatever the test user's privileges.
-        fs::create_dir(&beside).unwrap();
-        let open = File::options().write(true).open(&file).unwrap();
-        finish_in_place(open, &beside, "new\n").unwrap();
-        assert_eq!(fs::read_to_string(&file).unwrap(), "new\n");
-        assert_eq!(fs::read_to_string(&other).unwrap(), "new\n");
-        assert!(beside.is_dir());
-        fs::remove_dir_all(&dir).unwrap();
+    fn a_fallback_after_another_save_updates_the_visible_file() {
+        let dir = scratch("two-writers");
+        let path = dir.join("options.txt");
+        fs::write(&path, "old").unwrap();
+        let mut reader = File::open(&path).unwrap();
+        write_with(&path, "last", stage, prepare_replacement, |_, target| {
+            write(target, "other")?;
+            Err(ErrorKind::ResourceBusy.into())
+        })
+        .unwrap();
+        let mut old = String::new();
+        reader.read_to_string(&mut old).unwrap();
+        assert_eq!(old, "old");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "last");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_writable_mount_in_a_read_only_directory_still_saves() {
+        let dir = scratch("read-only-parent");
+        let path = dir.join("options.txt");
+        fs::write(&path, "old").unwrap();
+        write_with(
+            &path,
+            "new",
+            |_| Err(ErrorKind::ReadOnlyFilesystem.into()),
+            prepare_replacement,
+            |from, to| fs::rename(from, to),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_long_file_name_leaves_room_for_the_stage() {
+        let dir = scratch("long-name");
+        let path = dir.join("x".repeat(255));
+        fs::write(&path, "old").unwrap();
+        write(&path, "new").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -520,7 +536,7 @@ mod tests {
         fs::write(&other, "not a setting").unwrap();
         let next = SAVES.load(Ordering::Relaxed);
         for save in next..next + 8 {
-            symlink(&other, dir.join(beside_name(&file, save))).unwrap();
+            symlink(&other, dir.join(beside_name(save))).unwrap();
         }
         write(&file, "fov:0.75\n").unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "fov:0.75\n");

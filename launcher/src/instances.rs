@@ -2301,23 +2301,11 @@ pub fn apply(cmd: &mut Command, instance: &Instance) -> Result<(), String> {
         }
         Kind::Port | Kind::Pack => modpacks::apply_profile(cmd, &instance.work)?,
     }
-    follow_player(&backend::game_home(), &instance.home)
+    follow_player(&backend::game_home(), &instance.home);
+    Ok(())
 }
 
-/// The game's Extras parser uses the last readable boolean, not any true
-/// line. Check what the separate instance will actually load.
-fn instance_opted_out(home: &Path) -> bool {
-    fs::read_to_string(home.join(horizon_platform::no_ai::FILE)).is_ok_and(|text| {
-        text.lines()
-            .filter_map(|line| line.split_once(':'))
-            .filter(|(key, _)| key.trim() == horizon_platform::no_ai::KEY)
-            .filter_map(|(_, value)| value.trim().parse::<bool>().ok())
-            .next_back()
-            == Some(true)
-    })
-}
-
-fn follow_player(game_home: &Path, home: &Path) -> Result<(), String> {
+fn follow_player(game_home: &Path, home: &Path) {
     for f in PLAYER_FILES {
         if !home.join(f).exists() && game_home.join(f).is_file() {
             let _ = fs::copy(game_home.join(f), home.join(f));
@@ -2330,30 +2318,9 @@ fn follow_player(game_home: &Path, home: &Path) -> Result<(), String> {
         let _ = fs::copy(consent, to);
     }
     let no_ai = horizon_platform::no_ai::is_on(game_home);
-    let already = if no_ai {
-        instance_opted_out(home)
-    } else {
-        horizon_platform::no_ai::is_on(home)
-    };
-    let saved = if already != no_ai {
-        horizon_platform::no_ai::set(home, no_ai)
-    } else {
-        Ok(())
-    };
-    // Do not launch a separate instance with a stale No AI=false after the player
-    // opted out. A write error need not block play if the effective opt-out is set.
-    if no_ai && !instance_opted_out(home) {
-        let path = home
-            .join(horizon_platform::no_ai::FILE)
-            .display()
-            .to_string();
-        let mut message = crate::i18n::trf("Could not apply No AI to {path}.", &[("path", &path)]);
-        if let Err(e) = saved {
-            message.push_str(&format!(" ({e})"));
-        }
-        return Err(message);
+    if horizon_platform::no_ai::is_on(home) != no_ai {
+        let _ = horizon_platform::no_ai::set(home, no_ai);
     }
-    Ok(())
 }
 
 #[path = "instances/switch.rs"]
