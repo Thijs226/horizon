@@ -19,6 +19,8 @@ BRACES = re.compile(r"[{}]")
 GROUP_END = {"(": ")", "<": ">", "[": "]", "{": "}"}
 FN = re.compile(r"\bfn\s+(?:r#)?([A-Za-z_]\w*)")
 ATTRIBUTE = re.compile(r"#\s*\[\s*((?:\w+\s*::\s*)*\w+)")
+ATTRIBUTE_OPENER = re.compile(r"""(?<![\w"])#\s*!?\s*\[""")
+BRACKETS = re.compile(r"[\[\]]")
 # The attributes that make a function a test: `#[test]`, and the `#[tokio::test]`-style ones of async runtimes.
 # The daily run's mark, and the literal `functions` must keep for `Function.is_daily` to see it.
 DAILY_MARK = re.compile(r'#\s*\[\s*ignore\s*=\s*"daily"\s*\]')
@@ -146,11 +148,29 @@ def matching_brace(text, start):
     return len(text)
 
 
+def attribute_token_trees(text):
+    """The spans of the `#[...]` and `#![...]` attributes in blanked text.
+
+    An attribute's brackets hold a token tree, so a `fn` inside one is not an item."""
+    spans = []
+    for opener in ATTRIBUTE_OPENER.finditer(text):
+        depth = 0
+        for bracket in BRACKETS.finditer(text, opener.end() - 1):
+            depth += 1 if bracket[0] == "[" else -1
+            if not depth:
+                spans.append((opener.start(), bracket.end()))
+                break
+    return spans
+
+
 def functions(source, keep=frozenset()):
     """Every function with a body in `source`, nested ones included (a nested one's text is also its parent's)."""
     text = blank(source, keep)
+    attribute_spans = attribute_token_trees(text)
     found = []
     for match in FN.finditer(text):
+        if any(start <= match.start() < end for start, end in attribute_spans):
+            continue
         # The body starts at the first `{` after the signature; a `;` first means a declaration without one.
         # Delimiters are matched as a stack: angle `<` and `>` close each other only when adjacent on
         # the stack, so `<`, `<<` and `>` operators in const expressions (`1 << 2`, `2 > 1`) never hide
@@ -187,7 +207,6 @@ def functions(source, keep=frozenset()):
         start = match.start()
         k = start - 1
         bracket = 0
-        in_attribute = False
         while k >= 0:
             ch = text[k]
             if ch == "]":
@@ -195,18 +214,16 @@ def functions(source, keep=frozenset()):
             elif ch == "[":
                 bracket -= 1
                 if bracket < 0:
-                    # Past the opening `[` of an attribute: this `fn` is a token tree inside it
-                    # (`#[some_macro(fn generated() { ... })]`), not an item, so the scan must not
-                    # run on into an earlier item and lend it that item's attributes.
-                    in_attribute = text[:k].rstrip().endswith("#")
                     break
             elif ch in "{};" and not bracket:
                 break
             k -= 1
-        if in_attribute:
-            continue
         prefix = text[k + 1:start]
-        attributes = tuple(re.sub(r"\s+", "", path) for path in ATTRIBUTE.findall(prefix))
+        # Only the outermost attributes count: the `#[test]` of `#[m([#[test] fn g() {}])]` belongs to a
+        # token tree inside `m`, not to the item after it.
+        outer = attribute_token_trees(prefix)
+        attributes = tuple(re.sub(r"\s+", "", attribute[1]) for attribute in ATTRIBUTE.finditer(prefix)
+                           if not any(start < attribute.start() < end for start, end in outer))
         found.append(Function(match[1], text.count("\n", 0, match.start()) + 1, attributes, prefix,
                               text[brace + 1:end - 1], text[match.end():brace]))
     return found

@@ -75,6 +75,20 @@ class RustTests(unittest.TestCase):
         spaced = source.replace("#[some_macro(", "# [some_macro(")
         self.assertEqual({f.name for f in rust_tests.functions(spaced)}, {"real"})
 
+    def test_a_fn_token_tree_is_excluded_in_every_attribute_form(self):
+        # Attributes are matched as whole token trees, so a `fn` inside one is skipped however the tree
+        # is written: with `;`/`{}` before the opener, a nested `[`, an inner attribute, or a nested
+        # attribute that must not be lent to the `fn` inside it.
+        for source in ("#[m(struct S; fn g() {})] fn real() {}",
+                       "#[m({} fn g() {})] fn real() {}",
+                       "#[m([fn g() {}])] fn real() {}",
+                       "#![m(fn g() {})] fn real() {}",
+                       "#[m([#[test] fn g() {}])] fn real() {}"):
+            with self.subTest(source=source):
+                found = {function.name: function for function in rust_tests.functions(source)}
+                self.assertEqual(set(found), {"real"})
+                self.assertFalse(found["real"].is_test)
+
     def test_a_function_with_angle_operators_in_its_signature_is_found(self):
         # `<` and `<<` in a const expression are operators, not generic delimiters: they must not hide
         # the function (and its body) from the guards that read it.
