@@ -5,6 +5,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 pub const BLOCK_SELF_SLOT: u16 = u16::MAX;
 
@@ -413,6 +414,13 @@ pub trait Sink: Send + Sync {
     /// Drain changes to the held-ID set. The first call supplies saved holds.
     fn standing(&self, _out: &mut Vec<(StackId, bool)>) {}
     fn flush(&self, why: Flush);
+
+    /// How long the last provenance checkpoint took to encode and publish, when a sink
+    /// measures that. Region autosaves use it to space routine writes. Sinks that keep
+    /// no checkpoint return `None`.
+    fn last_checkpoint_write(&self) -> Option<Duration> {
+        None
+    }
 }
 
 #[non_exhaustive]
