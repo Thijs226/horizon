@@ -332,8 +332,7 @@ impl Game<'_> {
         // LootContextParams.ORIGIN of a death: the mob's position.
         let place = self.loot_place_at([m.position.x, m.position.y, m.position.z], None);
         // The enchantments that change an equipment drop's chance read the attacker's.
-        let attacker_place = death
-            .damage
+        let attacker_place = damage
             .as_ref()
             .and_then(|damage| damage.source.as_ref()?.position)
             .map(|at| self.loot_place_at(at, None))
@@ -349,8 +348,8 @@ impl Game<'_> {
             .as_ref()
             .filter(|_| mod_api::__private::listened(mod_api::HookId::EnchantedEntityLoot))
             .zip(self.effect_living_ref(Some(m.id as i32)));
-        let chance_hook = hurt.is_some()
-            && mod_api::__private::listened(mod_api::HookId::GetEquipmentDropChance);
+        let chance_hook =
+            hurt.is_some() && mod_api::__private::listened(mod_api::HookId::GetEquipmentDropChance);
         let rolled = if let Some((source, entity)) = enchanted_loot {
             let death = death_with!(None);
             horizon_world::loot::with_native_loot_place(place, || {
