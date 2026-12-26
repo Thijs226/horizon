@@ -134,15 +134,22 @@ def run_harnesses(root, names=None, timeout=None):
 
 
 def harness_logs(logs, harness):
-    """A harness's logs: its own, and its shards' (NAME#N.log)."""
-    return sorted([*logs.glob(f"{harness}.log"), *logs.glob(f"{harness}#*.log")])
+    """A harness's own log and, for a base name, its shards' logs (NAME#N.log)."""
+    own = list(logs.glob(f"{harness}.log"))
+    return own if "#" in harness else sorted([*own, *logs.glob(f"{harness}#*.log")])
 
 
-def statuses(state):
-    """{harness: "pass" | "fail"} from a tools/parity.py state; a harness fails if one of its shards does."""
+def statuses(state, names=None):
+    """{harness: "pass" | "fail"} from a tools/parity.py state.
+    Explicitly selected shards retain their identity; a selected base name (or all harnesses)
+    fails if any of its shards does."""
+    selected = set(names or ())
     found = {}
     for name, record in state.get("harnesses", {}).items():
-        harness = name.split("#")[0]
+        base = name.split("#")[0]
+        if selected and name not in selected and base not in selected:
+            continue
+        harness = name if name in selected and base not in selected else base
         found[harness] = "fail" if record.get("status") != "pass" or found.get(harness) == "fail" else "pass"
     return found
 
@@ -151,12 +158,10 @@ def classify(state, logs, baseline=None, names=None):
     """{harness: {status: pass | oracle | fail, baseline, new, compile_errors}} for the harnesses that ran.
     oracle: the run's log has javac errors (the oracle no longer compiles against the new version). new: it does
     not pass now and passed in the baseline (or there is no baseline)."""
-    now = statuses(state)
-    before = statuses(baseline) if baseline else {}
+    now = statuses(state, names)
+    before = statuses(baseline, names) if baseline else {}
     result = {}
     for harness, status in sorted(now.items()):
-        if names and harness not in names:
-            continue
         entry = {"status": status, "baseline": before.get(harness)}
         if status != "pass":
             text = "".join(path.read_text(errors="replace")[-(1 << 20):] for path in harness_logs(logs, harness))

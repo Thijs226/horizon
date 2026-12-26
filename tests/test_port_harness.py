@@ -49,6 +49,33 @@ class ClassifyTests(unittest.TestCase):
     def test_named_harnesses_only(self):
         self.assertEqual(list(harness.classify(state(light="fail", food="pass"), self.logs, names=["food"])), ["food"])
 
+    def test_named_shards_use_their_own_baselines_and_logs(self):
+        now = {"harnesses": {"datafix#1": {"status": "pass"}, "datafix#2": {"status": "fail"},
+                             "food": {"status": "pass"}}}
+        baseline = {"harnesses": {"datafix#1": {"status": "fail"}, "datafix#2": {"status": "pass"},
+                                  "food": {"status": "pass"}}}
+        (self.logs / "datafix#1.log").write_text(JAVAC)
+        (self.logs / "datafix#2.log").write_text("first mismatch")
+        failed = {"status": "fail", "baseline": "pass", "new": True}
+        passed = {"status": "pass", "baseline": "fail", "new": False}
+        self.assertEqual(harness.classify(now, self.logs, baseline, ["datafix#2"]), {"datafix#2": failed})
+        self.assertEqual(harness.classify(now, self.logs, baseline, ["datafix#1"]), {"datafix#1": passed})
+        selected = harness.classify(now, self.logs, baseline, ["datafix#1", "datafix#2", "food"])
+        self.assertEqual(selected, {"datafix#1": passed, "datafix#2": failed,
+                                    "food": {"status": "pass", "baseline": "pass", "new": False}})
+        self.assertEqual(harness.summary(selected), {"pass": 2, "oracle": 0, "fail": 1, "new": 1, "known": 0})
+        # The base alias still aggregates all shards, even when requested alongside one of them.
+        base = harness.classify(now, self.logs, baseline, ["datafix"])
+        self.assertEqual(base["datafix"]["status"], "oracle")
+        self.assertEqual(base["datafix"]["baseline"], "fail")
+        self.assertEqual(harness.classify(now, self.logs, baseline, ["datafix", "datafix#2"]), base)
+        self.assertEqual(harness.classify(now, self.logs, baseline), {**base, "food": selected["food"]})
+        # A compilation error in the selected shard is still an oracle failure.
+        (self.logs / "datafix#2.log").write_text(JAVAC)
+        oracle = harness.classify(now, self.logs, baseline, ["datafix#2"])["datafix#2"]
+        self.assertEqual(oracle["status"], "oracle")
+        self.assertTrue(oracle["new"])
+
     def test_logs_of_one_harness(self):
         (self.logs / "food#2.log").write_text("")
         self.assertEqual([p.name for p in harness.harness_logs(self.logs, "food")], ["food#2.log", "food.log"])
@@ -146,6 +173,28 @@ sys.exit({"failure": 1, "contradictory": 1, "runner-error": 2}.get(mode, 0))
         prepare.assert_not_called()
         self.assertEqual(list(result["harnesses"]), ["beta"])
         self.assertEqual(result["harnesses"]["beta"]["status"], "pass")
+
+
+    def test_no_run_retains_named_shard_and_keeps_only_its_log(self):
+        self.state.write_text(json.dumps({"harnesses": {
+            "datafix#1": {"status": "fail"}, "datafix#2": {"status": "fail"}}}))
+        base = self.root / "baseline.json"
+        base.write_text(json.dumps({"harnesses": {
+            "datafix#1": {"status": "fail"}, "datafix#2": {"status": "pass"}}}))
+        logs = self.runner / "logs"
+        logs.mkdir()
+        (logs / "datafix#1.log").write_text(JAVAC)
+        (logs / "datafix#2.log").write_text("comparison failed")
+        previous = {"prepare": {"status": "ok"}, "harnesses": {"datafix#2": {"status": "fail"}}}
+        with patch.object(harness, "run_harnesses") as run, patch.object(harness, "prepare_resources") as prepare:
+            result = harness.harnesses("test", self.root, self.root, baseline=base, previous=previous)
+        run.assert_not_called()
+        prepare.assert_not_called()
+        self.assertEqual(result["harnesses"], {"datafix#2": {"status": "fail", "baseline": "pass", "new": True}})
+        destination = self.root / "saved-logs"
+        harness.keep_logs(result, destination)
+        self.assertEqual([path.name for path in destination.iterdir()], ["datafix#2.log"])
+        self.assertEqual((destination / "datafix#2.log").read_text(), "comparison failed")
 
 
 class AssetTests(unittest.TestCase):
