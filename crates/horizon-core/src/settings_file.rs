@@ -9,6 +9,17 @@ static SAVES: AtomicU32 = AtomicU32::new(0);
 /// Stage and sync the complete settings before replacing the destination. Where
 /// replacement would break a shared file, retain the synced copy until the update succeeds.
 pub fn write(path: &Path, text: &str) -> io::Result<()> {
+    write_with(path, text, prepare_replacement, |from, to| {
+        fs::rename(from, to)
+    })
+}
+
+fn write_with(
+    path: &Path,
+    text: &str,
+    prepare: impl FnOnce(&File, &Metadata, &File) -> io::Result<bool>,
+    rename: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
     if fs::read(path).is_ok_and(|old| old == text.as_bytes()) {
         return Ok(());
     }
@@ -38,32 +49,26 @@ pub fn write(path: &Path, text: &str) -> io::Result<()> {
         }
         Err(e) => return Err(e),
     };
-    let replace = match &old {
-        Some((old, metadata)) if local => prepare_replacement(old, metadata, &file),
-        Some(_) => Ok(false),
-        None => Ok(true),
-    };
-    let replace = replace
-        .and_then(|replace| {
-            write_synced(file, text)?;
-            Ok(replace)
-        })
-        .inspect_err(|_| {
-            let _ = fs::remove_file(&beside);
-        })?;
+    // A writable mount may reject chmod or ACL changes on the stage. Keep the
+    // original inode then, but only touch it after syncing a complete recovery copy.
+    let replace = local
+        && old
+            .as_ref()
+            .is_none_or(|(old, metadata)| prepare(old, metadata, &file).unwrap_or(false));
+    write_synced(file, text).inspect_err(|_| {
+        let _ = fs::remove_file(&beside);
+    })?;
     if replace {
-        match retry_sharing(|| fs::rename(&beside, &target)) {
+        match retry_sharing(|| rename(&beside, &target)) {
             Ok(()) => return Ok(()),
-            // A Windows reader may allow writes but deny delete sharing.
-            #[cfg(windows)]
-            Err(e) if old.is_some() && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {}
-            Err(e) => {
+            Err(e) if old.is_none() => {
                 let _ = fs::remove_file(&beside);
                 return Err(e);
             }
+            // A bind mount or Windows reader can deny replacement but allow writes.
+            Err(_) => {}
         }
     }
-    // Only shared files and destinations closed to replacement need an in-place save.
     let (old, _) = old.ok_or(ErrorKind::NotFound)?;
     finish_in_place(old, &beside, text)
 }
@@ -429,6 +434,46 @@ mod tests {
         assert_eq!(previous, "original");
         assert_eq!(fs::read_to_string(&path).unwrap(), "new");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unsupported_permissions_still_update_the_open_file() {
+        let dir = scratch("unsupported-permissions");
+        let path = dir.join("options.txt");
+        fs::write(&path, "original").unwrap();
+        let mut reader = File::open(&path).unwrap();
+        write_with(
+            &path,
+            "new",
+            |_, _, _| Err(ErrorKind::Unsupported.into()),
+            |from, to| fs::rename(from, to),
+        )
+        .unwrap();
+        let mut updated = String::new();
+        reader.read_to_string(&mut updated).unwrap();
+        assert_eq!(updated, "new");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_busy_destination_falls_back_only_for_an_existing_file() {
+        let dir = scratch("busy-target");
+        let path = dir.join("options.txt");
+        let save = || {
+            write_with(&path, "new settings", prepare_replacement, |_, _| {
+                Err(ErrorKind::ResourceBusy.into())
+            })
+        };
+        assert_eq!(save().unwrap_err().kind(), ErrorKind::ResourceBusy);
+        assert!(!path.exists());
+        fs::write(&path, "old").unwrap();
+        let original = fs::metadata(&path).unwrap();
+        save().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new settings");
+        assert_eq!(fs::metadata(&path).unwrap().ino(), original.ino());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
