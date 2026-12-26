@@ -1057,6 +1057,7 @@ pub fn generate(
         }
     }
     let mut bridge_traits = Vec::new();
+    let mut bridge_trait_names = Vec::new();
     for bridge in &extras.bridges {
         match bridge_trait(&mut source, bridge) {
             Ok((path, trait_name, tokens)) => {
@@ -1069,6 +1070,7 @@ pub fn generate(
                 let mirror: syn::Path =
                     syn::parse_str(&path.replacen("horizon_client", "crate", 1))
                         .expect("a module path");
+                bridge_trait_names.push(trait_name.clone());
                 bridge_traits.push(quote!(pub use #mirror::#trait_name;));
             }
             Err((code, why)) => refusals.push(refuse(&bridge.id, code, why)),
@@ -1098,6 +1100,7 @@ pub fn generate(
     let mut libs = Vec::new();
     for (source_crate, tree) in &mut trees {
         let bridges = source_crate == "horizon_client" && !bridge_traits.is_empty();
+        let bridge_names: &[syn::Ident] = if bridges { &bridge_trait_names } else { &[] };
         let (used, roots) = if source_crate != "horizon_client" {
             let mut used = extras.idents.clone();
             idents_in(&tree_tokens(tree), &mut used);
@@ -1121,7 +1124,7 @@ pub fn generate(
             &mut source,
             source_crate,
             tree,
-            bridges,
+            bridge_names,
             used.as_ref(),
             roots.as_ref(),
         ) {
@@ -1651,10 +1654,10 @@ fn crate_mirror(
     source: &mut Source,
     krate: &str,
     tree: &mut Tree,
-    bridges: bool,
+    bridge_traits: &[syn::Ident],
     used: Option<&BTreeSet<String>>,
 ) -> Result<proc_macro2::TokenStream, String> {
-    crate_mirror_rooted(source, krate, tree, bridges, used, None)
+    crate_mirror_rooted(source, krate, tree, bridge_traits, used, None)
 }
 
 /// [`crate_mirror`] whose crate root also keeps the `use`s that bind a name in `roots`.
@@ -1662,14 +1665,14 @@ fn crate_mirror_rooted(
     source: &mut Source,
     krate: &str,
     tree: &mut Tree,
-    bridges: bool,
+    bridge_traits: &[syn::Ident],
     used: Option<&BTreeSet<String>>,
     roots: Option<&BTreeSet<String>>,
 ) -> Result<proc_macro2::TokenStream, String> {
     if krate == "horizon_client" {
         reach::extend(source, krate, tree);
     }
-    mirror_rooted(source, krate, tree, bridges, used, roots, None)
+    mirror_rooted(source, krate, tree, bridge_traits, used, roots, None)
 }
 
 /// The mirror of module `path` and its children in `tree`; of the items of `files` alone when
@@ -1679,11 +1682,11 @@ fn mirror(
     source: &mut Source,
     path: &str,
     tree: &Tree,
-    bridges: bool,
+    bridge_traits: &[syn::Ident],
     used: Option<&BTreeSet<String>>,
     files: Option<&[PathBuf]>,
 ) -> Result<proc_macro2::TokenStream, String> {
-    mirror_rooted(source, path, tree, bridges, used, None, files)
+    mirror_rooted(source, path, tree, bridge_traits, used, None, files)
 }
 
 /// [`mirror`] whose crate root also keeps the `use`s that bind a name in `roots`: the re-exports
@@ -1692,7 +1695,7 @@ fn mirror_rooted(
     source: &mut Source,
     path: &str,
     tree: &Tree,
-    bridges: bool,
+    bridge_traits: &[syn::Ident],
     used: Option<&BTreeSet<String>>,
     roots: Option<&BTreeSet<String>>,
     files: Option<&[PathBuf]>,
@@ -1805,7 +1808,7 @@ fn mirror_rooted(
                 source,
                 &child_path,
                 child,
-                bridges,
+                bridge_traits,
                 used,
                 roots,
                 variant.files.as_deref(),
@@ -1828,9 +1831,11 @@ fn mirror_rooted(
             || !matches!(syn::parse2::<Item>((*copy).clone()),
                 Ok(Item::Fn(item)) if !functions.contains(&item.sig.ident.to_string()))
     });
-    let bridge_import = bridges.then(|| {
+    // Unnamed imports keep the traits' methods in scope. A glob would make horizon-mixins
+    // take `format!`/`vec!`/`matches!` as possibly shadowed (#29272).
+    let bridge_import = (!bridge_traits.is_empty()).then(|| {
         quote!(
-            use crate::__fnr_bridges::*;
+            use crate::__fnr_bridges::{#(#bridge_traits as _,)*};
         )
     });
     // The explicit re-exports name every item the module defines; the glob is there only for
@@ -2465,7 +2470,7 @@ mod tests {
             &mut source,
             "lower::ancestor",
             &Tree::default(),
-            false,
+            &[],
             None,
             None,
         )
@@ -2477,7 +2482,7 @@ mod tests {
         target.copies.push(quote!(
             pub fn copy() {}
         ));
-        let target = mirror(&mut source, "lower::ancestor", &target, false, None, None)
+        let target = mirror(&mut source, "lower::ancestor", &target, &[], None, None)
             .unwrap()
             .to_string();
         assert!(target.contains("private_helper"));
@@ -2492,7 +2497,7 @@ mod tests {
                 &mut source,
                 "horizon_client::game",
                 &Tree::default(),
-                false,
+                &[],
                 None,
                 None
             )
@@ -2520,7 +2525,7 @@ mod tests {
             &mut source,
             "lower::mobs",
             &Tree::default(),
-            false,
+            &[],
             None,
             None,
         )
@@ -2553,7 +2558,7 @@ mod tests {
             &mut source,
             "fixture",
             &Tree::default(),
-            false,
+            &[],
             Some(&used),
             None,
         )
@@ -2580,7 +2585,7 @@ mod tests {
             files: BTreeMap::from([("fixture".to_owned(), vec![outer, included])]),
             ..Default::default()
         };
-        let out = mirror(&mut source, "fixture", &Tree::default(), false, None, None).unwrap();
+        let out = mirror(&mut source, "fixture", &Tree::default(), &[], None, None).unwrap();
         let parsed: syn::File = syn::parse2(out).unwrap();
         let imports: Vec<String> = uses(&parsed.items)
             .iter()
@@ -2588,6 +2593,148 @@ mod tests {
             .collect();
         assert_eq!(imports, ["std :: sync :: Arc", "std :: rc :: Rc"]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A tiny game crate: one field bridge target, and a function that calls `format!`,
+    /// `vec!` and `matches!` by their bare names.
+    fn bridge_macro_fixture() -> (tempfile::TempDir, Extras, Vec<String>) {
+        let root = tempfile::tempdir().unwrap();
+        let write = |path: &str, text: &str| {
+            let path = root.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "crates/horizon-client/Cargo.toml",
+            "[package]\nname = 'horizon-client'\n",
+        );
+        write("crates/horizon-client/src/lib.rs", "pub mod game;\n");
+        write(
+            "crates/horizon-client/src/game.rs",
+            r#"
+pub struct Game {
+    ticks: u32,
+}
+impl Game {
+    pub fn draw_debug_overlay_under(&self) -> usize {
+        let label = format!("{}", self.ticks);
+        let draws = vec![label];
+        let _ = matches!(draws.len(), 1);
+        draws.len()
+    }
+}
+"#,
+        );
+        let extras = Extras {
+            bridges: vec![Bridge {
+                id: "ticks".into(),
+                method: "__horizon_mixins_m_ticks".into(),
+                kind: "GET".into(),
+                target: "horizon_client::game::Game".into(),
+                member: Some("ticks".into()),
+            }],
+            ..Default::default()
+        };
+        (
+            root,
+            extras,
+            vec!["horizon_client::game::Game::draw_debug_overlay_under".into()],
+        )
+    }
+
+    fn generate_bridge_macro_fixture() -> (tempfile::TempDir, PatchCrate) {
+        let (root, extras, targets) = bridge_macro_fixture();
+        let index = crate::functions::index(root.path(), &BTreeSet::new()).unwrap();
+        let crate_ = generate(root.path(), "horizon_patch", &targets, &extras, &index).unwrap();
+        (root, crate_)
+    }
+
+    #[test]
+    fn a_bridge_does_not_glob_import_into_mixin_targets_with_bare_standard_macros() {
+        let (_root, crate_) = generate_bridge_macro_fixture();
+        let lib = &crate_.libs[0].1;
+        let compact = lib.replace(char::is_whitespace, "");
+        assert!(!compact.contains("usecrate::__fnr_bridges::*;"), "{lib}");
+        assert!(
+            compact.contains("usecrate::__fnr_bridges::__Fnr_Bridge___horizon_mixins_m_ticksas_"),
+            "{lib}"
+        );
+        assert!(lib.contains("format!"), "{lib}");
+        assert!(lib.contains("vec!"), "{lib}");
+        assert!(lib.contains("matches!"), "{lib}");
+    }
+
+    /// Applies a RETURN mixin to the generated copy. HEAD would skip body-macro analysis;
+    /// RETURN is the kind that refused Litematica's `debug_lines` once a bridge globbed.
+    #[test]
+    #[ignore = "daily"]
+    fn a_bridge_lets_a_mixin_apply_to_a_function_with_bare_standard_macros() {
+        let (_root, crate_) = generate_bridge_macro_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("patch-workspace");
+        let package = workspace.join("horizon_patch");
+        std::fs::create_dir_all(package.join("src")).unwrap();
+        std::fs::write(
+            workspace.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"horizon_patch\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join("Cargo.lock"),
+            "# Generated by the launcher.\nversion = 4\n\n[[package]]\nname = \"horizon_patch\"\nversion = \"0.0.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            package.join("Cargo.toml"),
+            "[package]\nname = \"horizon_patch\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[lib]\npath = \"src/lib.rs\"\n",
+        )
+        .unwrap();
+        std::fs::write(package.join("src/lib.rs"), &crate_.libs[0].1).unwrap();
+        let mods = dir.path().join("mods");
+        let bundle = mods.join("lines");
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::write(
+            bundle.join("horizon-mixin.toml"),
+            format!(
+                "[mod]\nid = \"lines\"\nversion = \"1\"\n\n[[injection]]\nid = \"debug_lines\"\ntarget = \"{}\"\nkind = \"RETURN\"\nhelper = \"returned.rs\"\nbindings = [{{ name = \"value\", ty = \"usize\", value = \"$value\" }}]\n",
+                crate_.patched[0].id
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            bundle.join("returned.rs"),
+            "fn returned(value: usize) -> usize { value }\n",
+        )
+        .unwrap();
+        let tool = std::env::var_os("HORIZON_MIXINS")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("PATH").and_then(|paths| {
+                    std::env::split_paths(&paths)
+                        .map(|dir| dir.join("horizon-mixins"))
+                        .find(|path| path.is_file())
+                })
+            })
+            .expect("horizon-mixins on PATH or HORIZON_MIXINS");
+        let out = dir.path().join("applied");
+        let output = std::process::Command::new(&tool)
+            .args(["apply", "--workspace"])
+            .arg(&workspace)
+            .arg("--mods")
+            .arg(&mods)
+            .arg("--out")
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let patched = std::fs::read_to_string(out.join("horizon_patch/src/lib.rs")).unwrap();
+        assert!(patched.contains("vec!"), "{patched}");
+        assert!(patched.contains("format!"), "{patched}");
+        assert!(patched.contains("matches!"), "{patched}");
     }
 
     #[test]
@@ -2631,7 +2778,16 @@ mod tests {
         assert!(lib.contains(
             "pubmod__fnr_bridges{pubusecrate::game::__Fnr_Bridge___horizon_mixins_m_ticks;}"
         ));
-        assert!(lib.contains("usecrate::__fnr_bridges::*;"));
+        assert!(
+            !lib.contains("usecrate::__fnr_bridges::*;"),
+            "{}",
+            crate_.libs[0].1
+        );
+        assert!(
+            lib.contains("usecrate::__fnr_bridges::__Fnr_Bridge___horizon_mixins_m_ticksas_"),
+            "{}",
+            crate_.libs[0].1
+        );
         let error = generate_here(
             &[],
             &Extras {
