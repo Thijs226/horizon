@@ -40,7 +40,6 @@ import concurrent.futures
 from contextlib import ExitStack, contextmanager, redirect_stdout
 import datetime
 import fnmatch
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -67,7 +66,7 @@ if "PARITY_SHARED" not in os.environ and not (ROOT / ".local" / "minecraft").exi
     # A fleet worktree without vanilla data still knows each harness's dependencies.
     os.environ["PARITY_SHARED"] = str(FLEET_SHARED)
 from tools import lab, parity, process_tree, release_train  # noqa: E402
-from tools.ci import cargo_timings, rust_changes  # noqa: E402
+from tools.ci import cargo_timings, prepare_key as prepare_key_mod, rust_changes  # noqa: E402
 
 RBUILD = Path.home() / "fleet" / "rbuild"
 LINE_LIMIT = 3000
@@ -497,10 +496,7 @@ def dependent_crates(crates, dependencies):
 
 def prepare_key():
     """tools/ci/vanilla-data.sh's preparation key, for a copy without Git history."""
-    listing = git("ls-files", "-s", "crates/horizon-prepare", "mods/horizon/src/test/java", "research-lock.json",
-                  "tools/ci/vanilla-data.sh", "tools/ci/seed_prepared_extras.py", "tools/ci/prepare_vanilla_extras.py",
-                  "tools/ci/preparation_step.py", "tools/prepare_output.py")
-    return hashlib.sha256(listing.encode()).hexdigest()[:16]
+    return prepare_key_mod.prepare_key(ROOT)
 
 
 class Step:

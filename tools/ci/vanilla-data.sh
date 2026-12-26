@@ -22,8 +22,9 @@ fi
 mkdir -p .local "$shared/prepared"
 
 # HORIZON_PREPARE_KEY: the same key, computed where the Git history is (tools/pr_ready.py on another machine).
+# The key follows the working-tree preparer inputs (tools/ci/prepare_key.py), not only the Git index.
 sha256() { if command -v shasum > /dev/null; then shasum -a 256; else sha256sum; fi; }
-key=${HORIZON_PREPARE_KEY:-$(git ls-files -s crates/horizon-prepare mods/horizon/src/test/java research-lock.json tools/ci/vanilla-data.sh tools/ci/seed_prepared_extras.py tools/ci/prepare_vanilla_extras.py tools/ci/preparation_step.py tools/prepare_output.py | sha256 | cut -c1-16)}
+key=${HORIZON_PREPARE_KEY:-$(python3 tools/ci/prepare_key.py)}
 prepared="$shared/prepared/$key"
 # .entries stores output names only, not a digest of the preparation that made them.
 # The directory name is the expected lookup key, not independent found-key evidence.
