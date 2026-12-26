@@ -74,7 +74,9 @@ impl OrderedTicks {
 pub(super) enum Batch {
     /// The stands tick at this batch, except the ones an earlier shulker
     /// can reach, which tick after the mobs instead, behind its lid push
-    /// (`late_armor_stand_joins` in `tick_world`).
+    /// (`late_armor_stand_joins` in `tick_world`). Those waiting stands
+    /// still hold later TNT, orbs and falling blocks: `ordered_before`
+    /// counts them from the projectile batch on, until they tick.
     ArmorStands,
     Boats,
     Carts,
@@ -553,7 +555,17 @@ impl Game<'_> {
     /// Before a batch of another kind ticks: the three kinds' entities that
     /// joined before everything still to tick in the batches from this one on.
     pub(super) fn ordered_before(&mut self, batch: Batch) -> Result<()> {
-        let cut = self.ordered.suffix_min[batch as usize];
+        let mut cut = self.ordered.suffix_min[batch as usize];
+        // Waiting stands skip the armor-stand batch and tick after the mobs.
+        // `suffix_min` drops armor stands once that batch has passed, and the
+        // earlier shulker drops out once the mobs start, so from the
+        // projectile batch on a TNT, orb or falling block that joined after
+        // a waiting stand would otherwise tick before it (#29308).
+        if matches!(batch, Batch::Projectiles)
+            && let Some(late) = self.late_armor_stand_joins().into_iter().min()
+        {
+            cut = cut.min(late);
+        }
         if cut == JoinSeq::MAX {
             return Ok(());
         }

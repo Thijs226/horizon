@@ -5756,6 +5756,69 @@ mod stand_shulker_join_order_tests {
             a.velocity.y
         );
     }
+
+    /// Regression: TNT that joined after a waiting armor stand ticks after
+    /// that stand. Join order is shulker, stand (in the lid's reach), TNT,
+    /// arrow. The stand waits until after the mobs (#22242, #23071);
+    /// `ordered_before(Projectiles)` drained the TNT because `suffix_min`
+    /// left the waiting stand out, so a fuse-out blast saw the stand where
+    /// it started. Vanilla ticks the stand first: it rises out of a small
+    /// blast, then the TNT goes off and misses it (#29308).
+    #[test]
+    #[ignore = "daily"]
+    fn tnt_after_a_waiting_stand_ticks_after_the_stand() {
+        let mut resources = None;
+        let mut game = super::loaded_stand_game(&mut resources);
+        assert!(game.run_command("fill 0 199 0 15 199 15 stone"));
+        assert!(game.run_command("setblock 8 203 8 stone"));
+        // Join order: shulker, waiting stand, TNT, arrow.
+        assert!(game.run_command("summon minecraft:shulker 8.5 202.0 8.5 {AttachFace:1b,NoAI:1b}"));
+        assert!(game.run_command(
+            "summon minecraft:armor_stand 8.5 200.0 8.5 {Health:20f,Motion:[0.0d,0.6d,0.0d]}"
+        ));
+        assert!(game.run_command(
+            "summon minecraft:tnt 8.5 200.0 8.5 {fuse:1,NoGravity:1b,explosion_power:0.1f}"
+        ));
+        assert!(game.run_command("summon minecraft:arrow 2.5 200.0 2.5 {NoGravity:1b}"));
+        assert_eq!(game.armor_stands.len(), 1);
+        assert_eq!(game.tnts.len(), 1);
+        assert_eq!(game.creatures.projectiles.len(), 1);
+        let stand_join = game.armor_stands[0].join;
+        let tnt_join = game.tnts[0].join;
+        let shulker_join = game
+            .mobs
+            .iter()
+            .find(|m| m.species() == horizon_client::mobs::Species::Shulker)
+            .expect("the shulker")
+            .join;
+        let arrow_join = game.creatures.projectiles[0].join;
+        assert!(
+            shulker_join < stand_join && stand_join < tnt_join && tnt_join < arrow_join,
+            "join order shulker, stand, TNT, arrow"
+        );
+        assert!(
+            game.late_armor_stand_joins().contains(&stand_join),
+            "the earlier shulker reaches the stand, so it ticks after the mobs"
+        );
+        game.tick_world(true).unwrap();
+        assert!(
+            game.tnts.is_empty(),
+            "the TNT's fuse ran out and it exploded this tick"
+        );
+        assert_eq!(
+            game.armor_stands.len(),
+            1,
+            "the stand ticked first and rose out of the blast"
+        );
+        let a = &game.armor_stands[0];
+        assert!(
+            a.position.y > 200.3,
+            "the stand rose on its own tick before the TNT exploded: y {}",
+            a.position.y
+        );
+        assert_eq!(a.position.x, 8.5);
+        assert_eq!(a.position.z, 8.5);
+    }
 }
 
 #[cfg(test)]
