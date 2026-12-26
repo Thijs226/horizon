@@ -17,7 +17,7 @@ Audiences, all from day one:
 - **Developers**: the same CLI, `diff` with statistics, and the web UI's tree, flame graph and compare mode.
 
 Line numbers are on `origin/main` = `1d63e0a5a3` unless a branch is named (`branch:path:line`). Vanilla citations are
-in `.local/minecraft/26.3/sources/server/`.
+in `.local/minecraft/26.4.1/sources/server/`.
 
 ## 1. Inventory: every perf tool today, and what happens to it
 
@@ -553,6 +553,14 @@ horizon-ctl profile mark NAME
   time and bytes written.
 - **`/profiler start|stop [client|server]`** in chat runs `profile start` / `profile stop`. **`HORIZON_PROFILE=DIR`** captures the whole run and
   writes it into DIR at exit.
+- **`/profiler start [client|server] detailed [SECONDS]`** requests CPU and wall samples on registered threads,
+  a span timeline and, for the window, detailed GPU timings. The window lasts 1–60 seconds (default 60).
+  Extra instrumentation can affect timings. In single player each side keeps its own main thread and the first
+  sampler gets the other available workers. The timeline and heap recorder are process-wide.
+  A local writer also saves `profile-….hzperf.summary.json` with its main thread's timing, up to ten root phases
+  and five worst frames or ticks. Phase means include units where the phase was absent. Largest spans can
+  include child work. The companion stays local and expires with the capture.
+  Local detailed completion reports `summary_saved`. If publication fails, chat warns and the capture is still usable. A remote server sends only the capture.
 - **As built:** in single player a bare `profile` writes both sides into the window's file. The server thread
   (`game/world/integrated/capture.rs`) is handed the file's writer, a clone of its sender, and the capture's start as an
   instant, so both sides' `t` count from the same zero; it writes `Start` (kind `INTEGRATED`), its ticks, spans,
@@ -561,8 +569,9 @@ horizon-ctl profile mark NAME
   capture). `profile server start` makes a file of the server thread alone (on a server joined over the network, see §4.2).
   `stop` ends the capture with every side it holds (a `--side` it does not hold is an error), `status` lists
   the sides that run, and `mark` goes to every running side or the one `--side` names. Replies list `sides`, server first; on `start` they are the sides asked for, and `status` and `stop` confirm which wrote. A `mark` reply's `t` is the window's game clock for every side, while the file stores it from the capture's start. With `--threads all`
-  the window's sampler claims every opted-in thread, the server thread included, so the server side has no samples of its own.
-- **As built:** `crates/horizon-client/src/perf_net.rs` is the wire (a `Request` of `Start` or `Stop`, a `Reply` of
+  the window leaves the tick thread available for the integrated server sampler and the server leaves the render thread
+  available for the window. Each side can still record spans if its sampler fails to start.
+- **As built:** `crates/horizon-client-perf/src/perf_net.rs` is the wire (a `Request` of `Start` or `Stop`, a `Reply` of
   `Started`, `Finished` or `Refused`, and the client's `Link` state) and `game/interface/perf_remote.rs` the server's half. A request
   is checked where it arrives: the guest must be a Horizon client (brand `horizon`) and at operator level 4, else
   `Denied`; the guest's switches are held to `profile start`'s limits on decode and never carry a file or a GPU switch. A
@@ -675,8 +684,13 @@ and versions, function and file base names, and `Mark.name`.
 | Environment variables, command line, host name, MAC, serials | `horizon_options` is an allowlist of Horizon switches with boolean or numeric values |
 | Block coordinates | only chunk coordinates |
 
+Memory rows never name a player: `players.*[p31]` is the player with entity id 31, and row names that look like a path,
+UUID, IP address or e-mail are written as one `redacted` row, their sum. A snapshot the single-player server thread did
+not answer in time for holds `server_part_missing`, and a diff leaves out the rows only the other snapshot has.
+
 Included on purpose: chunk coordinates per dimension, entity and block type names, mod ids and versions. This is spec
-H's decision ("they are what a server owner needs to find the lag"). Player names are included too: a server owner has to know which connection floods or lags. The web UI's first screen and the summary's footer
+H's decision ("they are what a server owner needs to find the lag"). A server side's `net` section holds player names
+too: a server owner has to know which connection floods or lags. The web UI's first screen and the summary's footer
 say so in one line.
 
 Test: a fixture dedicated server has named players, a seed, a world name, a custom-named mob, a
@@ -695,6 +709,15 @@ the upload server stores the bytes as sent, keeps no account data, logs no captu
 logs after the rate-limit window.
 
 ## 5. The agent report: `horizon-perf summary`
+
+`horizon-perf summary FILE --json` returns the text summary and a `sides` array. Each side includes the live
+workload means, metadata, warnings, phase costs, five worst recorded units inside the capture, CPU, waiting
+and allocation hotspots, CPU by thread and client GPU data. Query sections retain their units, selection,
+warnings and errors. Missing samples can mean the platform or build lacks a sampler. Source files and lines
+depend on debug symbols. Waiting includes idle time and does not by itself identify a lock.
+`--slow` selects slow phases and samples. The worst units and workload still cover the recording.
+`--budget` and `--baseline` apply to the text. Use `diff --calls --json` for machine-readable deltas.
+
 
 ### 5.1 Rules
 
@@ -777,7 +800,7 @@ net     out 38.1 MiB/s, in 1.2 MiB/s · per player out p50 180 p95 240 max 410 K
 memory  heap: chunk columns 2104 MB (+96) [m:heap_by_tag_mb[chunk columns]] · lod 410 MB (+0) · entities 220 MB (+31)
 workers generate 2.31 cores · light 0.88 · decorate 0.52 · mesh 0.00 (server)
 cost    spans 0.61 ms/tick (0.6% of MSPT) · sampler 0.05% of tick thread · writer 0.13% of a core · 0 samples dropped
-note    chunk coordinates and entity/block type names are included; no names, UUIDs, addresses, seed or world name
+note    chunk coordinates and entity/block type names are included; the net section holds no player names, marks what was typed; no UUIDs, addresses, seed or world name
 next    horizon-perf query callers f:2n7xq4ka · horizon-perf query split s:tick_lan --by thread · horizon-perf query ticks --worst 5
 ```
 

@@ -11,8 +11,8 @@ use horizon_shader_api::{
     Frame as FrameInputs, Primaries, StageKind,
     check::CheckedStage,
     stages::{
-        GROUP, POST_ALBEDO_BINDING, POST_HAND_MASK_BINDING, POST_OPAQUE_COLOR_BINDING,
-        POST_OPAQUE_DEPTH_BINDING, POST_TRANSLUCENT_SURFACE_BINDING,
+        GROUP, MOTION_BINDING, POST_ALBEDO_BINDING, POST_HAND_MASK_BINDING,
+        POST_OPAQUE_COLOR_BINDING, POST_OPAQUE_DEPTH_BINDING, POST_TRANSLUCENT_SURFACE_BINDING,
     },
 };
 
@@ -246,7 +246,12 @@ fn intermediate(device: &wgpu::Device, label: &str, size: [u32; 2]) -> wgpu::Tex
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: INTERMEDIATE,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            // Under `[frame] antialiasing = "engine"`: COPY_DST for TAA's resolve onto the picture,
+            // COPY_SRC as the world's target has, for a hooked upscaler.
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
             texture_binding_view_dimension: None,
         })
@@ -266,6 +271,9 @@ struct Display {
     /// reads `scene_color`).
     scene: Option<([u32; 2], wgpu::TextureView)>,
     picture: Option<([u32; 2], wgpu::TextureView)>,
+    /// Under `[frame] antialiasing = "engine"`, on a frame TAA resolves: what the last pass draws, at the
+    /// world's size, for TAA to read; its resolve becomes `picture`, then of TAA's size.
+    pre: Option<([u32; 2], wgpu::TextureView)>,
 }
 
 /// The world's colour, depth, surface, albedo and translucent surface views a set of bind groups
@@ -323,6 +331,16 @@ fn plan(outputs: &[Option<Writes>]) -> Vec<PassPlan> {
         .collect()
 }
 
+/// How many of the chain's two targets `plan`'s passes draw into: none for one pass, one for
+/// two, since the last draws the picture.
+fn chain_targets(plan: &[PassPlan]) -> usize {
+    let slot = |p: &PassPlan| match p.writes {
+        Writes::Chain(slot) => Some(slot + 1),
+        _ => None,
+    };
+    plan.iter().filter_map(slot).max().unwrap_or(0)
+}
+
 /// A pack target's size: `scale` of the world's `size`, at least a texel.
 pub(super) fn scaled(size: [u32; 2], scale: f32) -> [u32; 2] {
     size.map(|s| ((s as f32 * scale).ceil() as u32).max(1))
@@ -347,10 +365,14 @@ pub struct NativePost {
     opaque: Option<(wgpu::TextureView, wgpu::TextureView)>,
     /// `[entity] hand = "scene"`: the mask of pixels the first-person hand drew (`hand_mask`).
     hand_mask: Option<wgpu::TextureView>,
+    /// The pack has `[motion]`: its passes bind the motion guide, this frame's in `motion`
+    /// (`blank` where the renderer gave none).
+    reads_motion: bool,
+    motion: Option<wgpu::TextureView>,
     linear: wgpu::Sampler,
     nearest: wgpu::Sampler,
     /// Two targets of the world's size, written in turn (none with a single pass).
-    targets: Option<([u32; 2], [wgpu::TextureView; 2])>,
+    targets: Option<([u32; 2], Vec<wgpu::TextureView>)>,
     /// The frame's shadow map, its comparison sampler (bindings 6 and 7), the translucent map
     /// and its colour (bindings 9 and 10).
     shadow: (
@@ -377,6 +399,10 @@ pub struct NativePost {
     display: Display,
     /// `tonemap_lets_taa_upscale` of its `[tonemap]`.
     upscalable: bool,
+    /// `[frame] antialiasing = "engine"`.
+    engine_antialiasing: bool,
+    /// This frame's TAA resolve of the picture and its size (`set_taa`), under `antialiasing = "engine"`.
+    taa: Option<[u32; 2]>,
 }
 
 /// The `frame` every stage of a pack reads (group 3, binding 0), written once a frame, and
@@ -1720,6 +1746,9 @@ impl NativePost {
         if manifest.entity_hand == horizon_shader_api::Hand::Scene {
             entries.push(texture_entry(POST_HAND_MASK_BINDING, float));
         }
+        if manifest.motion.is_some() {
+            entries.push(texture_entry(MOTION_BINDING, float));
+        }
         entries.extend(pack_texture_entries(&frame.textures));
         entries
             .extend((0..targets.len() as u32).map(|j| {
@@ -1789,6 +1818,7 @@ impl NativePost {
             tonemap: pipeline,
             scene: None,
             picture: None,
+            pre: None,
         };
         let sampler = |label, filter| {
             device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1810,6 +1840,8 @@ impl NativePost {
             opaque: manifest.post_opaque.then(|| frame.opaque_views()),
             hand_mask: (manifest.entity_hand == horizon_shader_api::Hand::Scene)
                 .then(|| frame.hand_mask_view.clone()),
+            reads_motion: manifest.motion.is_some(),
+            motion: None,
             shadow: (
                 frame.shadow_map.view.clone(),
                 frame.shadow_map.sampler.clone(),
@@ -1828,7 +1860,40 @@ impl NativePost {
             format,
             display,
             upscalable: tonemap_lets_taa_upscale(tonemap),
+            engine_antialiasing: manifest.engine_antialiasing,
+            taa: None,
         })
+    }
+
+    /// Whether the pack has `[motion]`, whose guide `set_motion` gives its passes.
+    pub fn reads_motion(&self) -> bool {
+        self.reads_motion
+    }
+
+    /// This frame's motion guide (`WorldPost::motion`); a new one remakes the bind groups.
+    pub fn set_motion(&mut self, motion: Option<&wgpu::TextureView>) {
+        if self.reads_motion && self.motion.as_ref() != motion {
+            self.motion = motion.cloned();
+            self.groups = None;
+        }
+    }
+
+    /// Whether TAA resolves its chain's picture (`Capabilities::chain_resolve`).
+    pub fn resolves_chain(&self) -> bool {
+        self.engine_antialiasing && self.chain()
+    }
+
+    /// Whether TAA resolves this frame's picture, at `size`; before `run_chain`.
+    pub(super) fn set_taa(&mut self, taa: Option<[u32; 2]>) {
+        self.taa = taa.filter(|_| self.resolves_chain());
+    }
+
+    /// After a `run_chain` that TAA resolves (`set_taa`): what its last pass drew, and the
+    /// picture TAA's resolve goes onto.
+    pub(super) fn taa_source(&self) -> Option<(wgpu::TextureView, wgpu::TextureView)> {
+        self.taa?;
+        let (pre, picture) = (self.display.pre.as_ref()?, self.display.picture.as_ref()?);
+        Some((pre.1.clone(), picture.1.clone()))
     }
 
     /// Whether the pack has a `[tonemap]` of its own, which replaces Horizon's tone curve.
@@ -1903,7 +1968,8 @@ impl NativePost {
             self.make(device, world, size, display, window, scene)
         });
         if made.is_none() {
-            (self.display.scene, self.display.picture) = (None, None);
+            let d = &mut self.display;
+            (d.scene, d.picture, d.pre) = (None, None, None);
             (self.named, self.targets, self.groups) = (None, None, None);
         }
     }
@@ -1934,12 +2000,22 @@ impl NativePost {
             ));
             self.groups = None;
         }
-        if chain && d.picture.as_ref().is_none_or(|p| p.0 != window) {
+        // Where TAA resolves the picture, it is of TAA's size and the last pass draws `pre`.
+        let picture_size = self.taa.unwrap_or(window);
+        if chain && d.picture.as_ref().is_none_or(|p| p.0 != picture_size) {
             d.picture = Some((
-                window,
-                intermediate(device, "Shader API 0.2 picture", window),
+                picture_size,
+                intermediate(device, "Shader API 0.2 picture", picture_size),
             ));
             self.groups = None;
+        }
+        if self.taa.is_none() {
+            d.pre = None;
+        } else if d.pre.as_ref().is_none_or(|p| p.0 != size) {
+            d.pre = Some((
+                size,
+                intermediate(device, "Shader API 0.2 picture to resolve", size),
+            ));
         }
         if !self.scales.is_empty() && self.named.as_ref().is_none_or(|n| n.0 != size) {
             let views = self
@@ -1970,11 +2046,8 @@ impl NativePost {
             self.named = Some((size, views));
             self.groups = None;
         }
-        let chain = self
-            .plan
-            .iter()
-            .any(|p| matches!(p.writes, Writes::Chain(_)));
-        if chain && self.targets.as_ref().is_none_or(|t| t.0 != size) {
+        let slots = chain_targets(&self.plan);
+        if slots > 0 && self.targets.as_ref().is_none_or(|t| t.0 != size) {
             let target = |label| {
                 device
                     .create_texture(&wgpu::TextureDescriptor {
@@ -1995,13 +2068,9 @@ impl NativePost {
                     })
                     .create_view(&Default::default())
             };
-            self.targets = Some((
-                size,
-                [
-                    target("Native shader pack A"),
-                    target("Native shader pack B"),
-                ],
-            ));
+            let labels = ["Native shader pack A", "Native shader pack B"];
+            let views = labels[..slots].iter().map(|&label| target(label)).collect();
+            self.targets = Some((size, views));
             self.groups = None;
         }
         // The scene's TLAS and store are replaced as they grow: groups holding old ones go.
@@ -2113,6 +2182,14 @@ impl NativePost {
                 entries.push(wgpu::BindGroupEntry {
                     binding: POST_HAND_MASK_BINDING,
                     resource: wgpu::BindingResource::TextureView(hand_mask),
+                });
+            }
+            if self.reads_motion {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: MOTION_BINDING,
+                    resource: wgpu::BindingResource::TextureView(
+                        self.motion.as_ref().unwrap_or(&blank),
+                    ),
                 });
             }
             entries.extend(pack_texture_group_entries(&self.textures));
@@ -2246,11 +2323,12 @@ impl NativePost {
             let traced = computes.map(|t| t.computes.as_slice());
             let timed = timing.as_deref_mut();
             kept::dispatch(&self.kept, encoder, (passes, traced), i, size, timed);
+            let pre = d.pre.as_ref().filter(|_| self.taa.is_some());
             let view = match (self.plan[i].writes, &self.targets, &self.named, &d.picture) {
                 (Writes::Chain(slot), Some((_, t)), _, _) => &t[slot],
                 (Writes::Target(j), _, Some((_, n)), _) => &n[j],
                 (Writes::Kept(r), ..) => kept::output(&self.kept, r),
-                (Writes::Picture, _, _, Some((_, picture))) => picture,
+                (Writes::Picture, _, _, Some((_, picture))) => pre.map_or(picture, |p| &p.1),
                 _ => unreachable!("`prepare` makes each pass's target"),
             };
             let attachments = [Some(wgpu::RenderPassColorAttachment {
@@ -2847,6 +2925,14 @@ mod tests {
         assert!(writes[4] == Writes::Picture);
         let reads: Vec<_> = p.iter().map(|p| p.reads).collect();
         assert_eq!(reads, [None, None, Some(0), Some(0), Some(1)]);
+    }
+    #[test]
+    fn a_chain_makes_only_the_targets_its_passes_draw_into() {
+        use super::{Writes, chain_targets, plan};
+        assert_eq!(chain_targets(&plan(&[None])), 0);
+        assert_eq!(chain_targets(&plan(&[None, None])), 1);
+        assert_eq!(chain_targets(&plan(&[None, None, None])), 2);
+        assert_eq!(chain_targets(&plan(&[Some(Writes::Target(0)), None])), 0);
     }
     /// `[sky] sun_path_rotation` turns the sun and moon the stages read with the shadow light,
     /// and without it the path stays overhead, in the X-Y plane.
@@ -3813,6 +3899,116 @@ api = \"0.2\"
             near(pixel[0], 102) && near(pixel[1], 136) && near(pixel[2], 186) && pixel[3] == 255,
             "{pixel:?}"
         );
+    }
+
+    /// While TAA resolves the chain, its last pass draws the picture TAA reads, of the render
+    /// size, and the tonemap reads what the resolve left, of the output's. Without TAA the
+    /// tonemap reads that pass's picture, and the target TAA read from goes.
+    #[test]
+    fn the_picture_to_resolve_goes_when_taa_turns_off() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = device(true) else {
+            return;
+        };
+        let manifest = "schema = 1\nid = \"t\"\nname = \"T\"\nversion = \"1\"\napi = \"0.2\"\n\
+            [frame]\nantialiasing = \"engine\"\n[[post]]\nfile = \"a.wgsl\"\n\
+            [tonemap]\nfile = \"t.wgsl\"\n";
+        let a = "fn post(input: PostInput) -> vec4<f32> { return vec4<f32>(1.0, 0.0, 0.0, 1.0); }";
+        let t = "fn tonemap(input: TonemapInput) -> vec3<f32> {\n    \
+            return textureLoad(previous, vec2<i32>(input.pixel), 0).rgb;\n}\n";
+        let files = [(MANIFEST, manifest), ("a.wgsl", a), ("t.wgsl", t)]
+            .map(|(n, t)| (n.to_owned(), t.as_bytes().to_vec()))
+            .into();
+        let report = check(&Pack::from_files(files).unwrap()).unwrap();
+        let (passes, others): (Vec<_>, Vec<_>) =
+            (report.stages.into_iter()).partition(|s| s.kind != StageKind::Tonemap);
+        let frame = sdr_frame(&device, &queue);
+        let mut post = NativePost::new(
+            &device,
+            passes,
+            &report.manifest,
+            &[],
+            INTERMEDIATE,
+            &frame,
+            others.first(),
+        )
+        .unwrap();
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let color = texture(&device, wgpu::TextureFormat::Rgba8Unorm, usage)
+            .create_view(&Default::default());
+        let depth = texture(&device, wgpu::TextureFormat::Depth32Float, usage)
+            .create_view(&Default::default());
+        let (size, output) = ([4, 4], [8, 8]);
+        let screen = intermediate(&device, "screen", output);
+        // Which of red, green and blue are over a half in the last pixel of `view`.
+        let lit = |view: &wgpu::TextureView| {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 8,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut from = view.texture().as_image_copy();
+            from.origin.x = view.texture().width() - 1;
+            from.origin.y = view.texture().height() - 1;
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_buffer(
+                from,
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: Default::default(),
+                },
+                wgpu::Extent3d::default(),
+            );
+            queue.submit([encoder.finish()]);
+            buffer
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let bytes = buffer.slice(..).get_mapped_range().unwrap();
+            // 0x3800 is a half as a half-float.
+            [0, 2, 4].map(|i| u16::from_le_bytes([bytes[i], bytes[i + 1]]) > 0x3800)
+        };
+        let (red, green) = ([true, false, false], [false, true, false]);
+        for taa in [Some(output), None] {
+            post.set_taa(taa);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let world = (
+                &color,
+                &depth,
+                &frame.surface_view,
+                &frame.albedo_view,
+                &frame.translucent_surface_view,
+            );
+            post.run_chain(&device, &mut encoder, world, size, size, output, None, None);
+            assert_eq!(post.display.pre.is_some(), taa.is_some());
+            let source = post.taa_source();
+            assert_eq!(source.is_some(), taa.is_some());
+            if let Some((_, onto)) = &source {
+                // Stands in for TAA's resolve, in a colour the pass never draws.
+                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: onto,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::GREEN),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+            }
+            post.run_display(&device, &mut encoder, &screen, None, None);
+            queue.submit([encoder.finish()]);
+            if let Some((drawn, onto)) = &source {
+                let of = |v: &wgpu::TextureView| [v.texture().width(), v.texture().height()];
+                assert_eq!((of(drawn), of(onto)), (size, output));
+                assert_eq!(lit(drawn), red, "the last pass draws what TAA reads");
+            }
+            let shown = if taa.is_some() { green } else { red };
+            assert_eq!(lit(&screen), shown, "the tonemap's picture, TAA {taa:?}");
+        }
     }
 
     /// OpenGL refuses `Rgba32Float` as a render attachment (GLES 3 semantics, absent

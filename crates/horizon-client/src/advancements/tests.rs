@@ -298,11 +298,20 @@ fn index_on_vanilla_tree() {
 }
 struct Flat;
 impl World for Flat {
+    fn item_prototype(&self, item: &str) -> Option<horizon_core::nbt::Tag> {
+        (item == "minecraft:firework_rocket").then(|| {
+            let fireworks = serde_json::json!({"minecraft:fireworks": {"flight_duration": 1}});
+            crate::scoreboard::json_to_tag(&fireworks)
+        })
+    }
     fn dimension(&self) -> &str {
         "minecraft:overworld"
     }
     fn weather(&self) -> (bool, bool) {
         (false, false)
+    }
+    fn clock_time(&self, clock: &str) -> Option<i64> {
+        (clock == "minecraft:overworld").then_some(38000)
     }
     fn biome(&self, _: [i32; 3]) -> String {
         "minecraft:plains".into()
@@ -325,11 +334,117 @@ impl World for Flat {
     fn smokey(&self, _: [i32; 3]) -> bool {
         false
     }
-    fn in_tag(&self, _: &str, tag: &str, id: &str) -> bool {
+    fn in_tag(&self, registry: &str, tag: &str, id: &str) -> bool {
         (tag == "minecraft:stone_tool_materials" && id == "minecraft:cobblestone")
+            || (registry == "jukebox_song" && tag == "example:music" && id == "minecraft:cat")
             || (tag == "minecraft:sulfur_cube_archetype/explosive" && id == "minecraft:tnt")
             || (tag == "minecraft:is_projectile"
                 && matches!(id, "minecraft:fireball" | "minecraft:arrow"))
+    }
+}
+/// `FluidPredicate.matches` tests the fluid state: `fluids`, a tag too, and
+/// `state`. A dry block holds the empty fluid; an unloaded one fails.
+#[test]
+fn a_locations_fluid_tests_tags_state_and_the_empty_fluid() {
+    /// Source water at x 0, a flow of level 5 at x 1, dry at x 2, unloaded past it.
+    struct Pool;
+    impl World for Pool {
+        fn dimension(&self) -> &str {
+            Flat.dimension()
+        }
+        fn weather(&self) -> (bool, bool) {
+            Flat.weather()
+        }
+        fn biome(&self, p: [i32; 3]) -> String {
+            Flat.biome(p)
+        }
+        fn structures(&self, p: [i32; 3]) -> Vec<String> {
+            Flat.structures(p)
+        }
+        fn block(&self, p: [i32; 3]) -> (String, BTreeMap<String, String>) {
+            Flat.block(p)
+        }
+        fn fluid(&self, [x, ..]: [i32; 3]) -> Option<String> {
+            match x {
+                0 | 1 => Some("minecraft:water".into()),
+                2 => Some("minecraft:empty".into()),
+                _ => None,
+            }
+        }
+        fn fluid_properties(&self, [x, ..]: [i32; 3]) -> BTreeMap<String, String> {
+            let (source, level) = match x {
+                0 => ("true", "8"),
+                1 => ("false", "5"),
+                _ => return BTreeMap::new(),
+            };
+            [("source", source), ("level", level)]
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                .into()
+        }
+        fn can_see_sky(&self, p: [i32; 3]) -> bool {
+            Flat.can_see_sky(p)
+        }
+        fn light(&self, p: [i32; 3]) -> i32 {
+            Flat.light(p)
+        }
+        fn smokey(&self, p: [i32; 3]) -> bool {
+            Flat.smokey(p)
+        }
+        fn in_tag(&self, registry: &str, tag: &str, id: &str) -> bool {
+            (registry, tag, id) == ("fluid", "minecraft:water", "minecraft:water")
+        }
+    }
+    // Which of the source, the flow, the dry block and the unloaded one match.
+    for (fluid, expected) in [
+        (json!({}), [true, true, true, false]),
+        (json!({"fluids": "water"}), [true, true, false, false]),
+        (
+            json!({"fluids": "#minecraft:water"}),
+            [true, true, false, false],
+        ),
+        (
+            json!({"fluids": "minecraft:empty"}),
+            [false, false, true, false],
+        ),
+        (
+            json!({"state": {"source": "true"}}),
+            [true, false, false, false],
+        ),
+        (
+            json!({"state": {"level": "5"}}),
+            [false, true, false, false],
+        ),
+        (
+            json!({"state": {"level": {"min": "6"}}}),
+            [true, false, false, false],
+        ),
+        (
+            json!({"state": {"level": {"max": "7"}}}),
+            [false, true, false, false],
+        ),
+        (json!({"state": {"depth": {"min": "1"}}}), [false; 4]),
+        // A dry block has no level, so no value is its level.
+        (json!({"state": {"level": ""}}), [false; 4]),
+        // `Integer.parseInt` reads the wanted number.
+        (
+            json!({"state": {"level": "05"}}),
+            [false, true, false, false],
+        ),
+        (
+            json!({"state": {"level": "+5"}}),
+            [false, true, false, false],
+        ),
+        (json!({"state": {"level": " 5"}}), [false; 4]),
+        (json!({"state": {"level": "9"}}), [false; 4]),
+    ] {
+        let at = |x: i32| {
+            location(
+                &json!({"fluid": fluid}),
+                [f64::from(x) + 0.5, 64.0, 0.5],
+                &Pool,
+            )
+        };
+        assert_eq!([0, 1, 2, 3].map(at), expected, "{fluid}");
     }
 }
 /// `BlockPredicate.matchesBlockEntity`: an `nbt` test needs a block
@@ -433,6 +548,29 @@ fn weather_conditions_leave_absent_fields_unconstrained_and_compose() {
         &Flat
     ));
 }
+/// `TimeCheck.test` through the predicate view: `Flat`'s Overworld clock is at
+/// 38000, the second day's 14000.
+#[test]
+fn time_conditions_ask_the_worlds_clock() {
+    let ctx = Entities {
+        this: None,
+        origin: [0.0; 3],
+        tool: None,
+        block_pos: None,
+    };
+    let check = |clock: &str, value: serde_json::Value| {
+        let c = serde_json::json!({"type": "minecraft:time_check", "clock": clock,
+            "period": 24000, "value": value});
+        conditions(&c, &ctx, &Flat)
+    };
+    let night = serde_json::json!({"min": 13000, "max": 23000});
+    assert!(check("minecraft:overworld", night.clone()));
+    assert!(!check(
+        "minecraft:overworld",
+        serde_json::json!({"max": 12999})
+    ));
+    assert!(!check("test:unknown", night));
+}
 /// A `recipe_crafted` criterion names `minecraft:x`; the craft hands
 /// the recipe book and the trigger the same whole id (`award_crafted`
 /// qualifies). The bare name the crafting copy uses never matched —
@@ -453,6 +591,138 @@ fn a_recipe_crafted_criterion_matches_the_whole_id_only() {
             &w
         ),
         "the whole id award_crafted passes matches"
+    );
+}
+/// `SimpleCriterionTrigger.trigger` tests `player` for every trigger. Breeding,
+/// changing dimension, unlocking a recipe and using an item on a block used to
+/// skip it.
+#[test]
+fn breeding_travel_and_recipes_test_the_player() {
+    let standing = EntityView {
+        kind: "minecraft:player".into(),
+        ..Default::default()
+    };
+    let sneaking = EntityView {
+        sneaking: true,
+        ..standing.clone()
+    };
+    let mob = |kind: &str| EntityView {
+        kind: kind.into(),
+        ..Default::default()
+    };
+    let (horse, donkey, mule) = (
+        mob("minecraft:horse"),
+        mob("minecraft:donkey"),
+        mob("minecraft:mule"),
+    );
+    // The old inline predicate and the condition list are both read.
+    let inline = json!({"minecraft:flags": {"is_sneaking": true}});
+    let listed = json!([{
+        "condition": "minecraft:entity_properties", "entity": "this", "predicate": inline}]);
+    for player in [inline, listed] {
+        let bred = json!({"player": player, "parent": {"minecraft:entity_type": "minecraft:donkey"},
+            "child": {"minecraft:entity_type": "minecraft:mule"}});
+        let breed = |me, child| bred_animals(&bred, me, [&horse, &donkey], child, &Flat);
+        assert!(breed(&sneaking, Some(&mule)), "the parents in either order");
+        assert!(!breed(&standing, Some(&mule)));
+        assert!(!breed(&sneaking, None), "a child was asked for");
+
+        let travel = json!({"player": player, "to": "the_nether"});
+        let go = |me, to| changed_dimension(&travel, me, "minecraft:overworld", to, &Flat);
+        assert!(go(&sneaking, "minecraft:the_nether"));
+        assert!(!go(&standing, "minecraft:the_nether"));
+        assert!(!go(&sneaking, "minecraft:the_end"));
+
+        let torch = ItemView {
+            id: "minecraft:torch".into(),
+            count: 1,
+            ..Default::default()
+        };
+        let place = json!({"player": player, "location": [
+            {"condition": "minecraft:match_tool", "predicate": {"items": "minecraft:torch"}}]});
+        let put = |me, tool| used_on_block(&place, me, [4, 64, 4], tool, &Flat);
+        assert!(put(&sneaking, Some(&torch)));
+        assert!(!put(&standing, Some(&torch)));
+        assert!(!put(&sneaking, None), "the tool is tested too");
+
+        let unlock = json!({"player": player, "recipes": "stick"});
+        assert!(recipe_unlocked(
+            &unlock,
+            &sneaking,
+            "minecraft:stick",
+            &Flat
+        ));
+        assert!(!recipe_unlocked(
+            &unlock,
+            &standing,
+            "minecraft:stick",
+            &Flat
+        ));
+        assert!(!recipe_unlocked(&unlock, &sneaking, "minecraft:bow", &Flat));
+    }
+    let any = json!({});
+    assert!(bred_animals(
+        &any,
+        &standing,
+        [&horse, &donkey],
+        None,
+        &Flat
+    ));
+    assert!(changed_dimension(
+        &any,
+        &standing,
+        "minecraft:the_end",
+        "minecraft:overworld",
+        &Flat
+    ));
+    for list in [json!([null]), json!(["minecraft:bow", null])] {
+        let malformed = json!({"recipes": list});
+        assert!(!recipe_unlocked(
+            &malformed,
+            &standing,
+            "minecraft:stick",
+            &Flat
+        ));
+    }
+    // `location` is seen from the block, eight blocks from the player's feet.
+    let far = json!({"location": {"minecraft:distance": {"absolute": {"min": 8.0}}}});
+    assert!(used_on_block(&far, &standing, [8, 0, 0], None, &Flat));
+    assert!(!used_on_block(&far, &standing, [0, 0, 0], None, &Flat));
+    assert!(
+        !recipe_unlocked(&any, &standing, "minecraft:stick", &Flat),
+        "`recipes` is required"
+    );
+}
+/// `RecipeCraftedTrigger.TriggerInstance.matches`, for a player's craft and a
+/// crafter's: a recipe id may leave out its namespace, and each `ingredients`
+/// entry needs a stack of its own among those used.
+#[test]
+fn a_recipe_crafted_criterion_tests_the_recipe_and_its_ingredients() {
+    let stack = |id: &str| ItemView {
+        id: id.into(),
+        count: 1,
+        ..Default::default()
+    };
+    let used = [stack("minecraft:oak_planks"), stack("minecraft:oak_planks")];
+    let test = |c: serde_json::Value| recipe_crafted(&c, "minecraft:stick", &used, &Flat);
+    let planks = json!({"items": "minecraft:oak_planks"});
+    let diamond = json!({"items": "minecraft:diamond"});
+    assert!(test(json!({})));
+    assert!(test(json!({"recipes": "minecraft:stick"})));
+    assert!(test(json!({"recipes": "stick"})));
+    assert!(test(
+        json!({"recipes": ["minecraft:crafter", "minecraft:stick"]})
+    ));
+    assert!(!test(json!({"recipes": ["minecraft:crafter"]})));
+    assert!(test(
+        json!({"recipes": "minecraft:stick", "ingredients": [planks, planks]})
+    ));
+    assert!(!test(
+        json!({"recipes": "minecraft:stick", "ingredients": [diamond]})
+    ));
+    assert!(
+        !test(json!({"ingredients": [planks, planks, planks]})),
+        "only two were used"
     );
 }
 /// `LockCode.canUnlock` for a chest with
@@ -532,6 +802,253 @@ fn item_predicate_reads_bare_component_keys() {
     // The potion is a registry id too.
     let bare = serde_json::json!({"components": {"minecraft:potion_contents": "swiftness"}});
     assert!(item(&bare, &potion, &Flat));
+}
+/// `JukeboxPlayablePredicate`: "Sound of Music"
+/// (`adventure/play_jukebox_in_meadows`) tests its tool with only
+/// `{"predicates": {"minecraft:jukebox_playable": {}}}`, so a stack without the
+/// component must fail. The predicate used to be skipped, which let any item
+/// used on a meadow jukebox count.
+#[test]
+fn jukebox_playable_predicate_needs_the_component_and_its_song() {
+    let tag = |v: serde_json::Value| Some(crate::scoreboard::json_to_tag(&v));
+    let any = serde_json::json!({"predicates": {"minecraft:jukebox_playable": {}}});
+    let song =
+        |v: serde_json::Value| serde_json::json!({"predicates": {"jukebox_playable": {"song": v}}});
+    let cat = song("cat".into());
+    let thirteen = song("minecraft:13".into());
+    let either = song(serde_json::json!(["minecraft:13", "minecraft:cat"]));
+
+    let disc = ItemView {
+        id: "minecraft:music_disc_cat".into(),
+        count: 1,
+        prototype: tag(serde_json::json!({"minecraft:jukebox_playable": "minecraft:cat"})),
+        ..Default::default()
+    };
+    assert!(
+        item(&any, &disc, &Flat),
+        "a disc has the component by default"
+    );
+    assert!(item(&cat, &disc, &Flat));
+    assert!(item(&either, &disc, &Flat));
+    assert!(!item(&thirteen, &disc, &Flat), "cat is not 13");
+    let tagged = song("#example:music".into());
+    assert!(item(&tagged, &disc, &Flat), "cat is in the tag");
+
+    let stick = ItemView {
+        id: "minecraft:stick".into(),
+        count: 1,
+        prototype: tag(serde_json::json!({"minecraft:max_stack_size": 64})),
+        ..Default::default()
+    };
+    assert!(
+        !item(&any, &stick, &Flat),
+        "a stick has no jukebox_playable"
+    );
+
+    let removed = ItemView {
+        components: tag(serde_json::json!({"!minecraft:jukebox_playable": {}})),
+        ..disc.clone()
+    };
+    assert!(
+        !item(&any, &removed, &Flat),
+        "the patch takes the default away"
+    );
+
+    let changed = ItemView {
+        components: tag(serde_json::json!({"minecraft:jukebox_playable": "minecraft:13"})),
+        ..disc
+    };
+    assert!(
+        item(&thirteen, &changed, &Flat),
+        "the stack's own song wins"
+    );
+    assert!(!item(&cat, &changed, &Flat));
+    assert!(!item(&tagged, &changed, &Flat), "13 is not in the tag");
+
+    // An inline song has the component but no registry key.
+    let inline = ItemView {
+        components: tag(serde_json::json!({"minecraft:jukebox_playable": {
+            "sound_event": "minecraft:music_disc.cat",
+            "description": "Mine",
+            "length_in_seconds": 5.0,
+            "comparator_output": 1
+        }})),
+        ..stick
+    };
+    assert!(item(&any, &inline, &Flat));
+    assert!(!item(&cat, &inline, &Flat));
+}
+/// `ItemPredicate.test` checks every `DataComponentPredicate` it holds. These
+/// were skipped, so any stack passed them.
+#[test]
+fn item_predicates_test_books_fireworks_trims_and_containers() {
+    use serde_json::json;
+    let view = |id: &str, components: serde_json::Value| ItemView {
+        id: id.into(),
+        count: 1,
+        components: Some(crate::scoreboard::json_to_tag(&components)),
+        ..Default::default()
+    };
+    let book = view(
+        "minecraft:written_book",
+        json!({"minecraft:written_book_content": {
+            "title": {"raw": "Diary"}, "author": "Alex", "generation": 1,
+            "pages": [{"raw": "One"}]}}),
+    );
+    let rocket = view(
+        "minecraft:firework_rocket",
+        json!({"minecraft:fireworks": {"flight_duration": 2,
+            "explosions": [{"shape": "star", "has_trail": true}]}}),
+    );
+    let plate = view(
+        "minecraft:iron_chestplate",
+        json!({"minecraft:trim": {"material": "minecraft:gold", "pattern": "minecraft:coast"}}),
+    );
+    let barrel = view(
+        "minecraft:barrel",
+        json!({"minecraft:container": [
+            {"slot": 0, "item": {"id": "minecraft:diamond", "count": 3}}]}),
+    );
+    let cases = [
+        (
+            &book,
+            "written_book_content",
+            json!({"title": "Diary"}),
+            json!({"title": "Notes"}),
+        ),
+        (
+            &book,
+            "written_book_content",
+            json!({"generation": {"max": 1}}),
+            json!({"generation": 0}),
+        ),
+        (
+            &book,
+            "written_book_content",
+            json!({"pages": {"contains": ["One"]}}),
+            json!({"pages": {"contains": ["Two"]}}),
+        ),
+        (
+            &rocket,
+            "fireworks",
+            json!({"flight_duration": 2}),
+            json!({"flight_duration": {"min": 3}}),
+        ),
+        (
+            &rocket,
+            "fireworks",
+            json!({"explosions": {"contains": [{"shape": "star"}]}}),
+            json!({"explosions": {"contains": [{"shape": "burst"}]}}),
+        ),
+        (
+            &plate,
+            "trim",
+            json!({"material": "gold"}),
+            json!({"material": "minecraft:iron"}),
+        ),
+        (
+            &barrel,
+            "container",
+            json!({"items": {"contains": [{"items": "minecraft:diamond", "count": {"min": 3}}]}}),
+            json!({"items": {"contains": [{"items": "minecraft:diamond", "count": {"min": 4}}]}}),
+        ),
+    ];
+    let stick = view("minecraft:stick", json!({}));
+    for (stack, kind, yes, no) in cases {
+        let test = |p: &serde_json::Value, it| item(&json!({"predicates": {kind: p}}), it, &Flat);
+        assert!(test(&yes, stack), "{kind} {yes} should match");
+        assert!(!test(&no, stack), "{kind} {no} should not match");
+        assert!(!test(&yes, &stick), "a stick has no {kind}");
+    }
+}
+#[test]
+fn potion_contents_only_normalizes_the_potion_holder() {
+    use serde_json::json;
+    let matches = |want, have| {
+        same_component(
+            "minecraft:potion_contents",
+            &crate::scoreboard::json_to_tag(&want),
+            &crate::scoreboard::json_to_tag(&have),
+        )
+    };
+    let swift = json!({"potion":"minecraft:swiftness"});
+    for want in [
+        json!("swiftness"),
+        json!("minecraft:swiftness"),
+        json!({"potion":"swiftness"}),
+    ] {
+        assert!(matches(want.clone(), swift.clone()));
+        assert!(matches(swift.clone(), want));
+    }
+    assert!(!matches(json!("poison"), swift.clone()));
+    let named = json!({"potion":"swiftness","custom_name":"swift"});
+    assert!(!matches(named.clone(), swift));
+    assert!(!matches(
+        named,
+        json!({"potion":"swiftness","custom_name":"minecraft:swift"})
+    ));
+}
+
+/// An unpatched rocket holds its item's default fireworks, whose numbers are as
+/// the data file wrote them; naming every field still equals them.
+#[test]
+fn a_default_rocket_equals_its_fireworks_written_in_full() {
+    use serde_json::json;
+    let want = |flight: i32| {
+        json!({"items": "minecraft:firework_rocket", "components": {
+            "minecraft:fireworks": {"flight_duration": flight, "explosions": []}}})
+    };
+    let rocket = ItemView {
+        id: "minecraft:firework_rocket".into(),
+        count: 1,
+        prototype: Flat.item_prototype("minecraft:firework_rocket"),
+        ..Default::default()
+    };
+    assert!(item(&want(1), &rocket, &Flat));
+    assert!(!item(&want(2), &rocket, &Flat));
+
+    let barrel = ItemView {
+        id: "minecraft:barrel".into(),
+        count: 1,
+        components: Some(crate::scoreboard::json_to_tag(
+            &json!({"minecraft:container": [
+            {"slot": 0, "item": {"id": "minecraft:firework_rocket", "count": 1}}]}),
+        )),
+        ..Default::default()
+    };
+    let holds = |flight| {
+        json!({"predicates": {"minecraft:container": {
+            "items": {"contains": [want(flight)]}}}})
+    };
+    assert!(item(&holds(1), &barrel, &Flat));
+    assert!(!item(&holds(2), &barrel, &Flat));
+}
+/// `DamagePredicate.matches`: the stack needs the damage component, and
+/// `durability` is what is left of `max_damage`.
+#[test]
+fn item_damage_predicate_reads_durability_and_needs_the_component() {
+    use serde_json::json;
+    let view = |components, prototype| ItemView {
+        id: "minecraft:iron_sword".into(),
+        count: 1,
+        components: Some(crate::scoreboard::json_to_tag(&components)),
+        prototype: Some(crate::scoreboard::json_to_tag(&prototype)),
+        ..Default::default()
+    };
+    let sword = json!({"minecraft:max_damage": 250, "minecraft:damage": 0});
+    let new = view(json!({}), sword.clone());
+    let worn = view(json!({"minecraft:damage": 200}), sword);
+    let stone = view(json!({}), json!({"minecraft:max_stack_size": 64}));
+    let test = |p: serde_json::Value, it| item(&json!({"predicates": {"damage": p}}), it, &Flat);
+    assert!(test(json!({"durability": 250}), &new));
+    assert!(test(json!({"durability": {"max": 50}}), &worn));
+    assert!(!test(json!({"durability": {"max": 49}}), &worn));
+    assert!(test(json!({"damage": 0}), &new));
+    assert!(!test(json!({"damage": {"min": 1}}), &new));
+    assert!(
+        !test(json!({"damage": {"max": 3}}), &stone),
+        "stone takes no damage"
+    );
 }
 /// `PassengerPredicate.matches`: ride_a_boat_with_a_goat's vehicle holds a goat.
 #[test]
@@ -2133,6 +2650,53 @@ fn player_facts_are_asked_by_the_triggers_that_name_them() {
     assert_eq!(tree.player_facts_asked("minecraft:recipe_unlocked"), none);
     assert_eq!(tree.player_facts_asked("minecraft:using_item"), none);
 }
+/// A `player` that names a predicate file by its bare id, alone, in a list or
+/// inverted, may ask anything of the player: nothing it reads is left out.
+#[test]
+fn a_player_condition_naming_a_predicate_file_asks_for_everything() {
+    let criterion = |trigger: &str, player: Value| json!({"criteria": {"c": {"trigger": trigger, "conditions": {"player": player}}}});
+    let mut tree = tree_of(&[
+        (
+            "pack:a",
+            criterion("minecraft:bred_animals", json!("pack:p")),
+        ),
+        (
+            "pack:b",
+            criterion("minecraft:changed_dimension", json!(["pack:p"])),
+        ),
+        (
+            "pack:c",
+            criterion(
+                "minecraft:placed_block",
+                json!({"condition": "minecraft:inverted", "term": "pack:p"}),
+            ),
+        ),
+        (
+            "pack:d",
+            criterion(
+                "minecraft:using_item",
+                json!({"minecraft:flags": {"is_sneaking": true}}),
+            ),
+        ),
+    ]);
+    tree.index_looking_at();
+    tree.index_nbt();
+    tree.index_slots();
+    for named in ["bred_animals", "changed_dimension", "placed_block"] {
+        let trigger = format!("minecraft:{named}");
+        assert_eq!(
+            tree.player_facts_asked(&trigger),
+            FactsAsked::ALL,
+            "{named}"
+        );
+        assert!(tree.may_look(&trigger), "{named}");
+        assert!(tree.may_test_nbt(&trigger), "{named}");
+        assert!(tree.may_test_slots(&trigger), "{named}");
+    }
+    let inline = "minecraft:using_item";
+    assert_eq!(tree.player_facts_asked(inline), FactsAsked::default());
+    assert!(!tree.may_look(inline) && !tree.may_test_nbt(inline) && !tree.may_test_slots(inline));
+}
 #[test]
 fn a_command_predicate_asks_only_the_player_facts_it_names() {
     let player = |p: Value| {
@@ -2531,6 +3095,108 @@ mod movement_model_tests {
         };
         assert!(entity(&p, &view, &super::Flat, [0.0; 3]));
     }
+
+    #[test]
+    fn distance_reads_float_diffs() {
+        // `DistancePredicate.matches`: `(float) (x0 - x1)`. 1.00000005 in
+        // f64 is past 1.0 but rounds to 1.0f32 (half the f32 spacing at 1
+        // is ~5.96e-8), so a max of 1.0 admits it; the f32 sums of squares
+        // carry the horizontal/absolute bounds the same way.
+        let a = [0.0; 3];
+        let b = [1.00000005, 0.0, 0.0];
+        for p in [
+            json!({"x": {"max": 1.0}}),
+            json!({"horizontal": {"max": 1.0}}),
+            json!({"absolute": {"max": 1.0}}),
+            json!({"y": {"max": 0.0}, "z": {"max": 0.0}}),
+        ] {
+            assert!(distance(&p, a, b), "{p}");
+        }
+        for p in [
+            json!({"x": {"max": 1.0}}),
+            json!({"horizontal": {"max": 1.0}}),
+            json!({"absolute": {"max": 1.0}}),
+        ] {
+            // Closer only by float rounding than the squared bound allows
+            // in the other direction: 1.5 stays past 1.0.
+            assert!(!distance(&p, a, [1.5, 0.0, 0.0]), "{p}");
+        }
+        assert!(!distance(&json!({"x": {"max": 0.9999999}}), a, b));
+        assert!(!distance(&json!({"horizontal": {"min": 1.5}}), a, b));
+        assert!(distance(
+            &json!({"x": {"max": 2.0}}),
+            a,
+            [2.0000001, 0.0, 0.0]
+        ));
+    }
+
+    #[test]
+    fn input_predicate_reads_every_held_input() {
+        // `InputPredicate.matches` against `getLastClientInput`: every
+        // listed field must equal the held one (`sneak` = `Input.shift`).
+        let view = EntityView {
+            kind: "minecraft:player".into(),
+            input: InputView {
+                forward: true,
+                left: true,
+                jump: true,
+                sprint: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let player = |input: Value| json!({"minecraft:type_specific/player": {"input": input}});
+        for input in [
+            json!({"forward": true}),
+            json!({"backward": false}),
+            json!({"left": true, "right": false}),
+            json!({"jump": true}),
+            json!({"sneak": false}),
+            json!({"sprint": true}),
+            json!({}),
+        ] {
+            assert!(
+                entity(&player(input.clone()), &view, &super::Flat, [0.0; 3]),
+                "{input}"
+            );
+        }
+        for input in [
+            json!({"forward": false}),
+            json!({"backward": true}),
+            json!({"left": false}),
+            json!({"right": true}),
+            json!({"jump": false}),
+            json!({"sneak": true}),
+            json!({"sprint": false}),
+        ] {
+            assert!(
+                !entity(&player(input.clone()), &view, &super::Flat, [0.0; 3]),
+                "{input}"
+            );
+        }
+
+        // `Input`'s flag bits (forward 1, backward 2, left 4, right 8,
+        // jump 16, shift 32, sprint 64) land on the matching fields.
+        assert_eq!(
+            InputView::from_flags(1 | 4 | 16 | 32),
+            InputView {
+                forward: true,
+                left: true,
+                jump: true,
+                shift: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            InputView::from_flags(2 | 8 | 64),
+            InputView {
+                backward: true,
+                right: true,
+                sprint: true,
+                ..Default::default()
+            }
+        );
+    }
 }
 
 #[test]
@@ -2769,4 +3435,63 @@ fn progress_done_and_counts_match_empty_and_partial_states() {
     assert!(progress.grant(&a.id, "c1", "2026-01-01"));
     assert!(progress.done(a));
     assert_eq!(progress.counts(a), (1, 1));
+}
+
+/// A chain of predicates naming each other, too long to walk, is refused, not followed.
+#[test]
+fn an_endless_predicate_chain_is_refused() {
+    struct Chain(BTreeMap<String, Value>);
+    impl World for Chain {
+        fn predicate(&self, id: &str) -> Option<&Value> {
+            self.0.get(id)
+        }
+        fn dimension(&self) -> &str {
+            unimplemented!()
+        }
+        fn weather(&self) -> (bool, bool) {
+            unimplemented!()
+        }
+        fn biome(&self, _: [i32; 3]) -> String {
+            unimplemented!()
+        }
+        fn structures(&self, _: [i32; 3]) -> Vec<String> {
+            unimplemented!()
+        }
+        fn block(&self, _: [i32; 3]) -> (String, BTreeMap<String, String>) {
+            unimplemented!()
+        }
+        fn fluid(&self, _: [i32; 3]) -> Option<String> {
+            unimplemented!()
+        }
+        fn can_see_sky(&self, _: [i32; 3]) -> bool {
+            unimplemented!()
+        }
+        fn light(&self, _: [i32; 3]) -> i32 {
+            unimplemented!()
+        }
+        fn smokey(&self, _: [i32; 3]) -> bool {
+            unimplemented!()
+        }
+        fn in_tag(&self, _: &str, _: &str, _: &str) -> bool {
+            unimplemented!()
+        }
+    }
+    let mut chain: BTreeMap<String, Value> = (0..100_000)
+        .map(|i| {
+            let next = Value::String(format!("minecraft:{}", i + 1));
+            (format!("minecraft:{i}"), next)
+        })
+        .collect();
+    let always = serde_json::json!({"condition": "minecraft:all_of", "terms": []});
+    chain.insert("minecraft:100000".into(), always);
+    let ctx = Entities {
+        this: None,
+        origin: [0.0; 3],
+        tool: None,
+        block_pos: None,
+    };
+    let world = Chain(chain);
+    let holds = |id: &str| conditions(&Value::String(id.into()), &ctx, &world);
+    assert!(holds("minecraft:99900"));
+    assert!(!holds("minecraft:0"));
 }

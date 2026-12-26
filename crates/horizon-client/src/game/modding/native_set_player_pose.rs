@@ -80,6 +80,8 @@ impl Game<'_> {
         uuid: u128,
         partial: f32,
     ) -> Option<Box<anim::ModPose>> {
+        let id = render_id(m.id, who.local, self.own_entity_id());
+        let player_ref = self.player_handle_of(uuid, id)?;
         let (key, _) = render::body(m);
         let model = m.kind.layer(&key).unwrap_or(&m.kind.model);
         let mut poses = anim::Poses::pooled();
@@ -91,14 +93,15 @@ impl Game<'_> {
         let at_rest = read(&poses);
         let state = anim::state(m, partial);
         anim::setup_unposed(m, &state, &mut poses, &self.res.mob_data().animations);
-        let mut pose = PlayerBodyPose::new(at_rest, read(&poses));
-        let render = mob_render(m, render_id(m.id, who.local, self.own_entity_id()), partial);
-        self.native_set_player_pose(&render, who, uuid, &mut pose);
+        let mut pose = PlayerBodyPose::from_model(at_rest, read(&poses));
+        let render = mob_render(m, id, partial);
+        self.native_set_player_pose(&render, who, player_ref, &mut pose);
         if pose.is_empty() {
             return None;
         }
         Some(Box::new(anim::ModPose {
-            parts: mod_api::POSABLE_PARTS.map(|part| {
+            parts: std::array::from_fn(|i| {
+                let part = mod_api::POSABLE_PARTS[i];
                 pose.is_set(part)
                     .then(|| pose.get(part))
                     .flatten()
@@ -109,7 +112,9 @@ impl Game<'_> {
                         ]
                     })
             }),
-            bends: mod_api::BENDABLE_PARTS.map(|part| pose.bend(part).map(|(a, b)| [a, b])),
+            bends: std::array::from_fn(|i| {
+                pose.bend(mod_api::BENDABLE_PARTS[i]).map(|(a, b)| [a, b])
+            }),
             root: pose.root().map(|p| {
                 [
                     p.x, p.y, p.z, p.x_rot, p.y_rot, p.z_rot, p.x_scale, p.y_scale, p.z_scale,

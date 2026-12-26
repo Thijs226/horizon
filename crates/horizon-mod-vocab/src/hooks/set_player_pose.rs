@@ -5,8 +5,8 @@ pub trait Hooks {
     /// other player in the level and for this window's player, before any of them is drawn, and
     /// only while a mod listens. `player` is its render state at the frame's partial tick (its
     /// `partial` and `age` time an animation between ticks), `who` its profile name and whether it
-    /// is this window's own player, and `player_uuid` its profile's UUID, as the server knows the
-    /// player (`ServerPlayer::uuid`, what a mod's payloads name it by). `pose` holds the head, body, arms and legs at rest and as
+    /// is this window's own player, and `player_ref` its handle, whose `uuid()` is the one the server
+    /// knows the player by (what a mod's payloads name it by). `pose` holds the head, body, arms and legs at rest and as
     /// vanilla posed them this frame (a Horizon emote included); `pose.set(part, part_pose)` draws
     /// that part as the mod wants it this frame, `pose.set_bend(part, axis, angle)` bends an arm, a
     /// leg or the body at the elbow, knee or waist, `pose.set_root(part_pose)` moves, turns and

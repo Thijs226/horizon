@@ -61,9 +61,10 @@ impl Game<'_> {
             // running ticks count toward ticket expiry. No simulation or level tick hooks.
             if !self.tickets.player_spawn_tickets().is_empty() {
                 if running {
-                    let world = &self.world;
-                    self.tickets
-                        .tick_portal(|ticket| super::portal_ticket_can_expire(world, ticket));
+                    let (world, streaming) = (&self.world, &self.streaming);
+                    self.tickets.tick_portal(|ticket| {
+                        super::timed_ticket_can_expire(world, streaming, ticket)
+                    });
                 }
                 self.update_chunk_tickets();
             }
@@ -245,7 +246,9 @@ pub(in crate::game) mod tests {
             brand: "horizon".into(),
             sender,
             latency: std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0)),
-            address: "127.0.0.1:25565".parse().unwrap(),
+            // Nothing answers its pings or drains its queue: only the memory
+            // connection is sent chunks without that (`chunk_pacing_cap`).
+            address: horizon_client::lan::conn::MEMORY_ADDRESS,
             expected: false,
         };
         game.next_entity += 1;

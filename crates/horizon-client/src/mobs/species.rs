@@ -1105,7 +1105,9 @@ impl Def {
         let mut v = vec![base];
         let extra: &[&str] = match self.species {
             Species::Pig => &["pig_baby", "cold_pig"],
-            Species::Mannequin => &["player_slim"],
+            // The player's other models live on the mannequin's player type so CEM can reshape
+            // them: the cape and the two elytra layers.
+            Species::Mannequin => &["player_slim", "elytra", "elytra_baby"],
             Species::Cow => &[
                 "cow_baby",
                 "cold_cow",
@@ -1270,8 +1272,9 @@ impl Def {
             // WaterAnimal.handleAirSupply; Dolphin.handleAirSupply is empty.
             needs_water: (aquatic && s != S::Dolphin) || s == S::Nautilus,
             water_sensitive: matches!(s, S::Enderman | S::Blaze | S::SnowGolem | S::Strider),
+            // `Hoglin extends Animal`, though it is an `Enemy` too.
             animal: !matches!(s, S::Bat | S::SulfurCube | S::Mannequin)
-                && !self.hostile_class()
+                && (s == S::Hoglin || !self.hostile_class())
                 && !aquatic
                 && !matches!(
                     s,

@@ -3,6 +3,7 @@
 //! fluid slowdown and falling adjustment), fluid immersion heights, fall
 //! damage, fire and the walk animation.
 use super::{Mob, MobEvent, MobWorld};
+use crate::block_contact::{FallBreak, FallCell};
 use crate::health::DamageLevel;
 use crate::{blocks::Fluid, collisions::SceneCollisions};
 use horizon_core::jmath::Floor;
@@ -15,7 +16,7 @@ use horizon_world::native_load_context::{LoopContext, LoopSide};
 use horizon_world::{
     block_landing::LandingEntityKind,
     entity_fluid::{CurrentAccumulator, CurrentTarget},
-    entity_move::MoverType,
+    entity_move::{MovementRecord, MoverType},
     fluid::{FluidKind, FluidState},
     fluid_flow::FluidFlowWorld,
     move_gate::MoveGate,
@@ -111,6 +112,9 @@ pub struct Fluids {
     pub in_lava: bool,
     pub eye_in_water: bool,
     pub eye_in_lava: bool,
+    /// `EntityFluidInteraction.Tracker.touchedWhileMoving` for water: a move since the last
+    /// `update_fluids` passed through some, however shallow.
+    pub touched_water: bool,
 }
 impl Fluids {
     /// No water or lava in the box, and no boat interaction: the dry state
@@ -721,13 +725,16 @@ impl Mob {
             }
         }
     }
-    /// `AgeableMob.isBaby`: `canBeABaby() && getAge() < 0`. The age alone is
-    /// not enough — a frog, a parrot, a zombie nautilus, a camel husk, a slime,
-    /// a magma cube, a piglin brute, a tadpole, or anything that is not an
-    /// `AgeableMob` at all is an adult whatever `Age` says, so its box, voice,
-    /// breeding, growth, drops and goals stay an adult's.
+    /// `AgeableMob.isBaby`: `canBeABaby() && getAge() < 0`, or a content type
+    /// with `baby: true`, which is always a baby whatever its age. The age
+    /// alone is not enough — a frog, a parrot, a zombie nautilus, a camel
+    /// husk, a slime, a magma cube, a piglin brute, a tadpole, or anything that
+    /// is not an `AgeableMob` at all is an adult whatever `Age` says, so its
+    /// box, voice, breeding, growth, drops and goals stay an adult's — unless
+    /// the type is always a baby.
     pub fn is_baby(&self) -> bool {
-        self.extra.age < 0 && super::species::can_be_a_baby(self.kind.species)
+        self.kind.always_baby
+            || (self.extra.age < 0 && super::species::can_be_a_baby(self.kind.species))
     }
     pub fn fluid_jump_threshold(&self) -> f64 {
         // Breeze.getFluidJumpThreshold: its eye height.
@@ -837,7 +844,7 @@ impl Mob {
                 && s.bounds.intersects(area)
                 && !self.passenger_of_same_vehicle(s.id, s.vehicle)
         };
-        match w.others_solid {
+        let mut boxes: Vec<Aabb> = match w.others_solid {
             Some(slots) => slots
                 .iter()
                 .map(|&i| &w.others[i as usize])
@@ -845,7 +852,16 @@ impl Mob {
                 .map(|s| s.bounds)
                 .collect(),
             None => w.others.iter().filter(blocks).map(|s| s.bounds).collect(),
+        };
+        for &(id, vehicle, bounds) in w.solid_entities {
+            if id != self.id
+                && bounds.intersects(area)
+                && !self.passenger_of_same_vehicle(id, vehicle)
+            {
+                boxes.push(bounds);
+            }
         }
+        boxes
     }
     /// `Entity.isPassengerOfSameVehicle` toward the entity `id` riding
     /// `vehicle`: one rides the other, or both ride the same one.
@@ -894,7 +910,11 @@ impl Mob {
         let scene = SceneCollisions {
             world: w.world,
             binding: w.collision,
-            subject: Some(self.collision_subject()),
+            subject: Some(self.collision_subject().with_walkable(
+                w.loop_context,
+                self.id,
+                crate::motion::powder_snow_walkable,
+            )),
         };
         // Entity.collide: the world border's walls stop the mob too, and so
         // do the entities it may not pass through.
@@ -954,6 +974,16 @@ impl Mob {
         // this move's recorded position difference (`fall_dy` above), as
         // `applyEffectsFromBlocks` sums the tick's `Movement` records.
         let fall_moved = Vec3::new(moved.x, fall_dy, moved.z);
+        if self.fall_distance > 0.0 || fall_dy < 0.0 {
+            self.break_fall(
+                w,
+                MovementRecord {
+                    from,
+                    to: self.position,
+                    original: Some(wanted),
+                },
+            );
+        }
         self.check_fall_damage(w, level, fall_moved, events);
         self.restitute_movement(w, level, wanted, moved);
         self.movement_emission(w, moved, events);
@@ -1149,6 +1179,76 @@ impl Mob {
         self.movement_emission(w, movement, events);
         self.position = before;
     }
+    /// `LivingEntity.setIgnoreFallDamageFromCurrentImpulse`: waive fall
+    /// damage from the current impulse (a mace smash), credited only below
+    /// `impact` for the grace the context keeps (40 ticks, counted down in
+    /// the tick beside `base_tick`).
+    pub(super) fn set_ignore_fall_damage(&mut self, ignore: bool, impact: Option<Vec3>) {
+        if ignore {
+            self.impulse_grace_time = self.impulse_grace_time.max(40);
+            self.impulse_impact_pos = impact;
+        } else {
+            self.impulse_grace_time = 0;
+        }
+    }
+    /// `LivingEntity.resetCurrentImpulseContext`.
+    pub(super) fn reset_impulse(&mut self) {
+        self.impulse_grace_time = 0;
+        self.impulse_impact_pos = None;
+    }
+    /// `LivingEntity.tryResetCurrentImpulseContext`: the context ends once
+    /// its grace has run out.
+    pub(super) fn try_reset_impulse(&mut self) {
+        if self.impulse_grace_time == 0 {
+            self.reset_impulse();
+        }
+    }
+    /// Whether a fall waiver is in force (`isIgnoringFallDamageFromCurrentImpulse`).
+    pub(super) fn is_ignoring_fall_damage(&self) -> bool {
+        self.impulse_impact_pos.is_some()
+    }
+    /// Take back an impulse context recorded for a blow that turned out not
+    /// to land (`MaceItem.hurtEnemy` runs only inside `wasHurt`, which the
+    /// tick cannot know), restoring the context that stood before the blow:
+    /// only if the recorded one still stands, so a landing that already
+    /// ended it keeps it ended.
+    pub fn restore_impulse(&mut self, recorded: Vec3, prev: Option<Vec3>, prev_grace: i32) {
+        if self.impulse_impact_pos == Some(recorded) {
+            self.impulse_impact_pos = prev;
+            self.impulse_grace_time = prev_grace;
+        }
+    }
+    /// The part of `Entity.checkInsideBlocks` the fall check waits for: a resetting block the
+    /// move's centre passes through (`Entity.onInsideBlock`) and water its box touches
+    /// (`visitedFluidDuringMovement`). The rest of the walk is `effects_from_blocks`.
+    fn break_fall(&mut self, w: &MobWorld, movement: MovementRecord) {
+        let resetting = w.block_tags.get("minecraft:fall_damage_resetting");
+        let resets = |state| resetting.is_some_and(|tag| tag.contains(&*w.facts.get(state).name));
+        let (lo, hi) = crate::block_contact::swept_cells(
+            self.bounds_at(movement.from),
+            self.bounds_at(movement.to),
+        );
+        if !crate::block_contact::may_hold_near(w.world, lo, hi, |state| {
+            w.facts.get(state).fluid == Fluid::Water || resets(state)
+        }) {
+            return;
+        }
+        let broken = FallBreak::along(
+            movement,
+            |at| self.bounds_at(at),
+            |at| {
+                let (fluid, height) = w.fluid_height(at.x, at.y, at.z);
+                FallCell {
+                    resets: resets(w.world.block(at.x, at.y, at.z)),
+                    water: (fluid == Fluid::Water).then(|| FallCell::fluid_box(at, height as f32)),
+                }
+            },
+        );
+        if broken.reset {
+            self.fall_distance = 0.0;
+        }
+        self.fluids.touched_water |= broken.water;
+    }
     /// `Entity.updateFallDistanceAndCheckFallDamage(moved.y, onGround, …)`
     /// dispatching to the species' `checkFallDamage`: the drop accumulates
     /// in double and scales by the fluids multiplier (water 0, lava 0.5)
@@ -1161,13 +1261,14 @@ impl Mob {
         events: &mut Vec<MobEvent>,
     ) {
         // 26.4 `Entity.updateFallDistanceAndCheckFallDamage` reads the
-        // tick-start fluid interaction state; fluids are not recomputed
-        // after the move (that recomputation, and its splash, moved to
-        // the tick's `updateFluidInteraction`).
+        // tick-start fluid interaction state and the water the move itself
+        // touched (`break_fall`); fluids are not recomputed after the move
+        // (that recomputation, and its splash, moved to the tick's
+        // `updateFluidInteraction`).
         if moved.y < 0.0 {
             self.fall_distance -= moved.y;
         }
-        self.fall_distance *= if self.fluids.in_water {
+        self.fall_distance *= if self.fluids.in_water || self.fluids.touched_water {
             0.0
         } else if self.fluids.in_lava {
             0.5
@@ -1724,9 +1825,24 @@ impl Mob {
         // AbstractHorse.causeFallDamage hurts the horse first and passes the fall
         // on to its riders only when it was hurt.
         let horse = super::equine::is_equine(self.species());
+        // The impulse context caps the fall: only the part below the impact
+        // point counts, a landing at or below it ends the context at once,
+        // and past the grace the context is dropped before the fall counts
+        // whole (`LivingEntity.causeFallDamage`).
+        let mut distance = distance;
+        if let Some(impact) = self.impulse_impact_pos {
+            let below = impact.y - self.position.y;
+            if distance > below {
+                distance = below;
+            }
+            if distance <= 0.0 {
+                self.reset_impulse();
+            } else {
+                self.try_reset_impulse();
+            }
+        }
         // `Block.fallOn` is told the fall as it was before the mods' changes.
         let landed = distance;
-        let mut distance = distance;
         let mut modifier = modifier;
         if !horse {
             let mut cancel = false;
@@ -1764,6 +1880,9 @@ impl Mob {
             self.fall_to_passengers(distance, modifier, events);
         }
         if damage > 0.0 {
+            // A fall that hurt ends the impulse context, as a landing at or
+            // below the impact point does above.
+            self.reset_impulse();
             // Llama.causeFallDamage: shorter damaging falls play the block
             // sound but do not hurt the llama or its riders.
             if super::llama::is_llama(self.species()) && distance < 6.0 {
@@ -2308,8 +2427,7 @@ impl Mob {
         // in the water than its jump threshold rises 0.04 a tick, which is
         // what keeps a ridden horse and its rider afloat.
         if (self.rider.is_some() || self.extra.rider.is_some())
-            && w.data
-                .entity_has("minecraft:can_float_while_ridden", &self.kind.id)
+            && w.entity_type_is("minecraft:can_float_while_ridden", &self.kind.id)
             && self.fluids.water > self.fluid_jump_threshold()
         {
             self.velocity.y += f64::from(0.04_f32);
@@ -3023,8 +3141,6 @@ mod tests {
         assert_eq!(eye_probe_cell(previous, position, eye, 0.0), [0, 65, 0]);
         assert_eq!(eye_probe_cell(previous, position, eye, 0.5), [1, 65, 0]);
         assert_eq!(eye_probe_cell(previous, position, eye, 1.0), [1, 65, 0]);
-        // The old probe was the tick's own position on every frame.
-        assert_eq!(position.x.floor_i32(), 1);
         // Falling a block: the eye is at 71.62 at the start of the frame and
         // 70.62 at its end.
         let (previous, position) = (Vec3::new(0.5, 70.0, 0.5), Vec3::new(0.5, 69.0, 0.5));
@@ -3195,6 +3311,33 @@ mod tests {
         assert!(
             (lift - f64::from(0.04_f32)).abs() < 1.0e-9,
             "a ridden horse gains 0.04 a tick, got {lift}"
+        );
+        let packed_tags = std::collections::HashMap::from([(
+            "minecraft:can_float_while_ridden".to_owned(),
+            std::collections::HashSet::from(["minecraft:pig".to_owned()]),
+        )]);
+        let packed = MobWorld {
+            entity_tags: Some(&packed_tags),
+            ..w.clone()
+        };
+        let pig_kind = std::sync::Arc::new(types.types["minecraft:pig"].clone());
+        let mut pig_float = |w: &MobWorld| {
+            let mut pig = Mob::new(2, pig_kind.clone(), Vec3::new(8.5, 64.0, 8.5), 0.0);
+            pig.rider = Some(super::super::equine::Rider::default());
+            pig.fluids.in_water = true;
+            pig.fluids.water = 1.0;
+            pig.travel(w, level, Vec3::ZERO, &mut Vec::new());
+            pig.velocity.y
+        };
+        let pig_sank = pig_float(&w);
+        let pig_floated = pig_float(&packed);
+        assert!(
+            pig_sank < 0.0,
+            "a ridden pig sinks with the game's own tag, got {pig_sank}"
+        );
+        assert!(
+            (pig_floated - pig_sank - f64::from(0.04_f32)).abs() < 1.0e-9,
+            "the pack's can_float_while_ridden lifts a ridden pig by 0.04"
         );
     }
 
@@ -4072,6 +4215,90 @@ mod tests {
         ));
         assert_eq!(custom.health, 10.0);
     }
+    /// The impulse waiver (`setIgnoreFallDamageFromCurrentImpulse`): a fall
+    /// counts only below the impact point while the grace runs, the whole
+    /// fall counts again once the grace has run out, and a landing at or
+    /// below the impact point ends the context. Safe fall distance 3.
+    #[test]
+    fn an_impulse_waiver_credits_only_the_fall_below_its_impact() {
+        use std::sync::Arc;
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        Arc::make_mut(&mut kind).id = "minecraft:pig".into();
+        let context = crate::test_resources::server_loop_context();
+        let mut test_level = crate::health::TestLevel::new(0);
+        let level = &mut test_level.level();
+        let mut events = Vec::new();
+        let mut fall = |m: &mut Mob, distance: f64, health: f32, events: &mut Vec<MobEvent>| {
+            m.health = health;
+            // Each fall is a fresh landing, not a hit inside the last one's
+            // hurt cooldown (which would eat the overlapping damage).
+            m.invulnerable = 0;
+            m.last_hurt = 0.0;
+            assert!(m.cause_fall_damage_at(
+                context,
+                level,
+                distance,
+                1.0,
+                events,
+                None,
+                super::super::DamageKind::Fall,
+            ));
+        };
+        // Within grace: a 15-block fall struck at y=10 credits 10 below it:
+        // floor(10 - 3) = 7 damage, and the hurt ends the context.
+        let mut waived = Mob::new(1, kind.clone(), Vec3::ZERO, 0.0);
+        waived.attrs.max_health = 30.0;
+        waived.set_ignore_fall_damage(true, Some(Vec3::new(0.0, 10.0, 0.0)));
+        assert_eq!(waived.impulse_grace_time, 40);
+        fall(&mut waived, 15.0, 30.0, &mut events);
+        assert_eq!(
+            waived.health, 23.0,
+            "only the credited 10 below the impact hurt"
+        );
+        assert_eq!(waived.impulse_impact_pos, None, "a hurting landing ends it");
+        // Past grace (the tick counted it down): vanilla still caps this
+        // fall at the impact point and drops the context in the same call,
+        // so the next fall counts whole: floor(15 - 3) = 12.
+        let mut expired = Mob::new(2, kind.clone(), Vec3::ZERO, 0.0);
+        expired.attrs.max_health = 30.0;
+        expired.set_ignore_fall_damage(true, Some(Vec3::new(0.0, 10.0, 0.0)));
+        expired.impulse_grace_time = 0;
+        fall(&mut expired, 15.0, 30.0, &mut events);
+        assert_eq!(
+            expired.health, 23.0,
+            "this fall is still capped at the impact"
+        );
+        assert_eq!(
+            expired.impulse_impact_pos, None,
+            "the expired context is dropped"
+        );
+        fall(&mut expired, 15.0, 23.0, &mut events);
+        assert_eq!(
+            expired.health, 11.0,
+            "the next fall counts whole past the grace"
+        );
+        // Landing at the impact point: nothing below it to credit, no hurt,
+        // and the context ends.
+        let mut landed = Mob::new(3, kind, Vec3::ZERO, 0.0);
+        landed.attrs.max_health = 30.0;
+        landed.health = 30.0;
+        landed.set_ignore_fall_damage(true, Some(Vec3::new(0.0, 0.0, 0.0)));
+        assert!(!landed.cause_fall_damage_at(
+            context,
+            level,
+            15.0,
+            1.0,
+            &mut events,
+            None,
+            super::super::DamageKind::Fall,
+        ));
+        assert_eq!(landed.health, 30.0);
+        assert_eq!(
+            landed.impulse_impact_pos, None,
+            "landing clears the context"
+        );
+        assert_eq!(landed.impulse_grace_time, 0);
+    }
 }
 
 #[path = "living/fluid_heights.rs"]
@@ -4082,6 +4309,8 @@ pub mod section_writes;
 mod size_answer_tests;
 pub mod teleports;
 
+#[cfg(test)]
+mod fall_break_tests;
 #[cfg(test)]
 mod farmland_event_tests;
 #[cfg(test)]
@@ -4114,3 +4343,82 @@ mod name_tag_nbt_tests;
 #[cfg(test)]
 #[path = "splash_sound_tests.rs"]
 mod splash_sound_tests;
+
+#[cfg(test)]
+mod solid_entity_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn mob_collides_with_solid_general_entity_and_skips_own_nested_passenger() {
+        let mut ran = false;
+        let mut blocked_x = 0.0;
+        let mut free_x = 0.0;
+        let mut carrier_x = 0.0;
+        crate::mobs::world::with_built_test_world(
+            &[],
+            |world, registry| {
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                for cx in -1..1 {
+                    for cz in -1..1 {
+                        world
+                            .chunks
+                            .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+                    }
+                }
+                for x in -4..4 {
+                    for z in -4..4 {
+                        world.set(x, 1, z, stone).unwrap();
+                    }
+                }
+            },
+            |w, types| {
+                ran = true;
+                let kind = Arc::new(types.types["minecraft:pig"].clone());
+                let box_ahead =
+                    Aabb::new(Vec3::new(1.375, 2.0, 0.375), Vec3::new(1.625, 2.375, 0.625));
+                let solid = [(42u32, None, box_ahead)];
+                let mut blocked_world = w.clone();
+                blocked_world.solid_entities = &solid;
+
+                let mut mob = Mob::new(1, Arc::clone(&kind), Vec3::new(0.5, 2.0, 0.5), 0.0);
+                mob.velocity = Vec3::new(1.5, 0.0, 0.0);
+                let mut events = Vec::new();
+                let mut test_level = crate::health::TestLevel::new(0);
+                let mut level = test_level.level();
+                let mut gate = MoveGate::default();
+                mob.do_move(&blocked_world, &mut level, &mut events, &mut gate);
+                blocked_x = mob.position.x;
+
+                let mut free_mob = Mob::new(2, Arc::clone(&kind), Vec3::new(0.5, 2.0, 0.5), 0.0);
+                free_mob.velocity = Vec3::new(1.5, 0.0, 0.0);
+                let mut gate = MoveGate::default();
+                free_mob.do_move(w, &mut level, &mut events, &mut gate);
+                free_x = free_mob.position.x;
+
+                // A collidable general entity riding this mob (directly or via an
+                // intermediate passenger, so its root vehicle is this mob's id)
+                // must not stop its own vehicle.
+                let nested_passenger = [(43u32, Some(3u32), box_ahead)];
+                let mut carrier_world = w.clone();
+                carrier_world.solid_entities = &nested_passenger;
+                let mut carrier = Mob::new(3, kind, Vec3::new(0.5, 2.0, 0.5), 0.0);
+                carrier.velocity = Vec3::new(1.5, 0.0, 0.0);
+                let mut gate = MoveGate::default();
+                carrier.do_move(&carrier_world, &mut level, &mut events, &mut gate);
+                carrier_x = carrier.position.x;
+            },
+        );
+        if !ran {
+            return;
+        }
+        assert!(
+            blocked_x < free_x - 0.5,
+            "collidable general entity should stop a moving mob (blocked_x={blocked_x}, free_x={free_x})"
+        );
+        assert!(
+            (carrier_x - free_x).abs() < 1.0e-6,
+            "a mob must not collide with its own indirect collidable passenger (carrier_x={carrier_x}, free_x={free_x})"
+        );
+    }
+}

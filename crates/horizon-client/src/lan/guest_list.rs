@@ -351,28 +351,30 @@ impl GuestList {
 
     /// Borrow only the tracker and its read-only view inputs for a tracking pass.
     /// The predicate cannot mutate indexed keys, and no whole mutable guest escapes.
+    ///
+    /// `outs`, and `gone` when `recording`, are given one row per `visible` guest here, in the
+    /// guests' order: a caller that sized them by another rule would hand one client's packets to
+    /// another. After them come the clients that view level `views.0` from another
+    /// (arismoko/horizon#3716, `viewed_levels::entities`), each with its view's tracker, chunks and areas and
+    /// one of `views.1` (`Hub::view_outs`).
     pub(super) fn tracking_viewers<'a>(
         &'a mut self,
         visible: impl Fn(&Guest) -> bool,
-        outputs: impl IntoIterator<Item = (&'a mut Vec<super::Body>, Option<&'a mut Vec<[f64; 3]>>)>,
-        take_moved: bool,
-    ) -> Vec<super::entity::Viewer<'a>> {
-        self.tracking_viewers_and_views(visible, outputs, take_moved, ("", &mut []))
-    }
-
-    /// [`Self::tracking_viewers`], then the clients that view level `views.0` from another
-    /// (arismoko/horizon#3716, `viewed_levels::entities`), each with its view's tracker, chunks and areas and
-    /// one of `views.1`, in the guests' order.
-    pub(super) fn tracking_viewers_and_views<'a>(
-        &'a mut self,
-        visible: impl Fn(&Guest) -> bool,
-        outputs: impl IntoIterator<Item = (&'a mut Vec<super::Body>, Option<&'a mut Vec<[f64; 3]>>)>,
+        outs: &'a mut Vec<Vec<super::Body>>,
+        (gone, recording): (&'a mut Vec<Vec<[f64; 3]>>, bool),
         take_moved: bool,
         (dimension, views): (&str, &'a mut [Vec<super::Body>]),
     ) -> Vec<super::entity::Viewer<'a>> {
         use super::viewed_levels::entities::tracks_view;
         let viewing = !views.is_empty();
-        let (mut outputs, mut views) = (outputs.into_iter(), views.iter_mut());
+        let count = self.rows.iter().filter(|g| visible(g)).count();
+        outs.resize_with(count, Vec::new);
+        gone.resize_with(count, Vec::new);
+        let mut outputs = outs
+            .iter_mut()
+            .zip(gone.iter_mut())
+            .map(|(out, gone)| (out, recording.then_some(gone)));
+        let mut views = views.iter_mut();
         let mut viewers = Vec::with_capacity(self.rows.len());
         for g in self.rows.iter_mut() {
             let (spectator, horizon, negotiated_general) =
@@ -381,9 +383,7 @@ impl GuestList {
             // client viewing the level from another is not sent it.
             let head_sync = visible(g) && g.negotiated_head_rotation_sync();
             let (chunks, sources, tracker, out, gone, moved) = if visible(g) {
-                let Some((out, gone)) = outputs.next() else {
-                    continue;
-                };
+                let (out, gone) = outputs.next().expect("one output per visible guest");
                 let moved = take_moved && std::mem::take(&mut g.moved);
                 (&g.sent_chunks, None, &mut g.tracker, out, gone, moved)
             } else if viewing && tracks_view(g, dimension) {

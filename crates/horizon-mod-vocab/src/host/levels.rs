@@ -96,6 +96,18 @@ pub trait LevelsBackend {
     /// holds).
     #[access(WorldOnly)]
     fn level_structures_at(&self, level: LevelRef, pos: [i32; 3]) -> Option<Vec<StructureAt>>;
+    /// Side: server.
+    /// The structure starts chunk `chunk` refers to (`LevelChunk.getAllReferences` and
+    /// `StructureManager.startsForStructure`), each once, with the chunk that owns the start and
+    /// its pieces as a save writes them. As `level_structures_at`, it loads no chunk and builds
+    /// no start. None on a client, for a stale level, for a chunk that isn't loaded and for one
+    /// whose references can't be resolved now (a start the generator no longer holds).
+    #[access(WorldOnly)]
+    fn level_structure_starts(
+        &self,
+        level: LevelRef,
+        chunk: [i32; 2],
+    ) -> Option<Vec<StructureStartAt>>;
     /// Side: both.
     /// The block entities in the box from `min` to `max`, maxima exclusive, in the chunks of it
     /// that are loaded (`LevelChunk.getBlockEntities` over those chunks; Paper's
@@ -759,12 +771,18 @@ pub trait LevelsBackend {
     fn level_dimension_shape(&self, level: LevelRef) -> Option<LevelDimensionShape>;
     /// Side: both.
     /// The level's dimension type (`Level.dimensionType()` and its gameplay attributes): coordinate
-    /// scale, ambient light, fixed time (and the time it holds, if it names one), infiniburn,
+    /// scale, ambient light, whether its time is fixed ([`Self::level_fixed_time`]), infiniburn,
     /// monster spawn light, sky and the gameplay switches a mod's `DimensionSettings` or a data
     /// pack sets. A level whose type neither gave
     /// fields for has the Overworld's. None for a stale handle; on a client, the level it shows.
     #[access(WorldOnly)]
     fn level_dimension_type(&self, level: LevelRef) -> Option<LevelDimensionType>;
+    /// Side: both.
+    /// The time of day the level holds still, in ticks, when its dimension type names one
+    /// (`Registrar::dimension_fixed_time`); every clock read of the level answers it. None for a
+    /// level whose clock runs and for a stale handle; on a client, for a level it doesn't show.
+    #[access(WorldOnly)]
+    fn level_fixed_time(&self, level: LevelRef) -> Option<i64>;
     /// Side: server.
     /// `Level.getSeaLevel`: 63 in the Overworld, 32 in the Nether, 0 in the End; for a level of the
     /// noise generator the `sea_level` of its noise settings (a data pack's too, when it replaces
@@ -1299,8 +1317,8 @@ pub trait LevelsBackendMut {
     /// scoped by (controller, owner, chunk), so two owners in one chunk, or
     /// two controllers, release separately. They are saved in
     /// `data/horizon/mod_chunk_tickets.dat` under the controller's id; when
-    /// the world loads, those of a controller no loaded mod registers are
-    /// discarded. False outside a mod's hook, for another mod's controller, on
+    /// the world loads, those of a controller no loaded mod registers stay
+    /// in the file and force nothing. False outside a mod's hook, for another mod's controller, on
     /// a client, for a chunk outside the world and for a level the server has
     /// not opened.
     #[access(WorldOnly)]

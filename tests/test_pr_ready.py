@@ -6,8 +6,10 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import shlex
+import socket
 import subprocess
 import sys
 import tempfile
@@ -254,6 +256,18 @@ class PrReadyTests(unittest.TestCase):
         self.assertEqual(popen.call_args.kwargs["env"]["CARGO_BUILD_JOBS"], "4")
         self.assertEqual(step.status, "pass")
 
+    def test_only_the_parity_step_may_build_the_daily_tests(self):
+        # The harnesses run daily tests of horizon-client; no other step does (crates/horizon-test-macros).
+        probe = "import os; print(os.getenv('HORIZON_SKIP_DAILY_TESTS'))"
+        runners = [lambda steps: pr_ready.run_windows(steps, False)]
+        if os.name != "nt":
+            runners.append(lambda steps: pr_ready.run_script(steps, "local", verbose=False))
+        for run in runners:
+            steps = [pr_ready.Step(name, shlex.join([sys.executable, "-c", probe]))
+                     for name in ("tests: horizon-client", "Parity")]
+            run(steps)
+            self.assertEqual([step.output.strip() for step in steps], ["1", "0"])
+
     def test_windows_cargo_tests_default_to_the_fixture_stack_size(self):
         probe = "import os; print(os.getenv('RUST_MIN_STACK'), os.getenv('HORIZON_TEST_RESOURCES'))"
         for supplied, expected in ((None, "16777216"), ("33554432", "33554432")):
@@ -305,7 +319,7 @@ class PrReadyTests(unittest.TestCase):
         self.assertTrue(pr_ready.launcher_rust("crates/horizon-theme/src/lib.rs"))
         self.assertTrue(pr_ready.launcher_rust("crates/horizon-system/src/lib.rs"))
         self.assertTrue(pr_ready.launcher_rust("crates/horizon-mod-api-gen/src/injection.rs"))
-        self.assertFalse(pr_ready.launcher_rust("launcher/links.json"))
+        self.assertTrue(pr_ready.launcher_rust("launcher/links.json"))
         self.assertFalse(pr_ready.launcher_rust("launcher/README.md"))
         self.assertFalse(pr_ready.launcher_rust("crates/horizon-client/src/game.rs"))
 
@@ -427,6 +441,223 @@ class PrReadyTests(unittest.TestCase):
         by_name = {step.name: step for step in steps}
         for name in ("launcher rustfmt", "launcher clippy", "launcher tests"):
             self.assertIsNone(by_name[name].skip)
+        self.assertIn("cargo test --locked --lib --bins --tests", by_name["launcher tests"].command)
+
+    def split_plan(self, changed, crates=PACKAGES, **options):
+        options = argparse.Namespace(**{**vars(args(quick=True)), "part": None, "list_parts": True, "merge": None, **options})
+        with mock.patch.object(pr_ready, "affected_here", return_value=[]):
+            return pr_ready.plan(options, "origin/main", changed, crates, LIBRARIES, DEPENDENCIES)
+
+    def test_every_check_belongs_to_exactly_one_part(self):
+        names = [name for part in pr_ready.PARTS.values() for name in part]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(sorted(step.name for step in self.split_plan({"Cargo.lock"})), sorted(names))
+
+    def test_the_split_tests_cover_each_selected_crate_once(self):
+        crates = {name: f"crates/{name}" for name in (
+            "horizon-client", "horizon-client-lib", "horizon-client-render", "horizon-mod-wasm", "cargo-horizon-mod",
+            "horizon-world")}
+        for changed, expected in (({"Cargo.lock"}, sorted(crates)),
+                                  ({"crates/horizon-world/src/lib.rs", "crates/horizon-client/src/game.rs"},
+                                   ["horizon-client", "horizon-world"])):
+            with self.subTest(changed=changed):
+                steps = {step.name: step for step in self.split_plan(changed, crates)}
+                tested = {name: re.findall(r"-p (\S+)", steps[name].command or "") for name in pr_ready.SPLIT_TESTS}
+                self.assertEqual(tested.pop("client integration tests"), ["horizon-client"])
+                self.assertEqual(sorted(sum(tested.values(), [])), expected)
+
+    def test_split_clippy_keeps_the_server_build(self):
+        steps = {step.name: step for step in self.split_plan({"crates/horizon-client/src/game.rs"})}
+        self.assertIn("--workspace --all-targets", steps["clippy"].command)
+        self.assertIn("--no-default-features", steps["server clippy"].command)
+        self.assertEqual({step.skip for step in self.split_plan({"docs/a.md"}) if "clippy" in step.name} & {None}, set())
+
+    def saved_parts(self, folder, changed, base="base", revision=("head", "", ""), changed_during_run=False, **options):
+        """Every part's results for these changed files, all passed."""
+        steps = self.split_plan(changed, **options)
+        for step in steps:
+            if step.status is None:
+                step.status, step.seconds, step.timings_lines = "pass", 5, ["slow unit"] if step.timings else []
+        for part in pr_ready.PARTS:
+            pr_ready.save_results(folder, part, base, revision, changed_during_run, 7,
+                                  [step for step in steps if pr_ready.part_of(step) == part])
+
+    def merged(self, folder, changed, revision=("head", "", ""), **options):
+        steps = self.split_plan(changed, **options)
+        due = {step.name for step in steps if step.status is None}
+        with contextlib.redirect_stderr(io.StringIO()):
+            pr_ready.merge_results(folder, "base", revision, steps)
+        return due, {step.name: step for step in steps}
+
+    def test_merging_fails_a_check_without_a_result(self):
+        changed = {"crates/horizon-client/src/game.rs"}
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            self.saved_parts(folder, changed)
+            saved = json.loads((folder / "clippy.json").read_text(encoding="utf-8"))
+            clippy = saved["steps"]["clippy"]
+            (folder / "clippy.json").unlink()
+            (folder / "python.json").write_text('{"part": "pyt', encoding="utf-8")
+            (folder / "unreadable.json").mkdir()
+            for name, broken in (("steps", {"steps": None}), ("fields", {"steps": {"clippy": {"status": "pass"}}}),
+                                 ("seconds", {"seconds": None}), ("machine", {"machine": "vm"}),
+                                 ("detail", {"steps": {"clippy": {**clippy, "detail": 1}}}),
+                                 ("status", {"steps": {"clippy": {**clippy, "status": "skip"}}}),
+                                 ("timings", {"steps": {"clippy": {**clippy, "timings": 1}}}),
+                                 ("timing lines", {"steps": {"clippy": {**clippy, "timings": [1]}}}),
+                                 ("datafix", {"steps": {"clippy": {**clippy, "datafix": "false"}}})):
+                (folder / f"broken-{name}.json").write_text(json.dumps({**saved, **broken}), encoding="utf-8")
+            _, steps = self.merged(folder, changed)
+        self.assertEqual({name for name, step in steps.items() if step.status == "fail"},
+                         {"clippy", "Python tests"})
+        self.assertEqual(steps["client unit tests"].status, "pass")
+
+    def test_merging_refuses_results_of_another_checkout(self):
+        changed = {"crates/horizon-client/src/game.rs"}
+        dirty = ("head", " M tools/pr_ready.py", "diff")
+        for saved, merging in (({"revision": ("old", "", "")}, {}), ({"base": "older base"}, {}), ({"revision": dirty}, {}),
+                               ({"changed_during_run": True}, {}), ({}, {"revision": dirty})):
+            with self.subTest(saved=saved, merging=merging), tempfile.TemporaryDirectory() as folder:
+                self.saved_parts(Path(folder), changed, **saved)
+                due, steps = self.merged(Path(folder), changed, **merging)
+                self.assertEqual({name for name, step in steps.items() if step.status == "fail"}, due)
+
+    def test_merging_keeps_a_parity_run_that_this_machine_can_only_list(self):
+        changed = {"crates/horizon-client/src/game.rs"}
+        for status in ("pass", "fail"):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as folder:
+                parity = pr_ready.Step("Parity", "python3 tools/parity.py --changed base")
+                parity.status, parity.detail = status, "1 affected"
+                pr_ready.save_results(Path(folder), "parity", "base", ("head", "", ""), False, 7, [parity])
+                _, steps = self.merged(Path(folder), changed)
+                self.assertEqual((steps["Parity"].status, steps["Parity"].detail),
+                                 (status, "1 affected; as selected on the machine that ran it"))
+
+    def test_merging_with_datafix_refuses_a_parity_run_without_it(self):
+        changed = {"crates/horizon-client/src/game.rs"}
+        for ran, status in ((False, "list"), (True, "pass")):
+            with self.subTest(ran=ran), tempfile.TemporaryDirectory() as folder:
+                parity = pr_ready.Step("Parity", "python3 tools/parity.py --changed base")
+                parity.status, parity.detail, parity.datafix_selected = "pass", "1 affected", ran
+                pr_ready.save_results(Path(folder), "parity", "base", ("head", "", ""), False, 7, [parity])
+                _, steps = self.merged(Path(folder), changed, datafix=True)
+                self.assertEqual(steps["Parity"].status, status)
+
+    def test_a_parity_failure_shows_where_this_machine_selects_no_harness(self):
+        for ran, expected in (("fail", ("fail", "1 failed; as selected on the machine that ran it")),
+                              ("pass", ("pass", "no harness affected"))):
+            with self.subTest(ran=ran), tempfile.TemporaryDirectory() as folder:
+                parity = pr_ready.Step("Parity", "python3 tools/parity.py --changed base")
+                parity.status, parity.detail = ran, "1 failed"
+                pr_ready.save_results(Path(folder), "parity", "base", ("head", "", ""), False, 7, [parity])
+                planned = pr_ready.Step("Parity")
+                planned.status, planned.detail = "pass", "no harness affected"
+                pr_ready.merge_results(Path(folder), "base", ("head", "", ""), [planned])
+                self.assertEqual((planned.status, planned.detail), expected)
+
+    def test_an_untouched_content_root_is_not_blamed_on_missing_data(self):
+        content = pr_ready.Step("content root tests", "cargo test", skip="content root untouched")
+        with mock.patch.object(pr_ready, "machine_facts",
+                               return_value={"gpu_tests_skipped": False, "prepared_data": False}):
+            block = pr_ready.block(args(), "origin/main", "abcdef123", [], {}, [content], "skip-release", 0, ("head", "", ""))
+        self.assertIn("data-backed tests not run: content root untouched", block)
+
+    def test_merging_refuses_a_result_for_other_crates(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.saved_parts(Path(folder), {"crates/horizon-world/src/lib.rs"})
+            _, steps = self.merged(Path(folder), {"crates/horizon-world/src/lib.rs", "crates/horizon-core/src/lib.rs"})
+        self.assertEqual(steps["other tests"].status, "fail")
+        self.assertEqual(steps["Python tests"].status, "pass")
+
+    def test_the_merged_block_describes_the_machines_that_ran_the_parts(self):
+        gpu, no_data = "| GPU tests | skipped", "data-backed tests not run: no prepared data here"
+
+        @contextlib.contextmanager
+        def machine(backend, prepared):
+            with tempfile.TemporaryDirectory() as resources, \
+                    patched_environment({"WGPU_BACKEND": backend, "HORIZON_TEST_RESOURCES": resources}), \
+                    mock.patch.object(pr_ready.sys, "platform", "linux"):
+                if prepared:
+                    (Path(resources) / "gameplay-facts.json").write_text("{}", encoding="utf-8")
+                yield
+        bare, full = ("dx12", False), ("vulkan", True)
+        for worker, merger, shown in ((bare, full, True), (full, bare, False)):
+            with self.subTest(worker=worker), tempfile.TemporaryDirectory() as folder:
+                with machine(*worker):
+                    self.saved_parts(Path(folder), {"Cargo.lock"})
+                with machine(*merger):
+                    _, steps = self.merged(Path(folder), {"Cargo.lock"})
+                    block = pr_ready.block(args(), "origin/main", "abcdef123", [], {}, list(steps.values()), "skip-release", 0,
+                                           ("head", "", ""))
+                self.assertEqual((gpu in block, no_data in block), (shown, shown), block)
+
+    def test_listing_the_parts_prints_only_json(self):
+        def noisy(_changed):
+            print("a note of the parity runner")
+            return []
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", ["pr_ready.py", "--base", "HEAD", "--list-parts"]), \
+                mock.patch.object(pr_ready.parity, "changed_files", return_value=set()), \
+                mock.patch.object(pr_ready, "affected_here", side_effect=noisy), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            pr_ready.main()
+        self.assertIn("rules", json.loads(out.getvalue()))
+
+    @unittest.skipIf(os.name == "nt", "--part needs a Unix shell")
+    def test_a_part_keeps_results_only_for_the_commit_it_checked(self):
+        clean, dirty, other = ("head", "", ""), ("head", " M a", "diff"), ("other", "", "")
+
+        def passes(steps, *_):
+            # The base by its commit, not by a name that can move to another one meanwhile.
+            self.assertNotIn("--base HEAD", " ".join(step.command or "" for step in steps))
+            for step in steps:
+                step.status = step.status or "pass"
+
+        def run(folder, *states):
+            with mock.patch.object(sys, "argv", ["pr_ready.py", "--base", "HEAD", "--part", "rules", "--results", folder]), \
+                    mock.patch.object(pr_ready, "revision_state", side_effect=states), \
+                    mock.patch.object(pr_ready.parity, "changed_files", return_value=set()), \
+                    mock.patch.object(pr_ready, "run_checks", side_effect=passes), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                pr_ready.main()
+            return json.loads((Path(folder) / "rules.json").read_text(encoding="utf-8"))["changed_during_run"]
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaises(SystemExit):
+                run(folder, dirty, clean)
+            self.assertEqual(os.listdir(folder), [])
+            self.assertFalse(run(folder, clean, clean))
+            self.assertTrue(run(folder, clean, other))
+            with mock.patch.object(pr_ready, "plan", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                run(folder, clean, clean)
+            self.assertEqual(os.listdir(folder), [])  # an interrupted retry leaves no old verdict
+
+    @unittest.skipIf(os.name == "nt", "--part needs a Unix shell")
+    def test_a_saved_result_does_not_point_at_the_old_rust_row(self):
+        def fails(steps, *_):
+            for step in steps:
+                step.status, step.detail = "fail", "failed"
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(sys, "argv", ["pr_ready.py", "--base", "HEAD", "--part", "clippy", "--results", folder]), \
+                mock.patch.object(pr_ready, "revision_state", return_value=("head", "", "")), \
+                mock.patch.object(pr_ready.parity, "changed_files", return_value={"Cargo.lock"}), \
+                mock.patch.object(pr_ready, "run_checks", side_effect=fails), \
+                mock.patch.object(pr_ready, "packages", return_value=(PACKAGES, LIBRARIES, DEPENDENCIES)), \
+                mock.patch.object(pr_ready, "old_rust", return_value="1.0 is old"), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            pr_ready.main()
+            saved = json.loads((Path(folder) / "clippy.json").read_text(encoding="utf-8"))["steps"]
+        self.assertEqual({step["detail"] for step in saved.values()}, {"failed"})
+        self.assertIn("| Rust | ⚠️ 1.0 is old |", out.getvalue())
+
+    def test_merging_keeps_the_parts_timings(self):
+        changed = {"crates/horizon-client/src/game.rs"}
+        with tempfile.TemporaryDirectory() as folder:
+            self.saved_parts(Path(folder), changed, timings=True)
+            _, steps = self.merged(Path(folder), changed, timings=True)
+            self.assertEqual(steps["clippy"].timings_lines, ["slow unit"])
+            _, steps = self.merged(Path(folder), changed)
+            self.assertEqual(steps["clippy"].status, "pass")
 
     @unittest.skipUnless(os.name == "nt", "the Windows runner's own jobs")
     def test_a_windows_check_ends_what_it_left_running(self):
@@ -440,7 +671,7 @@ class PrReadyTests(unittest.TestCase):
         self.assertEqual((step.status, step.output.strip()), ("pass", "left one"))
 
     @unittest.skipUnless(shutil.which("cargo"), "needs cargo")
-    def test_windows_launcher_checks_include_binary_tests(self):
+    def test_windows_launcher_checks_include_binary_and_integration_tests(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             launcher = root / "launcher"
@@ -449,7 +680,10 @@ class PrReadyTests(unittest.TestCase):
                 '[package]\nname = "launcher-check-fixture"\nversion = "0.1.0"\nedition = "2021"\n[workspace]\n')
             (launcher / "src/lib.rs").write_text('#[test]\nfn library_passes() {}\n')
             (launcher / "src/main.rs").write_text(
-                'fn main() {}\n#[test]\nfn binary_fails() { panic!("launcher binary test ran"); }\n')
+                'fn main() {}\n#[test]\nfn binary_passes() {}\n')
+            (launcher / "tests").mkdir()
+            (launcher / "tests/example.rs").write_text(
+                '#[test]\nfn integration_fails() { panic!("launcher integration test ran"); }\n')
             with mock.patch.object(pr_ready, "ROOT", root), \
                     patched_environment({"CARGO_TARGET_DIR": str(root / "target")}):
                 subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=launcher, check=True,
@@ -457,7 +691,8 @@ class PrReadyTests(unittest.TestCase):
                 step = pr_ready.Step("launcher tests", "cargo test --locked --lib --bins")
                 pr_ready.run_windows([step], verbose=False)
             self.assertEqual(step.status, "fail")
-            self.assertIn("launcher binary test ran", step.output)
+            self.assertIn("test binary_passes ... ok", step.output)
+            self.assertIn("launcher integration test ran", step.output)
 
     @unittest.skipUnless(shutil.which("cargo"), "needs cargo")
     def test_windows_launcher_tests_run_in_a_scratch_home_that_goes_afterwards(self):
@@ -667,6 +902,23 @@ class PrReadyTests(unittest.TestCase):
         self.assertEqual(libraries, {"core"})
         self.assertEqual(pr_ready.dependent_crates(["core"], dependencies), ["build", "core", "dev", "optional"])
 
+    def test_cargo_metadata_is_read_as_utf8_whatever_the_code_page(self):
+        # Cargo prints UTF-8; without an encoding, Windows decodes it with the code page (cp1251 here).
+        root = pr_ready.ROOT / "Проекты"
+        metadata = {"workspace_members": ["core"], "target_directory": str(root / "target"), "packages": [
+            {"id": "core", "name": "core", "manifest_path": str(root / "crates/core/Cargo.toml"),
+             "targets": [{"kind": ["lib"]}], "dependencies": []}]}
+
+        def run(command, **kwargs):
+            out = json.dumps(metadata, ensure_ascii=False).encode("utf-8")
+            return mock.Mock(stdout=out.decode(kwargs.get("encoding") or "cp1251"))
+
+        with mock.patch.object(pr_ready, "ROOT", root), mock.patch.object(pr_ready.subprocess, "run", side_effect=run):
+            with self.subTest("packages"):
+                self.assertEqual(pr_ready.packages(), ({"core": "crates/core"}, {"core"}, {"core": set()}))
+            with self.subTest("timings"), mock.patch.object(pr_ready, "timings_workspace", return_value=""):
+                self.assertEqual(pr_ready.timings_target_dir(None, {}), root / "target")
+
     def test_scope_warns_on_size_and_mixed_areas(self):
         self.assertEqual(pr_ready.scope_warnings({"crates/horizon-client/src/game.rs", "tools/test_food_parity.py",
                                                   "mods/horizon/src/test/java/dev/horizonlab/parity/X.java",
@@ -678,13 +930,16 @@ class PrReadyTests(unittest.TestCase):
         self.assertIn("3200 lines of code: over 3000", warnings[0])
         self.assertEqual(warnings[1], "mixes CI, game, launcher")
 
-    def test_documentation_and_tests_are_not_counted_in_the_size(self):
+    def test_documentation_tests_and_translations_are_not_counted_in_the_size(self):
         self.assertTrue(pr_ready.reviewed("tools/pr_ready.py"))
         self.assertTrue(pr_ready.reviewed("crates/horizon-client/src/game.rs"))
         self.assertFalse(pr_ready.reviewed("CONTRIBUTING.md"))
         self.assertFalse(pr_ready.reviewed("tests/test_pr_ready.py"))
         self.assertFalse(pr_ready.reviewed("tools/test_food_parity.py"))
         self.assertFalse(pr_ready.reviewed("crates/horizon-core/tests/jmath.rs"))
+        self.assertFalse(pr_ready.reviewed("launcher/lang/zh.json"))
+        self.assertFalse(pr_ready.reviewed("crates/horizon-client/assets/horizon/lang/en_us.json"))
+        self.assertTrue(pr_ready.reviewed("crates/horizon-client-core/src/lang/plural.rs"))
 
     def size_skipped(self, before, after):
         """(moved, inline tests) for files given as {path: text} before and after, through a -U0 diff."""
@@ -907,7 +1162,7 @@ class PrReadyTests(unittest.TestCase):
         cargo_started = threading.Event()
         runs = []
 
-        def run_script(group, host, verbose):
+        def run_script(group, host, verbose, python_processes=None):
             names = [step.name for step in group]
             if "Python tests" in names:
                 # Waits for cargo: running them first, alone, would time out here.
@@ -998,6 +1253,136 @@ class PrReadyTests(unittest.TestCase):
             self.assertIn("=== tests/test_alpha.py ===", verbose_stderr.getvalue())
             self.assertIn("Failed files: tests/test_gamma.py", verbose_stderr.getvalue())
 
+    def test_quiet_python_failures_keep_case_names_above_a_long_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "test_cases.py").write_text(
+                "import unittest\n"
+                "class Cases(unittest.TestCase):\n"
+                "    def test_error(self): raise ValueError('detail\\n' * 60)\n"
+                "    def test_failure(self): self.fail('short')\n",
+                encoding="utf-8",
+            )
+            step = pr_ready.Step("Python tests", "", summary=pr_ready.unittest_passed)
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                pr_ready.run_python_tests(step, verbose=False, tests_dir=directory)
+            output = stderr.getvalue()
+            self.assertEqual(step.status, "fail")
+            self.assertEqual(output.count("ERROR: test_error"), 1)
+            self.assertEqual(output.count("FAIL: test_failure"), 1)
+            self.assertLess(output.count("detail"), 60)
+            self.assertIn("Failed files:", output)
+
+    def test_parallel_python_tests_interrupt_stops_the_tree_and_skips_queued_files(self):
+        for verbose in (False, True):
+            with self.subTest(verbose=verbose):
+                self.check_parallel_python_interrupt(verbose)
+
+    def test_interrupt_during_python_check_thread_start_stops_the_tests(self):
+        self.check_parallel_python_interrupt(verbose=False, interrupt_at="thread start")
+
+    def test_interrupt_during_python_process_registration_stops_the_tree(self):
+        self.check_parallel_python_interrupt(verbose=False, interrupt_at="process startup")
+
+    def test_interrupt_during_a_leading_local_check_stops_its_tree(self):
+        self.check_parallel_python_interrupt(verbose=False, interrupt_at="leading check")
+
+    def check_parallel_python_interrupt(self, verbose, interrupt_at="running test"):
+        with tempfile.TemporaryDirectory() as directory, socket.socket() as listener, contextlib.ExitStack() as cleanup:
+            root = Path(directory)
+            tests_dir = root / "tests"
+            tests_dir.mkdir()
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(10)
+            finished = tests_dir / "child-finished"
+            queued = tests_dir / "queued-started"
+            # The descendant inherits stdout. Its connection synchronizes the interrupt, and the timeout
+            # lets the fixture finish and record a failure if the runner leaves the descendant alive.
+            child = (
+                "from pathlib import Path\n"
+                "import socket\n"
+                f"with socket.create_connection({listener.getsockname()!r}, timeout=10) as channel:\n"
+                "    try:\n"
+                "        channel.recv(1)\n"
+                "    finally:\n"
+                f"        Path({str(finished)!r}).touch()\n"
+            )
+            (tests_dir / "test_active.py").write_text(
+                "import subprocess, sys\n"
+                f"subprocess.run([sys.executable, '-c', {child!r}], check=True)\n", encoding="utf-8",
+            )
+            (tests_dir / "test_queued.py").write_text(
+                f"from pathlib import Path\nPath({str(queued)!r}).touch()\n", encoding="utf-8",
+            )
+
+            def interrupt():
+                connection, _ = listener.accept()
+                cleanup.enter_context(connection)
+                raise KeyboardInterrupt
+
+            checks = pr_ready.run_script
+            python_step = pr_ready.Step("Python tests", "python3 -m unittest discover -s tests", where="here")
+            host_step = pr_ready.Step("host check")
+            steps = [python_step, host_step]
+            leading = root / "leading-started"
+            if interrupt_at in {"thread start", "leading check"}:
+                command = root / "leading.py"
+                command.write_text(
+                    "from pathlib import Path\nimport runpy\n"
+                    f"Path({str(leading)!r}).touch()\n"
+                    f"runpy.run_path({str(tests_dir / 'test_active.py')!r})\n", encoding="utf-8",
+                )
+                steps.insert(0, pr_ready.Step("leading check", shlex.join([sys.executable, str(command)]), where="here"))
+
+            def interrupt_host(steps, *args):
+                if steps == [host_step]:
+                    interrupt()
+                return checks(steps, *args)
+
+            background_threads = []
+            registrations_during_stop = []
+            if interrupt_at == "thread start":
+                start = threading.Thread.start
+
+                def interrupt_thread_start(thread):
+                    start(thread)
+                    if threading.current_thread() is threading.main_thread():
+                        background_threads.append(thread)
+                        raise KeyboardInterrupt
+
+                cleanup.enter_context(mock.patch.object(threading.Thread, "start", interrupt_thread_start))
+            elif verbose:
+                cleanup.enter_context(mock.patch.object(pr_ready.concurrent.futures, "as_completed",
+                                                        side_effect=lambda _: interrupt()))
+            else:
+                cleanup.enter_context(mock.patch.object(pr_ready, "run_script", side_effect=interrupt_host))
+
+            if interrupt_at == "process startup":
+                processes = pr_ready.CheckProcesses()
+                popen = pr_ready.process_tree.popen
+
+                def wait_to_register(command, **options):
+                    process = popen(command, **options)
+                    if command[-1] == "test_active.py":
+                        registrations_during_stop.append(processes.stopping.wait(10))
+                    return process
+
+                cleanup.enter_context(mock.patch.object(pr_ready, "CheckProcesses", return_value=processes))
+                cleanup.enter_context(mock.patch.object(pr_ready.process_tree, "popen", side_effect=wait_to_register))
+
+            with mock.patch.object(pr_ready, "ROOT", root), mock.patch.object(pr_ready, "PYTHON_TEST_MAX_WORKERS", 1), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(KeyboardInterrupt):
+                pr_ready.run_checks(steps, "local", verbose)
+
+            for thread in background_threads:
+                thread.join(12)
+                self.assertFalse(thread.is_alive())
+            if interrupt_at == "process startup":
+                self.assertEqual(registrations_during_stop, [True])
+            self.assertEqual(leading.exists(), interrupt_at == "leading check")
+            self.assertEqual([path.name for path in (finished, queued) if path.exists()], [])
+
     def test_serial_python_tests_flag_uses_single_process_discovery(self):
         with mock.patch.object(pr_ready, "affected_here", return_value=[]):
             parallel_steps = pr_ready.plan(args(), "origin/main", {"README.md"}, PACKAGES, LIBRARIES, DEPENDENCIES)
@@ -1010,7 +1395,7 @@ class PrReadyTests(unittest.TestCase):
 
         parallel_calls = []
         with mock.patch.object(pr_ready, "run_python_tests",
-                               side_effect=lambda step, verbose, env=None: parallel_calls.append(step.name)):
+                               side_effect=lambda step, *args, **kwargs: parallel_calls.append(step.name)):
             pr_ready.run_script([parallel_step], "local", verbose=False)
         self.assertEqual(parallel_calls, ["Python tests"])
 
@@ -1114,21 +1499,28 @@ class PrReadyTests(unittest.TestCase):
             # A stale report from an earlier run must not be summarised as this step's.
             (report_dir / "cargo-timing.html").write_text("const UNIT_DATA = [];\n")
             html = f"<script>\nconst UNIT_DATA = {json.dumps(units)};\n</script>\n"
+            stale = f"const UNIT_DATA = {json.dumps([{**units[0], 'duration': 17.0}])};\n"
+            other_reports = [report_dir / f"cargo-timing-tests-{crate}.html"
+                             for crate in ("horizon-game-discovery", "horizon-gameplay")]
+            for other in other_reports:
+                other.write_text(stale)
             cargo = Path(fake_bin / "cargo")
             cargo.write_text("#!/bin/sh\n"
                              "mkdir -p \"$CARGO_TARGET_DIR/cargo-timings\"\n"
                              f"printf '%s' {shlex.quote(html)} > \"$CARGO_TARGET_DIR/cargo-timings/cargo-timing.html\"\n"
                              "echo built\n")
             cargo.chmod(0o755)
-            step = pr_ready.Step("tests: horizon-core", "cargo test --timings --locked")
-            step.timings, step.timings_slug = True, "tests-horizon-core"
+            step = pr_ready.Step("tests: horizon-game", "cargo test --timings --locked")
+            step.timings, step.timings_slug = True, "tests-horizon-game"
             env = {"PATH": str(fake_bin) + os.pathsep + os.environ["PATH"], "CARGO_TARGET_DIR": str(target)}
             with patched_environment(env), contextlib.redirect_stderr(io.StringIO()):
                 pr_ready.run_script([step], "local", verbose=False)
             self.assertEqual(step.status, "pass")
             self.assertEqual(step.timings_lines[0], "units=2 wall=9.0s summed=10.0s")
             self.assertIn("slow lib (build)", step.timings_lines[1])
-            self.assertTrue((report_dir / "cargo-timing-tests-horizon-core.html").is_file())
+            self.assertTrue((report_dir / "cargo-timing-tests-horizon-game.html").is_file())
+            for other in other_reports:
+                self.assertEqual(other.read_text(), stale)
             self.assertNotIn("@@pr_ready:timings", step.output)
 
     @unittest.skipUnless(POSIX_BASH and os.name != "nt", "executes the POSIX self-check")
@@ -1165,10 +1557,10 @@ class PrReadyTests(unittest.TestCase):
             with patched_environment(env), contextlib.redirect_stderr(io.StringIO()):
                 pr_ready.run_script([step], "local", verbose=False)
             self.assertEqual(step.status, "pass")
-            self.assertEqual(step.timings_lines[0], "units=2 wall=5.0s summed=8.0s")
+            self.assertEqual(step.timings_lines[0], "units=2 wall=8.0s summed=8.0s")
             self.assertIn("first lib (build)", step.timings_lines[1])
             self.assertIn("second lib (build)", step.timings_lines[2])
-            self.assertTrue((report_dir / "cargo-timing-clippy-1.html").is_file())
+            self.assertTrue((report_dir / "cargo-timing-clippy--1.html").is_file())
             self.assertTrue((report_dir / "cargo-timing-clippy.html").is_file())
 
     def test_collect_timings_copies_and_summarises_a_report(self):
@@ -1187,6 +1579,21 @@ class PrReadyTests(unittest.TestCase):
                 self.assertTrue((report_dir / "cargo-timing-tests-horizon-core.html").is_file())
                 (report_dir / "cargo-timing.html").unlink()
                 self.assertEqual(pr_ready.collect_timings(step, {}), [])
+
+
+class GpuSkipRow(unittest.TestCase):
+    def test_a_testbox_without_a_gpu_says_its_gpu_tests_were_skipped(self):
+        step = pr_ready.Step("tests: horizon-client", "true")
+        step.status = "pass"
+        with tempfile.TemporaryDirectory() as home, patched_environment(CARGO_HOME=home):
+            os.environ.pop("WGPU_BACKEND", None)
+            def block():
+                with mock.patch.object(pr_ready.sys, "platform", "linux"):
+                    return pr_ready.block(args(), "origin/main", "abcdef123", [], {}, [step], "skip-release", 0,
+                                          ("abc", "", ""))
+            self.assertNotIn("| GPU tests |", block())
+            Path(home, "config.toml").write_text('[env]\nWGPU_BACKEND = "dx12"\n', encoding="utf-8")
+            self.assertIn("| GPU tests | skipped", block())
 
 
 if __name__ == "__main__":

@@ -169,7 +169,31 @@ impl Game<'_> {
             let (lo, hi) = corners(i.bounds());
             return Some((lo, hi, at(i.position)));
         }
+        if let Some(row) = self
+            .remote
+            .as_ref()
+            .and_then(|r| r.general_entities.shown(id))
+        {
+            let (width, height) = super::general::general_type_catalog().dimensions(row.type_slot);
+            let half = width / 2.0;
+            let p = row.position;
+            return Some((
+                [p[0] - half, p[1], p[2] - half],
+                [p[0] + half, p[1] + height, p[2] + half],
+                p,
+            ));
+        }
         let id = crate::game::wire_entity_id_to_u32(id);
+        if let Some(row) = self.general_row(id)
+            && !self
+                .persist
+                .removals
+                .contains(&crate::game::commands::Target::General(id))
+        {
+            use super::entity::Entity as _;
+            let (lo, hi) = corners(row.bounds());
+            return Some((lo, hi, at(row.position)));
+        }
         // The level's own `minecraft:interaction`: on a server this game holds the
         // entity itself, with the width and height it was summoned with.
         if let Some(o) = self.others.iter().find(|o| o.id == id)
@@ -621,19 +645,26 @@ impl Game<'_> {
         // the driver is put back whatever the distance - the flag comes from
         // the gate, not from the numbers.
         let overridden = gate.overridden();
-        let resolved = horizon_client::move_gate::scene_resolve(
-            &mut gate, &mut scene, bounds, wanted, step, on_ground,
-        )
-        .unwrap_or(wanted);
+        let moved_box = bounds.move_by(target.subtract(old));
+        let (resolved, free_before, free_after) =
+            horizon_world::dynamic_support::with_icicle_as_dripstone(
+                g.sees_icicles_as_dripstone(),
+                || {
+                    let resolved = horizon_client::move_gate::scene_resolve(
+                        &mut gate, &mut scene, bounds, wanted, step, on_ground,
+                    )
+                    .unwrap_or(wanted);
+                    let free_before = scene.unobstructed(bounds).unwrap_or(true);
+                    // isEntityCollidingWithAnythingNew: a box that was free is not there.
+                    let free_after = scene
+                        .unobstructed(moved_box.deflate(Vec3::new(1.0E-5, 1.0E-5, 1.0E-5)))
+                        .unwrap_or(true);
+                    (resolved, free_before, free_after)
+                },
+            );
         let reached = old.add_vector(resolved);
         let wrongly =
             overridden || (target.x - reached.x).powi(2) + (target.z - reached.z).powi(2) > 0.0625;
-        let free_before = scene.unobstructed(bounds).unwrap_or(true);
-        // isEntityCollidingWithAnythingNew: a box that was free is not there.
-        let moved_box = bounds.move_by(target.subtract(old));
-        let free_after = scene
-            .unobstructed(moved_box.deflate(Vec3::new(1.0E-5, 1.0E-5, 1.0E-5)))
-            .unwrap_or(true);
         // Entity.move's applyMovementEmissionAndPlaySound runs on the server,
         // before the checks: a living mount's hoof steps, gallops and swim
         // strokes go from here to every player in range, its rider too, and
@@ -744,8 +775,7 @@ impl Game<'_> {
             // is the player's known movement (ServerPlayer.getKnownSpeed), which a
             // spear charge reads as the speed it stabs with. `ClientTickEnd` keeps
             // it for the tick like any other move.
-            g.known_movement = [target.x - old.x, target.y - old.y, target.z - old.z];
-            g.movement_this_tick = true;
+            g.set_known_movement([target.x - old.x, target.y - old.y, target.z - old.z], true);
         });
         if let Some(i) = mount {
             let mut m = self.mobs[i].clone();

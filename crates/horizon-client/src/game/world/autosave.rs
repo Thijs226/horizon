@@ -118,15 +118,13 @@ impl Game<'_> {
         // tick's, so the tag built below and any synchronous write cannot be overtaken.
         // An earlier failure is logged rather than blocking this newer save from replacing it.
         if let Err(error) = self.world_writes.flush() {
-            log::warn!(
-                "Horizon: an earlier autosave's level.dat did not reach the disk: {error}"
-            );
+            log::warn!("Horizon: an earlier autosave's level.dat did not reach the disk: {error}");
         }
         self.save_maps();
         self.save_random_sequences();
         self.save_fight();
         self.save_wandering_trader();
-        self.save_portal_arrivals();
+        self.save_portal_arrivals(wait);
         if !self.keep_owner_files {
             self.save_stats();
             self.save_advancements();
@@ -238,8 +236,10 @@ impl Game<'_> {
                         guests.iter().find(|g| g.conn == conn).map(|g| (g, held))
                     })
                     .collect();
-                self.player_autosaves
-                    .save_disk_sealed(players, &self.world_root, |player, held| {
+                self.player_autosaves.save_disk_sealed(
+                    players,
+                    &self.world_root,
+                    |player, held| {
                         provenance.census(tick, Pass::Save, Place::Player(player.uuid), &held)
                     },
                 );
@@ -292,20 +292,22 @@ impl Game<'_> {
         // The chunk bytes are written first, as vanilla does. Keep their ledger seals pending
         // until save_game_metadata has durably written the matching player files, so a crash in
         // between cannot make an older player file look authoritative without an alert.
+        use horizon_client::spans::startup;
         let mut limbo_error = None;
-        if let Err(error) =
+        let arrivals = self.regions.tasks.arrivals.begin_save();
+        if let Err(error) = startup::quiet_time("save.level", || {
             self.save_level_pass_inner(wait, wait, false, false, terminal_shutdown)
-        {
-            if error.is::<super::persist::LimboEntityReadError>() {
+        }) {
+            if super::persist::is_partial_save(error.as_ref()) {
                 limbo_error = Some(error);
             } else {
                 return Err(error);
             }
         }
-        if let Err(error) =
+        if let Err(error) = startup::quiet_time("save.parked_levels", || {
             self.save_parked_levels_inner(wait, false, false, terminal_shutdown)
-        {
-            if error.is::<super::persist::LimboEntityReadError>() {
+        }) {
+            if super::persist::is_partial_save(error.as_ref()) {
                 if limbo_error.is_none() {
                     limbo_error = Some(error);
                 }
@@ -323,7 +325,9 @@ impl Game<'_> {
         } else {
             None
         };
-        self.save_game_metadata(wait)?;
+        // A chunk whose stored entities do not read holds up nobody who landed elsewhere.
+        self.arrivals_saved_here(arrivals, region_round.unwrap_or(0));
+        startup::quiet_time("save.metadata", || self.save_game_metadata(wait))?;
         // A limbo-read failure fails this save below, after metadata and
         // players, so it must not fire the deferred "saved" notification.
         // Take the flag so `finish_player_autosaves` cannot notify: below, the
@@ -331,24 +335,42 @@ impl Game<'_> {
         // pass. An unfinished batch restores it for the tick poll.
         let notify_when_saved = !wait && limbo_error.is_none();
         self.pending_autosave_notification = false;
-        let players = self.finish_player_autosaves(wait);
+        let players = startup::quiet_time("save.players", || self.finish_player_autosaves(wait));
         if wait {
-            let players_finished = players?;
+            let players_finished = match (players, &limbo_error) {
+                (Err(error), Some(partial)) => {
+                    log::error!("the save also failed in part: {partial}");
+                    return Err(error);
+                }
+                (players, _) => players?,
+            };
+            let mut region_flush = Ok(());
             if let Some(round) = region_round {
-                self.wait_for_region_saves(round);
+                startup::quiet_time("save.region_wait", || self.wait_for_region_saves(round));
+                for save in self.level_saves() {
+                    // Drain every level even after an error, keeping the first failure.
+                    region_flush = region_flush.and(save.flush());
+                }
+                // An entity may have landed in a region between that region's save and the file above.
+                self.finish_arrivals_save();
+                self.save_portal_arrivals(true);
             }
             if players_finished {
                 let pending = std::mem::take(&mut self.pending_provenance_saves);
-                self.publish_provenance_census(
-                    horizon_core::provenance::Pass::Save,
-                    &pending,
-                );
+                self.publish_provenance_census(horizon_core::provenance::Pass::Save, &pending);
+            }
+            if let Err(error) = region_flush {
+                if let Some(partial) = limbo_error {
+                    log::error!("the save also failed in part: {partial}");
+                }
+                return Err(error);
             }
             self.save.check_storage()?;
             self.check_player_saves()?;
             if let Some(error) = limbo_error {
                 return Err(error);
             }
+            self.check_portal_arrivals_saved()?;
             self.notify_game_saved(true);
             if players_finished
                 && let Some(sink) = self.lan.as_ref().and_then(|host| host.hub.provenance())
@@ -357,15 +379,15 @@ impl Game<'_> {
             }
         } else if let Err(error) = players {
             // Taken by `writes_finished`: not a success the caller may count.
+            if let Some(partial) = limbo_error {
+                log::error!("the save also failed in part: {partial}");
+            }
             return Err(error);
         } else if matches!(players, Ok(true)) {
             // Publish the held census and flush its seals, then announce:
             // after `check_storage` and the limbo check above, never before.
             let pending = std::mem::take(&mut self.pending_provenance_saves);
-            self.publish_provenance_census(
-                horizon_core::provenance::Pass::Save,
-                &pending,
-            );
+            self.publish_provenance_census(horizon_core::provenance::Pass::Save, &pending);
             self.save.check_storage()?;
             if let Some(error) = limbo_error {
                 return Err(error);
@@ -417,6 +439,12 @@ impl Game<'_> {
         }
         match self.save_game_inner(wait, terminal_shutdown) {
             Err(error) if error.is::<horizon_client::save::StorageFailed>() => Ok(false),
+            // One level's tickets don't stop a running server: they stay in memory for the
+            // next save, and only a shutdown fails with them.
+            Err(error) if !terminal_shutdown && error.is::<super::persist::TicketSaveError>() => {
+                log::error!("{error}; the next save tries again");
+                Ok(false)
+            }
             result => result.map(|()| true),
         }
     }
@@ -590,6 +618,8 @@ mod tests {
                 events.lock().unwrap().clear();
                 std::fs::remove_file(&marker_path).unwrap();
                 game.save_game_with(false).unwrap();
+                // Told once the players' files are written: a tick's poll, waited for here.
+                game.finish_player_autosaves(true).unwrap();
                 assert_eq!(
                     *events.lock().unwrap(),
                     vec![

@@ -125,7 +125,7 @@ impl NativeShaders {
             let keep_path = unresolved
                 && self.selection == picked
                 && self.resolved_at.is_some()
-                && Pack::read_manifest(&self.resolved).is_err();
+                && Pack::cached_manifest(&self.resolved).is_err();
             if !keep_path {
                 self.resolved = resolved;
             }
@@ -190,7 +190,7 @@ impl NativeShaders {
     /// The world's block tags changed: a pack whose `[[materials]] blocks` name one is built
     /// again by the next scan, as an edit to its files would be.
     pub fn retag(&mut self) {
-        if !Pack::read_manifest(&self.resolved).is_ok_and(|m| m.material_block_tags()) {
+        if !Pack::cached_manifest(&self.resolved).is_ok_and(|m| m.material_block_tags()) {
             return;
         }
         self.stamp = self.stamp.map(|s| s.wrapping_add(1));
@@ -835,17 +835,12 @@ pub(super) fn needs_material_maps(manifest: &Manifest) -> bool {
 }
 
 /// Why the game doesn't draw a pack the check may still pass: `[frame] primaries = "bt2020"`
-/// isn't served yet (#14584), and neither is `[motion]`. Serving `"bt2020"` must also keep HDR's
-/// Color Boost (`gfx::hdr::gamut`) off for that pack: it stretches BT.709 colours, and a BT.2020
-/// pack's are already where it meant them.
+/// isn't served yet (#14584). Serving `"bt2020"` must also keep HDR's Color Boost
+/// (`gfx::hdr::gamut`) off for that pack: it stretches BT.709 colours, and a BT.2020 pack's are
+/// already where it meant them.
 fn not_drawn(m: &Manifest) -> Option<&'static str> {
-    if m.primaries == Primaries::Bt2020 {
-        return Some(
-            "[frame] primaries = \"bt2020\" isn't served yet: leave it out, or set \"bt709\"",
-        );
-    }
-    m.motion.is_some().then_some(
-        "[motion] needs a later Horizon: this one checks the motion guide but doesn't draw it",
+    (m.primaries == Primaries::Bt2020).then_some(
+        "[frame] primaries = \"bt2020\" isn't served yet: leave it out, or set \"bt709\"",
     )
 }
 
@@ -874,7 +869,7 @@ pub(super) fn fingerprint(path: &Path) -> Option<u64> {
     let mut hasher = std::hash::DefaultHasher::new();
     walk(path, &mut hasher)?;
     // The player's option values, when there are any.
-    if let Ok(manifest) = Pack::read_manifest(path) {
+    if let Ok(manifest) = Pack::cached_manifest(path) {
         let values_pack = horizon_client::shader_pack_list::native_values_pack(path, &manifest.id);
         let values = horizon_client::shader_pack_list::values_path(&values_pack);
         let _ = walk(&values, &mut hasher);
@@ -1125,8 +1120,7 @@ mod tests {
             why.contains("primaries = \"bt2020\" isn't served yet"),
             "{why}"
         );
-        let why = not_drawn(&manifest("[motion]\n")).unwrap();
-        assert!(why.contains("[motion] needs a later Horizon"), "{why}");
+        assert_eq!(not_drawn(&manifest("[motion]\n")), None);
         let kept =
             "[[resource]]\nname = \"cache\"\nbuffer = 64\nelement = \"u32\"\nkeep = \"view\"\n";
         assert_eq!(not_drawn(&manifest(kept)), None);

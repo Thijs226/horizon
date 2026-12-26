@@ -27,6 +27,7 @@ mod mob_death;
 mod refs;
 mod saved_attributes;
 pub use refs::who_by_uuid;
+pub use saved_attributes::{EFFECTS_WITHOUT_MODIFIERS, mark_effects_without_modifiers};
 
 use {
     horizon_core::nbt::{Compound, JavaString, Tag},
@@ -182,6 +183,33 @@ fn hidden_effect_from_nbt(effect: &'static str, tag: &Tag) -> crate::effects::Ef
 /// Entity type ID (`id`).
 pub fn kind(tag: &Tag) -> Option<String> {
     horizon_client_core::identifier::normalize_id(&text(tag.get("id"))?)
+}
+/// Where a mod's entity keeps the mobs that ride it. It stands beside `Passengers`, which holds its other riders.
+pub const MOB_PASSENGERS: &str = horizon_world::datafix::MOB_PASSENGERS;
+/// The keys of `tag`, a saved entity, under which the entities that ride it are saved. Whoever looks for an entity in
+/// a record, or takes one out of it, goes through all of them. Only a mod's entity has [`MOB_PASSENGERS`]: on any other
+/// the key is data no load reads.
+pub fn rider_keys(tag: &Tag) -> &'static [&'static str] {
+    const KEYS: [&str; 2] = ["Passengers", MOB_PASSENGERS];
+    let mobs = matches!(tag.get(MOB_PASSENGERS), Some(Tag::List(_)))
+        && kind(tag).is_some_and(|kind| !kind.starts_with("minecraft:"));
+    &KEYS[..1 + usize::from(mobs)]
+}
+/// The entities that ride `tag`, a saved entity, itself: those of all its [`rider_keys`].
+pub fn riders(tag: &Tag) -> impl Iterator<Item = &Tag> {
+    let lists = rider_keys(tag).iter().filter_map(|key| tag.get(key));
+    lists.flat_map(|list| match list {
+        Tag::List(riders) => riders.as_slice(),
+        _ => &[],
+    })
+}
+/// Runs `run` for each of [`riders`].
+pub fn for_each_rider(tag: &mut Tag, mut run: impl FnMut(&mut Tag)) {
+    for key in rider_keys(tag) {
+        if let Some(Tag::List(riders)) = tag.get_mut(key) {
+            riders.iter_mut().for_each(&mut run);
+        }
+    }
 }
 /// The clamp `Entity.load` applies to every saved position: ±3.0000512E7 on x
 /// and z, ±2.0E7 on y.
@@ -612,7 +640,8 @@ fn warden_anger_to_nbt(
     uuid_of: &mut impl FnMut(u32) -> Option<[i32; 4]>,
 ) -> Tag {
     let loaded = anger.suspects().iter().filter_map(|who| {
-        let uuid = who_uuid(*who, uuid_of)?;
+        let player = (*who == Who::Player).then(|| anger.player()).flatten();
+        let uuid = player.or_else(|| who_uuid(*who, uuid_of))?;
         Some(suspect_anger(uuid, anger.anger_of(*who)))
     });
     let away = anger
@@ -1949,7 +1978,7 @@ pub fn put_live_attributes(map: &mut Compound, live: &crate::living_attributes::
     }
 }
 /// `AttributeInstance.Packed` of the attributes with a base or permanent
-/// modifier finalizeSpawn set (or a command or a load did), with their ids.
+/// modifier finalizeSpawn set (or a command, a load or an effect did), with their ids.
 pub fn attribute_entries(m: &Mob) -> Vec<(String, Tag)> {
     use crate::mobs::finalize::{self, Attr, Op};
     let Some(a) = m.extra.attributes.as_deref() else {
@@ -1974,13 +2003,16 @@ pub fn attribute_entries(m: &Mob) -> Vec<(String, Tag)> {
                 ])
             })
             .collect();
-        if modifiers.is_empty() && !a.bases.iter().any(|(b, _)| *b == attr) {
+        if modifiers.is_empty()
+            && !a.bases.iter().any(|(b, _)| *b == attr)
+            && !a.made.contains(&attr)
+        {
             continue;
         }
         let id = format!("minecraft:{}", attr.name());
         let mut entry = vec![
             ("id", string(&id)),
-            ("base", Tag::Double(finalize::base_value(m, attr).to_bits())),
+            ("base", Tag::Double(finalize::made_base(m, attr).to_bits())),
         ];
         if !modifiers.is_empty() {
             entry.push(("modifiers", Tag::List(modifiers)));
@@ -2399,6 +2431,8 @@ fn mob_from_nbt_at(
                     || !Attr::ALL.iter().any(|a| a.id() == id))
         });
     }
+    // Before Health: an earlier build saved the hearts of a Health Boost with it.
+    saved_attributes::restore_effect_modifiers(&mut m, tag);
     m.health = float(tag.get("Health")).map_or(m.attrs.max_health, |h| h as f32);
     // setHealth clamps it to the max health the save left, before anything
     // later in the load (a wolf's taming) changes that.
@@ -3202,8 +3236,13 @@ fn item_entity_to_nbt_saved(e: &ItemEntity, uuid: [i32; 4], raw: Option<&Tag>, i
         fall_distance: e.fall_distance,
     };
     let mut tag = base.tag(raw);
+    // ItemEntity.addAdditionalSaveData only writes a nonempty stack.
+    if !e.stack.is_empty() {
+        put_tag(&mut tag, "Item", item);
+    } else if let Tag::Compound(map) = &mut tag {
+        remove_map(map, "Item");
+    }
     for (key, value) in [
-        ("Item", item),
         ("Health", Tag::Short(e.health as i16)),
         ("Fire", Tag::Short(e.fire_ticks as i16)),
         (
@@ -4287,7 +4326,7 @@ mod cushion_tests;
 /// (`yRot` = the 2D data value times 90, `xRot` 0); one on a floor or a
 /// ceiling looks straight down or up (`xRot` = -90 times the axis step).
 /// `facing` is the 3D data value (down, up, north, south, west, east).
-fn frame_rotation(facing: u8) -> [f32; 2] {
+pub fn frame_rotation(facing: u8) -> [f32; 2] {
     match facing {
         0 => [0.0, 90.0],
         1 => [0.0, -90.0],
@@ -4375,6 +4414,14 @@ pub fn armor_stand_to_nbt(a: &ArmorStand, uuid: [i32; 4], raw: Option<&Tag>) -> 
     let mut tag = base.tag(raw);
     // `equipment` is saved only when something is worn, `Marker` only when set.
     if let Tag::Compound(map) = &mut tag {
+        // Entity.saveWithoutId omits a thawed stand's counter even if the
+        // loaded tag explicitly stored zero. Keep the live raw tag untouched.
+        let frozen = number(get_map(map, "TicksFrozen")).unwrap_or(0) as i32;
+        if frozen > 0 {
+            put_map(map, "TicksFrozen", Tag::Int(frozen));
+        } else {
+            remove_map(map, "TicksFrozen");
+        }
         a.equipment.store(map);
     }
     put(&mut tag, "DisabledSlots", Tag::Int(a.disabled_slots));
@@ -4409,7 +4456,7 @@ pub fn armor_stand_to_nbt(a: &ArmorStand, uuid: [i32; 4], raw: Option<&Tag>) -> 
         put(
             &mut tag,
             "CustomName",
-            crate::scoreboard::json_to_tag(&name.component()),
+            crate::scoreboard::component_tag(&name.component()),
         );
     }
     put(&mut tag, "Health", Tag::Float(a.health.to_bits()));
@@ -4614,21 +4661,19 @@ pub fn boat_to_nbt(
         fall_distance: ground.1,
     }
     .tag(raw);
+    let pending = crate::save::PendingContainerLoot::from_tag(&tag);
     if let Tag::Compound(map) = &mut tag {
         map.remove(&"Items".into());
+        crate::save::PendingContainerLoot::clear_tags(map);
         if let Some(items) = items {
-            let table = crate::save::text(map.get(&"LootTable".into()))
-                .and_then(|id| horizon_client_core::identifier::normalize_id(&id));
-            if let Some(table) = table {
-                map.insert("LootTable".into(), Tag::String(table.as_str().into()));
-            } else {
-                map.remove(&"LootTable".into());
-                map.remove(&"LootTableSeed".into());
-                map.insert("Items".into(), crate::save::encode_items(items));
+            map.insert("Items".into(), crate::save::encode_items(items));
+            match pending {
+                Some(pending) if items.iter().any(Option::is_some) => {
+                    pending.write_beside_items(map);
+                }
+                Some(pending) => pending.write_tags(map),
+                None => {}
             }
-        } else {
-            map.remove(&"LootTable".into());
-            map.remove(&"LootTableSeed".into());
         }
     }
     tag
@@ -5207,6 +5252,7 @@ pub fn apply_item_components(m: &mut Mob, stack: &crate::items::ItemStack) {
             .and_then(item_from_nbt)
     {
         m.extra.set_body_stack(Some(body));
+        crate::mobs::finalize::guarantee_equipped_drop(m, horizon_items::equipment::BODY);
     }
     if let Some(name) = stack.custom_name() {
         m.custom_name = Some(name);
@@ -5349,11 +5395,14 @@ pub fn apply_item_components(m: &mut Mob, stack: &crate::items::ItemStack) {
             m.extra.variant = crate::mobs::finalize::add_variant(species, &name);
         }
     }
-    // Cat and Wolf.applyImplicitComponent also read the collar colour.
-    if matches!(
-        species,
-        crate::mobs::Species::Cat | crate::mobs::Species::Wolf
-    ) && let Some(name) = text(components.other("minecraft:collar_color"))
+    // Cat, Wolf and Shulker.applyImplicitComponent: the collar or shell colour.
+    let colour = match species {
+        crate::mobs::Species::Cat => Some("minecraft:cat/collar"),
+        crate::mobs::Species::Wolf => Some("minecraft:wolf/collar"),
+        crate::mobs::Species::Shulker => Some("minecraft:shulker/color"),
+        _ => None,
+    };
+    if let Some(name) = colour.and_then(|id| text(components.other(id)))
         && let Some(id) = crate::mobs::render::DYE_NAMES
             .iter()
             .position(|&v| v == name.trim_start_matches("minecraft:"))
@@ -5476,6 +5525,38 @@ mod mob_hidden_speed_tests {
     }
     fn saved(m: &Mob) -> Tag {
         mob_to_nbt(m, [202, 0, 0, 1], None, None, |_| None)
+    }
+    /// `LivingEntity`'s impulse context saves whole: a mob loaded with a
+    /// grace and an impact point keeps both, saving writes both back, and
+    /// a context that has since ended leaves no stale impact key behind
+    /// even when the save starts from the compound it was loaded with.
+    #[test]
+    fn a_saved_impulse_context_comes_back_and_an_ended_one_leaves_no_impact_point() {
+        let input = horizon_core::nbt::parse_snbt(r#"{id:"minecraft:pig",Pos:[2.5d,200d,4.5d],Health:10f,current_impulse_context_reset_grace_time:17,current_explosion_impact_pos:[1.5d,60.0d,-2.5d]}"#).unwrap().0;
+        let mut m = mob_from_nbt(&input, &types(), 7, None).unwrap();
+        assert_eq!(m.impulse_grace_time, 17);
+        assert_eq!(
+            m.impulse_impact_pos,
+            Some(Vec3::new(1.5, 60.0, -2.5)),
+            "the impact point loads with the grace"
+        );
+        let tag = saved(&m);
+        assert_eq!(
+            tag.get("current_impulse_context_reset_grace_time"),
+            Some(&Tag::Int(17))
+        );
+        assert_eq!(
+            read_doubles::<3>(tag.get("current_explosion_impact_pos")),
+            Some([1.5, 60.0, -2.5]),
+            "and saves back beside it"
+        );
+        m.impulse_impact_pos = None;
+        let tag = mob_to_nbt(&m, [202, 0, 0, 1], Some(&input), None, |_| None);
+        assert_eq!(
+            tag.get("current_explosion_impact_pos"),
+            None,
+            "an ended context drops the raw compound's stale impact point"
+        );
     }
     #[test]
     fn loaded_speed_fallback_survives_a_no_raw_save() {
@@ -5666,6 +5747,26 @@ mod loaded_rotation_tests {
     }
 
     /// vanilla 26.3's values (the parity rows): yaw `% 360`, pitch `% 360` clamped to +-90.
+    #[test]
+    fn oversized_entity_vectors_keep_the_first_components() {
+        let vector = |values: &[f64]| {
+            Tag::List(
+                values
+                    .iter()
+                    .map(|value| Tag::Double(value.to_bits()))
+                    .collect(),
+            )
+        };
+        let tag = Tag::compound([
+            ("Pos", vector(&[1.0, 2.0, 3.0, 4.0])),
+            ("Motion", vector(&[5.0, 6.0, 7.0, 8.0])),
+            ("Rotation", vector(&[90.0, 45.0, 180.0])),
+        ]);
+        assert_eq!(position(&tag), Some(Vec3::new(1.0, 2.0, 3.0)));
+        assert_eq!(motion(&tag), Vec3::new(5.0, 6.0, 7.0));
+        assert_eq!(rotation(&tag), [90.0, 45.0]);
+    }
+
     #[test]
     fn a_saved_rotation_loads_like_vanilla() {
         assert_eq!(loaded_rotation(&tag(400.0, 100.0)), [40.0, 90.0]);

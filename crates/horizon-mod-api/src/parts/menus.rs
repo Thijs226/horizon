@@ -6,23 +6,24 @@ mod book_tests;
 
 impl MenusRegistrar for PartRegistrar {
     #[cfg(not(target_arch = "wasm32"))]
-    fn inventory_slot(&mut self, id: &str, slot: InventorySlotDefinition) -> Result<(), String> {
+    fn inventory_slot(
+        &mut self,
+        id: &str,
+        slot: InventorySlotDefinition,
+    ) -> Result<(), InventorySlotRefusal> {
+        use InventorySlotRefusal as Refusal;
         let result = (|| {
             if self.mod_wasm {
-                return Err("inventory slots require a native mod".to_string());
+                return Err(Refusal::NotNative);
             }
             if mod_vocab::__private::parts_installation::parts_installed() {
-                return Err("registry is frozen".to_string());
-            }
-            if id.len() > 256 {
-                return Err("inventory slot identifier too long".into());
+                return Err(Refusal::Frozen);
             }
             let parsed = crate::Identifier::parse_namespaced(id)
-                .ok_or_else(|| "slot namespace must be explicit and valid".to_string())?;
+                .filter(|_| id.len() <= 256)
+                .ok_or(Refusal::BadId)?;
             if !owns_namespace(self.mod_id, parsed.namespace()) {
-                return Err(
-                    "slot namespace must be explicit and owned by the registering mod".into(),
-                );
+                return Err(Refusal::NotOwned);
             }
             if self
                 .parts
@@ -30,15 +31,15 @@ impl MenusRegistrar for PartRegistrar {
                 .iter()
                 .any(|other| other.id == id)
             {
-                return Err("duplicate inventory slot".into());
+                return Err(Refusal::Duplicate);
             }
-            if self.parts.inventory_slots.len() >= 64 {
-                return Err("too many inventory slots".into());
+            if self.parts.inventory_slots.len() >= crate::MAX_INVENTORY_SLOTS {
+                return Err(Refusal::TooMany);
             }
             if let Some(sprite) = slot.empty_sprite.as_ref()
                 && (sprite.len() > 256 || crate::Identifier::parse_namespaced(sprite).is_none())
             {
-                return Err("invalid empty slot sprite".into());
+                return Err(Refusal::BadSprite);
             }
             self.parts.inventory_slots.push(InventorySlotPart {
                 id: id.into(),
@@ -47,10 +48,9 @@ impl MenusRegistrar for PartRegistrar {
             });
             Ok(())
         })();
-        result.map_err(|reason: String| {
+        result.inspect_err(|reason| {
             let message = format!("mod {} inventory slot {id:?}: {reason}", self.mod_id);
-            self.refused.push(message.clone());
-            message
+            self.refused.push(message);
         })
     }
 
@@ -106,6 +106,29 @@ impl MenusRegistrar for PartRegistrar {
             self.refused.push(message.clone());
             message
         })
+    }
+    fn menu_screen_extras(&mut self, menu: &str, extras: crate::ScreenExtras) {
+        let owned = crate::Identifier::parse(menu)
+            .is_ok_and(|id| menu.contains(':') && owns_namespace(self.mod_id, id.namespace()));
+        let finite = [extras.armor, extras.offhand]
+            .iter()
+            .flatten()
+            .flatten()
+            .all(|at| at.is_finite());
+        let problem = if !owned {
+            "the menu must be the mod's own, with its namespace"
+        } else if !finite {
+            "the equipment slots need finite positions"
+        } else if self.parts.menu_screen_extras.contains_key(menu) {
+            "they are already declared"
+        } else {
+            (self.parts.menu_screen_extras).insert(menu.into(), (self.mod_index, extras));
+            return;
+        };
+        self.refused.push(format!(
+            "mod {} screen extras for menu {menu:?}: {problem}",
+            self.mod_id
+        ));
     }
     fn attach_menu_part(&mut self, menu: &str, kind: &'static str, part: Arc<dyn MenuPart>) {
         self.attach(|p| &mut p.menus, kind, menu, part);

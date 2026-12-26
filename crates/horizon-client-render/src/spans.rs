@@ -13,6 +13,9 @@ thread_local! {
     static SPANS: RefCell<Vec<Span>> = const { RefCell::new(Vec::new()) };
     /// Spans recorded on this thread alone, wall time only ([`record_here`]).
     static HERE: Cell<bool> = const { Cell::new(false) };
+    /// The profiler's pie chart wants this thread's spans ([`record_for_chart`]): its own
+    /// request, so opening or closing the chart never changes a capture's [`record_here`].
+    static CHART: Cell<bool> = const { Cell::new(false) };
     /// A resident tick in a server-only capture, including beside an integrated client.
     static WORKER_CPU: Cell<bool> = const { Cell::new(false) };
     /// How many timed spans the thread is inside: the next span's [`Span::depth`].
@@ -59,6 +62,11 @@ pub fn enabled() -> bool {
 pub fn record_here(on: bool) {
     HERE.with(|h| h.set(on));
 }
+/// [`record_here`] for the profiler's pie chart (F3+1), kept apart from it: each turns off
+/// only its own request.
+pub fn record_for_chart(on: bool) {
+    CHART.with(|c| c.set(on));
+}
 /// Request both clocks on this worker alone without turning on the render thread.
 pub fn record_worker(on: bool) {
     WORKER_CPU.set(on);
@@ -66,7 +74,11 @@ pub fn record_worker(on: bool) {
 /// Whether this thread records spans: all of them on, or a local recording.
 #[inline]
 pub fn recording_here() -> bool {
-    ENABLED.load(Ordering::Relaxed) || HERE.with(Cell::get) || WORKER_CPU.get() || timeline::on()
+    ENABLED.load(Ordering::Relaxed)
+        || HERE.with(Cell::get)
+        || CHART.with(Cell::get)
+        || WORKER_CPU.get()
+        || timeline::on()
 }
 /// Whether a [`guard`] here would be seen by anything: this thread records spans, the
 /// sampler runs, or a heap-census build tags allocations. A caller that boxes its guard
@@ -534,10 +546,14 @@ pub mod timeline {
                 HELD.fetch_sub(1, Ordering::Relaxed);
                 return;
             }
+            // The end is cut to whole microseconds as the start is, and the length is what lies
+            // between: cutting the length on its own could end a span 1 us before one inside it.
+            let start = started.saturating_duration_since(*origin);
+            let dur = (start + elapsed).as_micros() - start.as_micros();
             let event = Event {
                 name,
-                start_us: started.saturating_duration_since(*origin).as_micros() as u64,
-                dur_us: elapsed.as_micros().min(u128::from(u32::MAX)) as u32,
+                start_us: start.as_micros() as u64,
+                dur_us: dur.min(u128::from(u32::MAX)) as u32,
                 depth,
             };
             let mut thread = thread.lock().unwrap_or_else(PoisonError::into_inner);
@@ -580,10 +596,29 @@ pub mod startup {
     pub fn init(origin: Instant) {
         ORIGIN.get_or_init(|| origin);
         let sink = SINK.get_or_init(|| {
-            let path = std::env::var_os("HORIZON_STARTUP_TRACE")?;
+            let mut path = std::env::var_os("HORIZON_STARTUP_TRACE")?;
+            // `{pid}` in the name: a restarted server does not overwrite the old process's trace.
+            if let Some(text) = path.to_str()
+                && text.contains("{pid}")
+            {
+                path = text
+                    .replace("{pid}", &std::process::id().to_string())
+                    .into();
+            }
             std::fs::File::create(&path).ok().map(Mutex::new)
         });
         ON.store(sink.is_some(), Ordering::Relaxed);
+        if sink.is_some() {
+            // Places this trace's times on the wall clock, beside another process's.
+            let unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .saturating_sub(origin.elapsed());
+            write(format_args!(
+                r#""ph":"i","name":"trace.origin","ts":0,"s":"p","args":{{"unix_us":{}}}"#,
+                unix.as_micros()
+            ));
+        }
     }
 
     /// Whether a trace is being written.
@@ -691,6 +726,26 @@ pub mod startup {
     #[inline]
     pub fn time<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
         let _step = step(name);
+        f()
+    }
+
+    /// [`step`] without the platform's [`tick`], for play and the stop: there a step only
+    /// records, and with tracing off does nothing.
+    #[inline]
+    pub fn quiet_step(name: &'static str) -> Option<Step> {
+        let traced = on();
+        (traced || horizon_threads::HEAP_CENSUS).then(|| Step {
+            name,
+            started: Instant::now(),
+            traced,
+            _heap: horizon_threads::heap_tag(name),
+        })
+    }
+
+    /// Runs `f` as a [`quiet_step`] named `name`.
+    #[inline]
+    pub fn quiet_time<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
+        let _step = quiet_step(name);
         f()
     }
 
@@ -1223,6 +1278,41 @@ mod tests {
         };
         assert!(slept.as_millis() < 25, "{slept:?} while asleep");
         assert!(worked.as_millis() >= 10, "{worked:?} while busy");
+    }
+
+    #[test]
+    fn a_span_never_ends_after_the_one_it_ran_inside() {
+        use super::timeline;
+        use std::time::{Duration, Instant};
+        let _switch = spans_switch();
+        let origin = Instant::now();
+        assert!(timeline::start(origin));
+        std::thread::Builder::new()
+            .name("tl-round".into())
+            .spawn(move || {
+                // Parent and child end together, the child starting at every part of a microsecond.
+                let at = |ns| origin + Duration::from_nanos(ns);
+                for start in 1_000..2_000 {
+                    timeline::span("child", at(start), at(6_200) - at(start), 1);
+                    timeline::span("parent", at(700), at(6_200) - at(700), 0);
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        let mut threads = timeline::finish();
+        threads.retain(|t| t.thread == "tl-round");
+        let [thread] = &threads[..] else {
+            panic!("{} threads", threads.len());
+        };
+        assert_eq!(thread.events.len(), 2_000);
+        for pair in thread.events.chunks(2) {
+            let [child, parent] = pair else {
+                unreachable!()
+            };
+            let end = |e: &timeline::Event| e.start_us + u64::from(e.dur_us);
+            assert!(end(child) <= end(parent), "{child:?} {parent:?}");
+        }
     }
 
     /// Each thread's finished spans reach the timeline with their depth and nesting in time; threads alive together under one name get labels of their own, ones after another share a lane.

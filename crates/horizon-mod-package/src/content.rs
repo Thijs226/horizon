@@ -842,7 +842,7 @@ pub enum GrowingPlantDirection {
 struct CreativeTabFile {
     title: String,
     icon: CreativeTabIconFile,
-    items: Vec<String>,
+    items: Vec<CreativeTabIconFile>,
     before: Option<String>,
     after: Option<String>,
 }
@@ -860,6 +860,69 @@ struct CreativeTabIconStack {
     id: String,
     #[serde(default)]
     components: BTreeMap<String, serde_json::Value>,
+}
+
+/// Where a creative-tab stack sits, so a refusal can name the icon or the item.
+#[derive(Clone, Copy)]
+enum CreativeTabSlot {
+    Icon,
+    Item(usize),
+}
+
+/// One creative-tab stack: a plain item id, or an id with components.
+fn creative_tab_entry(
+    name: &str,
+    entry: CreativeTabIconFile,
+    slot: CreativeTabSlot,
+) -> Result<(String, Option<horizon_core::nbt::Tag>), String> {
+    let id_like = |s: &str| {
+        s.split_once(':')
+            .is_some_and(|(n, p)| !n.is_empty() && !p.is_empty())
+    };
+    match entry {
+        CreativeTabIconFile::Item(id) if id_like(&id) => Ok((id, None)),
+        CreativeTabIconFile::Item(_) => Err(match slot {
+            CreativeTabSlot::Icon => {
+                format!("{name}: icon and items are item ids (namespace:path)")
+            }
+            CreativeTabSlot::Item(_) => {
+                format!("{name}: items are item ids (namespace:path)")
+            }
+        }),
+        CreativeTabIconFile::Stack(stack) => {
+            let id_field = match slot {
+                CreativeTabSlot::Icon => "icon.id".to_string(),
+                CreativeTabSlot::Item(i) => format!("items[{i}].id"),
+            };
+            if !namespaced_id(&stack.id) {
+                return Err(format!(
+                    "{name}: {id_field} must be a valid item id (namespace:path)"
+                ));
+            }
+            let components_field = match slot {
+                CreativeTabSlot::Icon => "icon".to_string(),
+                CreativeTabSlot::Item(i) => format!("items[{i}]"),
+            };
+            check_components(&stack.components, &[])
+                .map_err(|e| format!("{name}: {components_field}: {e}"))?;
+            let components = if stack.components.is_empty() {
+                None
+            } else {
+                let fields = stack
+                    .components
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value));
+                let convert_field = match slot {
+                    CreativeTabSlot::Icon => "icon.components".to_string(),
+                    CreativeTabSlot::Item(i) => format!("items[{i}].components"),
+                };
+                let map = horizon_core::json_nbt::json_fields_to_compound(fields, 1)
+                    .map_err(|e| format!("{name}: {convert_field}: {e}"))?;
+                Some(horizon_core::nbt::Tag::Compound(map))
+            };
+            Ok((stack.id, components))
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, PartialEq, horizon_mod_api_macros::Wire)]
@@ -1000,6 +1063,14 @@ pub struct FluidModel {
     pub overlay: Option<String>,
 }
 
+/// One item listed on a creative tab: a plain id, or a stack with components.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreativeTabItem {
+    pub id: String,
+    /// The stack's components compound, absent for an item-id-only entry.
+    pub components: Option<horizon_core::nbt::Tag>,
+}
+
 /// A creative inventory tab the mod adds (`data/<id>/horizon/creative_tab/`):
 /// its title, the item on its button, and its items in order. Items no mod
 /// or vanilla registers are left out when the game loads.
@@ -1011,7 +1082,7 @@ pub struct CreativeTab {
     pub icon: String,
     /// The icon stack's components compound, absent for an item-id-only icon.
     pub icon_components: Option<horizon_core::nbt::Tag>,
-    pub items: Vec<String>,
+    pub items: Vec<CreativeTabItem>,
     /// An optional custom tab this one precedes.
     pub before: Option<String>,
     /// An optional custom tab this one follows.
@@ -1163,6 +1234,34 @@ pub struct MobEffect {
     pub attribute_modifiers: Vec<EffectAttributeModifier>,
 }
 
+/// One effect of a [`Potion`] (`MobEffectInstance`).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PotionEffect {
+    /// A mob effect id, vanilla's or a mod's.
+    pub id: String,
+    /// Ticks, -1 for ever.
+    pub duration: i32,
+    #[serde(default)]
+    pub amplifier: u8,
+}
+
+/// A potion the mod adds: what `new Potion(name, effects...)` takes.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Potion {
+    /// `<mod id>:<path>`.
+    #[serde(skip)]
+    pub id: String,
+    /// The suffix of its `item.minecraft.potion.effect.<name>` keys, and the
+    /// splash, lingering and tipped arrow ones. The file's path when absent.
+    #[serde(default)]
+    pub name: String,
+    /// None makes a base potion, as vanilla's `awkward` is.
+    #[serde(default)]
+    pub effects: Vec<PotionEffect>,
+}
+
 /// Vanilla's `DyeColor` names, by id.
 pub const DYE_COLORS: [&str; 16] = [
     "white",
@@ -1186,34 +1285,114 @@ pub const DYE_COLORS: [&str; 16] = [
 /// the vanilla entity types a mod's type may copy: thrown item
 /// projectiles (`ThrowableItemProjectile`), then living mobs
 /// ([`LIVING_TEMPLATES`]).
-pub const ENTITY_TEMPLATES: [&str; 9] = [
+pub const ENTITY_TEMPLATES: [&str; 47] = [
     "minecraft:snowball",
+    "minecraft:blaze",
+    "minecraft:bogged",
+    "minecraft:breeze",
     "minecraft:cat",
+    "minecraft:cave_spider",
+    "minecraft:creaking",
+    "minecraft:creeper",
     "minecraft:drowned",
+    "minecraft:elder_guardian",
+    "minecraft:enderman",
+    "minecraft:endermite",
+    "minecraft:evoker",
+    "minecraft:frostbite",
+    "minecraft:ghast",
+    "minecraft:giant",
+    "minecraft:guardian",
+    "minecraft:hoglin",
+    "minecraft:husk",
+    "minecraft:illusioner",
+    "minecraft:magma_cube",
+    "minecraft:parched",
     "minecraft:parrot",
+    "minecraft:phantom",
+    "minecraft:piglin",
+    "minecraft:piglin_brute",
+    "minecraft:pillager",
+    "minecraft:ravager",
+    "minecraft:shulker",
+    "minecraft:silverfish",
     "minecraft:skeleton",
+    "minecraft:slime",
+    "minecraft:spider",
+    "minecraft:stray",
+    "minecraft:vex",
     "minecraft:villager",
+    "minecraft:vindicator",
     "minecraft:wandering_trader",
+    "minecraft:warden",
+    "minecraft:witch",
+    "minecraft:wither",
+    "minecraft:wither_skeleton",
     "minecraft:wolf",
+    "minecraft:zoglin",
     "minecraft:zombie",
+    "minecraft:zombie_villager",
+    "minecraft:zombified_piglin",
 ];
 
 /// the [`ENTITY_TEMPLATES`] that are living mobs: a type copying one is a mob
 /// of its template's class (NeoForge's `EntityType.Builder.of(Zombie::new,
 /// ...)`), with its own default attributes (`EntityAttributeCreationEvent`).
-/// The wandering trader is the neutral one whose behaviour is all goals,
-/// which a native mod can replace (`register_goals`); a villager's is its
-/// brain. The cat, the parrot and the wolf are the tameable ones
-/// (`TamableAnimal`): a type copying one tames, sits and follows its owner.
-pub const LIVING_TEMPLATES: [&str; 8] = [
+/// Every hostile mob template is here — every vanilla `Monster` (`creeper`,
+/// `enderman`, `stray`, `bogged`, `wither_skeleton`, `parched`, zombies,
+/// skeletons, spiders, raiders, guardians and the rest) plus the other hostile
+/// mobs (`ghast`, `hoglin`, `phantom`, `shulker`, `slime`, `magma_cube`) —
+/// beside the neutral wandering trader (whose behaviour is all goals, which a
+/// native mod can replace with `register_goals`) and villager (whose is its
+/// brain), and the tameable cat, parrot and wolf (`TamableAnimal`): a type
+/// copying one tames, sits and follows its owner.
+pub const LIVING_TEMPLATES: [&str; 46] = [
+    "minecraft:blaze",
+    "minecraft:bogged",
+    "minecraft:breeze",
     "minecraft:cat",
+    "minecraft:cave_spider",
+    "minecraft:creaking",
+    "minecraft:creeper",
     "minecraft:drowned",
+    "minecraft:elder_guardian",
+    "minecraft:enderman",
+    "minecraft:endermite",
+    "minecraft:evoker",
+    "minecraft:frostbite",
+    "minecraft:ghast",
+    "minecraft:giant",
+    "minecraft:guardian",
+    "minecraft:hoglin",
+    "minecraft:husk",
+    "minecraft:illusioner",
+    "minecraft:magma_cube",
+    "minecraft:parched",
     "minecraft:parrot",
+    "minecraft:phantom",
+    "minecraft:piglin",
+    "minecraft:piglin_brute",
+    "minecraft:pillager",
+    "minecraft:ravager",
+    "minecraft:shulker",
+    "minecraft:silverfish",
     "minecraft:skeleton",
+    "minecraft:slime",
+    "minecraft:spider",
+    "minecraft:stray",
+    "minecraft:vex",
     "minecraft:villager",
+    "minecraft:vindicator",
     "minecraft:wandering_trader",
+    "minecraft:warden",
+    "minecraft:witch",
+    "minecraft:wither",
+    "minecraft:wither_skeleton",
     "minecraft:wolf",
+    "minecraft:zoglin",
     "minecraft:zombie",
+    "minecraft:zombie_villager",
+    "minecraft:zombified_piglin",
 ];
 
 pub mod entity_sounds;
@@ -1451,6 +1630,8 @@ pub struct Content {
     pub block_files: BTreeMap<String, String>,
     pub items: Vec<Item>,
     pub effects: Vec<MobEffect>,
+    /// Its potions, by id.
+    pub potions: Vec<Potion>,
     /// Its creative inventory tabs, by id.
     pub creative_tabs: Vec<CreativeTab>,
     /// How its fluids look, by id.
@@ -1590,6 +1771,7 @@ impl Content {
             block_files: BTreeMap::new(),
             items: Vec::new(),
             effects: Vec::new(),
+            potions: Vec::new(),
             creative_tabs: Vec::new(),
             fluids: Vec::new(),
             entity_types: Vec::new(),
@@ -1613,6 +1795,7 @@ impl Content {
             block_files: BTreeMap::new(),
             items: Vec::new(),
             effects: Vec::new(),
+            potions: Vec::new(),
             creative_tabs: Vec::new(),
             fluids: Vec::new(),
             entity_types: Vec::new(),
@@ -1771,6 +1954,7 @@ impl Content {
         let mut blocks = Vec::new();
         let mut items = Vec::new();
         let mut effects = Vec::new();
+        let mut potions = Vec::new();
         let mut tabs = Vec::new();
         let mut fluids = Vec::new();
         let mut types = Vec::new();
@@ -1811,6 +1995,8 @@ impl Content {
                 items.push((item, name.clone()));
             } else if let Some(effect) = parse("mob_effect") {
                 effects.push((effect, name.clone()));
+            } else if let Some(potion) = parse("potion") {
+                potions.push((potion, name.clone()));
             } else if let Some(tab) = parse("creative_tab") {
                 tabs.push((tab, name.clone()));
             } else if let Some(fluid) = parse("fluid") {
@@ -1825,7 +2011,7 @@ impl Content {
                 vanilla_shapes.push(name.clone());
             } else {
                 return Err(format!(
-                    "{name}: data/{id}/horizon/ holds block/, item/, mob_effect/, creative_tab/, fluid/, entity_type/, menu/, machine/ and vanilla_block_shapes/*.json only"
+                    "{name}: data/{id}/horizon/ holds block/, item/, mob_effect/, potion/, creative_tab/, fluid/, entity_type/, menu/, machine/ and vanilla_block_shapes/*.json only"
                 ));
             }
         }
@@ -1962,6 +2148,31 @@ impl Content {
             }
             self.effects.push(MobEffect { id: effect, ..file });
         }
+        for (potion, name) in potions {
+            let mut file: Potion =
+                serde_json::from_slice(&reader.read(&name)?).map_err(|e| format!("{name}: {e}"))?;
+            for e in &file.effects {
+                if !namespaced_id(&e.id) {
+                    return Err(format!(
+                        "{name}: effects id {:?} must be a namespaced id",
+                        e.id
+                    ));
+                }
+                if e.duration < -1 {
+                    return Err(format!(
+                        "{name}: effects duration is in ticks, -1 for ever, not {}",
+                        e.duration
+                    ));
+                }
+            }
+            if file.name.is_empty() {
+                file.name = potion
+                    .split_once(':')
+                    .map_or(potion.as_str(), |(_, path)| path)
+                    .to_owned();
+            }
+            self.potions.push(Potion { id: potion, ..file });
+        }
         // After every item, so a remainder may be declared in a later file.
         for (name, rest) in remainders {
             if rest == "minecraft:air" {
@@ -1983,41 +2194,13 @@ impl Content {
                     "{name}: expected a valid creative tab id (namespace:path)"
                 ));
             }
-            let id_like = |s: &str| {
-                s.split_once(':')
-                    .is_some_and(|(n, p)| !n.is_empty() && !p.is_empty())
-            };
-            let (icon, icon_components) = match file.icon {
-                CreativeTabIconFile::Item(id) if id_like(&id) => (id, None),
-                CreativeTabIconFile::Item(_) => {
-                    return Err(format!(
-                        "{name}: icon and items are item ids (namespace:path)"
-                    ));
-                }
-                CreativeTabIconFile::Stack(stack) => {
-                    if !namespaced_id(&stack.id) {
-                        return Err(format!(
-                            "{name}: icon.id must be a valid item id (namespace:path)"
-                        ));
-                    }
-                    check_components(&stack.components, &[])
-                        .map_err(|e| format!("{name}: icon: {e}"))?;
-                    let components = if stack.components.is_empty() {
-                        None
-                    } else {
-                        let fields = stack
-                            .components
-                            .iter()
-                            .map(|(key, value)| (key.as_str(), value));
-                        let map = horizon_core::json_nbt::json_fields_to_compound(fields, 1)
-                            .map_err(|e| format!("{name}: icon.components: {e}"))?;
-                        Some(horizon_core::nbt::Tag::Compound(map))
-                    };
-                    (stack.id, components)
-                }
-            };
-            if !file.items.iter().all(|i| id_like(i)) {
-                return Err(format!("{name}: items are item ids (namespace:path)"));
+            let (icon, icon_components) =
+                creative_tab_entry(&name, file.icon, CreativeTabSlot::Icon)?;
+            let mut items = Vec::with_capacity(file.items.len());
+            for (index, entry) in file.items.into_iter().enumerate() {
+                let (id, components) =
+                    creative_tab_entry(&name, entry, CreativeTabSlot::Item(index))?;
+                items.push(CreativeTabItem { id, components });
             }
             for (field, anchor) in [("before", &file.before), ("after", &file.after)] {
                 if let Some(anchor) = anchor
@@ -2033,7 +2216,7 @@ impl Content {
                 title: file.title,
                 icon,
                 icon_components,
-                items: file.items,
+                items,
                 before: file.before,
                 after: file.after,
             });
@@ -2176,6 +2359,7 @@ impl Content {
                     }
                 }
                 file.validate_box(&name)?;
+                file.validate_baby_and_experience(&name)?;
                 self.entity_types.push(EntityType { id: kind, ..file });
                 continue;
             }
@@ -3403,6 +3587,53 @@ capabilities = ["registries"]
             ]
         );
         assert_eq!(components["minecraft:max_damage"], 900);
+    }
+
+    #[test]
+    fn potions_take_a_name_and_effects() {
+        let files: &[(&str, &[u8])] = &[
+            (
+                "data/ruby/horizon/potion/haste.json",
+                br#"{"effects": [{"id": "minecraft:haste", "duration": 3600}]}"#,
+            ),
+            (
+                "data/ruby/horizon/potion/long_haste.json",
+                br#"{"name": "haste", "effects": [{"id": "minecraft:haste", "duration": -1, "amplifier": 1}]}"#,
+            ),
+        ];
+        let content = hmod("potions", MANIFEST_TEXT, files).unwrap();
+        let potions: Vec<_> = content
+            .potions
+            .iter()
+            .map(|p| {
+                let e = &p.effects[0];
+                (p.id.as_str(), p.name.as_str(), e.duration, e.amplifier)
+            })
+            .collect();
+        assert_eq!(
+            potions,
+            [
+                ("ruby:haste", "haste", 3600, 0),
+                ("ruby:long_haste", "haste", -1, 1),
+            ]
+        );
+        for (case, file, why) in [
+            (
+                "potion-effect-id",
+                r#"{"effects": [{"id": "haste", "duration": 1}]}"#,
+                "must be a namespaced id",
+            ),
+            (
+                "potion-duration",
+                r#"{"effects": [{"id": "minecraft:haste", "duration": -2}]}"#,
+                "-1 for ever",
+            ),
+            ("potion-key", r#"{"colour": 1}"#, "unknown field"),
+        ] {
+            let files: &[(&str, &[u8])] = &[("data/ruby/horizon/potion/a.json", file.as_bytes())];
+            let e = hmod(case, MANIFEST_TEXT, files).unwrap_err();
+            assert!(e.contains(why), "{case}: {e}");
+        }
     }
 
     #[test]
@@ -4995,12 +5226,23 @@ capabilities = ["registries"]
                 title: "Ruby Gems".into(),
                 icon: "ruby:ruby".into(),
                 icon_components: None,
-                items: vec!["ruby:ruby".into(), "minecraft:diamond".into()],
+                items: vec![
+                    CreativeTabItem {
+                        id: "ruby:ruby".into(),
+                        components: None,
+                    },
+                    CreativeTabItem {
+                        id: "minecraft:diamond".into(),
+                        components: None,
+                    },
+                ],
                 before: None,
                 after: None,
             }]
         );
         let e = tab(r#"{"title": "Gems", "icon": "ruby", "items": []}"#).unwrap_err();
+        assert!(e.contains("item ids"), "{e}");
+        let e = tab(r#"{"title": "Gems", "icon": "ruby:ruby", "items": ["ruby"]}"#).unwrap_err();
         assert!(e.contains("item ids"), "{e}");
     }
 
@@ -5044,6 +5286,75 @@ capabilities = ["registries"]
             (r#""icon":"ruby:ruby","after":"ruby:missing""#, "undeclared"),
         ] {
             assert!(tab(fields).unwrap_err().contains(error), "{fields}");
+        }
+    }
+
+    #[test]
+    fn creative_tab_items_accept_component_stacks() {
+        let tab = |json: &str| {
+            let files: &[(&str, &[u8])] =
+                &[("data/ruby/horizon/creative_tab/gems.json", json.as_bytes())];
+            hmod("tab-item-stacks", MANIFEST_TEXT, files)
+        };
+        let named = horizon_core::nbt::Tag::Compound(BTreeMap::from([(
+            "minecraft:custom_name".into(),
+            horizon_core::nbt::Tag::Compound(BTreeMap::from([(
+                "text".into(),
+                horizon_core::nbt::Tag::String("Gems".into()),
+            )])),
+        )]));
+        let content = tab(
+            r#"{"title":"Gems","icon":{"id":"ruby:ruby","components":{"minecraft:custom_name":{"text":"Gems"}}},"items":["ruby:ruby",{"id":"ruby:ruby","components":{"minecraft:custom_name":{"text":"Gems"}}},{"id":"minecraft:diamond"},{"id":"minecraft:diamond","components":{}},"ruby:ruby"]}"#,
+        )
+        .unwrap();
+        let tab_info = &content.creative_tabs[0];
+        assert_eq!(tab_info.icon_components.as_ref(), Some(&named));
+        assert_eq!(
+            tab_info.items,
+            [
+                CreativeTabItem {
+                    id: "ruby:ruby".into(),
+                    components: None,
+                },
+                CreativeTabItem {
+                    id: "ruby:ruby".into(),
+                    components: Some(named.clone()),
+                },
+                CreativeTabItem {
+                    id: "minecraft:diamond".into(),
+                    components: None,
+                },
+                CreativeTabItem {
+                    id: "minecraft:diamond".into(),
+                    components: None,
+                },
+                CreativeTabItem {
+                    id: "ruby:ruby".into(),
+                    components: None,
+                },
+            ]
+        );
+        assert_eq!(tab_info.items[1].components, tab_info.icon_components);
+
+        for (json, error) in [
+            (
+                r#"{"title":"Gems","icon":"ruby:ruby","items":[{"id":"ruby:ruby","components":{"custom_name":"Gems"}}]}"#,
+                "items[0]",
+            ),
+            (
+                r#"{"title":"Gems","icon":"ruby:ruby","items":[{"id":"ruby:ruby","components":{"custom_name":"Gems"}}]}"#,
+                "component \"custom_name\"",
+            ),
+            (
+                r#"{"title":"Gems","icon":"ruby:ruby","items":["ruby:ruby",{"id":"not namespaced"}]}"#,
+                "items[1].id",
+            ),
+            (
+                r#"{"title":"Gems","icon":"ruby:ruby","items":["ruby"]}"#,
+                "item ids",
+            ),
+        ] {
+            assert!(tab(json).unwrap_err().contains(error), "{json}");
         }
     }
 

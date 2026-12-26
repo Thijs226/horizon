@@ -97,6 +97,30 @@ pub(super) fn cached_structures_reaching_in(
     reaching(chunk, pos, world.chunks.alias(), &|_| true, &starts)
 }
 
+/// The starts `chunk` refers to, each once, for a read that loads and builds nothing: None for
+/// an unloaded chunk, a level without the terrain that locates its references, and a reference
+/// whose starts aren't held, as [`cached_structures_reaching_in`].
+pub(super) fn cached_starts_of_chunk(
+    world: &horizon_client::world::World,
+    locator: Locator<'_>,
+    chunk: [i32; 2],
+) -> Option<Vec<Arc<StructureStart>>> {
+    let chunk = world.chunks.get(&(chunk[0], chunk[1]))?;
+    if chunk.structure_refs.is_empty() {
+        return Some(Vec::new());
+    }
+    let locator = locator()?;
+    let mut found: Vec<Arc<StructureStart>> = Vec::new();
+    for (id, (x, z)) in &chunk.structure_refs {
+        for start in locator.cached_starts_at(*x, *z)? {
+            if *start.name == **id && !found.iter().any(|held| Arc::ptr_eq(held, &start)) {
+                found.push(start);
+            }
+        }
+    }
+    Some(found)
+}
+
 /// The structures `chunk` refers to that hold `pos` by either read ([`Reach`]); `starts`
 /// gives a chunk's starts. None when it can't give those of a chunk a wanted reference names.
 /// With a chunk alias a start across an edge holds `pos` at one of its aliases.
@@ -123,13 +147,13 @@ pub(super) fn reaching(
         if !wanted(id) {
             continue;
         }
-        let starts: &[Arc<StructureStart>] =
-            if matches!(&resolved, Some((key, _)) if *key == (*sx, *sz)) {
-                &resolved.as_ref().expect("just checked").1
-            } else {
-                resolved = Some(((*sx, *sz), starts(*sx, *sz)?));
-                &resolved.as_ref().expect("just resolved").1
-            };
+        let starts: &[Arc<StructureStart>] = if matches!(&resolved, Some((key, _)) if *key == (*sx, *sz))
+        {
+            &resolved.as_ref().expect("just checked").1
+        } else {
+            resolved = Some(((*sx, *sz), starts(*sx, *sz)?));
+            &resolved.as_ref().expect("just resolved").1
+        };
         for start in starts {
             if *start.name != **id {
                 continue;
@@ -217,7 +241,10 @@ mod tests {
         for x in [1020, -4, 2044] {
             let starts = |_, _| Some(vec![start.clone()]);
             let found = reaching(&chunk, [x, 92, 4], &alias, &|_| true, &starts).unwrap();
-            assert!(found.len() == 1 && found[0].in_piece && found[0].in_box, "{x}");
+            assert!(
+                found.len() == 1 && found[0].in_piece && found[0].in_box,
+                "{x}"
+            );
         }
     }
 
@@ -259,7 +286,12 @@ mod tests {
         ));
         let mut chunk = Chunk::empty(home.x, home.z);
         chunk.structure_refs = vec![(Arc::from("minecraft:shipwreck"), (home.x, home.z))];
-        let at = |pos| reaching(&chunk, pos, &LevelAlias::NONE, &|_| true, &|_, _| Some(vec![start.clone()])).unwrap();
+        let at = |pos| {
+            reaching(&chunk, pos, &LevelAlias::NONE, &|_| true, &|_, _| {
+                Some(vec![start.clone()])
+            })
+            .unwrap()
+        };
         let reach = |in_box, in_piece| {
             vec![Reach {
                 name: "minecraft:shipwreck".into(),
@@ -317,7 +349,12 @@ mod tests {
         ));
         let mut chunk = Chunk::empty(home.x, home.z);
         chunk.structure_refs = vec![(Arc::from("minecraft:fortress"), (home.x, home.z))];
-        let at = |pos| reaching(&chunk, pos, &LevelAlias::NONE, &|_| true, &|_, _| Some(vec![start.clone()])).unwrap();
+        let at = |pos| {
+            reaching(&chunk, pos, &LevelAlias::NONE, &|_| true, &|_, _| {
+                Some(vec![start.clone()])
+            })
+            .unwrap()
+        };
         let reach = |in_box, in_piece| {
             vec![Reach {
                 name: "minecraft:fortress".into(),

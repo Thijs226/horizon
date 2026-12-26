@@ -347,7 +347,14 @@ impl Registries {
             self.entity_types.dedup();
         }
         for (name, ids) in e.by_registry.iter() {
-            if RELOADED.contains(&name.as_str()) || self.by_registry.contains_key(name) {
+            if RELOADED.contains(&name.as_str()) {
+                continue;
+            }
+            if let Some(own) = self.by_registry.get_mut(name) {
+                // The world's damage types join before the export is read on its first open.
+                if own.tags.is_empty() {
+                    own.tags.clone_from(&ids.tags);
+                }
                 continue;
             }
             self.by_registry.insert(name.clone(), ids.clone());
@@ -536,5 +543,13 @@ mod tests {
             reg.ids("minecraft:damage_type"),
             ["minecraft:fall", "minecraft:magic"]
         );
+        // A world's first open lists its types before the export is read.
+        let mut first = Registries {
+            damage_types: reg.damage_types.clone(),
+            ..Registries::default()
+        };
+        first.sync_damage_type_ids();
+        first.fill_from_exported(&export);
+        assert_eq!(first.tags("minecraft:damage_type"), ["minecraft:is_fall"]);
     }
 }

@@ -113,6 +113,8 @@ pub struct Build {
     pub pinned_unknown: bool,
     /// The mods turned on that it was built without, and why.
     pub left_out: Vec<native_mods::LeftOut>,
+    /// The mods in it made for an earlier Nightly and adjusted to this one (`About::renamed`).
+    pub renamed: Vec<String>,
 }
 
 impl Build {
@@ -131,6 +133,7 @@ impl Build {
             horizon: about.horizon,
             pinned_by: Vec::new(),
             left_out: about.left_out,
+            renamed: about.renamed,
         }
     }
 
@@ -225,10 +228,10 @@ pub fn migrate_native_consents(settings: &mut backend::Settings) -> bool {
 /// is reported, not swallowed: the disk would still say the migration never ran, so a later
 /// run would grandfather mods turned on since, which nobody consented to.
 pub fn migrate_native_consents_on_disk() -> Result<(), String> {
-    let mut settings = backend::Settings::load();
-    if migrate_native_consents(&mut settings) {
-        settings.save()?;
+    if backend::Settings::load().native_consents_migrated {
+        return Ok(());
     }
+    backend::Settings::edit(|settings| Ok(migrate_native_consents(settings)))?;
     Ok(())
 }
 
@@ -260,9 +263,8 @@ pub fn unconsented_enabled(settings: &backend::Settings, home: &Path) -> Vec<Str
 /// The native mods turned on in game folder `home`, read from their `.hmod`s as a build that
 /// holds them reads them ([`Rules::Built`](horizon_platform::mod_package::manifest::Rules::Built)):
 /// a mod an older build compiled still matches that build; a new build checks it under every
-/// rule. One that can't be read always counts, with its file name and no version, so it needs a
-/// build (which says why): the on/off list is keyed by the manifest id, which an unreadable file can't give. One that
-/// declares the removed `[[inject]]` gives its id ([`retired_inject`]) and counts only when on. One
+/// rule. One that can't be read has no version and needs a
+/// build (which says why), unless it is switched off ([`broken_on`]). One
 /// in the format from before the SDK never counts: no build can take it
 /// (`native_mods::stage_installed`).
 fn enabled_entries(home: &Path) -> Vec<(Mod, String)> {
@@ -341,19 +343,45 @@ fn read_enabled(home: &Path, list: &str) -> (Vec<(Mod, String)>, bool) {
                 out.push(((id.clone(), String::new(), None), id));
             }
             Err(_) if legacy_format(&path) => {}
-            Err(_) => match retired_inject(&path) {
-                Some(id) if java::is_enabled_in(list, &id) => {
+            Err(_) => {
+                if let Some(id) = broken_on(&path, list) {
                     out.push(((id.clone(), String::new(), None), id));
                 }
-                Some(_) => {}
-                None => {
-                    let id = stem(&path);
-                    out.push(((id.clone(), String::new(), None), id));
-                }
-            },
+            }
         }
     }
     (out, opened)
+}
+
+/// What an `.hmod` that can't be read counts as: its manifest's id while that is on, nothing while
+/// it is off (a mod switched off never holds up a build), and its file name when it gives no id.
+fn broken_on(path: &Path, list: &str) -> Option<String> {
+    match declared_id(path) {
+        Some(id) => java::is_enabled_in(list, &id).then_some(id),
+        None => Some(stem(path)),
+    }
+}
+
+/// The mod id an `.hmod`'s manifest declares, even when the file can't otherwise be read.
+pub(crate) fn declared_id(path: &Path) -> Option<String> {
+    horizon_platform::mod_package::index::native::declared_id(path)
+}
+
+/// The files behind [`unreadable_enabled`], each with the name it gives there. Reads every bundle.
+pub fn unreadable_files(home: &Path) -> Vec<(String, std::path::PathBuf)> {
+    use horizon_platform::mod_package::{index::native::Bundle, manifest::Rules};
+    let list = java::mods_list(home);
+    hmods(home)
+        .into_iter()
+        .filter(|path| Bundle::read_with(path, Rules::Built).is_err() && !legacy_format(path))
+        .filter_map(|path| Some((broken_on(&path, &list)?, path)))
+        .collect()
+}
+
+/// [`enabled`], read from the files again whatever is known of them.
+pub(crate) fn enabled_now(home: &Path) -> Vec<Mod> {
+    let (entries, _) = read_enabled(home, &java::mods_list(home));
+    entries.into_iter().map(|(entry, _)| entry).collect()
 }
 
 /// [`enabled`]'s mods without their names: see [`enabled_entries`].
@@ -362,6 +390,91 @@ pub fn enabled(home: &Path) -> Vec<Mod> {
         .into_iter()
         .map(|(entry, _)| entry)
         .collect()
+}
+
+/// A build loads every compiled library. One remaining mod cannot authorize the others.
+pub(crate) fn build_still_enabled(home: &Path, version: &str) -> bool {
+    record(version).is_some_and(|build| all_compiled_mods_enabled(home, &build))
+}
+
+fn all_compiled_mods_enabled(home: &Path, build: &serde_json::Value) -> bool {
+    use horizon_platform::mod_package::manifest::{Manifest, Rules, MANIFEST};
+
+    let Some(mods) = build["mods"].as_array() else {
+        return false;
+    };
+    if mods.is_empty() {
+        return true;
+    }
+    if build["external_source"].as_bool() == Some(true) {
+        // An explicitly built folder is selected as a unit and has no instance mod toggles.
+        return native_mods::require_consent().is_ok()
+            && mods
+                .iter()
+                .all(|entry| entry["id"].as_str().is_some_and(|id| !id.is_empty()));
+    }
+    let list = java::mods_list(home);
+    let legacy = build.get("external_source").is_none();
+    let (bundles, _) = read_enabled(home, &list);
+    let installed_ids = std::cell::OnceCell::new();
+    let projects = std::cell::OnceCell::new();
+    mods.iter().all(|entry| {
+        let Some(id) = entry["id"].as_str().filter(|id| !id.is_empty()) else {
+            return false;
+        };
+        let enabled = java::is_enabled_in(&list, id);
+        if !enabled && !legacy {
+            return false;
+        }
+        if bundles
+            .iter()
+            .any(|((name, _, digest), _)| name == id && digest.is_some())
+        {
+            return true;
+        }
+        let local = projects
+            .get_or_init(|| {
+                fs::read_dir(home.join(native_mods::INSTALLED))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter_map(|entry| {
+                        let path = entry.path();
+                        if !path.join("Cargo.toml").is_file() {
+                            return None;
+                        }
+                        let manifest =
+                            Manifest::read_file_with(&path.join(MANIFEST), Rules::Built).ok()?;
+                        manifest.native.map(|_| manifest.id)
+                    })
+                    .collect::<std::collections::HashSet<_>>()
+            })
+            .contains(id);
+        if local {
+            return enabled;
+        }
+        // Older records don't say whether the source was outside the instance.
+        // A switch or an installed bundle still identifies an instance project.
+        if !legacy || list.lines().filter_map(|line| line.split_once(':'))
+            .any(|(key, _)| key.trim().strip_prefix("mod.") == Some(id))
+        {
+            return false;
+        }
+        let installed = installed_ids.get_or_init(|| {
+            hmods(home)
+                .iter()
+                .filter_map(|path| declared_id(path))
+                .collect::<std::collections::HashSet<_>>()
+        });
+        if installed.contains(id) {
+            return false;
+        }
+        static NOTICE: std::sync::Once = std::sync::Once::new();
+        NOTICE.call_once(|| crate::launcher_log::info(
+            "Native build source unknown. Rebuild to let the launcher check which projects are enabled.",
+        ));
+        true
+    })
 }
 
 /// The native mods turned on in game folder `home` as `(id, display_name)` pairs.
@@ -627,6 +740,26 @@ fn record(version: &str) -> Option<serde_json::Value> {
 /// The profile native build `version` was built with (`native-mods.json`'s `profile`).
 pub fn built_profile(version: &str) -> Option<native_mods::Profile> {
     serde_json::from_value(record(version)?.get("profile")?.clone()).ok()
+}
+
+/// Whether native build `version` was made by the rules this launcher builds by
+/// (`native-mods.json`'s `rules`).
+pub fn built_by_these_rules(version: &str) -> bool {
+    record(version).is_some_and(|record| by_these_rules(&record))
+}
+
+fn by_these_rules(record: &serde_json::Value) -> bool {
+    record["rules"].as_u64() == Some(native_mods::RULES.into())
+}
+
+/// `state`, once the rules count: a build that another launcher made by other rules is made again,
+/// so a mod that those left out comes back by itself.
+pub fn in_rules(state: State, same: bool) -> State {
+    if state == State::UpToDate && !same {
+        State::Outdated
+    } else {
+        state
+    }
 }
 
 /// `state`, once the mode counts: a build made in another mode than `chosen` is not this mode's
@@ -1431,6 +1564,32 @@ capabilities = ['registries']
         assert_eq!(files[0].note(), None);
     }
 
+    /// A mod that can't be read holds up a build only while it is on, when its manifest still
+    /// says which mod it is.
+    #[test]
+    fn a_switched_off_mod_that_cant_be_read_holds_up_no_build() {
+        let home = tempfile::tempdir().unwrap();
+        write_hmod(home.path(), "good", "'good'", false);
+        write_hmod_rows(
+            home.path(),
+            "stale-1.0",
+            "'stale'",
+            "[[native.mixin]]\nid = 'x'\n",
+        );
+        java::set_enabled(home.path(), "good", true).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let stage = || native_mods::stage_installed(home.path(), out.path().join("mods"));
+
+        assert!(unreadable_enabled(home.path()).is_empty());
+        assert!(unreadable_files(home.path()).is_empty());
+        stage().unwrap();
+
+        java::set_enabled(home.path(), "stale", true).unwrap();
+        assert_eq!(unreadable_enabled(home.path()), ["stale"]);
+        assert_eq!(unreadable_files(home.path()).len(), 1);
+        assert!(stage().unwrap_err().contains("stale-1.0.hmod"));
+    }
+
     #[test]
     fn a_retired_inject_file_beside_its_replacement_switches_only_the_replacement() {
         let home = tempfile::tempdir().unwrap();
@@ -1605,6 +1764,88 @@ capabilities = ['registries']
         // No native build, or a record naming itself: the version stands.
         assert_eq!(unmodded_base("v1", None, &installed), "v1");
         assert_eq!(unmodded_base("v1", Some("v1"), &installed), "v1");
+    }
+
+    #[test]
+    fn a_built_native_source_project_counts_while_present_and_enabled() {
+        let home = tempfile::tempdir().unwrap();
+        let project = home
+            .path()
+            .join(native_mods::INSTALLED)
+            .join("local-project");
+        fs::create_dir_all(&project).unwrap();
+        let pin = "a".repeat(40);
+        let manifest = project.join(horizon_platform::mod_package::manifest::MANIFEST);
+        fs::write(
+            &manifest,
+            format!(
+                "id = 'tick'\nname = 'Tick'\nversion = '1.0'\napi = '0.2'\ncapabilities = ['registries']\n[native]\ngame = '26.3'\nhorizon = '{pin}'\nmixins = '{pin}'\n\
+                [[native.mixin]]\nid='autosave'\ntarget='game::Game::next_autosave'\nkind='OVERWRITE'\nhelper='src/autosave.rs'\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            project.join("Cargo.toml"),
+            "[package]\nname = 'tick'\nversion = '1.0.0'\n",
+        )
+        .unwrap();
+        let build = serde_json::json!({"mods": [{"id": "tick", "version": "1.0"}]});
+        let other_build = serde_json::json!({"external_source": false, "mods": [{"id": "other", "version": "1.0"}]});
+        let list = home.path().join("horizon-mods.txt");
+        fs::write(&list, "mod.tick:true\n").unwrap();
+        assert!(all_compiled_mods_enabled(home.path(), &build));
+        assert!(!all_compiled_mods_enabled(home.path(), &other_build));
+        fs::write(&list, "mod.tick:false\n").unwrap();
+        assert!(!all_compiled_mods_enabled(home.path(), &build));
+        fs::write(&list, "mod.tick:true\n").unwrap();
+        let both = serde_json::json!({"mods": [{"id": "tick"}, {"id": "other"}]});
+        let other = project.with_file_name("second-project");
+        fs::create_dir(&other).unwrap();
+        fs::copy(project.join("Cargo.toml"), other.join("Cargo.toml")).unwrap();
+        fs::write(
+            other.join(horizon_platform::mod_package::manifest::MANIFEST),
+            fs::read_to_string(&manifest)
+                .unwrap()
+                .replace("tick", "other"),
+        )
+        .unwrap();
+        fs::write(&list, "mod.tick:true\nmod.other:true\n").unwrap();
+        assert!(all_compiled_mods_enabled(home.path(), &both));
+        fs::write(&list, "mod.tick:true\nmod.other:false\n").unwrap();
+        assert!(!all_compiled_mods_enabled(home.path(), &both));
+        fs::write(&list, "mod.tick:true\nmod.other:true\n").unwrap();
+        fs::remove_dir_all(&other).unwrap();
+        assert!(!all_compiled_mods_enabled(home.path(), &both));
+        fs::remove_file(manifest).unwrap();
+        assert!(!all_compiled_mods_enabled(home.path(), &build));
+    }
+
+    #[test]
+    fn a_build_that_left_out_every_mod_can_play() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(all_compiled_mods_enabled(
+            home.path(),
+            &serde_json::json!({"mods": []}),
+        ));
+        assert!(!all_compiled_mods_enabled(
+            home.path(),
+            &serde_json::json!({}),
+        ));
+    }
+
+    #[test]
+    fn a_build_made_by_other_rules_needs_a_build() {
+        // The records of the launchers before the rules counted say nothing of them.
+        for (record, same) in [
+            (serde_json::json!({}), false),
+            (serde_json::json!({"rules": native_mods::RULES - 1}), false),
+            (serde_json::json!({"rules": native_mods::RULES}), true),
+        ] {
+            assert_eq!(by_these_rules(&record), same, "{record}");
+        }
+        assert_eq!(in_rules(State::UpToDate, false), State::Outdated);
+        assert_eq!(in_rules(State::UpToDate, true), State::UpToDate);
+        assert_eq!(in_rules(State::NoMods, false), State::NoMods);
     }
 
     #[test]

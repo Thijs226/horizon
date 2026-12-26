@@ -39,6 +39,15 @@ pub struct Pickup {
     pub right: bool,
 }
 
+/// A shift-click quick move on the named slot. Revision 3 only; same generation
+/// and slot identity as [`Pickup`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuickMove {
+    /// The generation from the snapshot the player clicked.
+    pub generation: i64,
+    pub id: String,
+}
+
 fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.encode_utf16().count() <= MAX_ID && name.len() <= MAX_ID * 3
 }
@@ -182,6 +191,32 @@ pub fn decode_pickup(data: &[u8]) -> Result<Pickup> {
     })
 }
 
+/// Encode a quick-move request by stable slot ID. Callers send it only to peers
+/// that negotiated revision 3. Pickup's wire format is unchanged.
+pub fn encode_quick_move(click: &QuickMove) -> Result<Vec<u8>> {
+    if !valid_name(&click.id) {
+        return Err(Error::new("inventory extras: invalid identifier"));
+    }
+    let mut w = Writer::new();
+    w.string(&click.id);
+    w.i64(click.generation);
+    Ok(w.data)
+}
+
+/// Decode a quick-move request.
+pub fn decode_quick_move(data: &[u8]) -> Result<QuickMove> {
+    if data.len() > MAX_ID * 3 + 11 {
+        return Err(Error::new("inventory extras: quick move too large"));
+    }
+    let mut r = Reader::new(data);
+    let id = r.string(MAX_ID)?;
+    let generation = r.i64()?;
+    if !valid_name(&id) || r.remaining() != 0 {
+        return Err(Error::new("inventory extras: malformed quick move"));
+    }
+    Ok(QuickMove { id, generation })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,6 +247,53 @@ mod tests {
             decode_pickup(&encode_pickup(&click).unwrap()).unwrap(),
             click
         );
+        let quick = QuickMove {
+            id: "packs:back".into(),
+            generation: 42,
+        };
+        assert_eq!(
+            decode_quick_move(&encode_quick_move(&quick).unwrap()).unwrap(),
+            quick
+        );
+        // Pickup's existing encoding is unchanged: id, generation, then the button.
+        let pickup_bytes = encode_pickup(&click).unwrap();
+        assert_eq!(
+            pickup_bytes.len(),
+            encode_quick_move(&quick).unwrap().len() + 1
+        );
+        assert_eq!(
+            &pickup_bytes[..pickup_bytes.len() - 1],
+            encode_quick_move(&quick).unwrap()
+        );
+        assert_eq!(pickup_bytes[pickup_bytes.len() - 1], 1);
+    }
+
+    #[test]
+    fn quick_move_round_trips_and_refuses_malformed_data() {
+        let click = QuickMove {
+            id: "packs:back".into(),
+            generation: 7,
+        };
+        assert_eq!(
+            decode_quick_move(&encode_quick_move(&click).unwrap()).unwrap(),
+            click
+        );
+        let oversized = QuickMove {
+            generation: 0,
+            id: "x".repeat(257),
+        };
+        assert!(encode_quick_move(&oversized).is_err());
+        let mut bytes = encode_quick_move(&click).unwrap();
+        bytes.push(0);
+        assert!(decode_quick_move(&bytes).is_err());
+        assert!(decode_quick_move(&[]).is_err());
+        // A revision 2 pickup payload is not a quick move: the button byte is trailing.
+        let pickup = Pickup {
+            id: "packs:back".into(),
+            generation: 7,
+            right: false,
+        };
+        assert!(decode_quick_move(&encode_pickup(&pickup).unwrap()).is_err());
     }
 
     #[test]

@@ -71,12 +71,12 @@ impl Game<'_> {
                 self.dialog_open().then(|| self.dialogs.pauses_world()),
                 self.book.as_ref().map(|book| book.pauses_world()),
                 if self.screen == Screen::Mod {
-            self.native_replaced_screen
-                .map(|s| s.is_pause_screen())
-                .unwrap_or(false)
-        } else {
-            self.screen.is_pause_screen()
-        },
+                    self.native_replaced_screen
+                        .map(|s| s.is_pause_screen())
+                        .unwrap_or(false)
+                } else {
+                    self.screen.is_pause_screen()
+                },
                 self.win_screen_pauses(),
             )
     }
@@ -105,7 +105,13 @@ impl Game<'_> {
         if self
             .focus_lost
             .is_some_and(|t| t.elapsed() > Duration::from_millis(500))
-            && self.control.is_none()
+        {
+            self.open_focus_pause();
+        }
+    }
+
+    fn open_focus_pause(&mut self) {
+        if self.control.is_none()
             && self.screen == Screen::Playing
             && !self.remote_screen_up()
             // A replay plays on whatever the window's focus.
@@ -123,6 +129,35 @@ impl Game<'_> {
             self.set_screen(Screen::Paused);
         }
     }
+    /// Apply the screen's pause policy and let native hooks observe the change.
+    pub(super) fn update_pause_state(&mut self) {
+        let paused = self.pauses_game();
+        if paused != self.pause {
+            let mut cancel = false;
+            self.native_client_pause_change_pre(paused, &mut cancel);
+            if !cancel {
+                self.pause = paused;
+                self.native_client_pause_change_post(paused);
+            }
+        }
+    }
+
+    /// The app may stop receiving events immediately after suspension.
+    #[cfg(any(target_os = "android", test))]
+    pub(super) fn pause_for_android_suspend(&mut self) {
+        if self.title.is_none()
+            && self.has_singleplayer_server()
+            && !self.is_published()
+            && !self.has_split_players()
+        {
+            self.open_focus_pause();
+        }
+        self.update_pause_state();
+        if let Some(server) = &self.integrated {
+            server.set_paused(self.pause);
+        }
+    }
+
     /// `KeyMapping.setAll`: every key physically held is held again, as the
     /// mapping it is bound to, so a key pressed or kept down behind a screen
     /// counts once the game has the keyboard back. A sneak or sprint that
@@ -322,6 +357,7 @@ impl Game<'_> {
             self.cursor = metrics.project(pos.into());
         }
         if !self.internal_grab() {
+            self.apply_native_cursor(window);
             window.set_cursor_visible(!self.captured);
         }
     }
@@ -374,6 +410,9 @@ impl Game<'_> {
             .as_ref()
             .map_or_else(winit::window::WindowId::dummy, |w| w.id());
         self.pointer_moved_by_game(position);
+        // Without the pad's place, this move is not taken for the window telling again where the
+        // mouse already was (`key_focus_mouse`): the screen hears of it.
+        let pad_pointer = self.pad.menu.pos.take().is_some();
         self.handle_window_event(
             event_loop,
             id,
@@ -384,7 +423,7 @@ impl Game<'_> {
             super::input_trace::InputOrigin::Game,
         );
         // A controller's pointer goes on from there.
-        if self.pad.menu.pos.is_some() {
+        if pad_pointer {
             self.pad.menu.pos = Some(self.cursor.input());
         }
     }
@@ -576,6 +615,7 @@ impl Game<'_> {
                 None
             };
             self.captured = self.capture_mode.is_some();
+            self.apply_native_cursor(window);
             window.set_cursor_visible(!self.captured);
         }
     }
@@ -592,22 +632,26 @@ impl Game<'_> {
         } else {
             Cursor::Arrow
         };
-        if effective == self.cursor_icon || !self.keyboard_mouse {
+        if !self.keyboard_mouse || effective == self.cursor_icon {
             return;
         }
-        if let Some(window) = &self.window {
-            window.set_cursor(match effective {
-                Cursor::Arrow => winit::window::CursorIcon::Default,
-                Cursor::PointingHand => winit::window::CursorIcon::Pointer,
-                Cursor::Ibeam => winit::window::CursorIcon::Text,
-                Cursor::NotAllowed => winit::window::CursorIcon::NotAllowed,
-                Cursor::ResizeNs => winit::window::CursorIcon::NsResize,
-                Cursor::ResizeEw => winit::window::CursorIcon::EwResize,
-                Cursor::ResizeAll => winit::window::CursorIcon::Move,
-                Cursor::Crosshair => winit::window::CursorIcon::Crosshair,
-            });
-        }
         self.cursor_icon = effective;
+        if !self.internal_grab() && !self.captured && let Some(window) = self.window.clone() {
+            self.apply_native_cursor(&window);
+        }
+    }
+
+    pub(super) fn apply_native_cursor(&self, window: &Window) {
+        match native_cursor(self.captured, self.cursor_icon) {
+            NativeCursor::Hidden => {
+                if let Some(cursor) = &self.hidden_cursor {
+                    window.set_cursor(cursor.clone());
+                }
+            }
+            NativeCursor::Screen(cursor) => {
+                window.set_cursor(cursor_icon(cursor));
+            }
+        }
     }
     /// LevelLoadingScreen.onClose -> Gui.setScreen(null) -> grabMouse.
     pub(super) fn capture_loaded_world(&mut self) {
@@ -713,12 +757,65 @@ fn confined_grab_motion_scale(mode: Option<CursorGrabMode>, x11: bool) -> f64 {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeCursor {
+    Hidden,
+    Screen(horizon_client::widgets::Cursor),
+}
+
+fn native_cursor(captured: bool, screen_cursor: horizon_client::widgets::Cursor) -> NativeCursor {
+    if captured {
+        NativeCursor::Hidden
+    } else {
+        NativeCursor::Screen(screen_cursor)
+    }
+}
+
+fn cursor_icon(cursor: horizon_client::widgets::Cursor) -> winit::window::CursorIcon {
+    use horizon_client::widgets::Cursor;
+
+    match cursor {
+        Cursor::Arrow => winit::window::CursorIcon::Default,
+        Cursor::PointingHand => winit::window::CursorIcon::Pointer,
+        Cursor::Ibeam => winit::window::CursorIcon::Text,
+        Cursor::NotAllowed => winit::window::CursorIcon::NotAllowed,
+        Cursor::ResizeNs => winit::window::CursorIcon::NsResize,
+        Cursor::ResizeEw => winit::window::CursorIcon::EwResize,
+        Cursor::ResizeAll => winit::window::CursorIcon::Move,
+        Cursor::Crosshair => winit::window::CursorIcon::Crosshair,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        Grab, confined_grab_motion_scale, grab_hook_fires, grab_refused, grab_sets_miss_time,
-        top_screen_pauses,
+        Grab, NativeCursor, confined_grab_motion_scale, grab_hook_fires, grab_refused,
+        grab_sets_miss_time, native_cursor, top_screen_pauses,
     };
+
+    #[test]
+    #[ignore = "daily"]
+    fn android_suspend_pauses_an_eligible_world_without_waiting_for_a_frame() {
+        use super::{PlayerMotion, Screen, Vec3};
+        use std::time::Instant;
+
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            game.title = None;
+            game.screen = Screen::Playing;
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
+            game.focus_lost = Some(Instant::now());
+
+            game.options.no_pause = true;
+            game.pause_for_android_suspend();
+            assert_eq!(game.screen, Screen::Playing);
+            assert!(!game.pause);
+
+            game.options.no_pause = false;
+            game.pause_for_android_suspend();
+            assert_eq!(game.screen, Screen::Paused);
+            assert!(game.pause);
+        });
+    }
 
     fn grab(
         capture: bool,
@@ -782,6 +879,18 @@ mod tests {
         assert!(!grab_hook_fires(true, false, false, false));
         assert!(!grab_hook_fires(true, false, true, true));
     }
+
+    #[test]
+    fn a_captured_pointer_uses_the_transparent_cursor_and_release_uses_the_screen_cursor() {
+        use horizon_client::widgets::Cursor;
+
+        assert_eq!(native_cursor(true, Cursor::PointingHand), NativeCursor::Hidden);
+        assert_eq!(
+            native_cursor(false, Cursor::PointingHand),
+            NativeCursor::Screen(Cursor::PointingHand)
+        );
+    }
+
     /// `MouseHandler.grabMouse` sets `missTime` only when it takes the
     /// pointer: a fresh grab in a focused window sets it, an already-held
     /// grab, a refused grab, a splitscreen secondary player, a guest action

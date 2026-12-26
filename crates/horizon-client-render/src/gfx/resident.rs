@@ -6,6 +6,10 @@ use super::{AabbBatch, Cull, Frustum, SectionKey};
 use crate::fast_hash::{FxHashMap, FxHashSet};
 use crate::streaming::in_view_distance;
 use glam::{DVec3, Vec3};
+use horizon_simd::prefetch::prefetch_read;
+
+/// How many visits ahead the frame's loops ask for a section (`Resident::prefetch`).
+pub(super) const PREFETCH_AHEAD: usize = 8;
 
 /// Hot column culling metadata, packed 4 per 64-byte cache line so `walk` rejects
 /// out-of-range and out-of-frustum columns without touching per-column section lists.
@@ -155,6 +159,18 @@ impl<T> Resident<T> {
     pub fn find_mut(&mut self, key: SectionKey) -> Option<&mut T> {
         let slot = *self.slots.get(&key)?;
         Some(self.get_mut(slot))
+    }
+    /// Asks the CPU to start loading the section in `slot` and its bounds. The frame's loops
+    /// visit sections in distance order, which is random in storage: asking a few visits
+    /// ahead overlaps the cache misses instead of taking them one after another.
+    #[inline]
+    pub fn prefetch(&self, slot: u32) {
+        if let Some(item) = self.items.get(slot as usize) {
+            prefetch_read(item);
+        }
+        if let Some(bounds) = self.bounds.get(slot as usize) {
+            prefetch_read(bounds);
+        }
     }
     /// The section in `slot` (`Visible::slot`).
     pub fn get(&self, slot: u32) -> &T {
@@ -627,7 +643,12 @@ impl<T> Resident<T> {
             sort_visible(list);
         }
         out.reserve(list.len());
-        for &v in list.iter() {
+        for (i, &v) in list.iter().enumerate() {
+            if let Some(next) = list.get(i + PREFETCH_AHEAD)
+                && flight.edges[next.slot as usize] != ALWAYS
+            {
+                prefetch_read(&self.bounds[next.slot as usize]);
+            }
             let edge = flight.edges[v.slot as usize];
             if edge != ALWAYS {
                 let h = self.column_headers[edge as usize];
@@ -746,7 +767,7 @@ fn section_oy(
     }
 }
 
-/// In-place 2048-bucket American Flag Sort on `Visible::distance` followed by
+/// In-place 2048-bucket American Flag Sort on a squared distance's bits followed by
 /// L1-resident comparison sorts per bucket, preserving exact `(distance, key)` order.
 ///
 /// `256.0_f64.to_bits() >> 45 == 131_968` (16 blocks = 1 chunk); 2048 bins span
@@ -764,16 +785,31 @@ fn distance_bucket(bits: u64) -> usize {
 
 #[inline]
 fn sort_visible(out: &mut [Visible]) {
+    sort_by_distance(out, |v| v.distance, |v| v.key);
+}
+
+/// Sorts `out` by `(distance, key)`: a section list's order, and far terrain's.
+#[inline]
+pub(super) fn sort_by_distance<T, K: Ord>(
+    out: &mut [T],
+    distance: impl Fn(&T) -> u64,
+    key: impl Fn(&T) -> K,
+) {
+    let order = |a: &T, b: &T| {
+        distance(a)
+            .cmp(&distance(b))
+            .then_with(|| key(a).cmp(&key(b)))
+    };
     if out.len() <= 1 {
         return;
     }
     if out.len() < 256 || out.len() > u32::MAX as usize {
-        out.sort_unstable_by(|a, b| a.distance.cmp(&b.distance).then_with(|| a.key.cmp(&b.key)));
+        out.sort_unstable_by(order);
         return;
     }
     let mut ends = [0u32; SORT_BUCKETS];
     for v in &*out {
-        ends[distance_bucket(v.distance)] += 1;
+        ends[distance_bucket(distance(v))] += 1;
     }
     let mut offsets = [0u32; SORT_BUCKETS];
     let mut sum = 0u32;
@@ -787,7 +823,7 @@ fn sort_visible(out: &mut [Visible]) {
         let end = ends[b];
         while offsets[b] < end {
             let cur = offsets[b] as usize;
-            let target = distance_bucket(out[cur].distance);
+            let target = distance_bucket(distance(&out[cur]));
             if target == b {
                 offsets[b] = (cur + 1) as u32;
             } else {
@@ -801,9 +837,7 @@ fn sort_visible(out: &mut [Visible]) {
     for &end in &ends {
         let end = end as usize;
         if end - start > 1 {
-            out[start..end].sort_unstable_by(|a, b| {
-                a.distance.cmp(&b.distance).then_with(|| a.key.cmp(&b.key))
-            });
+            out[start..end].sort_unstable_by(order);
         }
         start = end;
     }
@@ -1150,7 +1184,15 @@ impl<T> Resident<T> {
                         }
                     }
 
+                    for &ci in &c_ci[..surv] {
+                        prefetch_read(&self.columns[ci]);
+                    }
                     for j in 0..surv {
+                        if let Some(&next) = c_ci[..surv].get(j + PREFETCH_AHEAD / 2) {
+                            let next = &self.columns[next];
+                            prefetch_read(next.sections.as_slice());
+                            prefetch_read(next.section_bounds.as_slice());
+                        }
                         let ci = c_ci[j];
                         let h = &self.column_headers[ci];
                         let near = c_near[j];

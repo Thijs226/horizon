@@ -247,6 +247,14 @@ fn leash_ends(
     }
     for b in boats {
         if let Some(holder) = b.leash {
+            if canceled(b.id) {
+                if let Holder::Knot(p) = holder
+                    && knot_set.insert(p)
+                {
+                    knots.push(p);
+                }
+                continue;
+            }
             ropes.push(Rope {
                 holder,
                 here: lerp3(b.previous, b.position),
@@ -831,6 +839,39 @@ impl Game<'_> {
             }
         }
     }
+    pub(super) fn saved_leash_holder(
+        &self,
+        pending: Pending,
+    ) -> Option<(Holder, Option<[i32; 4]>)> {
+        let player_uuid = self.level.player_uuid.unwrap_or([0, 0, 0, 1]);
+        let is_guest = |u| {
+            self.lan.as_ref().is_some_and(|h| {
+                h.hub
+                    .guests
+                    .iter()
+                    .any(|g| horizon_client::lan::playerdata::uuid_ints(g.uuid) == u)
+            })
+        };
+        // The server knows its owner's UUID before the player joins. Keep
+        // both their real and legacy leashes pending until the body exists.
+        let owner_uuid = self
+            .serving
+            .as_ref()
+            .map(|s| s.owner)
+            .or_else(|| self.lan.as_ref().and_then(|h| h.hub.singleplayer_owner))
+            .map(horizon_client::lan::playerdata::uuid_ints)
+            .filter(|&u| is_guest(u));
+        resolve_pending_leash(
+            pending,
+            player_uuid,
+            owner_uuid,
+            is_guest,
+            |u| self.mob_by_uuid(u),
+            |u| self.boat_by_uuid(u),
+            |u| self.knot_by_uuid(u),
+        )
+    }
+
     /// Holders read from a save become real once the entity is found; a
     /// holder that never shows up drops the lead after 100 ticks.
     pub(super) fn tick_leads(&mut self) {
@@ -841,33 +882,11 @@ impl Game<'_> {
             self.lead_killers
                 .retain(|id, (_, at)| *at != dim || mobs.iter().any(|m| m.id == *id && !m.removed));
         }
-        let player_uuid = self.level.player_uuid.unwrap_or([0, 0, 0, 1]);
-        let owner_uuid = self
-            .serving
-            .as_ref()
-            .map(|s| s.owner)
-            .or_else(|| self.lan.as_ref().and_then(|h| h.hub.singleplayer_owner))
-            .map(horizon_client::lan::playerdata::uuid_ints);
         for i in 0..self.mobs.len() {
             let Some(pending) = self.mobs[i].extra.leash_pending else {
                 continue;
             };
-            let holder = resolve_pending_leash(
-                pending,
-                player_uuid,
-                owner_uuid,
-                |u| {
-                    self.lan.as_ref().is_some_and(|h| {
-                        h.hub
-                            .guests
-                            .iter()
-                            .any(|g| horizon_client::lan::playerdata::uuid_ints(g.uuid) == u)
-                    })
-                },
-                |u| self.mob_by_uuid(u),
-                |u| self.boat_by_uuid(u),
-                |u| self.knot_by_uuid(u),
-            );
+            let holder = self.saved_leash_holder(pending);
             if let Some((Holder::Knot(_), _)) = holder {
                 self.forget_untied_knots();
             }
@@ -1140,6 +1159,20 @@ impl Game<'_> {
         }
         attached
     }
+    /// Adds the fences of the level's knots that no drawn lead hangs on.
+    fn add_loose_knots(&self, knots: &mut Vec<[i32; 3]>) {
+        let mut seen: FxHashSet<[i32; 3]> = knots.iter().copied().collect();
+        let loose = self.loose_knots().map(|(_, fence)| fence);
+        knots.extend(loose.filter(|p| seen.insert(*p)));
+    }
+    /// The knots that are entities whether or not a lead hangs on them, with their fences:
+    /// summoned and loaded ones, and a server's.
+    fn loose_knots(&self) -> impl Iterator<Item = (u32, [i32; 3])> + '_ {
+        let summoned = self.others.iter().filter(|o| o.knot_check.is_some());
+        summoned
+            .map(|o| (o.id, o.position.components().map(|v| v.floor() as i32)))
+            .chain(self.remote_knots.iter().map(|(&id, &fence)| (id, fence)))
+    }
     /// `LeashFeatureRenderer` for every lead and `LeashKnotRenderer` for the knots.
     pub(super) fn leash_geometry(&self, camera: glam::DVec3, alpha: f64, out: &mut Vec<Vertex>) {
         // The player's rope hold is the same for every rope this frame: ask it once.
@@ -1151,13 +1184,19 @@ impl Game<'_> {
                     .map(|p| self.player_rope_hold(p, alpha))
             })
         };
-        let (ropes, knots) = leash_ends(
+        let (ropes, mut knots) = leash_ends(
             &self.mobs,
             &self.boats,
             alpha,
             |id| self.render_canceled(id),
             &mut hold,
         );
+        self.add_loose_knots(&mut knots);
+        // LeashFenceKnotEntity.shouldRenderAtSqrDistance: within 32 blocks at any view scale.
+        knots.retain(|&p| {
+            glam::DVec3::from(leash::knot_state(p).position.components()).distance_squared(camera)
+                < 1024.0
+        });
         if ropes.is_empty() && knots.is_empty() {
             return;
         }
@@ -1253,7 +1292,6 @@ impl Game<'_> {
             return;
         };
         // The knots are entities' models; the ropes above are flat-coloured strips, Horizon's.
-        let start = out.len();
         let poses = horizon_client::mobs::anim::Poses::new(model);
         for p in knots {
             let state = leash::knot_state(p);
@@ -1262,6 +1300,20 @@ impl Game<'_> {
             let base = glam::Mat4::from_translation(at.as_vec3())
                 * glam::Mat4::from_scale(glam::Vec3::new(-1.0, -1.0, 1.0));
             let light = pack_light(self.world.light(p[0], p[1], p[2]));
+            if !self.mod_entity_pre(camera, out, || {
+                let at = super::entity_culling::at(state.position);
+                super::native_thing_draw::Thing::new(
+                    self.knot_id(p),
+                    "minecraft:leash_knot",
+                    alpha as f32,
+                    at,
+                    at,
+                )
+                .lit(light)
+            }) {
+                continue;
+            }
+            let start = out.len();
             horizon_client::mobs::render::draw(
                 model,
                 base,
@@ -1272,8 +1324,19 @@ impl Game<'_> {
                 0,
                 out,
             );
+            self.lit_entity(start..out.len());
+            self.mod_entity_post(camera, out);
         }
-        self.lit_entity(start..out.len());
+    }
+    /// The entity id of the knot on `fence`, or 0.
+    fn knot_id(&self, fence: [i32; 3]) -> u32 {
+        let own = self.knot_ids.get(&fence).copied();
+        own.or_else(|| {
+            self.loose_knots()
+                .find(|&(_, at)| at == fence)
+                .map(|(id, _)| id)
+        })
+        .unwrap_or(0)
     }
     /// `Player.getRopeHoldPosition` (and `LocalPlayer`'s in first person).
     fn player_rope_hold(
@@ -1355,6 +1418,10 @@ mod attach_tests;
 #[cfg(test)]
 #[path = "tests/leash_knot_uuid_tests.rs"]
 mod leash_knot_uuid_tests;
+
+#[cfg(test)]
+#[path = "leads/loose_knot_tests.rs"]
+mod loose_knot_tests;
 
 #[cfg(test)]
 #[path = "leads/holder_index_tests.rs"]

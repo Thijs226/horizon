@@ -85,6 +85,8 @@ fn mob_type(id: &str, species: Species, max_health: f32) -> Arc<MobType> {
         water_slowdown: 0.8,
         air_speed: 0.02,
         baby_scale: 0.5,
+        always_baby: false,
+        experience_multiplier: 1.0,
         head_rot_speed: 10.0,
         max_head_x_rot: 40.0,
         max_head_y_rot: 75.0,
@@ -521,10 +523,7 @@ fn heal_and_motion_hooks_receive_live_entity_view() {
             _: &dyn mod_api::LoopContext,
             event: &mut mod_api::LivingHealEvent<'_>,
         ) -> Flow {
-            self.0
-                .lock()
-                .unwrap()
-                .push(read_view("heal", event.living));
+            self.0.lock().unwrap().push(read_view("heal", event.living));
             if event.living.health().is_some_and(|h| h < 15.0) {
                 event.amount *= 2.0;
             }
@@ -643,9 +642,10 @@ fn heal_and_motion_hooks_receive_live_entity_view() {
 
         let entries = seen.lock().unwrap().clone();
         assert_eq!(entries.len(), 4);
-        for (entry, expected_hook) in entries
-            .iter()
-            .zip(["heal", "jump_power", "speed", "flying_speed"])
+        for (entry, expected_hook) in
+            entries
+                .iter()
+                .zip(["heal", "jump_power", "speed", "flying_speed"])
         {
             assert_eq!(entry.hook, expected_hook);
             assert_eq!(entry.id, 101);

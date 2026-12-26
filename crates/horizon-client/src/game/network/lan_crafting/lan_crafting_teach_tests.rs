@@ -86,7 +86,8 @@ fn prepare_grid(game: &mut Game<'_>, logs: u32) {
             None,
             None,
         ];
-        g.craft_result = None;
+        // The result the server last offered: a take gives only that.
+        g.craft_result = Some(ItemStack::new("minecraft:oak_planks", 4));
         g.carried = None;
         g.inventory = vec![None; 36];
     });

@@ -1,18 +1,25 @@
 //! Client mods' dynamic textures (`ClientRenderClientHost::create_dynamic_texture`,
-//! `update_dynamic_texture`, `update_dynamic_texture_region`, `free_dynamic_texture`,
-//! vanilla's `DynamicTexture` registered in the `TextureManager`).
+//! `create_dynamic_texture_with`, `update_dynamic_texture`, `update_dynamic_texture_region`,
+//! `free_dynamic_texture`, vanilla's `DynamicTexture` registered in the `TextureManager`).
 //!
 //! Each live dynamic texture owns a standalone `Rgba8Unorm` GPU texture (one mip, nearest
-//! filtering, repeat addressing) keyed by id with no atlas slot or byte budget. Mutations are
-//! validated on the client thread and queued as [`DynamicTextureCommand`]s; the renderer applies
-//! them in FIFO order into a shared [`DynamicTextureGpuStore`] before drawing, so live GPU
-//! textures survive resource reloads and renderer rebuilds on the same device until explicitly
-//! released (or the owning mod is unloaded / device is lost).
+//! filtering and repeat addressing unless `create_dynamic_texture_with` selected another sampler)
+//! keyed by id, under a per-mod budget of [`DYNAMIC_TEXTURE_MOD_IMAGES`] live images and
+//! [`DYNAMIC_TEXTURE_MOD_BYTES`] live pixel bytes, with the same byte budget bounding pixel copies
+//! queued for the next frame. Mutations are validated on the client thread and
+//! queued as [`DynamicTextureCommand`]s; the renderer applies them in FIFO order into a shared
+//! [`DynamicTextureGpuStore`] before drawing, so live GPU textures survive resource reloads and
+//! renderer rebuilds on the same device until explicitly released (or the owning mod is unloaded /
+//! device is lost).
 
 use super::{HudAtlas, Rect, gui_sprite::atlas_key_of_gui_sprite};
 use crate::gfx::upload::Uploads;
-use mod_api::{DynamicTextureBudget, DynamicTextureError, Identifier};
-use std::collections::{BTreeMap, HashMap};
+use mod_api::{
+    DYNAMIC_TEXTURE_MOD_BYTES, DYNAMIC_TEXTURE_MOD_IMAGES, DynamicTextureAddress,
+    DynamicTextureBudget, DynamicTextureError, DynamicTextureFilter, DynamicTextureSampler,
+    Identifier,
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 /// Default maximum texture dimension before a GPU device reports its `max_texture_dimension_2d`.
@@ -74,11 +81,13 @@ impl DynamicRenderTypes {
 /// [`DynamicTextureGpuStore::apply`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DynamicTextureCommand {
-    /// Allocate a standalone `Rgba8Unorm` GPU texture for `handle` and upload `pixels`.
+    /// Allocate a standalone `Rgba8Unorm` GPU texture for `handle` with `sampler` filtering and
+    /// addressing, and upload `pixels`.
     Create {
         handle: u32,
         size: [u32; 2],
         pixels: Vec<u8>,
+        sampler: DynamicTextureSampler,
     },
     /// Replace the full contents of `handle` (reallocating if `size` changed).
     Update {
@@ -102,6 +111,7 @@ struct GpuDynamicTexture {
     view: wgpu::TextureView,
     size: [u32; 2],
     revision: u64,
+    sampler: DynamicTextureSampler,
 }
 
 /// Shared GPU-side store of standalone dynamic textures.
@@ -112,7 +122,7 @@ struct GpuDynamicTexture {
 pub struct DynamicTextureGpuStore {
     textures: HashMap<u32, GpuDynamicTexture>,
     missing: Option<(wgpu::Texture, wgpu::TextureView)>,
-    sampler: Option<wgpu::Sampler>,
+    samplers: [Option<wgpu::Sampler>; 4],
     next_revision: u64,
 }
 
@@ -121,7 +131,7 @@ impl Default for DynamicTextureGpuStore {
         Self {
             textures: HashMap::new(),
             missing: None,
-            sampler: None,
+            samplers: [None, None, None, None],
             next_revision: 1,
         }
     }
@@ -147,10 +157,11 @@ impl DynamicTextureGpuStore {
                     handle,
                     size,
                     pixels,
+                    sampler,
                 } => {
-                    if let Some(tex) =
-                        self.create_gpu_texture(device, uploads, encoder, *size, pixels, max_dim)
-                    {
+                    if let Some(tex) = self.create_gpu_texture(
+                        device, uploads, encoder, *size, pixels, max_dim, *sampler,
+                    ) {
                         self.textures.insert(*handle, tex);
                     } else {
                         self.textures.remove(handle);
@@ -173,12 +184,19 @@ impl DynamicTextureGpuStore {
                                 pixels,
                             );
                         }
-                    } else if let Some(tex) =
-                        self.create_gpu_texture(device, uploads, encoder, *size, pixels, max_dim)
-                    {
-                        self.textures.insert(*handle, tex);
                     } else {
-                        self.textures.remove(handle);
+                        let sampler = self
+                            .textures
+                            .get(handle)
+                            .map(|tex| tex.sampler)
+                            .unwrap_or_default();
+                        if let Some(tex) = self.create_gpu_texture(
+                            device, uploads, encoder, *size, pixels, max_dim, sampler,
+                        ) {
+                            self.textures.insert(*handle, tex);
+                        } else {
+                            self.textures.remove(handle);
+                        }
                     }
                 }
                 DynamicTextureCommand::UpdateRegion {
@@ -213,6 +231,7 @@ impl DynamicTextureGpuStore {
         size: [u32; 2],
         pixels: &[u8],
         max_dim: u32,
+        sampler: DynamicTextureSampler,
     ) -> Option<GpuDynamicTexture> {
         if size[0] == 0 || size[1] == 0 || size[0] > max_dim || size[1] > max_dim {
             return None;
@@ -243,36 +262,57 @@ impl DynamicTextureGpuStore {
             view,
             size,
             revision,
+            sampler,
         })
     }
 
-    /// Returns the live texture view and its creation revision, or vanilla's 16x16 missing
-    /// texture (revision 0) if `handle` was released or failed to allocate.
-    pub fn view_and_revision(
+    /// Returns the live texture view, its sampler and its creation revision, or vanilla's 16x16
+    /// missing texture with the default sampler (revision 0) if `handle` was released or failed to
+    /// allocate.
+    pub fn view_sampler_and_revision(
         &mut self,
         device: &wgpu::Device,
         uploads: &mut Uploads,
         encoder: &mut wgpu::CommandEncoder,
         handle: u32,
-    ) -> (wgpu::TextureView, u64) {
-        if let Some(tex) = self.textures.get(&handle) {
-            return (tex.view.clone(), tex.revision);
+    ) -> (wgpu::TextureView, wgpu::Sampler, u64) {
+        let live = self
+            .textures
+            .get(&handle)
+            .map(|tex| (tex.view.clone(), tex.revision, tex.sampler));
+        if let Some((view, revision, sampler)) = live {
+            let sampler = self.sampler_for(device, sampler);
+            return (view, sampler, revision);
         }
         let view = self.missing_view(device, uploads, encoder).clone();
-        (view, 0)
+        let sampler = self.sampler_for(device, DynamicTextureSampler::default());
+        (view, sampler, 0)
     }
 
-    /// The nearest-filtered, repeating sampler shared by all dynamic textures.
-    pub fn sampler(&mut self, device: &wgpu::Device) -> wgpu::Sampler {
-        self.sampler
+    /// The sampler for `sampler`'s filter and address choices, created once per pair.
+    pub fn sampler_for(
+        &mut self,
+        device: &wgpu::Device,
+        sampler: DynamicTextureSampler,
+    ) -> wgpu::Sampler {
+        let slot = sampler_slot(sampler);
+        self.samplers[slot]
             .get_or_insert_with(|| {
+                let filter = match sampler.filter {
+                    DynamicTextureFilter::Nearest => wgpu::FilterMode::Nearest,
+                    DynamicTextureFilter::Linear => wgpu::FilterMode::Linear,
+                };
+                let address = match sampler.address {
+                    DynamicTextureAddress::Repeat => wgpu::AddressMode::Repeat,
+                    DynamicTextureAddress::ClampToEdge => wgpu::AddressMode::ClampToEdge,
+                };
                 device.create_sampler(&wgpu::SamplerDescriptor {
                     label: Some("Dynamic texture sampler"),
-                    address_mode_u: wgpu::AddressMode::Repeat,
-                    address_mode_v: wgpu::AddressMode::Repeat,
-                    address_mode_w: wgpu::AddressMode::Repeat,
-                    mag_filter: wgpu::FilterMode::Nearest,
-                    min_filter: wgpu::FilterMode::Nearest,
+                    address_mode_u: address,
+                    address_mode_v: address,
+                    address_mode_w: address,
+                    mag_filter: filter,
+                    min_filter: filter,
                     mipmap_filter: wgpu::MipmapFilterMode::Nearest,
                     ..Default::default()
                 })
@@ -280,11 +320,16 @@ impl DynamicTextureGpuStore {
             .clone()
     }
 
+    /// The default nearest-filtered, repeating sampler.
+    pub fn sampler(&mut self, device: &wgpu::Device) -> wgpu::Sampler {
+        self.sampler_for(device, DynamicTextureSampler::default())
+    }
+
     /// Drops all GPU objects when the `wgpu::Device` is recreated.
     pub fn reset_for_device_loss(&mut self) {
         self.textures.clear();
         self.missing = None;
-        self.sampler = None;
+        self.samplers = [None, None, None, None];
     }
 
     fn missing_view(
@@ -387,6 +432,15 @@ pub struct DynamicTextures {
     next_handle: u32,
     max_side: u32,
     pending: Vec<DynamicTextureCommand>,
+    /// Per-owner live image budget; production never changes it from the vocab constant.
+    mod_images: u32,
+    /// Per-owner live pixel byte budget; also bounds queued pixel copies. Production never
+    /// changes it from the vocab constant.
+    mod_bytes: u64,
+    /// Per-owner bytes of the pixel copies currently in `pending`. Kept explicit because a
+    /// queued command carries only a handle, so an entry freed before the drain cannot be used
+    /// to recover its bytes.
+    queued_bytes: HashMap<Box<str>, u64>,
     gpu: Arc<Mutex<DynamicTextureGpuStore>>,
 }
 
@@ -397,6 +451,9 @@ impl Default for DynamicTextures {
             next_handle: 1,
             max_side: DEFAULT_MAX_SIDE,
             pending: Vec::new(),
+            mod_images: DYNAMIC_TEXTURE_MOD_IMAGES,
+            mod_bytes: DYNAMIC_TEXTURE_MOD_BYTES,
+            queued_bytes: HashMap::new(),
             gpu: Arc::new(Mutex::new(DynamicTextureGpuStore::default())),
         }
     }
@@ -413,16 +470,61 @@ impl DynamicTextures {
         Arc::clone(&self.gpu)
     }
 
-    /// Clears all live entries and queued commands after GPU device loss.
+    /// Clears all live entries and queued commands after GPU device loss, returning all room.
     pub fn on_device_lost(&mut self) {
         self.entries.clear();
         self.pending.clear();
+        self.queued_bytes.clear();
         self.gpu.lock().unwrap().reset_for_device_loss();
     }
 
     /// Drains queued commands for the renderer to apply before drawing this frame.
     pub fn take_commands(&mut self) -> Vec<DynamicTextureCommand> {
+        self.queued_bytes.clear();
         std::mem::take(&mut self.pending)
+    }
+
+    /// Live image count and pixel bytes `owner` holds in `entries`.
+    fn live_usage(&self, owner: &str) -> (u32, u64) {
+        let mut images = 0u32;
+        let mut bytes = 0u64;
+        for entry in self.entries.values() {
+            if entry.owner.as_ref() == owner {
+                images += 1;
+                bytes += pixel_bytes(entry.size);
+            }
+        }
+        (images, bytes)
+    }
+
+    /// Pixel bytes `owner` has queued in `pending`, defaulting to zero.
+    fn queued(&self, owner: &str) -> u64 {
+        self.queued_bytes.get(owner).copied().unwrap_or(0)
+    }
+
+    fn add_queued(&mut self, owner: &str, bytes: u64) {
+        if bytes != 0 {
+            *self.queued_bytes.entry(owner.into()).or_insert(0) += bytes;
+        }
+    }
+
+    fn sub_queued(&mut self, owner: &str, bytes: u64) {
+        if let Some(total) = self.queued_bytes.get_mut(owner) {
+            *total = total.saturating_sub(bytes);
+            if *total == 0 {
+                self.queued_bytes.remove(owner);
+            }
+        }
+    }
+
+    /// Sum of pixel lengths of the pending Create/Update/UpdateRegion commands for `handle`.
+    fn queued_for_handle(&self, handle: u32) -> u64 {
+        self.pending
+            .iter()
+            .filter(|command| command_handle(command) == handle)
+            .filter_map(pending_pixels)
+            .map(|pixels| pixels.len() as u64)
+            .sum()
     }
 
     /// Looks up any live dynamic texture by its canonical id (no owner check on draw).
@@ -456,7 +558,8 @@ impl DynamicTextures {
         })
     }
 
-    /// Creates a new standalone dynamic texture `id` owned by `owner` with initial `rgba` pixels.
+    /// Creates a new standalone dynamic texture `id` owned by `owner` with initial `rgba` pixels
+    /// and the default nearest/repeat sampler.
     pub fn create(
         &mut self,
         atlas: &HudAtlas,
@@ -464,6 +567,27 @@ impl DynamicTextures {
         id: &Identifier,
         size: [u32; 2],
         rgba: &[u8],
+    ) -> Result<(), DynamicTextureError> {
+        self.create_with_sampler(
+            atlas,
+            owner,
+            id,
+            size,
+            rgba,
+            DynamicTextureSampler::default(),
+        )
+    }
+
+    /// Creates a new standalone dynamic texture `id` owned by `owner` with initial `rgba` pixels
+    /// and explicit `sampler` filtering and addressing.
+    pub fn create_with_sampler(
+        &mut self,
+        atlas: &HudAtlas,
+        owner: Option<&str>,
+        id: &Identifier,
+        size: [u32; 2],
+        rgba: &[u8],
+        sampler: DynamicTextureSampler,
     ) -> Result<(), DynamicTextureError> {
         let owner = owned(owner, id)?;
         self.check_size(size, rgba.len())?;
@@ -474,6 +598,14 @@ impl DynamicTextures {
                 || atlas.has_gui_sprite(key)
         }) {
             return Err(DynamicTextureError::NameTaken);
+        }
+        let new_bytes = pixel_bytes(size);
+        let (live_images, live_bytes) = self.live_usage(owner);
+        if live_images >= self.mod_images
+            || live_bytes + new_bytes > self.mod_bytes
+            || self.queued(owner) + new_bytes > self.mod_bytes
+        {
+            return Err(DynamicTextureError::OverBudget);
         }
         let handle = self.alloc_handle();
         self.entries.insert(
@@ -488,7 +620,9 @@ impl DynamicTextures {
             handle,
             size,
             pixels: rgba.to_vec(),
+            sampler,
         });
+        self.add_queued(owner, new_bytes);
         Ok(())
     }
 
@@ -510,17 +644,61 @@ impl DynamicTextures {
             Some(entry) => entry,
         };
         let handle = entry.handle;
+        let old_size = entry.size;
         self.check_size(size, rgba.len())?;
+        let old_bytes = pixel_bytes(old_size);
+        let new_bytes = pixel_bytes(size);
+        let (_, live_bytes) = self.live_usage(owner);
+        let queued_here = self.queued_for_handle(handle);
+        if live_bytes - old_bytes + new_bytes > self.mod_bytes
+            || self.queued(owner) - queued_here + new_bytes > self.mod_bytes
+        {
+            return Err(DynamicTextureError::OverBudget);
+        }
         self.entries
             .get_mut(&name)
             .expect("entry checked above")
             .size = size;
-        self.pending.push(DynamicTextureCommand::Update {
-            handle,
-            size,
-            pixels: rgba.to_vec(),
-        });
+        self.rewrite_full_update(handle, size, rgba.to_vec());
+        self.sub_queued(owner, queued_here);
+        self.add_queued(owner, new_bytes);
         Ok(())
+    }
+
+    /// Drops every pending pixel command for `handle` and queues the newest full pixels: rewriting
+    /// an existing Create in place keeps its sampler, an existing Update in place supersedes it,
+    /// otherwise a fresh Update is pushed. Region updates are always superseded.
+    fn rewrite_full_update(&mut self, handle: u32, size: [u32; 2], pixels: Vec<u8>) {
+        let mut pixels = Some(pixels);
+        self.pending.retain_mut(|command| {
+            if command_handle(command) != handle {
+                return true;
+            }
+            match command {
+                DynamicTextureCommand::Create {
+                    size: s, pixels: p, ..
+                } if pixels.is_some() => {
+                    *s = size;
+                    *p = pixels.take().expect("checked above");
+                    true
+                }
+                DynamicTextureCommand::Update {
+                    size: s, pixels: p, ..
+                } if pixels.is_some() => {
+                    *s = size;
+                    *p = pixels.take().expect("checked above");
+                    true
+                }
+                _ => false,
+            }
+        });
+        if let Some(pixels) = pixels {
+            self.pending.push(DynamicTextureCommand::Update {
+                handle,
+                size,
+                pixels,
+            });
+        }
     }
 
     /// Updates a sub-rectangle `[origin, origin + size)` of `owner`'s live dynamic texture `id`.
@@ -551,12 +729,17 @@ impl DynamicTextures {
         if !in_x || !in_y {
             return Err(DynamicTextureError::OutOfBounds);
         }
+        let region_bytes = pixel_bytes(size);
+        if self.queued(owner) + region_bytes > self.mod_bytes {
+            return Err(DynamicTextureError::OverBudget);
+        }
         self.pending.push(DynamicTextureCommand::UpdateRegion {
             handle,
             origin,
             size,
             pixels: rgba.to_vec(),
         });
+        self.add_queued(owner, region_bytes);
         Ok(())
     }
 
@@ -576,13 +759,43 @@ impl DynamicTextures {
             Some(_) => {}
         }
         let entry = self.entries.remove(&name).expect("entry checked above");
-        self.pending.push(DynamicTextureCommand::Release {
-            handle: entry.handle,
-        });
+        let had_create = self.had_pending_create(entry.handle);
+        let dropped = self.drop_queued_pixels(entry.handle);
+        self.sub_queued(owner, dropped);
+        if !had_create {
+            self.pending.push(DynamicTextureCommand::Release {
+                handle: entry.handle,
+            });
+        }
         Ok(())
     }
 
+    /// Removes every pending pixel command for `handle` and returns their total pixel bytes. A
+    /// dropped Create means the GPU texture was never made, so the caller skips the Release.
+    fn drop_queued_pixels(&mut self, handle: u32) -> u64 {
+        let mut bytes = 0u64;
+        self.pending.retain(|command| {
+            if command_handle(command) == handle
+                && let Some(pixels) = pending_pixels(command)
+            {
+                bytes += pixels.len() as u64;
+                return false;
+            }
+            true
+        });
+        bytes
+    }
+
+    /// Whether a pending Create for `handle` is still queued (the GPU texture was never made).
+    fn had_pending_create(&self, handle: u32) -> bool {
+        self.pending
+            .iter()
+            .any(|command| matches!(command, DynamicTextureCommand::Create { handle: h, .. } if *h == handle))
+    }
+
     /// Releases every dynamic texture owned by `owner` (for example when a mod is unloaded).
+    /// The shared command queue is filtered once for the whole retirement, so disabling a mod
+    /// never rescans other mods' queued commands per retired handle.
     pub fn release_owner(&mut self, owner: &str) {
         let mut released = Vec::new();
         self.entries.retain(|_, entry| {
@@ -593,17 +806,44 @@ impl DynamicTextures {
                 true
             }
         });
+        if released.is_empty() {
+            return;
+        }
+        let released_set: HashSet<u32> = released.iter().copied().collect();
+        let mut pending_creates = HashSet::new();
+        let mut dropped = 0u64;
+        self.pending.retain(|command| {
+            let handle = command_handle(command);
+            if !released_set.contains(&handle) {
+                return true;
+            }
+            match pending_pixels(command) {
+                Some(pixels) => {
+                    if matches!(command, DynamicTextureCommand::Create { .. }) {
+                        pending_creates.insert(handle);
+                    }
+                    dropped += pixels.len() as u64;
+                    false
+                }
+                None => true,
+            }
+        });
+        self.sub_queued(owner, dropped);
         for handle in released {
-            self.pending.push(DynamicTextureCommand::Release { handle });
+            if !pending_creates.contains(&handle) {
+                self.pending.push(DynamicTextureCommand::Release { handle });
+            }
         }
     }
 
-    /// Reports remaining budget: standalone GPU textures have no slot or byte cap.
+    /// Remaining live room for `owner` under the per-mod budget: images and pixel bytes it may
+    /// still create or grow into.
     pub fn budget(&self, owner: Option<&str>) -> Result<DynamicTextureBudget, DynamicTextureError> {
-        let _owner = owner.ok_or(DynamicTextureError::NotOwned)?;
+        let owner = owner.ok_or(DynamicTextureError::NotOwned)?;
+        let (live_images, live_bytes) = self.live_usage(owner);
         Ok(mod_api::__private::built::dynamic_texture_budget(
-            u32::MAX,
-            u64::MAX,
+            self.mod_images.saturating_sub(live_images),
+            self.mod_bytes.saturating_sub(live_bytes),
         ))
     }
     fn alloc_handle(&mut self) -> u32 {
@@ -620,6 +860,43 @@ impl DynamicTextures {
             return Err(DynamicTextureError::TooLarge);
         }
         check_pixel_len([width, height], len)
+    }
+}
+
+fn sampler_slot(sampler: DynamicTextureSampler) -> usize {
+    let filter = match sampler.filter {
+        DynamicTextureFilter::Nearest => 0,
+        DynamicTextureFilter::Linear => 1,
+    };
+    let address = match sampler.address {
+        DynamicTextureAddress::Repeat => 0,
+        DynamicTextureAddress::ClampToEdge => 2,
+    };
+    filter | address
+}
+
+/// Bytes of pixels a texture of `size` holds, four a pixel.
+fn pixel_bytes([width, height]: [u32; 2]) -> u64 {
+    u64::from(width) * u64::from(height) * 4
+}
+
+/// The handle a command targets (`Create`, `Update`, `UpdateRegion` and `Release` all carry one).
+fn command_handle(command: &DynamicTextureCommand) -> u32 {
+    match command {
+        DynamicTextureCommand::Create { handle, .. }
+        | DynamicTextureCommand::Update { handle, .. }
+        | DynamicTextureCommand::UpdateRegion { handle, .. }
+        | DynamicTextureCommand::Release { handle } => *handle,
+    }
+}
+
+/// The pixels a command copies, if it carries any (`Release` copies none).
+fn pending_pixels(command: &DynamicTextureCommand) -> Option<&Vec<u8>> {
+    match command {
+        DynamicTextureCommand::Create { pixels, .. }
+        | DynamicTextureCommand::Update { pixels, .. }
+        | DynamicTextureCommand::UpdateRegion { pixels, .. } => Some(pixels),
+        DynamicTextureCommand::Release { .. } => None,
     }
 }
 
@@ -694,56 +971,392 @@ mod tests {
             None
         );
 
+        // Drain between steps: each command applies in order on the renderer.
+        assert_eq!(
+            textures.take_commands(),
+            vec![DynamicTextureCommand::Create {
+                handle,
+                size: [16, 16],
+                pixels: red,
+                sampler: DynamicTextureSampler::default(),
+            }]
+        );
+
         textures
             .update_region(Some("a"), &tex, [12, 12], [4, 4], &green)
             .unwrap();
+        assert_eq!(
+            textures.take_commands(),
+            vec![DynamicTextureCommand::UpdateRegion {
+                handle,
+                origin: [12, 12],
+                size: [4, 4],
+                pixels: green,
+            }]
+        );
+
         textures.update(Some("a"), &tex, [32, 8], &blue).unwrap();
         assert_eq!(textures.lookup("a:screen/feed"), Some((handle, [32, 8])));
+        assert_eq!(
+            textures.take_commands(),
+            vec![DynamicTextureCommand::Update {
+                handle,
+                size: [32, 8],
+                pixels: blue,
+            }]
+        );
+
         textures.free(Some("a"), &tex).unwrap();
         assert_eq!(textures.lookup("a:screen/feed"), None);
-
-        let commands = textures.take_commands();
         assert_eq!(
-            commands,
-            vec![
-                DynamicTextureCommand::Create {
-                    handle,
-                    size: [16, 16],
-                    pixels: red,
-                },
-                DynamicTextureCommand::UpdateRegion {
-                    handle,
-                    origin: [12, 12],
-                    size: [4, 4],
-                    pixels: green,
-                },
-                DynamicTextureCommand::Update {
-                    handle,
-                    size: [32, 8],
-                    pixels: blue,
-                },
-                DynamicTextureCommand::Release { handle },
-            ]
+            textures.take_commands(),
+            vec![DynamicTextureCommand::Release { handle }]
         );
     }
 
     #[test]
-    fn no_slot_or_byte_budget_refuses_many_large_textures() {
+    fn create_with_sampler_queues_selected_filter_and_address() {
         let atlas = HudAtlas::boot();
         let mut textures = DynamicTextures::default();
-        let tile = pixels([64, 64], [1, 2, 3, 255]);
-        for i in 0..300 {
+        let sampler = DynamicTextureSampler::new(
+            DynamicTextureFilter::Linear,
+            DynamicTextureAddress::ClampToEdge,
+        );
+        let tex = id("a:smooth");
+        let rgba = pixels([4, 4], [1, 2, 3, 255]);
+        textures
+            .create_with_sampler(&atlas, Some("a"), &tex, [4, 4], &rgba, sampler)
+            .unwrap();
+        assert_eq!(
+            textures.take_commands(),
+            vec![DynamicTextureCommand::Create {
+                handle: 1,
+                size: [4, 4],
+                pixels: rgba,
+                sampler,
+            }]
+        );
+    }
+
+    /// A `DynamicTextures` primed with a tiny per-owner budget so tests never allocate near the
+    /// real 512 MiB. `images` live images and `bytes` pixel bytes.
+    fn budgeted(images: u32, bytes: u64) -> DynamicTextures {
+        DynamicTextures {
+            mod_images: images,
+            mod_bytes: bytes,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn image_budget_refuses_next_create_and_recovers_on_free() {
+        let atlas = HudAtlas::boot();
+        let mut textures = budgeted(2, u64::MAX);
+        let tile = pixels([4, 4], [1, 2, 3, 255]);
+        for i in 0..2 {
             let name = id(&format!("a:tile/{i}"));
             textures
-                .create(&atlas, Some("a"), &name, [64, 64], &tile)
+                .create(&atlas, Some("a"), &name, [4, 4], &tile)
                 .unwrap();
         }
         assert_eq!(
             textures.budget(Some("a")),
             Ok(mod_api::__private::built::dynamic_texture_budget(
-                u32::MAX,
-                u64::MAX
+                0,
+                u64::MAX - 128
             ))
+        );
+        let _ = textures.take_commands();
+
+        // The refused create leaves no entry, no command, and its id free.
+        let third = id("a:tile/2");
+        assert_eq!(
+            textures.create(&atlas, Some("a"), &third, [4, 4], &tile),
+            Err(OverBudget)
+        );
+        assert_eq!(textures.lookup("a:tile/2"), None);
+        assert!(textures.take_commands().is_empty());
+        assert_eq!(
+            textures.budget(Some("a")),
+            Ok(mod_api::__private::built::dynamic_texture_budget(
+                0,
+                u64::MAX - 128
+            ))
+        );
+
+        // Another owner is unaffected by `a`'s exhaustion.
+        textures
+            .create(&atlas, Some("b"), &id("b:own"), [4, 4], &tile)
+            .unwrap();
+
+        // Freeing one image lets the refused id succeed on retry.
+        textures.free(Some("a"), &id("a:tile/0")).unwrap();
+        assert_eq!(
+            textures.budget(Some("a")),
+            Ok(mod_api::__private::built::dynamic_texture_budget(
+                1,
+                u64::MAX - 64
+            ))
+        );
+        textures
+            .create(&atlas, Some("a"), &third, [4, 4], &tile)
+            .unwrap();
+    }
+
+    #[test]
+    fn byte_budget_refuses_at_create_and_reuses_id_for_smaller_texture() {
+        let atlas = HudAtlas::boot();
+        // 200 bytes fits one 4x4 image (64 live, 64 queued), not an 8x8 (256 either way).
+        let mut textures = budgeted(u32::MAX, 200);
+        let big = pixels([8, 8], [9; 4]);
+        let small = pixels([4, 4], [3; 4]);
+        let name = id("a:big");
+        assert_eq!(
+            textures.create(&atlas, Some("a"), &name, [8, 8], &big),
+            Err(OverBudget)
+        );
+        assert_eq!(textures.lookup("a:big"), None);
+        assert!(textures.take_commands().is_empty());
+        assert_eq!(
+            textures.budget(Some("a")),
+            Ok(mod_api::__private::built::dynamic_texture_budget(
+                u32::MAX,
+                200
+            ))
+        );
+
+        // The id is reusable for a texture that fits both the live and queued budgets.
+        textures
+            .create(&atlas, Some("a"), &name, [4, 4], &small)
+            .unwrap();
+        assert_eq!(
+            textures.budget(Some("a")),
+            Ok(mod_api::__private::built::dynamic_texture_budget(
+                u32::MAX - 1,
+                136
+            ))
+        );
+    }
+
+    #[test]
+    fn budget_report_decreases_on_create_and_recovers_on_free_and_device_loss() {
+        let atlas = HudAtlas::boot();
+        let mut textures = budgeted(4, 4096);
+        let tex = id("a:one");
+        let square = pixels([8, 8], [1; 4]);
+        assert_eq!(
+            textures.budget(Some("a")),
+            Ok(mod_api::__private::built::dynamic_texture_budget(4, 4096))
+        );
+        textures
+            .create(&atlas, Some("a"), &tex, [8, 8], &square)
+            .unwrap();
+        assert_eq!(
+            textures.budget(Some("a")),
+            Ok(mod_api::__private::built::dynamic_texture_budget(
+                3,
+                4096 - 256
+            ))
+        );
+        textures.free(Some("a"), &tex).unwrap();
+        assert_eq!(
+            textures.budget(Some("a")),
+            Ok(mod_api::__private::built::dynamic_texture_budget(4, 4096))
+        );
+
+        textures
+            .create(&atlas, Some("a"), &tex, [8, 8], &square)
+            .unwrap();
+        textures.on_device_lost();
+        assert_eq!(
+            textures.budget(Some("a")),
+            Ok(mod_api::__private::built::dynamic_texture_budget(4, 4096))
+        );
+    }
+
+    #[test]
+    fn growing_update_past_byte_budget_is_refused_unchanged_and_shrink_frees_room() {
+        let atlas = HudAtlas::boot();
+        let mut textures = budgeted(u32::MAX, 200);
+        let tex = id("a:cam");
+        let small = pixels([4, 4], [1; 4]);
+        let big = pixels([8, 8], [2; 4]);
+        textures
+            .create(&atlas, Some("a"), &tex, [4, 4], &small)
+            .unwrap();
+        let _ = textures.take_commands();
+        let before = textures.budget(Some("a"));
+        assert_eq!(
+            before,
+            Ok(mod_api::__private::built::dynamic_texture_budget(
+                u32::MAX - 1,
+                136
+            ))
+        );
+
+        // 64 bytes live cannot grow to 256: refused, entry size and queue unchanged.
+        assert_eq!(
+            textures.update(Some("a"), &tex, [8, 8], &big),
+            Err(OverBudget)
+        );
+        assert_eq!(textures.lookup("a:cam"), Some((1, [4, 4])));
+        assert!(textures.take_commands().is_empty());
+        assert_eq!(textures.budget(Some("a")), before);
+
+        // A second 4x4 image leaves 72 bytes; shrinking cam to 2x2 frees 48 at once (120 left).
+        textures
+            .create(&atlas, Some("a"), &id("a:other"), [4, 4], &small)
+            .unwrap();
+        let _ = textures.take_commands();
+        assert_eq!(
+            textures.budget(Some("a")),
+            Ok(mod_api::__private::built::dynamic_texture_budget(
+                u32::MAX - 2,
+                72
+            ))
+        );
+        textures
+            .update(Some("a"), &tex, [2, 2], &pixels([2, 2], [3; 4]))
+            .unwrap();
+        assert_eq!(
+            textures.budget(Some("a")),
+            Ok(mod_api::__private::built::dynamic_texture_budget(
+                u32::MAX - 2,
+                120
+            ))
+        );
+    }
+
+    #[test]
+    fn create_free_loop_before_a_frame_does_not_grow_pending() {
+        let atlas = HudAtlas::boot();
+        let mut textures = budgeted(2, 4096);
+        let tex = id("a:loop");
+        let square = pixels([4, 4], [1; 4]);
+        for _ in 0..5 {
+            textures
+                .create(&atlas, Some("a"), &tex, [4, 4], &square)
+                .unwrap();
+            textures.free(Some("a"), &tex).unwrap();
+        }
+        // The create was dropped with no Release because the GPU texture was never made.
+        assert!(textures.take_commands().is_empty());
+        assert_eq!(
+            textures.budget(Some("a")),
+            Ok(mod_api::__private::built::dynamic_texture_budget(2, 4096))
+        );
+    }
+
+    #[test]
+    fn repeated_full_updates_keep_only_newest_pixels_and_sampler() {
+        let atlas = HudAtlas::boot();
+        let mut textures = budgeted(2, 4096);
+        let sampler = DynamicTextureSampler::new(
+            DynamicTextureFilter::Linear,
+            DynamicTextureAddress::ClampToEdge,
+        );
+        let tex = id("a:feed");
+        let first = pixels([4, 4], [1; 4]);
+        let second = pixels([8, 8], [2; 4]);
+        let third = pixels([4, 8], [3; 4]);
+        textures
+            .create_with_sampler(&atlas, Some("a"), &tex, [4, 4], &first, sampler)
+            .unwrap();
+
+        // Two full updates before a drain mutate the Create in place and keep the sampler.
+        textures.update(Some("a"), &tex, [8, 8], &second).unwrap();
+        textures.update(Some("a"), &tex, [4, 8], &third).unwrap();
+        assert_eq!(
+            textures.take_commands(),
+            vec![DynamicTextureCommand::Create {
+                handle: 1,
+                size: [4, 8],
+                pixels: third.clone(),
+                sampler,
+            }]
+        );
+
+        // After the create is drained, two full updates queue a single Update with the newest
+        // pixels, and a region queued before a full update is dropped by it.
+        textures
+            .update_region(Some("a"), &tex, [0, 0], [2, 2], &pixels([2, 2], [4; 4]))
+            .unwrap();
+        textures.update(Some("a"), &tex, [8, 8], &second).unwrap();
+        textures.update(Some("a"), &tex, [4, 8], &third).unwrap();
+        assert_eq!(
+            textures.take_commands(),
+            vec![DynamicTextureCommand::Update {
+                handle: 1,
+                size: [4, 8],
+                pixels: third,
+            }]
+        );
+    }
+
+    #[test]
+    fn region_update_past_queued_byte_budget_is_refused_unchanged() {
+        let atlas = HudAtlas::boot();
+        // The queued create's own pixels count toward the queued byte budget: 256 bytes queued
+        // against a 300 byte budget leaves 44 bytes of queued room.
+        let mut textures = budgeted(u32::MAX, 300);
+        let tex = id("a:render");
+        let big = pixels([8, 8], [1; 4]);
+        textures
+            .create(&atlas, Some("a"), &tex, [8, 8], &big)
+            .unwrap();
+
+        // A 4x4 region (64 bytes) would take queued bytes to 320, past the 300 budget: refused
+        // with queued pixels unchanged.
+        let queued_before = textures.pending.clone();
+        assert_eq!(
+            textures.update_region(Some("a"), &tex, [0, 0], [4, 4], &pixels([4, 4], [2; 4])),
+            Err(OverBudget)
+        );
+        assert_eq!(textures.pending, queued_before);
+
+        // A 2x2 region (16 bytes, queued 272) fits and succeeds.
+        textures
+            .update_region(Some("a"), &tex, [0, 0], [2, 2], &pixels([2, 2], [2; 4]))
+            .unwrap();
+    }
+
+    #[test]
+    fn free_after_drain_queues_release_and_release_owner_returns_room() {
+        let atlas = HudAtlas::boot();
+        let mut textures = budgeted(4, 4096);
+        let tex = id("a:live");
+        let square = pixels([4, 4], [1; 4]);
+        textures
+            .create(&atlas, Some("a"), &tex, [4, 4], &square)
+            .unwrap();
+        let (handle, _) = textures.lookup("a:live").unwrap();
+        let _ = textures.take_commands();
+
+        // The create already reached the renderer, so free still queues a Release.
+        textures.free(Some("a"), &tex).unwrap();
+        assert_eq!(
+            textures.take_commands(),
+            vec![DynamicTextureCommand::Release { handle }]
+        );
+
+        // release_owner drops queued copies for its handles and returns room.
+        let b = id("b:held");
+        textures
+            .create(&atlas, Some("b"), &b, [8, 8], &pixels([8, 8], [2; 4]))
+            .unwrap();
+        assert_eq!(
+            textures.budget(Some("b")),
+            Ok(mod_api::__private::built::dynamic_texture_budget(
+                3,
+                4096 - 256
+            ))
+        );
+        // The pending create is dropped with the owner, so no Release is left behind.
+        textures.release_owner("b");
+        assert!(textures.take_commands().is_empty());
+        assert_eq!(
+            textures.budget(Some("b")),
+            Ok(mod_api::__private::built::dynamic_texture_budget(4, 4096))
         );
     }
 

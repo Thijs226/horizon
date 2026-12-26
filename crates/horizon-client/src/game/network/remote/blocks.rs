@@ -78,6 +78,8 @@ impl Game<'_> {
             .and_then(|r| r.predictions.get_mut(&pos))
         {
             p.state = state;
+            // The write that would end a client mod's ghost waits for the acknowledgement.
+            self.world.end_ghost(pos);
             return;
         }
         self.set_block(pos, state, false);
@@ -166,6 +168,25 @@ impl Game<'_> {
         let z = at[2].clamp(-3.0e7, 3.0e7);
         player.position = Vec3::new(x, at[1], z);
     }
+    /// `ClientHost::client_set_block`: has `state` drawn at `pos` in place of the server's block.
+    /// Nothing but the drawing changes, and nothing is sent.
+    pub(in crate::game) fn client_set_block(&mut self, pos: [i32; 3], state: BlockStateId) -> bool {
+        if self.is_logical_server()
+            || self.remote.is_none()
+            || !horizon_client::chunk::known_block_state(state.0)
+        {
+            return false;
+        }
+        let light = &self.pack.context.light;
+        self.world
+            .set_ghost(pos, state, |state| light.dampening(state.0))
+    }
+
+    /// `ClientHost::client_reset_block`: the server's block drawn again at a ghost block.
+    pub(in crate::game) fn client_reset_block(&mut self, pos: [i32; 3]) -> bool {
+        self.world.end_ghost(pos)
+    }
+
     pub(super) fn set_block_body(&mut self, pos: [i32; 3], state: i32, predicted: bool) {
         if let Some((previous, state)) = self.apply_block_write(pos, state) {
             self.client_block_written(pos, previous, state, predicted);
@@ -182,6 +203,8 @@ impl Game<'_> {
         pos: [i32; 3],
         state: i32,
     ) -> Option<(BlockStateId, BlockStateId)> {
+        // Whoever writes here, the server or the player's prediction, ends a client mod's ghost.
+        self.world.end_ghost(pos);
         // A state we don't have (a server with mods we lack) reads as air, as in its chunks.
         let state = state.max(0) as u32;
         let known = horizon_client::chunk::known_block_state(state);

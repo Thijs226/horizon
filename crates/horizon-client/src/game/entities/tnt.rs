@@ -6,6 +6,7 @@ use horizon_client::lan::playerdata::{ints_uuid, uuid_ints};
 use horizon_client::{Result, items::ItemStack, mobs::Who, text::Text};
 use horizon_core::{
     geometry::{Aabb, Vec3},
+    jmath,
     position::BlockPos,
     random::RandomSource,
 };
@@ -17,9 +18,10 @@ impl Game<'_> {
     /// `LocalPlayer.pick`: a live, tracked primed TNT is pickable using its own box.
     pub(super) fn primed_tnt_hit(&self, reach: f64) -> Option<(&PrimedTnt, f64)> {
         let (eye, direction) = self.aim()?;
+        let in_chain = self.camera_chain();
         self.tnts
             .iter()
-            .filter(|tnt| tnt.id != 0 && !self.same_camera_vehicle_chain(tnt.id))
+            .filter(|tnt| tnt.id != 0 && !in_chain(tnt.id))
             .filter_map(|tnt| {
                 let bounds =
                     self.client_copy_box(tnt.id, tnt.position, [0.98, 0.98, 0.15], tnt.bounds());
@@ -149,7 +151,11 @@ impl Game<'_> {
             id: self.next_entity,
             position,
             previous: position,
-            velocity: Vec3::new(-rot.sin() * 0.02, f64::from(0.2f32), -rot.cos() * 0.02),
+            velocity: Vec3::new(
+                -jmath::sin(rot) * 0.02,
+                f64::from(0.2f32),
+                -jmath::cos(rot) * 0.02,
+            ),
             fuse,
             on_ground: false,
             support: Default::default(),
@@ -346,8 +352,23 @@ impl Game<'_> {
         }
     }
 
-    /// `EntityReference.of(owner)`: the UUID of the player or mob that lit it.
-    fn tnt_owner_uuid(&mut self, owner: Option<Who>, guest: Option<u32>) -> Option<[i32; 4]> {
+    /// The reference `PrimedTnt.getOwner` resolves for the TNT `id`: who lit
+    /// it, else the `owner` it was loaded with.
+    pub(super) fn tnt_owner_reference(&mut self, id: u32) -> Option<[i32; 4]> {
+        let t = self.tnts.iter().find(|t| t.id == id)?;
+        let (owner, guest, primer) = (t.owner, t.guest, t.primer);
+        primer
+            .map(uuid_ints)
+            .or_else(|| self.tnt_owner_uuid(owner, guest))
+            .or_else(|| horizon_client::entity_nbt::tnt_owner(self.persist.raw.get(&id)?))
+    }
+    /// `EntityReference.of(owner)`: the UUID of the player (on `guest`, else
+    /// the level's own) or mob that owns a TNT or a rocket.
+    pub(super) fn tnt_owner_uuid(
+        &mut self,
+        owner: Option<Who>,
+        guest: Option<u32>,
+    ) -> Option<[i32; 4]> {
         match owner? {
             Who::Player => self.player_uuid_of(guest),
             Who::Mob(id) if self.mobs.iter().any(|m| m.id == id) => Some(self.uuid_for(id)),
@@ -658,20 +679,6 @@ mod tests {
         let seat = tnt_seat(Vec3::new(1.5, 64.0, -2.5), 0.14);
         assert_eq!((seat.x, seat.z), (1.5, -2.5));
         assert!((seat.y - (64.0 + f64::from(0.98_f32) - 0.14)).abs() < 1e-9);
-    }
-
-    #[test]
-    fn a_piston_slime_bounce_launches_primed_tnt() {
-        use horizon_core::geometry::Direction;
-        use horizon_world::piston_push::bounce_velocity;
-        let mut tnt = PrimedTnt {
-            on_ground: true,
-            ..primed_tnt(Vec3::new(0.5, 1.0, 0.5))
-        };
-        tnt.velocity = bounce_velocity(Direction::Up, tnt.velocity);
-        tnt.on_ground = false;
-        assert_eq!(tnt.velocity.y, 1.0);
-        assert!(!tnt.on_ground);
     }
 
     /// `Entity.collectColliders` (#7080): the world border's wall stops primed

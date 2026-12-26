@@ -2,8 +2,8 @@
 #[cfg(test)]
 mod tests {
     use crate::{
-        ENERGY, FLUIDS, Hooks, Host, ITEM_FLUIDS, ITEM_ITEMS, ITEMS, ModEntry, Registrar,
-        RegistrationContext, STORAGE,
+        ENERGY, FLUIDS, Hooks, Host, ITEM_FLUIDS, ITEM_ITEMS, ITEM_STORAGE, ITEMS, ModEntry,
+        Registrar, RegistrationContext, STORAGE,
     };
     use std::sync::{
         Arc,
@@ -28,6 +28,7 @@ mod tests {
             assert!(!r.is_block_capability_registered(&FLUIDS, &machine));
             assert!(!r.is_block_capability_registered(&ENERGY, &machine));
             assert!(!r.is_item_capability_registered(&ITEM_ITEMS, &backpack));
+            assert!(!r.is_item_capability_registered(&ITEM_STORAGE, &backpack));
             assert!(r.is_item_capability_registered(&ITEM_FLUIDS, &bucket));
             // A registered provider can currently answer no slots/tanks/energy. Its type
             // domain is still registered, so a fallback must not replace it.
@@ -46,7 +47,14 @@ mod tests {
                 (current > 0).then_some(current)
             });
             assert!(r.is_item_capability_registered(&ITEM_ITEMS, &backpack));
+            assert!(r.is_item_capability_registered(&ITEM_STORAGE, &backpack));
             assert_eq!(self.calls.load(Ordering::SeqCst), 0);
+            // A slot-only provider answers ITEM_STORAGE through its default too.
+            let slot_only = r.item_key("defaults:slot_only");
+            assert!(!r.is_item_capability_registered(&ITEM_STORAGE, &slot_only));
+            r.item_capability(&ITEM_ITEMS, "defaults:slot_only", |_, _| None);
+            assert!(r.is_item_capability_registered(&ITEM_ITEMS, &slot_only));
+            assert!(r.is_item_capability_registered(&ITEM_STORAGE, &slot_only));
         }
     }
 
@@ -77,7 +85,62 @@ mod tests {
             r.block_container(&machine, Default::default());
             r.block_container(&chest, Default::default());
             r.block_container_keeps_contents(&machine);
+            r.block_container_facing(&machine, "facing");
+            r.block_energy_facing(&chest, "axis");
         }
+    }
+
+    /// Declares a container and an energy buffer for one block, turned with the named property.
+    struct Storage(&'static str, i32);
+    #[mod_api::__subscriptions]
+    impl Hooks for Storage {
+        fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+            let shared = r.block_key("shared:machine");
+            let container = crate::ModContainer {
+                slots: self.1 as usize,
+                ..Default::default()
+            };
+            r.block_container(&shared, container);
+            let energy = crate::ModEnergyBuffer {
+                capacity: self.1,
+                ..Default::default()
+            };
+            r.block_energy(&shared, energy);
+            if !self.0.is_empty() {
+                r.block_container_facing(&shared, self.0);
+                r.block_energy_facing(&shared, self.0);
+            }
+        }
+    }
+
+    #[test]
+    fn faces_turn_with_the_property_of_the_mod_whose_storage_the_block_has() {
+        let mods: crate::Mods = vec![
+            ModEntry::new("fixed", Box::new(Storage("", 1))),
+            ModEntry::new("turned", Box::new(Storage("facing", 2))),
+            ModEntry::new("other", Box::new(Storage("axis", 3))),
+        ]
+        .into();
+        crate::__private::install(mods.clone());
+        crate::__private::part_tests::install_parts_fixture(&mods).unwrap();
+        use mod_vocab::__private::parts_installation as installed;
+        let now = || {
+            let block = "shared:machine";
+            (
+                installed::block_container(block).unwrap().slots,
+                installed::block_container_facing(block),
+                installed::block_energy(block).unwrap().capacity,
+                installed::block_energy_facing(block),
+            )
+        };
+        // The first mod's storage has fixed faces: the second mod's property isn't for them.
+        assert_eq!(now(), (1, None, 1, None));
+        assert!(crate::__private::set_mod_enabled("fixed", false));
+        let facing = Some("facing".to_owned());
+        assert_eq!(now(), (2, facing.clone(), 2, facing));
+        assert!(crate::__private::set_mod_enabled("turned", false));
+        let axis = Some("axis".to_owned());
+        assert_eq!(now(), (3, axis.clone(), 3, axis));
     }
 
     #[test]
@@ -87,12 +150,20 @@ mod tests {
         crate::__private::install(mods.clone());
         crate::__private::part_tests::install_parts_fixture(&mods).unwrap();
         let keeps = mod_vocab::__private::parts_installation::block_container_keeps_contents;
+        let facing = mod_vocab::__private::parts_installation::block_container_facing;
+        let energy_facing = mod_vocab::__private::parts_installation::block_energy_facing;
+        assert_eq!(facing("keeper:machine").as_deref(), Some("facing"));
+        assert_eq!(facing("keeper:chest"), None);
+        // Each storage of a block has its own.
+        assert_eq!(energy_facing("keeper:machine"), None);
+        assert_eq!(energy_facing("keeper:chest").as_deref(), Some("axis"));
         // Only the block the mod named keeps its stacks; its other container scatters.
         assert!(keeps("keeper:machine"));
         assert!(!keeps("keeper:chest"));
         // A switched-off mod keeps nothing: the game scatters the stacks again.
         assert!(crate::__private::set_mod_enabled("keeper", false));
         assert!(!keeps("keeper:machine"));
+        assert_eq!(facing("keeper:machine"), None);
         assert!(crate::__private::set_mod_enabled("keeper", true));
         assert!(keeps("keeper:machine"));
     }
@@ -274,7 +345,7 @@ mod tests {
         // The game's buffer answers ENERGY, and ENERGY_LONG through it; a 64-bit provider
         // answers ENERGY_LONG, and ENERGY through it.
         r.block_energy(&machine, Default::default());
-        r.block_capability(&crate::ENERGY_LONG, &battery, |_, _, _, _, _, _| {});
+        r.block_capability_offer(&crate::ENERGY_LONG, &battery, |_, _, _, _, _, _| {});
         r.entity_capability(&crate::ENTITY_ENERGY_LONG, "twin_reg:robot", |_, _, _| None);
         r.item_capability(&crate::ITEM_ENERGY, "twin_reg:cell", |_, _| None);
         assert!(r.is_block_capability_registered(&crate::ENERGY_LONG, &machine));
@@ -283,5 +354,229 @@ mod tests {
         assert!(r.is_item_capability_registered(&crate::ITEM_ENERGY_LONG, &cell));
         // Another capability has no twin.
         assert!(!r.is_block_capability_registered(&ITEMS, &battery));
+    }
+}
+
+/// Registering providers of an `#[mod_api::extension]` capability (horizon-rust/horizon#27537):
+/// a trait's copies are one handler type, by identity; another version, or a key made with
+/// `new` under the same name, is another, refused as for any two handler types.
+#[cfg(test)]
+mod extension_tests {
+    use crate::{BlockSide, CapabilityKey, Registrar, ServerHost};
+
+    mod library {
+        use crate::ServerHost;
+        #[crate::extension(crate = crate)]
+        pub trait Heat: Send + Sync {
+            fn temperature(&self, host: &mut dyn ServerHost) -> f64;
+            fn add(&self, host: &mut dyn ServerHost, joules: f64, from: Option<&str>);
+        }
+        pub const HEAT: crate::CapabilityKey<dyn Heat> =
+            crate::CapabilityKey::extension("test:heat");
+    }
+    mod add_on {
+        use crate::ServerHost;
+        #[crate::extension(crate = crate)]
+        pub trait Heat: Send + Sync {
+            fn temperature(&self, host: &mut dyn ServerHost) -> f64;
+            fn add(&self, host: &mut dyn ServerHost, joules: f64, from: Option<&str>);
+        }
+        pub const HEAT: crate::CapabilityKey<dyn Heat> =
+            crate::CapabilityKey::extension("test:heat");
+        /// Built against an older version: `add` had no source.
+        pub mod older {
+            use crate::ServerHost;
+            #[crate::extension(crate = crate)]
+            pub trait Heat: Send + Sync {
+                fn temperature(&self, host: &mut dyn ServerHost) -> f64;
+                fn add(&self, host: &mut dyn ServerHost, joules: f64);
+            }
+            pub const HEAT: crate::CapabilityKey<dyn Heat> =
+                crate::CapabilityKey::extension("test:heat");
+        }
+    }
+
+    struct Hot;
+    impl library::Heat for Hot {
+        fn temperature(&self, _: &mut dyn ServerHost) -> f64 {
+            300.0
+        }
+        fn add(&self, _: &mut dyn ServerHost, _: f64, _: Option<&str>) {}
+    }
+    impl add_on::Heat for Hot {
+        fn temperature(&self, _: &mut dyn ServerHost) -> f64 {
+            300.0
+        }
+        fn add(&self, _: &mut dyn ServerHost, _: f64, _: Option<&str>) {}
+    }
+    impl add_on::older::Heat for Hot {
+        fn temperature(&self, _: &mut dyn ServerHost) -> f64 {
+            300.0
+        }
+        fn add(&self, _: &mut dyn ServerHost, _: f64) {}
+    }
+
+    #[test]
+    fn copies_of_an_extension_trait_are_one_handler_type_and_other_versions_are_refused() {
+        let mut r = crate::parts::PartRegistrar::new("library");
+        let furnace = (&mut r as &mut dyn Registrar).block_entity_type_key("test:furnace");
+        (&mut r as &mut dyn Registrar).block_entity_capability(
+            &library::HEAT,
+            &furnace,
+            |_: &mut dyn ServerHost, _: BlockSide| Some(Box::new(Hot) as Box<dyn library::Heat>),
+        );
+        r.mod_id = "add_on";
+        r.mod_index = 1;
+        let boiler = (&mut r as &mut dyn Registrar).block_entity_type_key("test:boiler");
+        (&mut r as &mut dyn Registrar).block_entity_capability(
+            &add_on::HEAT,
+            &boiler,
+            |_: &mut dyn ServerHost, _: BlockSide| Some(Box::new(Hot) as Box<dyn add_on::Heat>),
+        );
+        assert!(r.refused.is_empty(), "{:?}", r.refused);
+        r.mod_id = "stale";
+        r.mod_index = 2;
+        (&mut r as &mut dyn Registrar).block_entity_capability(
+            &add_on::older::HEAT,
+            &boiler,
+            |_: &mut dyn ServerHost, _: BlockSide| {
+                Some(Box::new(Hot) as Box<dyn add_on::older::Heat>)
+            },
+        );
+        r.mod_id = "plain";
+        r.mod_index = 3;
+        const PLAIN: CapabilityKey<dyn library::Heat> = CapabilityKey::new("test:heat");
+        (&mut r as &mut dyn Registrar).block_entity_capability(
+            &PLAIN,
+            &boiler,
+            |_: &mut dyn ServerHost, _: BlockSide| Some(Box::new(Hot) as Box<dyn library::Heat>),
+        );
+        assert_eq!(r.refused.len(), 2, "{:?}", r.refused);
+        for (refusal, by) in r.refused.iter().zip(["stale", "plain"]) {
+            assert!(
+                refusal.starts_with("capability test:heat is answered with two handler types"),
+                "{refusal}"
+            );
+            assert!(refusal.contains("extension Heat#"), "{refusal}");
+            assert!(refusal.contains(&format!("by {by}")), "{refusal}");
+        }
+    }
+}
+
+/// Built-in transfer capabilities arrive proxyable, matching the NeoForge default a
+/// forwarding block reads. `KINETIC` and a mod's own unmarked key stay false. A later
+/// `false` mark on a built-in contradicts the game's seed and refuses registration.
+#[cfg(test)]
+mod builtin_proxy_tests {
+    use crate::{
+        CapabilityKey, ENERGY, ENERGY_LONG, FLUIDS, Hooks, Host, ITEMS, KINETIC, ModEntry,
+        Registrar, RegistrationContext, STORAGE,
+    };
+
+    const TRANSFER: [&str; 5] = [
+        "horizon:energy",
+        "horizon:energy_long",
+        "horizon:fluids",
+        "horizon:items",
+        "horizon:storage",
+    ];
+    const UNMARKED: CapabilityKey<dyn crate::EnergyHandler> =
+        CapabilityKey::new("test:unmarked_proxy");
+
+    fn sorted_proxyable(host: &dyn Host) -> Vec<String> {
+        let mut names = crate::block_capability_proxyable_names(host);
+        names.sort();
+        names
+    }
+
+    fn assert_builtin_transfer_proxyable(host: &dyn Host) {
+        assert_eq!(sorted_proxyable(host), TRANSFER);
+        assert!(ITEMS.is_proxyable(host));
+        assert!(FLUIDS.is_proxyable(host));
+        assert!(ENERGY.is_proxyable(host));
+        assert!(ENERGY_LONG.is_proxyable(host));
+        assert!(STORAGE.is_proxyable(host));
+        assert!(!KINETIC.is_proxyable(host));
+        assert!(!UNMARKED.is_proxyable(host));
+        assert!(!crate::block_capability_proxyable(host, KINETIC.name));
+        assert!(!crate::block_capability_proxyable(host, UNMARKED.name));
+    }
+
+    #[test]
+    fn builtin_transfer_capabilities_are_proxyable_before_parts_install() {
+        crate::testing::with_mods(Vec::<ModEntry>::new().into(), || {
+            crate::testing::rebuild_parts(|| {
+                let host = crate::testing::FakeHost::new();
+                assert_builtin_transfer_proxyable(&host);
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn builtin_transfer_capabilities_are_proxyable_with_no_mod_marks() {
+        crate::testing::with_mods(Vec::<ModEntry>::new().into(), || {
+            crate::__private::part_tests::install_parts_fixture(&[]).unwrap();
+            let host = crate::testing::FakeHost::new();
+            assert_builtin_transfer_proxyable(&host);
+        });
+    }
+
+    struct RepeatItemsTrue;
+    #[mod_api::__subscriptions]
+    impl Hooks for RepeatItemsTrue {
+        fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+            assert!(r.block_capability_proxyable(ITEMS.name));
+            r.set_capability_proxyable(&ITEMS, true);
+            r.set_capability_proxyable(&ITEMS, true);
+            assert!(r.block_capability_proxyable(ITEMS.name));
+        }
+    }
+
+    #[test]
+    fn repeating_a_true_mark_on_a_builtin_transfer_capability_loads() {
+        let mods: crate::Mods =
+            vec![ModEntry::new("repeat_items", Box::new(RepeatItemsTrue))].into();
+        crate::testing::with_mods(mods.clone(), || {
+            crate::__private::part_tests::install_parts_fixture(&mods).unwrap();
+            let host = crate::testing::FakeHost::new();
+            assert!(ITEMS.is_proxyable(&host));
+            assert_eq!(sorted_proxyable(&host), TRANSFER);
+        });
+    }
+
+    struct ContradictItemsFalse;
+    #[mod_api::__subscriptions]
+    impl Hooks for ContradictItemsFalse {
+        fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+            r.set_capability_proxyable(&ITEMS, false);
+        }
+    }
+
+    #[test]
+    fn contradicting_a_builtin_transfer_mark_refuses_registration() {
+        let mods: crate::Mods = vec![ModEntry::new(
+            "contradict_items",
+            Box::new(ContradictItemsFalse),
+        )]
+        .into();
+        crate::testing::with_mods(mods.clone(), || {
+            let errors = crate::__private::part_tests::install_parts_fixture(&mods).unwrap_err();
+            assert!(
+                errors.iter().any(|error| {
+                    error.contains("contradict_items")
+                        && error.contains("horizon:items")
+                        && error.contains("proxyable=false")
+                        && error.contains("built-in proxyable=true mark Horizon seeds")
+                        && error.contains("remove the explicit proxyable=false mark")
+                }),
+                "{errors:?}"
+            );
+            let host = crate::testing::FakeHost::new();
+            // Failed registration must not publish the attempted last value.
+            assert!(ITEMS.is_proxyable(&host));
+            assert_eq!(sorted_proxyable(&host), TRANSFER);
+        });
     }
 }

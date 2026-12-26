@@ -102,6 +102,8 @@ fn firework_particle_sounds_use_ambient() {
 fn hostile_families_keep_their_sound_category() {
     for (event, source) in [
         ("entity.zombie.hurt", 5),
+        // Frostbite extends Zombie (26.4).
+        ("entity.frostbite.converted_to_zombie", 5),
         ("block.note_block.harp", 2),
         ("block.note_block.imitate.creeper", 2),
         ("block.note_block.trumpet_exposed", 2),
@@ -215,6 +217,21 @@ fn quoted_better_grass_moves_from_options_txt_to_extras() {
             .better_grass,
         BetterGrassMode::Fast
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn options_txt_is_saved_when_the_extras_file_cannot_be() {
+    let dir = scratch("extras-save-failure");
+    let options = dir.join("options.txt");
+    fs::write(&options, "renderDistance:8\n").unwrap();
+    fs::create_dir(dir.join(crate::extras::FILE)).unwrap();
+
+    let mut settings = Settings::load(&options);
+    settings.render_distance = 9;
+    settings.save(&options);
+
+    assert_eq!(Settings::load(&options).render_distance, 9);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -603,9 +620,14 @@ fn options_txt_carries_the_graphics_api_and_the_launchers_graphics_file_wins_at_
         format!("version:{version}\npreferredGraphicsBackend:opengl\n"),
     )
     .unwrap();
-    fs::write(dir.join(crate::graphics::FILE), "graphicsApi:auto\n").unwrap();
+    fs::write(
+        dir.join(crate::graphics::FILE),
+        "graphicsApi:auto\nwatchdogApi:vulkan\n",
+    )
+    .unwrap();
     let loaded = Settings::load(&options);
     assert_eq!(loaded.horizon.api, GraphicsApi::OpenGl);
+    assert_eq!(loaded.horizon.effective_api(), GraphicsApi::OpenGl);
     assert_eq!(loaded.startup_api, GraphicsApi::OpenGl);
     fs::write(dir.join(crate::graphics::FILE), "graphicsApi:vulkan\n").unwrap();
     let loaded = Settings::load(&options);

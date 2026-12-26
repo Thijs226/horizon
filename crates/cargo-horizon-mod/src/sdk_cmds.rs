@@ -245,6 +245,8 @@ fn diff_text(old: &Surface, new: &Surface, new_name: &str, notes: &[ChangeNote])
             file: new_name.to_owned(),
             why: note.why.clone(),
             migrate: note.migrate.clone(),
+            refuses_wasm: None,
+            breaks_published: None,
         };
         // An id the note names may be unchanged here when `old` is not the build `new`
         // was compared with; the note then explains a change this diff does not show.
@@ -371,7 +373,7 @@ fn fits_lines(entry: ChildEntry, args: &[String]) -> Result<Answer, String> {
     for build in builds {
         let target = fetch_build(project, build)?;
         if let Some(imports) = &wasm {
-            match wasm_mismatch(project, imports, &table.made_for, &target, &mut built) {
+            match wasm_mismatch(project, imports, &table, &target, &mut built) {
                 Ok(Some(reason)) => {
                     println!(
                         "{}  does not fit: {reason}. Rebuild for this game.",
@@ -390,6 +392,11 @@ fn fits_lines(entry: ChildEntry, args: &[String]) -> Result<Answer, String> {
         }
         if target.build == table.made_for {
             println!("{}  made for", target.name);
+            continue;
+        }
+        // The game loads the package's binary; whether its source still compiles is no question.
+        if wasm.is_some() {
+            println!("{}  fits", target.name);
             continue;
         }
         let game = uses_table::game_fingerprints_for(
@@ -426,11 +433,13 @@ fn fits_lines(entry: ChildEntry, args: &[String]) -> Result<Answer, String> {
 fn wasm_mismatch(
     project: &Path,
     imports: &WasmImports,
-    made_for: &str,
+    table: &UsesTable,
     target: &PinnedSdk,
     built: &mut Option<mod_surface::boundary::Boundary>,
 ) -> Result<Option<String>, String> {
-    if let Some(key) = imports.denied_calls.first() {
+    let made_for = table.made_for.as_str();
+    let uses = table.calls();
+    if let Some(key) = imports.refused_calls(Some(&uses)).first() {
         return Ok(Some(format!("the current Wasm sandbox blocks {key}")));
     }
     let source = match built {
@@ -445,9 +454,10 @@ fn wasm_mismatch(
         }
     };
     if made_for == target.build {
-        return Ok(imports.mismatch(source, source));
+        return Ok(imports.mismatch(made_for, source, source, Some(&uses)));
     }
-    Ok(imports.mismatch(source, &crate::sdk_fetch::boundary(target)?))
+    let target = crate::sdk_fetch::boundary(target)?;
+    Ok(imports.mismatch(made_for, source, &target, Some(&uses)))
 }
 
 /// What the mod nearest to a removed item may use now, in `new`: the hook with one of the same

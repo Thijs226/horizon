@@ -131,6 +131,8 @@ pub(super) struct ModsState {
     /// The entries of the mods' datapack registries this world session has published, at the
     /// generation of the load or reload that built them; `None` when no mod declared one.
     pub(super) datapack_registries: Option<Arc<mod_api::DatapackRegistrySet>>,
+    /// `Game::mod_data_root`, asked for once: a mod may read settings many times a frame.
+    pub(super) data_root: std::sync::OnceLock<PathBuf>,
 }
 
 impl ModsState {
@@ -515,15 +517,17 @@ pub(super) fn register_map_decoration_types() {
     Game::native_map_decoration_types(&RegistrationContext::new(), &mut types);
     horizon_client::map_decoration_types::register(types, Game::is_vanilla_decoration_sprite);
 }
-/// The native mods' HUD layers (`native_register_gui_layers`), placed among vanilla's once at
-/// start.
+/// The native mods' HUD layers (`native_register_gui_layers`) and elements
+/// (`native_register_hud_elements`), placed among vanilla's once at start.
 pub(super) fn register_gui_layers(role: ExecutionRole) {
     if !role.is_client() {
         return;
     }
     let mut layers = Vec::new();
     Game::native_register_gui_layers(&RegistrationContext::new(), &mut layers);
-    horizon_client::gui_layers::register(layers);
+    let mut elements = Vec::new();
+    Game::native_register_hud_elements(&RegistrationContext::new(), &mut elements);
+    horizon_client::gui_layers::register(layers, elements);
 }
 /// The native mods' debug renderers now (`native_register_debug_renderers`), asked at each
 /// refresh of the list (`Game::refresh_debug_renderers`).
@@ -994,6 +998,15 @@ pub(super) fn content_overlay(
         .chain(types.iter().map(|t| ("block entity type", t.id.as_str())))
         .chain(fluids.iter().map(|f| ("fluid", f.id.as_str())));
     for m in packages.iter().map(|s| s.manifest) {
+        if m.side != horizon_mod_package::manifest::Side::Both
+            && mod_api::__private::subscribes_to(&m.id, mod_api::HookId::PowderSnowWalkable)
+        {
+            return Err(format!(
+                "{}: powder_snow_walkable changes predicted movement and requires side = \"both\"",
+                m.id
+            )
+            .into());
+        }
         if let Some(e) = m.server_only_declaration(declared_ids.clone()) {
             return Err(e.into());
         }
@@ -1193,6 +1206,25 @@ pub(super) fn content_root(
         let _step = horizon_client::spans::startup::step("mods.overlay");
         admitted_overlay(root, sources, &jar_store)?
     };
+    let jarless = sources.refused.lock().unwrap().clone();
+    let refused = sources.content_refused.lock().unwrap().clone();
+    horizon_client::save::level_mods::leave_out(
+        (jarless.into_iter().flat_map(|missing| missing.owners))
+            .chain(refused.into_iter().map(|(id, _)| id)),
+    );
+    // A cached file only a parser finds damaged: the cache goes, to be built again.
+    let prepared = overlay.root.prepared().to_path_buf();
+    register_content(root, overlay).map_err(|error| {
+        horizon_client::mod_content::discard_if_named(&prepared, &error.to_string())
+            .map_or(error, Into::into)
+    })
+}
+
+/// [`content_root`]'s registrations from the overlay it built.
+fn register_content(
+    root: &std::path::Path,
+    overlay: ContentOverlay,
+) -> horizon_client::Result<horizon_assets::resource_source::ResourceRoot> {
     let world_fluids = horizon_client::mod_content::register_world_fluids(&overlay.mods)?;
     register_block_entity_types(overlay.root.prepared(), &overlay.mods)?;
     if overlay.announce {
@@ -1224,6 +1256,7 @@ pub(super) fn content_root(
             .map(|m| (m.id.as_str(), &m.content.namespaces[..])),
     );
     register_mob_effects(overlay.root.prepared(), &overlay.mods)?;
+    register_potions(&overlay.mods)?;
     resolve_particle_providers(overlay.root.source())?;
     mod_api::__private::resolve_effects(
         horizon_client_core::potions::all_effects()
@@ -1276,8 +1309,14 @@ pub(in crate::game) fn register_iterated_registries(
     let path = Builtin::find(root).ok_or("registries.json not found")?;
     let builtin = Builtin::load(&path)?;
     if let Some(ids) = builtin.get("minecraft:entity_type") {
-        mod_api::__private::resolve_entity_types(ids.names.iter().map(String::as_str))
-            .map_err(|errors| errors.join("\n"))?;
+        let general_ids = mod_api::__private::general_entity_type_declarations()
+            .iter()
+            .map(|decl| decl.id.as_str())
+            .filter(|id| !ids.names.iter().any(|existing| existing == id));
+        mod_api::__private::resolve_entity_types(
+            ids.names.iter().map(String::as_str).chain(general_ids),
+        )
+        .map_err(|errors| errors.join("\n"))?;
     }
     if let Some(ids) = builtin.get("minecraft:game_event") {
         mod_api::__private::resolve_game_events(ids.names.iter().map(String::as_str))
@@ -1586,6 +1625,47 @@ fn register_mob_effects(
     Ok(())
 }
 
+/// The mods' potions, set once from the startup root as their mob effects are,
+/// after them: a potion gives vanilla's effects or a mod's.
+fn register_potions(
+    mods: &[horizon_client::mod_content::ContentMod],
+) -> horizon_client::Result<()> {
+    use horizon_client::brewing::{self, ModPotionRegistration};
+    let potions = horizon_client::mod_content::potions(mods);
+    if potions.is_empty() {
+        return Ok(());
+    }
+    for potion in &potions {
+        if let Some(e) = potion
+            .effects
+            .iter()
+            .find(|e| brewing::effect(&e.id).is_none())
+        {
+            return Err(format!("{}: unknown mob effect {:?}", potion.id, e.id).into());
+        }
+    }
+    let set = brewing::register_mod_potions(potions.iter().map(|p| {
+        ModPotionRegistration {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            effects: p
+                .effects
+                .iter()
+                .map(|e| (e.id.clone(), e.duration, i32::from(e.amplifier)))
+                .collect(),
+        }
+    }));
+    if !set
+        && brewing::mod_potions()
+            .iter()
+            .map(|p| p.id)
+            .ne(potions.iter().map(|p| p.id.as_str()))
+    {
+        log::warn!("Horizon: the mods' potions changed; restart the game to use them");
+    }
+    Ok(())
+}
+
 /// the mods' entity types' templates, which the tracker reads their settings
 /// from, and their thrown types, as their mob effects: set once, from the
 /// startup root. Living types are mobs, loaded with vanilla's from the
@@ -1742,36 +1822,39 @@ fn live_switch_of(
     }
 }
 
-/// Installed native mods not compiled into this executable get an explanatory row.
-fn not_built(
+/// Lists the native mods installed in `dir` but not compiled into this executable, each with a
+/// row saying so.
+pub(super) fn not_built(
     dir: &std::path::Path,
     built: &[mod_api::__private::native::BuiltMod],
-    rows: &[Installed],
-) -> Vec<Installed> {
+    mods: &mut mod_list::ModList,
+) {
     let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
         .map(|d| d.flatten().map(|e| e.path()).collect())
         .unwrap_or_default();
     paths.retain(|p| p.extension().is_some_and(|e| e == "hmod"));
     paths.sort();
-    let mut out: Vec<Installed> = Vec::new();
     for path in paths {
-        let Ok(bundle) = horizon_mod_package::index::native::Bundle::read(&path) else {
+        let Ok(package) = horizon_mod_package::Package::read(&path) else {
             continue;
         };
-        let m = bundle.manifest;
-        let listed = rows.iter().chain(&out).any(|row| row.id == m.id);
-        if !listed && !built.iter().any(|b| b.id == m.id) {
-            out.push(Installed {
-                title: format!("{} {}", m.id, m.version),
-                id: m.id,
-                description: String::new(),
+        let m = &package.manifest;
+        let listed = mods.installed.iter().any(|row| row.id == m.id);
+        if package.is_native() && !listed && !built.iter().any(|b| b.id == m.id) {
+            mods.info.insert(
+                m.id.clone(),
+                mod_list::ModInfo::of(m, package.icon.as_ref()),
+            );
+            mods.installed.push(Installed {
+                id: m.id.clone(),
+                title: format!("{} {}", m.name, m.version),
+                description: m.description.clone(),
                 problem: Some(mod_list::NOT_BUILT.to_owned()),
                 dev: false,
                 native: None,
             });
         }
     }
-    out
 }
 
 pub(super) struct PreparedLoopContext {
@@ -1852,6 +1935,7 @@ impl Game<'_> {
     pub(super) fn install_loop_context(&mut self, context: PreparedLoopContext) {
         self.protect_condition_root();
         self.loop_context = context.game;
+        self.refresh_prediction_epoch();
         self.refresh_recipe_property_context();
         self.setting_overrides.borrow_mut().clear();
         if let Some(audio) = context.audio {
@@ -1922,7 +2006,8 @@ impl Game<'_> {
                     id: m.id.clone(),
                     title: format!("{} {}", m.name, m.version),
                     description: m.description.clone(),
-                    problem: refused.map(|why| format!("Not loaded: {why}")),
+                    problem: refused
+                        .map(|why| lang::tr("horizon.mods.screen.not_loaded", &[&why])),
                     dev: self.mods.dev.contains(path),
                     native: None,
                 }
@@ -1949,8 +2034,7 @@ impl Game<'_> {
         }
 
         let native_dir = Self::game_dir().join(mod_list::NATIVE_DIR);
-        let unbuilt = not_built(&native_dir, built, &self.settings.mods.installed);
-        self.settings.mods.installed.extend(unbuilt);
+        not_built(&native_dir, built, &mut self.settings.mods);
         self.mods.report_refusals(&mut self.settings.mods.installed);
         self.settings
             .mods
@@ -3169,9 +3253,12 @@ mod tests {
         );
     }
 
+    /// The smallest valid icon: one pixel.
+    const ICON: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\0\0\0\0:~\x9bU\0\0\0\nIDATx\xdac`\0\0\0\x02\0\x01\xe5'\xde\xfc\0\0\0\0IEND\xaeB`\x82";
+
     fn hmod(dir: &std::path::Path, id: &str) {
         let manifest = format!(
-            "id = '{id}'\nname = '{id}'\nversion = '0.3.0'\napi = '0.2'\nside = 'both'\ncapabilities = ['registries']\n[native]\ngame = '26.3'\nhorizon = '{}'\nmixins = '{}'\n",
+            "id = '{id}'\nname = 'The {id} mod'\ndescription = 'What {id} does.'\nversion = '0.3.0'\napi = '0.2'\nside = 'both'\ncapabilities = ['registries']\n[native]\ngame = '26.3'\nhorizon = '{}'\nmixins = '{}'\n",
             "a".repeat(40),
             "b".repeat(40)
         );
@@ -3181,6 +3268,7 @@ mod tests {
                 b"[package]\nname='different_crate'\nversion='9.9.9'\n",
             ),
             ("src/lib.rs", b"pub fn hooks() {}"),
+            ("icon.png", ICON),
         ];
         let bytes = horizon_mod_package::Package::write_files(&manifest, files).unwrap();
         std::fs::write(dir.join(format!("{id}.hmod")), bytes).unwrap();
@@ -3284,9 +3372,11 @@ mod tests {
             "id='srv'\nname='srv'\nversion='1'\napi='0.2'\nside='server'\ncapabilities=['registries']\n",
         );
         write("data/srv/horizon/item/gem.json", "{ not json");
-        let base = f.0.join("resources");
-        std::fs::create_dir_all(&base).unwrap();
-        std::fs::write(base.join("horizon-resources.json"), "{}").unwrap();
+        // Applying a content package reads the prepared items and facts.
+        let base = PathBuf::from(
+            std::env::var_os("HORIZON_TEST_RESOURCES")
+                .expect("set HORIZON_TEST_RESOURCES to prepared resources"),
+        );
         let mut sources = ModsState {
             dev: vec![package.clone()],
             ..Default::default()
@@ -3613,20 +3703,90 @@ mod tests {
         }
         std::fs::write(f.0.join("notes.txt"), "not a mod").unwrap();
         std::fs::write(f.0.join("broken.hmod"), "not a zip").unwrap();
-        let rows = not_built(&f.0, &[], &[]);
+        let list = |dir: &std::path::Path, built: &[BuiltMod], installed| {
+            let mut mods = mod_list::ModList {
+                installed,
+                ..Default::default()
+            };
+            not_built(dir, built, &mut mods);
+            mods
+        };
+        let mods = list(&f.0, &[], Vec::new());
+        let rows = &mods.installed;
         let ids: Vec<_> = rows.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, ["machine_sample", "minimap", "veinminer", "zoom"]);
-        assert_eq!(rows[2].title, "veinminer 0.3.0");
+        assert_eq!(rows[2].title, "The veinminer mod 0.3.0");
+        assert_eq!(rows[2].description, "What veinminer does.");
         assert_eq!(rows[2].problem.as_deref(), Some(mod_list::NOT_BUILT));
         assert!(rows.iter().all(|r| r.native.is_none() && !r.dev));
+        let info = &mods.info["veinminer"];
+        assert_eq!(info.name, "The veinminer mod");
+        assert_eq!(info.icon.as_deref(), Some(ICON));
         let listed = Installed {
             id: "minimap".into(),
             ..rows[0].clone()
         };
-        let rows = not_built(&f.0, BUILT, &[listed]);
+        let rows = list(&f.0, BUILT, vec![listed]).installed;
         let ids: Vec<_> = rows.iter().map(|r| r.id.as_str()).collect();
-        assert_eq!(ids, ["veinminer", "zoom"]);
-        assert!(not_built(&f.0.join("missing"), &[], &[]).is_empty());
+        assert_eq!(ids, ["minimap", "veinminer", "zoom"]);
+        assert!(
+            list(&f.0.join("missing"), &[], Vec::new())
+                .installed
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_start_menu_lists_the_native_mods_built_in_and_the_others() {
+        let f = Fixture::new("menu-mods");
+        hmod(&f.0, "machine_sample");
+        let runtime = f.runtime();
+        let dir = f.0.join(mod_list::NATIVE_DIR);
+        std::fs::create_dir(&dir).unwrap();
+        hmod(&dir, "machine_sample");
+        hmod(&dir, "zoom");
+        let mut mods = mod_list::ModList::default();
+        crate::game::startup_menu::list_menu_mods(&mut mods, &f.0, &runtime);
+        let rows: Vec<_> = (mods.installed.iter())
+            .map(|row| (row.id.as_str(), row.problem.as_deref()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("machine_sample", None),
+                ("zoom", Some(mod_list::NOT_BUILT))
+            ]
+        );
+        assert!(mods.is_on(0));
+        assert!(mods.info.values().all(|i| i.icon.as_deref() == Some(ICON)));
+    }
+
+    #[test]
+    fn a_potion_with_an_unknown_effect_is_refused() {
+        use horizon_client::mod_content::ContentMod;
+        let f = Fixture::new("unknown-potion-effect");
+        std::fs::write(
+            f.0.join("horizon-mod.toml"),
+            "id = 'plain'\nname = 'plain'\nversion = '1.0'\napi = '0.2'\ncapabilities = ['registries']\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(f.0.join("data/plain/horizon/potion")).unwrap();
+        std::fs::write(
+            f.0.join("data/plain/horizon/potion/odd.json"),
+            r#"{"effects":[{"id":"minecraft:hasty","duration":1}]}"#,
+        )
+        .unwrap();
+        let package = horizon_mod_package::Package::read(&f.0).unwrap();
+        let plain = ContentMod {
+            id: "plain".into(),
+            content: horizon_mod_package::content::Content::read(&f.0, &package.manifest).unwrap(),
+            jars: Vec::new(),
+        };
+        let e = register_potions(&[plain]).unwrap_err().to_string();
+        assert!(
+            e.contains("plain:odd") && e.contains("minecraft:hasty"),
+            "{e}"
+        );
     }
 
     /// A root with mods that declare no mob effects leaves the registry open for the first one

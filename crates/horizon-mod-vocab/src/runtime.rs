@@ -48,16 +48,11 @@ impl ModEntry {
     }
 }
 
-/// The first client-side hook among `subscribed`, by name, in catalog order.
+/// The first client-side hook among `subscribed` that the game asks, by name, in catalog order.
 pub(crate) fn client_hook_name(subscribed: &[Option<HookId>]) -> Option<&'static str> {
     generated::CLIENT_HOOKS
         .iter()
-        .find(|(id, _)| {
-            subscribed
-                .iter()
-                .flatten()
-                .any(|s| *s as usize == *id as usize)
-        })
+        .find(|(id, _)| crate::parts::heard(subscribed).any(|s| s as usize == *id as usize))
         .map(|(_, name)| *name)
 }
 
@@ -84,15 +79,13 @@ impl Installed {
         // gives, then in dependency order.
         let subscriptions = mods.iter().enumerate().flat_map(|(index, entry)| {
             let listeners = entry.hooks.listeners();
-            entry.hooks.subscribed().iter().flatten().map(move |hook| {
-                let listener = listeners.iter().find(|listener| {
-                    listener
-                        .hook
-                        .is_some_and(|id| id as usize == *hook as usize)
-                });
+            crate::parts::heard(entry.hooks.subscribed()).map(move |hook| {
+                let listener = listeners
+                    .iter()
+                    .find(|listener| listener.hook.is_some_and(|id| id as usize == hook as usize));
                 horizon_mod_runtime::subscribers::Subscription {
                     index,
-                    hook: *hook as usize,
+                    hook: hook as usize,
                     priority: listener.map_or(0, |listener| listener.priority),
                     receives_cancelled: listener.is_some_and(|listener| listener.receive_cancelled),
                 }
@@ -208,8 +201,8 @@ pub(crate) fn mods() -> &'static [ModEntry] {
 /// cleared, so a later or partial report adds to the table instead of replacing it.
 static PATCHED: OnceLock<Box<[std::sync::atomic::AtomicBool]>> = OnceLock::new();
 
-#[cfg(any(test, feature = "testing"))]
 thread_local! {
+    #[cfg(any(test, feature = "testing"))]
     static TEST_PATCHED: std::cell::Cell<Option<&'static [std::sync::atomic::AtomicBool]>> = const { std::cell::Cell::new(None) };
 }
 
@@ -222,7 +215,11 @@ fn patched_hooks<'a>(hooks: &[&str], targets: impl Iterator<Item = &'a str>) -> 
         let name = parts.next().unwrap_or_default();
         let ty = parts.next().unwrap_or_default();
         // `Game<'_>` and `Game` are one type; a `<Type as Trait>` segment keeps its trait apart.
-        let ty = if ty.starts_with('<') { ty } else { ty.split('<').next().unwrap_or_default() };
+        let ty = if ty.starts_with('<') {
+            ty
+        } else {
+            ty.split('<').next().unwrap_or_default()
+        };
         format!("{ty}::{name}")
     }
     let targets: std::collections::HashSet<String> = targets.map(tail).collect();
@@ -236,7 +233,11 @@ fn patched_hooks<'a>(hooks: &[&str], targets: impl Iterator<Item = &'a str>) -> 
 /// Each call adds to what earlier calls recorded.
 pub(crate) fn note_patched<'a>(targets: impl Iterator<Item = &'a str>) {
     use std::sync::atomic::{AtomicBool, Ordering};
-    let fresh = || (0..generated::HOOK_COUNT).map(|_| AtomicBool::new(false)).collect();
+    let fresh = || {
+        (0..generated::HOOK_COUNT)
+            .map(|_| AtomicBool::new(false))
+            .collect()
+    };
     #[cfg(any(test, feature = "testing"))]
     let flags = TEST_PATCHED.get().unwrap_or_else(|| {
         let flags: &'static [AtomicBool] = Box::leak(fresh());
@@ -245,7 +246,10 @@ pub(crate) fn note_patched<'a>(targets: impl Iterator<Item = &'a str>) {
     });
     #[cfg(not(any(test, feature = "testing")))]
     let flags = PATCHED.get_or_init(fresh);
-    for (hook, hit) in patched_hooks(&generated::HOOK_TARGETS, targets).iter().enumerate() {
+    for (hook, hit) in patched_hooks(&generated::HOOK_TARGETS, targets)
+        .iter()
+        .enumerate()
+    {
         if *hit {
             flags[hook].store(true, Ordering::Relaxed);
             #[cfg(not(any(test, feature = "testing")))]
@@ -535,6 +539,85 @@ pub enum Flow {
 /// dispatch of an event the game hands over cancelled returns early without one.
 pub(crate) fn receives_cancelled(hook: generated::HookId) -> bool {
     installed().is_some_and(|installed| installed.subscribers.receives_cancelled(hook as usize))
+}
+
+/// Whether `filter` (a packet type id, with `minecraft:` optional) names `id`.
+fn packet_filter_names(id: &Identifier, filter: &str) -> bool {
+    let (namespace, path) = match filter.split_once(':') {
+        Some(("", path)) => ("minecraft", path),
+        Some(parts) => parts,
+        None => ("minecraft", filter),
+    };
+    id.namespace() == namespace && id.path() == path
+}
+
+/// Whether `entry`'s native `serverbound_packet_body` listener selects `packet`; a listener with
+/// no packet selection hears all packets.
+pub(crate) fn packet_filter_matches(entry: &ModEntry, packet: &ClientPacket) -> bool {
+    entry
+        .hooks
+        .serverbound_packet_body_packets()
+        .is_none_or(|paths| {
+            paths
+                .iter()
+                .any(|filter| packet_filter_names(&packet.id, filter))
+        })
+}
+
+/// Whether any installed `serverbound_packet_body` listener hears `packet`.
+pub(crate) fn serverbound_packet_body_listened(packet: &ClientPacket) -> bool {
+    patched(generated::HookId::ServerboundPacketBody)
+        || installed().is_some_and(|installed| {
+            installed
+                .subscribers
+                .indices(generated::HookId::ServerboundPacketBody as usize)
+                .any(|index| packet_filter_matches(&installed.mods[index], packet))
+        })
+}
+
+/// The packet selections of the installed `serverbound_packet_body` listeners: whether any
+/// listener hears every packet, and the selected packet type ids of the others.
+pub(crate) fn serverbound_packet_body_filters() -> (bool, Vec<&'static str>) {
+    let hook = generated::HookId::ServerboundPacketBody;
+    if patched(hook) {
+        return (true, Vec::new());
+    }
+    let mut all = false;
+    let mut paths = Vec::new();
+    if let Some(installed) = installed() {
+        for index in installed.subscribers.indices(hook as usize) {
+            match installed.mods[index]
+                .hooks
+                .serverbound_packet_body_packets()
+            {
+                None => {
+                    all = true;
+                    break;
+                }
+                Some(selection) => paths.extend_from_slice(selection),
+            }
+        }
+    }
+    if all {
+        paths.clear();
+    }
+    (all, paths)
+}
+
+/// Every packet type id the installed `serverbound_packet_body` listeners select, each with its
+/// mod's id.
+pub(crate) fn serverbound_packet_body_selections() -> Vec<(&'static str, &'static str)> {
+    let hook = generated::HookId::ServerboundPacketBody;
+    let mut selections = Vec::new();
+    if let Some(installed) = installed() {
+        for index in installed.subscribers.indices(hook as usize) {
+            let module = &installed.mods[index];
+            if let Some(packets) = module.hooks.serverbound_packet_body_packets() {
+                selections.extend(packets.iter().map(|packet| (module.id, *packet)));
+            }
+        }
+    }
+    selections
 }
 
 /// A cancel hook's enabled subscribers in dispatch order, each with whether it is still told

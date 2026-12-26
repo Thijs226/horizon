@@ -152,6 +152,8 @@ impl FacePickers {
         let (sprite, uv) = match picked {
             Ok(SpritePick::Keep) => return None,
             Ok(SpritePick::Sprite { sprite, uv }) => (sprite, uv),
+            // A case the mesher does not draw.
+            Ok(_) => return None,
             Err(_) => {
                 if slot.picker.mark_failed() {
                     log::warn!("Horizon: a face sprite picker panicked; it is asked no more");

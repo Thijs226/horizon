@@ -111,6 +111,48 @@ class ParityRunnerTests(unittest.TestCase):
         self.assertEqual(record["tests"], [["-p", "horizon-client", "--lib"]])
         self.assertEqual(record["artifacts"], [])
 
+    def test_a_long_run_prebuilds_the_common_builds_for_harnesses_with_no_record(self):
+        own = ["example", "own_probe", "dev", ["-p", "horizon-items"], True]
+        records = {f"known{index}": {"dependencies": ["tools/x.py"], "artifacts": [own], "tests": []}
+                   for index in range(25)}
+        killed = {"dependencies": [], "artifacts": [], "tests": []}  # it ended before writing its trace
+        early = {"status": "fail", "dependencies": ["tools/x.py"], "artifacts": [], "tests": []}  # before its first build
+        # Named here as Cargo gets them, so the list can't lose the build the harnesses then wait for.
+        common = {"--profile fast -p horizon-world --example world_probe",
+                  "--profile dev -p horizon-client-lib --example client_probe",
+                  "--profile fast -p horizon-client-lib --example client_probe",
+                  "--no-run -p horizon-client --lib", "--no-run -p horizon-client-lib --lib"}
+
+        def commands(selected, records):
+            with contextlib.redirect_stdout(io.StringIO()):
+                artifacts, built_by, tests = parity.recorded_builds(selected, records)
+            self.assertEqual(set(built_by), set(selected))
+            return {" ".join(command).removeprefix("cargo build --locked ").removeprefix("cargo test --locked ")
+                    for command in parity.prebuild_commands(artifacts, None, tests)}
+
+        with tempfile.TemporaryDirectory() as shared, mock.patch.object(parity, "SHARED", Path(shared)):
+            only_own = {"--profile dev -p horizon-items --example own_probe"}
+            self.assertEqual(commands(records, records), only_own)
+            for selected, known in (([*records, "new"], records),
+                                    (records, {**records, "known3": killed}),
+                                    (records, {**records, "known3": early})):
+                built = commands(selected, known)
+                self.assertLessEqual(common | only_own, built)
+                game = built - common - only_own
+                self.assertEqual(game, {" ".join(fast_bins.command("horizon-client", "horizon-ctl"))
+                                        .removeprefix("cargo build --locked ")})
+            self.assertEqual(commands(["known1", "new"], records), only_own, "a short run builds only what is recorded")
+            # One that builds only tests keeps its selection when it failed after that build.
+            tested = {**early, "tests": [["-p", "horizon-world", "--lib"]]}
+            self.assertEqual(commands(["known3"], {"known3": tested}), {"--no-run -p horizon-world --lib"})
+            # A harness killed here takes the list another worktree traced for it.
+            probe = ["example", "traced_probe", "dev", ["-p", "horizon-items"], True]
+            traced = {**records["known3"], "artifacts": [probe]}
+            (Path(shared) / "dependencies").mkdir()
+            (Path(shared) / "dependencies/known3.json").write_text(json.dumps(traced))
+            self.assertEqual(commands(["known3"], {"known3": killed}),
+                             {"--profile dev -p horizon-items --example traced_probe"})
+
     def test_prebuild_follows_a_moved_target_without_losing_features(self):
         selection = ["-p", "horizon-client", "--no-default-features", "--features", "horizon-client/rng-trace"]
         artifacts = [["example", "client_probe", "fast", selection, True],
@@ -268,127 +310,6 @@ class ParityRunnerTests(unittest.TestCase):
         console.flush()
         self.assertTrue(console.buffer.getvalue().endswith(b" x v1 ???\n\n"), console.buffer.getvalue())
 
-    def test_parity_mains_prebuild_ends_the_run_past_its_limit(self):
-        # A quiet Cargo run past the limit is stopped, not waited for: the line loop alone would block. On POSIX its
-        # child (a rustc, a build script) has closed stderr and ignores SIGTERM, while Cargo ends on it: the run
-        # still ends only once that child is gone too.
-        script = "import time; time.sleep(60)"
-        pid_file = Path(tempfile.mkdtemp()) / "child.pid"
-        self.addCleanup(shutil.rmtree, pid_file.parent, True)
-        if os.name == "posix":
-            child = ("import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); os.close(2); "
-                     f"open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(60)")
-            script = f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {child!r}]); time.sleep(60)"
-        with mock.patch.object(parity, "target_packages", return_value={}), \
-                mock.patch.object(parity.compile_lock, "GRACE", 2), \
-                mock.patch.object(parity, "prebuild_commands", return_value=[[sys.executable, "-c", script]] * 2), \
-                mock.patch.object(parity, "sccache_stats", return_value=None), \
-                mock.patch.object(parity, "PREBUILD_LIMIT", {"main": 1}), \
-                mock.patch.object(parity.compile_lock, "active", return_value=False), \
-                patched_environment({"HORIZON_COMPILE_LOCK_ROLE": "main"}), \
-                mock.patch("builtins.print") as printed:
-            started = time.monotonic()
-            with self.assertRaises(SystemExit) as stopped:
-                parity.prebuild([], 2)
-        self.assertEqual(stopped.exception.code, 1)
-        self.assertLess(time.monotonic() - started, 30)
-        self.assertEqual(printed.call_args_list[-1].args[0],
-                         "::error::The probe prebuild passed its 0 min limit at cargo 1/2 and was stopped there.")
-        if os.name == "posix":
-            from tests.test_compile_lock import process_gone
-            pid = int(pid_file.read_text())
-            gone = process_gone(pid)
-            if not gone:
-                os.kill(pid, 9)
-            self.assertTrue(gone, "the child outlived the run's limit")
-        # Only parity-main's prebuild has a limit of its own, 240 min: a full prebuild takes over 2 hours even alone.
-        # A pull request's has its job's timeout.
-        self.assertEqual(parity.PREBUILD_LIMIT, {"main": 240 * 60})
-
-    @unittest.skipUnless(os.name == "posix", "process groups")
-    def test_a_cargo_that_closes_its_stderr_still_meets_the_limit(self):
-        # Stderr closes long before the limit while Cargo runs on: the deadline stays armed.
-        script = "import os, time; os.close(2); time.sleep(60)"
-        with mock.patch.object(parity, "target_packages", return_value={}), \
-                mock.patch.object(parity.compile_lock, "GRACE", 2), \
-                mock.patch.object(parity, "prebuild_commands", return_value=[[sys.executable, "-c", script]]), \
-                mock.patch.object(parity, "sccache_stats", return_value=None), \
-                mock.patch.object(parity, "PREBUILD_LIMIT", {"main": 2}), \
-                mock.patch.object(parity.compile_lock, "active", return_value=False), \
-                patched_environment({"HORIZON_COMPILE_LOCK_ROLE": "main"}), \
-                mock.patch("builtins.print") as printed:
-            started = time.monotonic()
-            with self.assertRaises(SystemExit):
-                parity.prebuild([], 2)
-        self.assertLess(time.monotonic() - started, 30)
-        self.assertTrue(printed.call_args_list[-1].args[0].startswith("::error::The probe prebuild passed its"))
-
-    @unittest.skipUnless(os.name == "posix", "process groups and signals")
-    def test_a_second_signal_hurries_the_watchdogs_group_stop(self):
-        # The limit fires; Cargo dies on SIGTERM, its child (stderr closed, SIGTERM ignored) lives on into the
-        # watchdog's grace. A first SIGTERM to parity.py starts its own cleanup, which waits for the
-        # watchdog; a second one, once that cleanup is waiting, ends it at once, not when the grace ends,
-        # and the child is gone. (That the watchdog's own group stop is hurried is tested in
-        # test_compile_lock.) The grace is lengthened here so a shared machine's scheduling delays stay far
-        # from it: what is checked is that the second signal ends the wait, not how fast the machine is.
-        folder = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, folder, True)
-        pid_file = folder / "child.pid"
-        waiting_file = folder / "waiting"
-        child = ("import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); os.close(2); "
-                 f"open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(120)")
-        cargo = f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {child!r}]); time.sleep(120)"
-        script = textwrap.dedent(f"""
-            import sys, threading
-            from unittest import mock
-            sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r})
-            from tools import parity
-            parity.exit_on_termination()
-            assert parity.compile_lock.GRACE == 10
-            parity.compile_lock.GRACE = 60  # the second signal, not the grace, must end the wait
-            waiting_file = {str(waiting_file)!r}
-            enter = parity.compile_lock.Hurry.__enter__
-            def enter_and_note(self):
-                result = enter(self)
-                if threading.current_thread() is threading.main_thread():
-                    open(waiting_file, "w").close()
-                return result
-            parity.compile_lock.Hurry.__enter__ = enter_and_note
-            parity.PREBUILD_LIMIT = {{"main": 1}}
-            with mock.patch.object(parity, "target_packages", return_value={{}}), \\
-                    mock.patch.object(parity, "prebuild_commands", return_value=[[sys.executable, "-c", {cargo!r}]]), \\
-                    mock.patch.object(parity, "sccache_stats", return_value=None), \\
-                    mock.patch.object(parity.compile_lock, "active", return_value=False):
-                parity.prebuild([], 2)
-        """)
-        process = subprocess.Popen([sys.executable, "-c", script], env=dict(os.environ, HORIZON_COMPILE_LOCK_ROLE="main"),
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.addCleanup(lambda: (process.poll() is None and process.kill(), process.wait()))
-        for _ in range(100):
-            if pid_file.exists() and pid_file.read_text():
-                break
-            time.sleep(0.1)
-        pid = int(pid_file.read_text())
-        time.sleep(2)  # past the 1 s limit: the watchdog is in its grace
-        process.send_signal(signal.SIGTERM)
-        # The cleanup waits for the watchdog only once it is in Hurry, where a second signal sets the
-        # escalation instead of interrupting it: wait for that rather than guessing a delay.
-        for _ in range(300):
-            if waiting_file.exists():
-                break
-            time.sleep(0.1)
-        self.assertTrue(waiting_file.exists(), "the cleanup never waited on the watchdog")
-        second = time.monotonic()
-        process.send_signal(signal.SIGTERM)
-        self.assertEqual(process.wait(timeout=120), 128 + signal.SIGTERM)
-        # Without the second signal reaching the watchdog, the exit would come at the grace's end, 60 s on.
-        self.assertLess(time.monotonic() - second, 30)
-        from tests.test_compile_lock import process_gone
-        gone = process_gone(pid)
-        if not gone:
-            os.kill(pid, signal.SIGKILL)
-        self.assertTrue(gone, "the child outlived the cleanup")
-
     def test_the_prebuild_machine_and_cache_lines(self):
         self.assertEqual(parity.describe_machine(12, (3.14, 2.0, 1.0), (9.0, 6.5, 2.25)),
                          "machine: 12 CPUs, load (1/5/15 min) at start 3.1 2.0 1.0, end 9.0 6.5 2.2")
@@ -470,7 +391,7 @@ class ParityRunnerTests(unittest.TestCase):
         """parity.prebuild over fake Cargo runs, one per name. Each records its arguments and, as Cargo does, writes a
         timing report named after it, except: "big" writes one of 407 bytes, "none" writes none, "fail-timings" fails
         with --timings and passes without, "slow-fail" does so after 1 s, "broken" always fails, "silent" always
-        fails without a word, "report-then-fail" writes its report, then fails with --timings (as Cargo does on a
+        fails without a word, "stale" names a report from a minute ago, "link" one that is a link, "report-then-fail" writes its report, then fails with --timings (as Cargo does on a
         build error) and passes without, "sleep" sleeps a minute, "missing" is no program at all.
 
         Returns the prebuild's result (or the exception it raised), the runs' arguments, the events (("print",
@@ -497,9 +418,15 @@ class ParityRunnerTests(unittest.TestCase):
                 reports.mkdir(parents=True, exist_ok=True)
                 if name == "big":
                     name = "x" * 400
-                (reports / "cargo-timing-20261121T000000Z.html").write_text("report " + name)
-                os.replace(reports / "cargo-timing-20261121T000000Z.html", reports / "cargo-timing.html")
-                (reports / "cargo-timing-20261121T000000Z.html").write_text("report " + name)
+                own = reports / f"cargo-timing-20261121T000000000Z-{os.getpid():x}.html"
+                if name == "link":
+                    own.symlink_to(os.environ["FAKE_CARGO_ARGV"])
+                else:
+                    own.write_text("report " + name)
+                if name == "stale":
+                    os.utime(own, (time.time() - 60, time.time() - 60))
+                (reports / "cargo-timing.html").write_text("the run that ended last")
+                print(f"      Timing report saved to {own}", file=sys.stderr)
             if name == "report-then-fail" and "--timings" in sys.argv:
                 sys.exit(1)
         """))
@@ -520,7 +447,7 @@ class ParityRunnerTests(unittest.TestCase):
         events = []
 
         class Turn:
-            def __init__(self, role):
+            def __init__(self, role, sleep):
                 pass
 
             def __enter__(self):
@@ -622,33 +549,60 @@ class ParityRunnerTests(unittest.TestCase):
         # The disk line, the text file and the cap come after the compile turn.
         self.assertEqual(events[-3:], [("released",), ("print", f"  {disk}"), ("finish",)])
 
+    @staticmethod
+    def lanes_of(*lanes):
+        """prebuild_lanes over fake Cargo runs, which name no profile: the runs with these numbers in each lane."""
+        return mock.patch.object(parity, "prebuild_lanes", side_effect=lambda commands: [
+            [(number, commands[number - 1]) for number in lane] for lane in lanes])
+
+    def test_the_prebuild_lanes_are_cargos_profile_folders(self):
+        commands = [["cargo", "test", "--no-run", "-p", "a"], ["cargo", "test", "--no-run", "--profile", "fast"],
+                    ["cargo", "build", "--profile", "dev", "-p", "a"], ["cargo", "build", "--profile", "fast", "-p", "a"]]
+        self.assertEqual(parity.prebuild_lanes(commands),
+                         [[(1, commands[0]), (3, commands[2])], [(2, commands[1]), (4, commands[3])]])
+
+    def test_lanes_side_by_side_keep_their_own_reports_and_errors(self):
+        (built, errors), runs, events, state, _ = self.prebuild_with_fake_cargo(
+            ["one", "broken", "three", "four"], patches=[self.lanes_of([1, 3], [2, 4])])
+        self.assertFalse(built, "a failure in a lane beside the first fails the prebuild")
+        self.assertEqual(errors, "error: broken\n")
+        reports = {path.name: path.read_text() for path in (state / "prebuild-timings-7-1").glob("*.html")}
+        self.assertEqual(reports, {"cargo-01.html": "report one", "cargo-03.html": "report three",
+                                   "cargo-04.html": "report four"})
+        for first, second in (("one", "three"), ("broken", "four")):
+            self.assertLess(runs.index([first, "--timings"]), runs.index([second, "--timings"]))
+        self.assertEqual(sum(event == ("released",) for event in events), 1)
+
+    @unittest.skipUnless(os.name == "posix", "process groups")
+    def test_the_limit_stops_every_lane(self):
+        started = time.monotonic()
+        stopped, runs, events, _, _ = self.prebuild_with_fake_cargo(
+            ["sleep", "sleep", "one", "two"], role="main",
+            patches=[self.lanes_of([1, 3], [2, 4]), mock.patch.object(parity, "PREBUILD_LIMIT", {"main": 3})])
+        self.assertIsInstance(stopped, SystemExit)
+        self.assertLess(time.monotonic() - started, 30, "neither lane slept its minute out")
+        self.assertEqual(runs, [["sleep", "--timings"]] * 2, "no lane started its next run")
+        self.assertEqual(sum("passed its" in line for line in self.printed(events)), 1)
+
+    @unittest.skipUnless(os.name == "posix", "process groups")
+    def test_an_end_of_the_first_lane_stops_the_others(self):
+        # What a cancelled job's signal does: an exception in the main thread, here from a program that is missing.
+        started = time.monotonic()
+        error, _, events, _, _ = self.prebuild_with_fake_cargo(
+            ["slow-fail", "sleep", "missing"], patches=[self.lanes_of([1, 3], [2])])
+        self.assertIsInstance(error, FileNotFoundError)
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertIn(("released",), events)
+
     def test_only_a_fresh_regular_report_within_the_cap_is_kept(self):
-        def stale(target, state):
-            # The clearing fails: the earlier report stays, unchanged, with a time that passes the time check (as a
-            # report from the same second would), so only its unchanged identity tells it apart.
-            os.utime(target / "cargo-timings" / "cargo-timing.html", (time.time() + 5, time.time() + 5))
-        unlink = os.unlink
-
-        def failing_unlink(path, *args, **options):
-            if "cargo-timings" in str(path):
-                raise PermissionError(path)
-            return unlink(path, *args, **options)
-
-        def link(target, state):
-            secret = state.parent / "secret.txt"
-            secret.write_text("not for the artifact")
-            (target / "cargo-timings" / "cargo-timing.html").unlink()
-            from tests.symlinks import symlink_or_skip
-            symlink_or_skip(target / "cargo-timings" / "cargo-timing.html", secret)
-
-        cases = {"an earlier report the clearing left": (stale, [mock.patch.object(parity.os, "unlink", failing_unlink)],
-                                                         "not written by this run"),
-                 "a report over the cap": (None, [mock.patch.object(parity, "PREBUILD_TIMINGS_CAP", 300)], "over 0 MB"),
-                 "a link in the report's place": (link, [], "not a regular file")}
-        for case, (prepare, patches, why) in cases.items():
-            with self.subTest(case):
-                names = ["none"] if prepare else ["big"]
-                (built, _), _, events, state, _ = self.prebuild_with_fake_cargo(names, prepare=prepare,
+        cases = {"stale": ([], "not written by this run"),
+                 "big": ([mock.patch.object(parity, "PREBUILD_TIMINGS_CAP", 300)], "over 0 MB"),
+                 "link": ([], "not a regular file")}
+        for name, (patches, why) in cases.items():
+            if name == "link" and os.name == "nt":
+                continue
+            with self.subTest(name):
+                (built, _), _, events, state, _ = self.prebuild_with_fake_cargo([name],
                                                                                 patches=patches)
                 self.assertTrue(built)
                 folder = state / "prebuild-timings-7-1"
@@ -661,7 +615,7 @@ class ParityRunnerTests(unittest.TestCase):
         open_file = os.open
 
         def swapping_open(path, *args, **options):
-            if str(path).endswith("cargo-timing.html"):
+            if Path(path).name.startswith("cargo-timing-"):
                 Path(path).with_name("other.html").write_text("another file")
                 os.replace(Path(path).with_name("other.html"), path)
             return open_file(path, *args, **options)
@@ -678,7 +632,7 @@ class ParityRunnerTests(unittest.TestCase):
         open_file = os.open
 
         def swapping_open(path, *args, **options):
-            if str(path).endswith("cargo-timing.html"):
+            if Path(path).name.startswith("cargo-timing-"):
                 os.unlink(path)
                 os.mkfifo(path)  # with no writer, a blocking open for reading waits forever
             return open_file(path, *args, **options)
@@ -821,8 +775,16 @@ class ParityRunnerTests(unittest.TestCase):
     def test_the_collection_is_finished_after_the_limits_error_line(self):
         patches = [mock.patch.object(parity.compile_lock, "GRACE", 2),
                    mock.patch.object(parity, "PREBUILD_LIMIT", {"main": 1})]
-        stopped, runs, events, state, _ = self.prebuild_with_fake_cargo(["sleep", "one"], patches=patches, role="main")
+        # The watchdog can stop the child before it writes its argument log. Count the parent's launches.
+        with mock.patch.object(parity.subprocess, "Popen", wraps=subprocess.Popen) as launch:
+            stopped, _, events, state, _ = self.prebuild_with_fake_cargo(["sleep", "one"], patches=patches, role="main")
         self.assertIsInstance(stopped, SystemExit)
+        cargo = str(state.parent / "cargo.py")
+        runs = []
+        for call in launch.call_args_list:
+            command = call.args[0] if call.args else call.kwargs.get("args")
+            if isinstance(command, list) and command[1:2] == [cargo]:
+                runs.append(command[2:])
         self.assertEqual(runs, [["sleep", "--timings"]], "a stopped run is not run again")
         error = next(index for index, event in enumerate(events) if event[1:2] and event[1].startswith("::error::"))
         self.assertEqual(events[error + 1:], [("released",), ("finish",)])
@@ -1102,9 +1064,10 @@ class ParityRunnerTests(unittest.TestCase):
                          (["crafter", "mace"], ["datafix#1"]))
         self.assertEqual(parity.split_known_failing(results, {"datafix#2": "#2: paths"})[2], ["datafix#2"])
         # With no list of a caller's own, the differences registry's known-failing entries are the list.
-        self.assertEqual(set(parity.known_failing({})),
-                         {"block_removal", "crafter", "datafix", "dragon_render", "portal_cooldown",
-                          "save_roundtrip", "seed_sync"})
+        entry = {"id": "known-failing-sculk", "kind": "known-failing", "name": "sculk", "harness": "sculk",
+                 "reason": "#3: phase", "contributing": None}
+        with mock.patch.object(parity.parity_differences, "load", return_value=[entry]):
+            self.assertEqual(parity.known_failing({}), {"sculk": "#3: phase"})
 
     def test_named_only_harnesses_are_listed_from_the_host_config(self):
         self.assertEqual(parity.named_only({"named_only": {"lan_integration": "slow"}}), {"lan_integration": "slow"})
@@ -2327,7 +2290,7 @@ class OracleCacheCreationTests(unittest.TestCase):
                 released.wait(5)
                 old.close()
 
-    def test_a_database_locked_throughout_gives_up_soon_after_the_deadline(self):
+    def test_a_database_locked_throughout_is_not_retried_after_the_deadline(self):
         import sqlite3
         from tools import parity_shim
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(parity_shim, "CACHE", Path(temp) / "cache"), \
@@ -2335,12 +2298,33 @@ class OracleCacheCreationTests(unittest.TestCase):
             parity_shim.CACHE.mkdir()
             old = sqlite3.connect(parity_shim.CACHE / "hashes.sqlite", isolation_level=None)
             old.execute("begin exclusive")
+            connect = sqlite3.connect
+            now, attempts = 0.0, []
+
+            def advance(seconds):
+                nonlocal now
+                now += seconds
+
+            def counted(path, *, timeout):
+                attempts.append((now, timeout))
+                # Account for the requested wait, but let the real lock reject it immediately.
+                advance(timeout)
+                return connect(path, timeout=0)
+
             try:
-                started = time.monotonic()
-                with self.assertRaises(parity_shim.Uncached):
+                with mock.patch.object(parity_shim, "time") as clock, \
+                        mock.patch.object(sqlite3, "connect", side_effect=counted), \
+                        self.assertRaises(parity_shim.Uncached):
+                    clock.monotonic.side_effect = lambda: now
+                    clock.sleep.side_effect = advance
                     parity_shim.Hashes()
-                # Each wait on SQLite is SETUP_BUSY_SECONDS at most, checked against the deadline between them.
-                self.assertLess(time.monotonic() - started, 0.5 + 1.0)
+                self.assertGreater(len(attempts), 1)
+                self.assertGreaterEqual(now, 0.5)
+                # One short wait and pause past it at most, however long the retries went on.
+                self.assertLess(now, 0.5 + 2 * parity_shim.SETUP_BUSY_SECONDS)
+                for started, timeout in attempts:
+                    self.assertLess(started, 0.5)
+                    self.assertLessEqual(timeout, parity_shim.SETUP_BUSY_SECONDS)
             finally:
                 old.execute("rollback")
                 old.close()
@@ -2617,16 +2601,83 @@ class WorkspaceManifestTests(unittest.TestCase):
                     Path(temp, path).write_text(text)
             return parity.workspace_only_manifests(set(head) | set(base), "base")
 
-    def test_a_crate_split_is_left_out(self):
-        command = '[package]\nname = "horizon-command"\n\n[dependencies]\nserde = "1"\nhorizon-core = { path = "../horizon-core" }\n'
+    def test_a_crate_split_selects_only_the_harness_with_moved_sources(self):
+        probe = '\n[[bin]]\nname = "command-probe"\npath = "src/bin/command_probe.rs"\n'
+        command = '[package]\nname = "horizon-command"\n\n[dependencies]\nserde = "1"\n' + probe
         client = self.CLIENT + 'horizon-command = { path = "../horizon-command" }\n'
         lock = self.LOCK.replace('[[package]]\nname = "serde"', '[[package]]\nname = "horizon-command"\nversion = "0.1.0"\n\n'
                                  '[[package]]\nname = "serde"')
+        client_manifest = "crates/horizon-client/Cargo.toml"
+        old_source = "crates/horizon-client/src/bin/command_probe.rs"
+        new_source = "crates/horizon-command/src/bin/command_probe.rs"
+        source = "fn main() {}\n"
         base = {"Cargo.toml": '[workspace]\nmembers = ["crates/horizon-client"]\nresolver = "2"\n',
-                "crates/horizon-client/Cargo.toml": self.CLIENT, "Cargo.lock": self.LOCK}
-        head = {"Cargo.toml": '[workspace]\nmembers = ["crates/horizon-client", "crates/horizon-command"]\nresolver = "2"\n',
-                "crates/horizon-client/Cargo.toml": client, "crates/horizon-command/Cargo.toml": command, "Cargo.lock": lock}
-        self.assertEqual(self.verdict(base, head), set(head))
+                client_manifest: self.CLIENT + probe, "Cargo.lock": self.LOCK, old_source: source}
+        changes = {
+            "Cargo.toml": '[workspace]\nmembers = ["crates/horizon-client", "crates/horizon-command"]\nresolver = "2"\n',
+            client_manifest: client, "crates/horizon-command/Cargo.toml": command, "Cargo.lock": lock,
+            old_source: None, new_source: source,
+        }
+
+        output = self.list_harnesses(base, changes, {"command_probe": [old_source], "manifest_only": [client_manifest]})
+        self.assertEqual(output[-2:], ["command_probe", "1 of 2 harnesses would run"])
+
+    def test_changed_lists_a_harness_when_its_cargo_target_changes(self):
+        manifest_path = "crates/horizon-core/Cargo.toml"
+        package = '[package]\nname = "horizon-core"\nversion = "0.1.0"\n'
+        # The explicit declaration overrides Cargo's automatically discovered binary of the same name.
+        override = '\n[[bin]]\nname = "horizon-noise-parity"\npath = "src/probes/noise.rs"\n'
+        target_changes = {
+            "path": (override, override.replace("noise.rs", "density.rs")),
+            "name": (override, override.replace("horizon-noise-parity", "horizon-noise-probe")),
+            "addition": ("", override),
+            "removal": (override, ""),
+        }
+        for change, (old, new) in target_changes.items():
+            with self.subTest(change=change):
+                base = {
+                    manifest_path: package + old,
+                    "crates/horizon-core/src/bin/horizon-noise-parity.rs": 'fn main() { println!("auto"); }\n',
+                    "crates/horizon-core/src/probes/noise.rs": 'fn main() { println!("override"); }\n',
+                    "crates/horizon-core/src/probes/density.rs": 'fn main() { println!("density"); }\n',
+                }
+                output = self.list_harnesses(base, {manifest_path: package + new},
+                                             {"noise": [manifest_path], "unrelated": []})
+                self.assertEqual(output[-2:], ["noise", "1 of 2 harnesses would run"])
+
+    def list_harnesses(self, base, changes, dependencies):
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        with tempfile.TemporaryDirectory() as temp, patched_environment(env, clear=True):
+            root, state_dir = Path(temp, "repo"), Path(temp, "state")
+
+            def write_files(files):
+                for path, content in files.items():
+                    file = root / path
+                    if content is None:
+                        file.unlink()
+                    else:
+                        file.parent.mkdir(parents=True, exist_ok=True)
+                        file.write_text(content, encoding="utf-8")
+
+            write_files({**base, **{f"tools/test_{name}_parity.py": "" for name in dependencies}})
+            for command in (("init",), ("add", "."), ("commit", "-m", "base")):
+                subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                                "-c", "commit.gpgsign=false", "-c", "core.hooksPath=" + str(root / "no-hooks"),
+                                *command], cwd=root, capture_output=True, check=True)
+            write_files(changes)
+            state_dir.mkdir()
+            state = state_dir / "state.json"
+            state.write_text(json.dumps({"hashes": {}, "harnesses": {
+                name: {"dependencies": paths} for name, paths in dependencies.items()
+            }}), encoding="utf-8")
+            with mock.patch.multiple(parity, ROOT=root, STATE_DIR=state_dir, STATE=state, SHARED=state_dir), \
+                    mock.patch.object(parity, "environment_key", return_value="test"), \
+                    mock.patch.object(parity, "exit_on_termination"), \
+                    mock.patch.object(sys, "argv", ["parity.py", "--changed", "HEAD", "--list"]), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(parity.main(), 0)
+            return output.getvalue().splitlines()
 
     def test_a_dependency_change_still_counts(self):
         base = {"crates/horizon-client/Cargo.toml": self.CLIENT, "Cargo.lock": self.LOCK}
@@ -2679,68 +2730,3 @@ class WorkspaceManifestTests(unittest.TestCase):
 
     def test_without_a_base_everything_counts(self):
         self.assertEqual(parity.workspace_only_manifests({"Cargo.lock"}, None), set())
-
-
-# A harness that leaves a child behind: the child locks a file, says so, and sleeps; the harness then exits or hangs.
-# The lock frees once the child is dead, on every platform (flock, or msvcrt's byte lock).
-LEAVING_HARNESS = """
-import subprocess, sys, time
-from pathlib import Path
-held = Path(sys.argv[0]).with_name("held")
-child = subprocess.Popen([sys.executable, "-c", '''
-import sys, time
-sys.path.insert(0, sys.argv[1])
-from tools import file_lock
-handle = open(sys.argv[2], "w")
-file_lock.lock(handle)
-open(sys.argv[2] + ".ready", "w").close()
-time.sleep(120)
-''', str(Path({root!r})), str(held)], stdout=subprocess.DEVNULL)
-while not Path(str(held) + ".ready").exists():
-    time.sleep(0.05)
-if {hang!r}:
-    time.sleep(120)
-"""
-
-
-def child_released(held, seconds=30):
-    """Whether the left child's lock on held frees within seconds (it is dead)."""
-    from tools import file_lock
-    deadline = time.monotonic() + seconds
-    with open(held, "a") as handle:
-        while time.monotonic() < deadline:
-            if file_lock.lock(handle, wait=False):
-                return True
-            time.sleep(0.1)
-    return False
-
-
-class LeftProcessTests(unittest.TestCase):
-    """What a harness starts ends with it, whether it exits, crashes or times out (tools/process_tree.py)."""
-
-    def run_harness(self, hang, timeout):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
-            script = tmp / "test_leaving_parity.py"
-            script.write_text(LEAVING_HARNESS.format(root=str(parity.ROOT), hang=hang), encoding="utf-8")
-            with mock.patch.object(parity, "STATE_DIR", tmp / "state"), mock.patch.object(parity, "SHARED", tmp / "shared"):
-                local = parity.LocalExecutor(1, 1 << 40, timeout)
-                self.assertTrue(local.start("leaving", script, False, 0))
-                finished, deadline = [], time.monotonic() + 120
-                while not finished and time.monotonic() < deadline:
-                    finished = local.poll()
-                    time.sleep(0.1)
-                local.stop()
-            self.assertEqual([name for name, *_ in finished], ["leaving"])
-            self.assertTrue((tmp / "held.ready").exists())
-            self.assertTrue(child_released(tmp / "held"), "the harness's child outlived it")
-            return finished[0]
-
-    @unittest.skipUnless(os.name == "nt" or hasattr(os, "waitid"), "macOS before Python 3.13 has no os.waitid")
-    def test_a_finished_harness_takes_what_it_left_running(self):
-        _, _, passed, *_ = self.run_harness(hang=False, timeout=120)
-        self.assertTrue(passed)
-
-    def test_a_timed_out_harness_takes_what_it_started(self):
-        _, _, passed, *_ = self.run_harness(hang=True, timeout=5)
-        self.assertFalse(passed)

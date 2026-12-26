@@ -162,6 +162,7 @@ fn jar_data_layers_merge_tags_and_replace_recipes_below_world_datapacks() {
         resources.data().read(recipe).unwrap(),
         later_recipe.as_bytes()
     );
+    assert_eq!(resources.data_changes().owner_of(recipe), Some("beta"));
     assert!(
         resources
             .data()
@@ -484,7 +485,6 @@ fn a_biome_modifier_declared_in_code_applies_to_the_root_biomes() {
     );
     let declared = mod_api::BiomeModifier {
         biomes: vec!["#minecraft:is_overworld".to_owned()],
-        selector: None,
         operation: mod_api::BiomeModifierOperation::AddFeatures {
             features: vec!["zinc:ore_zinc".to_owned()],
             step: "underground_ores".to_owned(),
@@ -527,7 +527,6 @@ fn a_biome_modifier_declared_in_code_applies_to_the_root_biomes() {
     // Removals win even when declared before an addition to the same feature.
     let removal = mod_api::BiomeModifier {
         biomes: vec!["#minecraft:is_overworld".to_owned()],
-        selector: None,
         operation: mod_api::BiomeModifierOperation::RemoveFeatures {
             features: vec!["zinc:ore_zinc".to_owned()],
             steps: vec!["underground_ores".to_owned()],

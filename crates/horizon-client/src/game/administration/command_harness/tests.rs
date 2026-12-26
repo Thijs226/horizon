@@ -61,6 +61,12 @@ fn parse_random_tick_op_validates_pos_n_and_seed() {
 #[ignore = "daily"]
 fn seeded_random_tick_op_ticks_position_and_restores_level_random() {
     super::super::native_entity_refs::tests::with_game(|game| {
+        game.build_registries();
+        game.set_allow_commands(true);
+        game.world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+        );
         let level_seed = 987654321_i64;
         game.world.random = LevelRandom::for_level(LegacyRandom::new(level_seed));
         let expected_next = LevelRandom::for_level(LegacyRandom::new(level_seed)).next_long();

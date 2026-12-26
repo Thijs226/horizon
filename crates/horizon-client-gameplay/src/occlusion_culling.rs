@@ -3,6 +3,7 @@ use horizon_client::{
     blocks::{BlockFacts, RenderShape, StateFacts},
     chunk::Chunk,
     gfx::Renderer,
+    ghost_blocks::GhostBlocks,
     mesher::Vertex,
     spans,
     streaming::{PendingUploads, Streaming},
@@ -341,12 +342,15 @@ fn query_bounds_key(key: &CullKey) -> QueryBoundsKey {
 struct SnapshotKey {
     world_revision: u64,
     chunks_revision: u64,
+    ghosts_revision: u64,
     bottom_y: i32,
 }
 
 impl SnapshotKey {
     fn same_layout(self, other: Self) -> bool {
-        self.chunks_revision == other.chunks_revision && self.bottom_y == other.bottom_y
+        self.chunks_revision == other.chunks_revision
+            && self.ghosts_revision == other.ghosts_revision
+            && self.bottom_y == other.bottom_y
     }
 }
 
@@ -363,6 +367,7 @@ struct ChunkBounds {
 #[derive(Clone)]
 struct OcclusionSnapshot {
     chunks: Vec<(ChunkKey, Weak<Chunk>)>,
+    ghosts: Arc<GhostBlocks>,
     opaque_states: Arc<[bool]>,
 }
 
@@ -375,6 +380,7 @@ impl OcclusionSnapshot {
     }
 
     fn refresh_chunks(&mut self, world: &World, bounds: ChunkBounds) {
+        self.ghosts = Arc::clone(&world.ghosts);
         self.chunks.clear();
         for x in bounds.min_x..=bounds.max_x {
             for z in bounds.min_z..=bounds.max_z {
@@ -394,12 +400,13 @@ impl OcclusionSnapshot {
         })
     }
 
-    fn opaque(&self, pos: [i32; 3], last_chunk: &mut LastChunk) -> bool {
+    fn opaque<const GHOSTS: bool>(&self, pos: [i32; 3], last_chunk: &mut LastChunk) -> bool {
         let key = (pos[0] >> 4, pos[2] >> 4);
         let Some(chunk) = last_chunk.get(self, key) else {
             return false;
         };
-        let state = chunk.block(pos[0] & 15, pos[1], pos[2] & 15);
+        let ghost = if GHOSTS { self.ghosts.at(pos) } else { None };
+        let state = ghost.unwrap_or_else(|| chunk.block(pos[0] & 15, pos[1], pos[2] & 15));
         self.opaque_states
             .get(state.0 as usize)
             .copied()
@@ -461,7 +468,7 @@ impl OpacityGrid {
         }
     }
 
-    fn opaque(
+    fn opaque<const GHOSTS: bool>(
         &mut self,
         snapshot: &OcclusionSnapshot,
         position: [i32; 3],
@@ -476,7 +483,7 @@ impl OpacityGrid {
         if cell.epoch == self.epoch && cell.position == position {
             return cell.opaque;
         }
-        let opaque = snapshot.opaque(position, last_chunk);
+        let opaque = snapshot.opaque::<GHOSTS>(position, last_chunk);
         *cell = OpacityCell {
             position,
             epoch: self.epoch,
@@ -486,7 +493,7 @@ impl OpacityGrid {
     }
 }
 
-fn bounds_have_clear_ray(
+fn bounds_have_clear_ray<const GHOSTS: bool>(
     camera: [f64; 3],
     min: [f64; 3],
     max: [f64; 3],
@@ -495,12 +502,12 @@ fn bounds_have_clear_ray(
     opacity_grid: &mut OpacityGrid,
 ) -> bool {
     let center = std::array::from_fn(|axis| min[axis] + (max[axis] - min[axis]) * 0.5);
-    ray_reaches_without_opaque(center, camera, snapshot, last_chunk, opacity_grid)
+    ray_reaches_without_opaque::<GHOSTS>(center, camera, snapshot, last_chunk, opacity_grid)
 }
 
 /// A clear sample only short-circuits culling; blocked samples still need the
 /// conservative complete-plane test before the worker can hide geometry.
-fn ray_reaches_without_opaque(
+fn ray_reaches_without_opaque<const GHOSTS: bool>(
     from: [f64; 3],
     to: [f64; 3],
     snapshot: &OcclusionSnapshot,
@@ -518,13 +525,13 @@ fn ray_reaches_without_opaque(
         return true;
     };
     let target = [x, y, z];
-    if opacity_grid.opaque(snapshot, cell, last_chunk) {
+    if opacity_grid.opaque::<GHOSTS>(snapshot, cell, last_chunk) {
         return false;
     }
     if cell == target {
         return true;
     }
-    if opacity_grid.opaque(snapshot, target, last_chunk) {
+    if opacity_grid.opaque::<GHOSTS>(snapshot, target, last_chunk) {
         return false;
     }
 
@@ -562,7 +569,7 @@ fn ray_reaches_without_opaque(
         if cell == target {
             return true;
         }
-        if opacity_grid.opaque(snapshot, cell, last_chunk) {
+        if opacity_grid.opaque::<GHOSTS>(snapshot, cell, last_chunk) {
             return false;
         }
         t_max[axis] += t_delta[axis];
@@ -860,6 +867,7 @@ impl AsyncOcclusionCuller {
             stamp: SnapshotKey {
                 world_revision: 0,
                 chunks_revision: 0,
+                ghosts_revision: 0,
                 bottom_y: 0,
             },
             pending: false,
@@ -880,6 +888,7 @@ impl AsyncOcclusionCuller {
         self.stamp = SnapshotKey {
             world_revision: world.revision,
             chunks_revision: world.chunks.membership_revision(),
+            ghosts_revision: world.ghosts.revision(),
             bottom_y: world.bottom_y(),
         };
         self.proof_validation_cache.get_mut().begin_frame();
@@ -1444,6 +1453,7 @@ impl AsyncOcclusionCuller {
                 self.snapshot_epoch = self.snapshot_epoch.wrapping_add(1);
                 let mut snapshot = OcclusionSnapshot {
                     chunks: Vec::new(),
+                    ghosts: Arc::clone(&world.ghosts),
                     opaque_states,
                 };
                 snapshot.refresh_chunks(world, bounds);
@@ -1687,6 +1697,20 @@ fn camera_cell(camera: [f64; 3]) -> Option<[i32; 3]> {
 }
 
 fn filter_rays(job: &mut CullJob, generation: &AtomicU64, scratch: &mut RayWorkerScratch) {
+    if job.snapshot.ghosts.is_empty() {
+        filter_rays_over::<false>(job, generation, scratch);
+    } else {
+        filter_rays_over::<true>(job, generation, scratch);
+    }
+}
+
+/// `GHOSTS`: the snapshot has ghost blocks. Asked once a job, so that rays in a level without any
+/// (nearly always) read the chunks alone.
+fn filter_rays_over<const GHOSTS: bool>(
+    job: &mut CullJob,
+    generation: &AtomicU64,
+    scratch: &mut RayWorkerScratch,
+) {
     let Some(first) = job.queries.first() else {
         job.rays_filtered = true;
         return;
@@ -1702,7 +1726,7 @@ fn filter_rays(job: &mut CullJob, generation: &AtomicU64, scratch: &mut RayWorke
         }
         let min = key.min.map(f64::from_bits);
         let max = key.max.map(f64::from_bits);
-        if bounds_have_clear_ray(
+        if bounds_have_clear_ray::<GHOSTS>(
             camera,
             min,
             max,
@@ -1722,7 +1746,16 @@ fn filter_rays(job: &mut CullJob, generation: &AtomicU64, scratch: &mut RayWorke
     job.rays_filtered = true;
 }
 
-fn cull_job(
+fn cull_job(job: CullJob, generation: &AtomicU64, scratch: &mut PlaneWorkerScratch) -> CullResults {
+    if job.snapshot.ghosts.is_empty() {
+        cull_job_over::<false>(job, generation, scratch)
+    } else {
+        cull_job_over::<true>(job, generation, scratch)
+    }
+}
+
+/// `GHOSTS` as in [`filter_rays_over`].
+fn cull_job_over<const GHOSTS: bool>(
     mut job: CullJob,
     generation: &AtomicU64,
     scratch: &mut PlaneWorkerScratch,
@@ -1754,7 +1787,7 @@ fn cull_job(
         let min = key.min.map(f64::from_bits);
         let max = key.max.map(f64::from_bits);
         if !job.rays_filtered
-            && bounds_have_clear_ray(
+            && bounds_have_clear_ray::<GHOSTS>(
                 camera,
                 min,
                 max,
@@ -1773,10 +1806,11 @@ fn cull_job(
         let remaining_before = remaining;
         let is_hidden =
             OcclusionCuller::occluded_with_budget(camera, &mut remaining, min, max, |pos| {
-                let opaque =
-                    scratch
-                        .opacity_grid
-                        .opaque(&job.snapshot, pos, &mut scratch.last_chunk);
+                let opaque = scratch.opacity_grid.opaque::<GHOSTS>(
+                    &job.snapshot,
+                    pos,
+                    &mut scratch.last_chunk,
+                );
                 if opaque {
                     scratch.covered.push(pos);
                 }
@@ -1990,8 +2024,9 @@ impl<'a> SyncOccluder<'a> {
         }
     }
 
+    /// `GHOSTS`: the world has ghost blocks, asked once before the loop that calls this.
     #[inline]
-    pub fn ready(&mut self, pos: [i32; 3]) -> bool {
+    pub fn ready<const GHOSTS: bool>(&mut self, pos: [i32; 3]) -> bool {
         let chunk_key = (pos[0] >> 4, pos[2] >> 4);
         let chunk_index = (((chunk_key.0 as usize) & 1) << 1) | ((chunk_key.1 as usize) & 1);
         let chunk = match self.chunk_slots[chunk_index] {
@@ -2005,7 +2040,12 @@ impl<'a> SyncOccluder<'a> {
         let Some(chunk) = chunk else {
             return false;
         };
-        let state = chunk.block(pos[0] & 15, pos[1], pos[2] & 15);
+        let ghost = if GHOSTS {
+            self.world.ghosts.at(pos)
+        } else {
+            None
+        };
+        let state = ghost.unwrap_or_else(|| chunk.block(pos[0] & 15, pos[1], pos[2] & 15));
         if !opaque(self.facts.get(state)) {
             return false;
         }
@@ -2065,6 +2105,7 @@ mod tests {
         (
             Arc::new(OcclusionSnapshot {
                 chunks,
+                ghosts: Default::default(),
                 opaque_states: Arc::from([false, true]),
             }),
             live,
@@ -2083,6 +2124,7 @@ mod tests {
             stamp: SnapshotKey {
                 world_revision: 1,
                 chunks_revision: 1,
+                ghosts_revision: 0,
                 bottom_y: ColumnLayout::VANILLA.min_y(),
             },
             snapshot_epoch: 0,
@@ -2147,7 +2189,7 @@ mod tests {
         let (snapshot, live) = wall(None);
         let mut last_chunk = LastChunk::default();
         let mut opacity_grid = OpacityGrid::default();
-        assert!(!ray_reaches_without_opaque(
+        assert!(!ray_reaches_without_opaque::<false>(
             [0.0; 3],
             [8.0, 0.0, 0.0],
             &snapshot,
@@ -2159,7 +2201,7 @@ mod tests {
         let (snapshot, live) = wall(Some([4, 0, 0]));
         let mut last_chunk = LastChunk::default();
         let mut opacity_grid = OpacityGrid::default();
-        assert!(bounds_have_clear_ray(
+        assert!(bounds_have_clear_ray::<false>(
             [0.0; 3],
             [7.95, -0.55, -0.55],
             [10.05, 0.55, 0.55],

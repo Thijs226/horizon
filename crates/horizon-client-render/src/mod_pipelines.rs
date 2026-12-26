@@ -380,7 +380,9 @@ fn validate_one_pack_binding(
     depth_ids: &HashMap<String, String>,
     uniforms: &HashMap<String, (String, Option<String>, PackUniformType)>,
 ) -> Result<(), String> {
-    binding.validate_syntax()?;
+    binding
+        .validate_syntax()
+        .map_err(|error| error.to_string())?;
     for (name, value) in &binding.defines {
         if let Some((other, prev_value)) = defines.get(name) {
             if other != owner {
@@ -896,8 +898,7 @@ fn translate_glsl(
     read: &impl Fn(&str) -> Result<String, String>,
 ) -> Result<crate::core_shader::CoreProgram, (String, String)> {
     let textured = pipeline.texture.is_some();
-    let mut define_strings = Vec::with_capacity(pipeline.defines.len() + 1);
-    define_strings.push("RENDERPEARL_DEPTH_IS_ZERO_TO_ONE".to_owned());
+    let mut define_strings = Vec::with_capacity(pipeline.defines.len());
     for (name, value) in &pipeline.defines {
         if value.is_empty() {
             define_strings.push(name.clone());

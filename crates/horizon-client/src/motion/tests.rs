@@ -698,6 +698,156 @@ fn a_burning_player_melts_powder_snow() {
     );
 }
 
+fn snow_context(answer: &str, side: horizon_world::native_load_context::LoopSide) -> LoopContext {
+    let settings = std::env::temp_dir().join(format!(
+        "horizon-powder-snow-hook-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let file = settings.join("rules_mod/snow");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let inputs = std::sync::Arc::new(horizon_world::native_load_context::LoadInputs::new(
+        Default::default(),
+        settings.clone(),
+    ));
+    let load = horizon_world::native_load_context::LoadContext::new(
+        horizon_world::native_load_context::DataLoadOrigin::ServerDataLoad,
+        inputs,
+        [],
+    );
+    std::fs::write(&file, answer).unwrap();
+    let mut context = load.loop_context(side, ["rules_mod"]);
+    let _ = std::fs::remove_dir_all(settings);
+    context.prediction_epoch = Some(1);
+    context
+}
+
+#[test]
+fn powder_snow_prediction_requires_matching_mods_and_preserves_signed_ids() {
+    use horizon_world::native_load_context::LoopSide;
+    crate::native_client_hooks::test_hooks::install();
+    for side in [LoopSide::Server, LoopSide::Client] {
+        let mut context = snow_context("edge", side);
+        let mut walk = false;
+        super::powder_snow_walkable(
+            &context,
+            (-1i32) as u32,
+            BlockPos::new(20, 4, 20),
+            &mut walk,
+        );
+        assert!(walk);
+        context.prediction_epoch = None;
+        let mut vanilla = false;
+        super::powder_snow_walkable(
+            &context,
+            (-1i32) as u32,
+            BlockPos::new(20, 4, 20),
+            &mut vanilla,
+        );
+        assert!(!vanilla);
+    }
+}
+
+/// `powder_snow_walkable` can hold a bare entity on powder snow or let a
+/// booted one sink, and its answer is the collision shape's walkability.
+#[test]
+#[ignore = "daily"]
+fn the_powder_snow_walkable_hook_changes_collision() {
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        return;
+    };
+    crate::native_client_hooks::test_hooks::install();
+    let (assets, render, collision, resources) = (&v.assets, &v.render, &v.collision, &v.motion);
+    let mut world = World::test_scene(assets, render, 1).unwrap();
+    let snow = assets
+        .registry
+        .default_state("minecraft:powder_snow")
+        .unwrap();
+    world.set(20, 4, 20, snow).unwrap();
+    let shape = |context: &LoopContext, boots: bool| {
+        let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 5.0, 20.5)).unwrap();
+        player.leather_boots = boots;
+        let subject =
+            player
+                .powder_snow_subject()
+                .with_walkable(context, 1, super::powder_snow_walkable);
+        let collision_context = SceneCollisions::subject_context(Some(subject), 5.0);
+        let mut scene = SceneCollisions {
+            world: &world,
+            binding: collision,
+            subject: Some(subject),
+        };
+        collision
+            .collision_shape_with_context(
+                &mut scene,
+                snow,
+                BlockPos::new(20, 4, 20),
+                &collision_context,
+            )
+            .unwrap()
+    };
+    let walk = snow_context("walk", horizon_world::native_load_context::LoopSide::Server);
+    assert_eq!(
+        shape(&walk, false).boxes(),
+        VoxelShape::block().boxes(),
+        "the hook holds a bare entity on powder snow"
+    );
+    let sink = snow_context("sink", horizon_world::native_load_context::LoopSide::Server);
+    assert!(
+        shape(&sink, true).is_empty(),
+        "the hook lets a booted entity sink into powder snow"
+    );
+    // A booted stand has the same answer when it moves as when a mod clips against it.
+    let mut stand = crate::entities::ArmorStand::new(2, Vec3::new(20.5, 5.0, 20.5), 0.0);
+    stand.equipment[horizon_items::equipment::FEET] =
+        Some(crate::items::ItemStack::new("minecraft:leather_boots", 1));
+    stand.velocity.y = -0.25;
+    let subject = stand.powder_snow_subject(&sink);
+    let mut scene = SceneCollisions {
+        world: &world,
+        binding: collision,
+        subject: Some(subject),
+    };
+    let clip = SceneCollisions::subject_context(Some(subject), 5.0);
+    assert!(
+        collision
+            .collision_shape_with_context(&mut scene, snow, BlockPos::new(20, 4, 20), &clip)
+            .unwrap()
+            .is_empty()
+    );
+    scene.subject = None;
+    stand
+        .tick_move(
+            &mut scene,
+            &v.facts,
+            &resources.climbing,
+            crate::entities::StandMedium::Air,
+            None,
+            &[],
+            &sink,
+        )
+        .unwrap();
+    assert!(
+        stand.position.y < 5.0,
+        "a booted stand denied walkability sinks"
+    );
+
+    let edge = snow_context("edge", horizon_world::native_load_context::LoopSide::Client);
+    let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.0, 20.5)).unwrap();
+    player.entity_id = -1;
+    let mut motion = motion_world(v, &mut player, &mut world);
+    motion.loop_context = &edge;
+    motion
+        .controlled_simulation_tick(Default::default())
+        .unwrap();
+    assert!(motion.player.in_powder_snow);
+    motion.player.position.x = 21.1;
+    assert!(
+        motion.can_walk_powder_snow().unwrap(),
+        "lift uses the contact, not the air after moving"
+    );
+}
+
 /// A server's player lands in a cobweb or a sweet berry bush after a long
 /// fall (#12382): `handleMovePlayer` moves it first, and the block's
 /// `makeStuckInBlock` forgets the fall before `doCheckFallDamage`, so it
@@ -748,6 +898,48 @@ fn a_server_player_landing_in_a_web_or_bush_takes_no_fall_damage() {
     assert_eq!(land(&mut scene, 24.5, false).health.health(), 20.0);
     assert_eq!(land(&mut scene, 22.5, false).health.health(), 12.0);
     assert_eq!(land(&mut scene, 20.5, true).health.health(), 12.0);
+}
+
+/// The client's own player drops the last 1.5 blocks of a fall in one tick (#27644). Bare stone
+/// hurts it for floor(10 + 1.5 - 3) = 8 (`LivingEntity.calculateFallDamage`); the shallowest
+/// flowing water zeroes the fall although the tick started above it
+/// (`EntityFluidInteraction.visitedFluidDuringMovement`).
+#[test]
+#[ignore = "daily"]
+fn a_player_landing_in_the_shallowest_water_in_one_tick_takes_no_fall_damage() {
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        return;
+    };
+    let registry = v.assets.registry;
+    let mut scene = World::test_scene(&v.assets, &v.render, 1).unwrap();
+    let mut shallow = registry
+        .state(registry.default_state("minecraft:water").unwrap())
+        .unwrap()
+        .clone();
+    shallow.properties.insert("level".into(), "7".into());
+    scene
+        .set(20, 4, 20, registry.resolve(&shallow).unwrap())
+        .unwrap();
+    let land = |scene: &mut World, x: f64| {
+        let at = Vec3::new(x, 4.0, 20.5);
+        let from = Vec3::new(x, 5.5, 20.5);
+        let mut player = PlayerMotion::new(&v.motion, at).unwrap();
+        player.fall_distance = 10.0;
+        player.ground.on_ground = true;
+        player
+            .history
+            .add(horizon_world::entity_move::MovementRecord {
+                from,
+                to: at,
+                original: Some(at.subtract(from)),
+            });
+        motion_world(v, &mut player, scene)
+            .apply_effects_from_blocks()
+            .unwrap();
+        player.health.health()
+    };
+    assert_eq!(land(&mut scene, 24.5), 12.0, "bare stone");
+    assert_eq!(land(&mut scene, 20.5), 20.0, "water one ninth high");
 }
 
 /// A server's player sinking in powder snow: `PowderSnowBlock.entityInside`
@@ -821,7 +1013,7 @@ fn the_damage_pass_taking_the_early_passes_cells_ends_as_two_sweeps_do() {
         return;
     };
     let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 1).unwrap();
+    let mut scene = World::test_scene(assets, render, 2).unwrap();
     let state = |name: &str| assets.registry.default_state(name).unwrap();
     let stone = state("minecraft:stone");
     for (x, name) in [
@@ -1253,6 +1445,14 @@ fn a_glide_into_a_wall_hurts_by_the_speed_it_lost() {
         .server_travel()
         .unwrap();
     assert!(
+        player.events.iter().any(|e| matches!(
+            e,
+            MotionEvent::Fall(crate::landing::FallEvent::Sound { .. })
+        )),
+        "{:?}",
+        player.events
+    );
+    assert!(
         player
             .hurt_log
             .last()
@@ -1263,12 +1463,13 @@ fn a_glide_into_a_wall_hurts_by_the_speed_it_lost() {
     assert!(player.health.health() < 20.0, "{}", player.health.health());
 }
 
-/// A client's own glide into a wall plays its fall sound but never hurts
-/// it (`handleFallFlyingCollisions`' playSound runs on both sides, the
-/// hurt is the server's alone), so the glider hears it.
+/// `LivingEntity.travelFallFlying` guards `handleFallFlyingCollisions` with
+/// `!this.level().isClientSide()`: a client's own glide into a wall neither
+/// emits a local fall-damage sound (even when a firework keeps pushing it
+/// against the wall every tick) nor hurts it.
 #[test]
 #[ignore = "daily"]
-fn a_clients_own_glide_into_a_wall_plays_the_fall_sound_and_does_not_hurt_it() {
+fn a_clients_own_glide_into_a_wall_does_not_play_fall_sound_or_hurt() {
     let Some(v) = crate::test_fixtures::vanilla() else {
         return;
     };
@@ -1304,16 +1505,16 @@ fn a_clients_own_glide_into_a_wall_plays_the_fall_sound_and_does_not_hurt_it() {
         health: &resources.health,
     };
     w.travel_fall_flying(&mut MoveGate::new()).unwrap();
+    // Simulate a firework boost re-accelerating the player into the wall on the next tick.
+    w.player.velocity = Vec3::new(0.85, 0.0, 0.0);
+    w.travel_fall_flying(&mut MoveGate::new()).unwrap();
     let is_fall = |e: &_| {
         matches!(
             e,
             MotionEvent::Fall(crate::landing::FallEvent::Sound { .. })
         )
     };
-    assert_eq!(w.player.events.iter().filter(|e| is_fall(e)).count(), 1);
-    // The sound must play only once on impact, not repeat on subsequent ticks (#12304):
-    w.travel_fall_flying(&mut MoveGate::new()).unwrap();
-    assert_eq!(w.player.events.iter().filter(|e| is_fall(e)).count(), 1);
+    assert_eq!(w.player.events.iter().filter(|e| is_fall(e)).count(), 0);
     assert!(
         !w.player
             .hurt_log
@@ -1702,16 +1903,17 @@ fn a_glide_tick_matches_vanilla_to_the_bit() {
         return;
     };
     let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    // LivingEntity.updateFallFlyingMovement run on the 26.3 JVM from
-    // (0.4, -0.3, 1.1): a climb (Mth.sin in the pull-up) and a dive.
+    // LivingEntity.updateFallFlyingMovement from (0.4, -0.3, 1.1), a climb (Mth.sin in the
+    // pull-up) and a dive, worked out with 26.4.1's Mth.sin and Mth.cos, which round to the
+    // nearest table entry. With 26.3's the same arithmetic gives what its JVM gave.
     let cases = [
         (
             -25.3,
             37.7,
             [
-                0x3fd2_0750_bb9c_308e,
-                0xbfce_177a_a476_8fa8,
-                0x3ff1_3a5d_8654_8dc8,
+                0x3fd2_0768_85dc_db49,
+                0xbfce_170f_dd67_2ef1,
+                0x3ff1_3a5d_5426_9742,
             ],
         ),
         (
@@ -1776,6 +1978,86 @@ fn a_glide_that_is_not_diving_keeps_the_fall_distance_at_one() {
         }
     }
 }
+#[test]
+#[ignore = "daily"]
+fn a_flying_passenger_keeps_its_fall_distance_a_flying_player_resets_it() {
+    let oracle = std::env::var_os("HORIZON_FLIGHT_FALL_ORACLE");
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        assert!(
+            oracle.is_none(),
+            "flight-reset oracle supplied but no prepared resources"
+        );
+        return;
+    };
+    // Vanilla's own answers for both passenger states, when the harness
+    // supplies them (tools/test_flight_fall_reset_parity.py): whether
+    // Player.aiStep reset the fall distance, and the distance it kept.
+    let expected = |passenger: bool| -> Option<(bool, f64)> {
+        let path = oracle.as_ref()?;
+        let text = std::fs::read_to_string(path).unwrap();
+        let name = if passenger {
+            "flying_passenger"
+        } else {
+            "flying_nonpassenger"
+        };
+        let line = text
+            .lines()
+            .find(|l| l.starts_with(name))
+            .expect("oracle flight-reset line");
+        let mut parts = line.split_whitespace();
+        assert_eq!(parts.next(), Some(name));
+        let reset: bool = parts.next().unwrap().parse().unwrap();
+        let bits = u64::from_str_radix(parts.next().unwrap(), 16).unwrap();
+        Some((reset, f64::from_bits(bits)))
+    };
+    let (assets, render, binding, resources) = (&v.assets, &v.render, &v.collision, &v.motion);
+    // `Player.aiStep`: the flying reset is `flying && !isPassenger()`.
+    for passenger in [true, false] {
+        let mut scene = World::test_scene(assets, render, 2).unwrap();
+        let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 20.0, 20.5)).unwrap();
+        player.may_fly = true;
+        player.flying = true;
+        player.is_passenger = passenger;
+        player.fall_distance = 30.0;
+        let mut w = MotionWorld {
+            tag_items: None,
+            block_registries: None,
+            loop_context: crate::test_resources::server_loop_context(),
+            damage_hooks: &crate::health::DamageHooks::NONE,
+            entities: &[],
+            player: &mut player,
+            scene: &mut scene,
+            assets,
+            collision_binding: binding,
+            resources,
+            health: &resources.health,
+        };
+        w.player_movement_tick([0.0, 0.0], false).unwrap();
+        if let Some((reset, want_fall)) = expected(passenger) {
+            if reset {
+                assert_eq!(
+                    w.player.fall_distance, want_fall,
+                    "a flying player resets like vanilla: {}",
+                    w.player.fall_distance
+                );
+            } else {
+                assert!(
+                    w.player.fall_distance >= want_fall,
+                    "a flying passenger keeps its fall distance like vanilla: {}",
+                    w.player.fall_distance
+                );
+            }
+        } else if passenger {
+            assert!(
+                w.player.fall_distance >= 30.0,
+                "a flying passenger is not reset: {}",
+                w.player.fall_distance
+            );
+        } else {
+            assert_eq!(w.player.fall_distance, 0.0, "a flying player resets");
+        }
+    }
+}
 /// Footsteps on the prepared vanilla resources, when they are present:
 /// none while standing (gravity still moves the player every tick), one
 /// per `nextStep` metre while walking.
@@ -1801,8 +2083,9 @@ fn resident_water_landing_cancels_a_preset_fall() {
         let mut w = motion_world(v, &mut player, &mut scene);
         w.move_self(&mut MoveGate::new(), Vec3::new(0.0, -30.0, 0.0))
             .unwrap();
+        // The fall is checked after the move, with the blocks it passed (26.4).
+        w.apply_effects_from_blocks().unwrap();
         assert!(w.player.ground.on_ground);
-        assert_eq!(w.player.fluids.was_touching_water, wet);
         if wet {
             assert_eq!(w.player.health.health(), 20.0);
             assert_eq!(w.player.fall_distance, 0.0);
@@ -1906,6 +2189,8 @@ fn a_clients_own_fall_does_not_hurt_it() {
         let mut w = motion_world(v, &mut player, &mut scene);
         w.move_self(&mut MoveGate::new(), Vec3::new(0.0, -30.0, 0.0))
             .unwrap();
+        // The fall is checked after the move, with the blocks it passed (26.4).
+        w.apply_effects_from_blocks().unwrap();
         assert!(w.player.ground.on_ground);
         assert_eq!(w.player.fall_distance, 0.0);
         // LivingEntity.causeFallDamage's sounds play on both sides.
@@ -2715,15 +3000,8 @@ fn resident_fire_precedes_first_tick_lava_and_water_extinguishing() {
         );
         if name == "minecraft:lava" {
             assert_eq!(w.player.fire_ticks, 159);
-            assert_eq!(w.player.fall_distance, 8.0, "first tick excludes lava");
-            w.fluid_base_tick().unwrap();
-            assert_eq!(
-                w.player.fall_distance, 4.0,
-                "later ticks halve exactly once"
-            );
         } else {
             assert_eq!(w.player.fire_ticks, 0, "water extinguishes after the hurt");
-            assert_eq!(w.player.fall_distance, 0.0);
             w.player.fire_ticks = -7;
             w.fluid_base_tick().unwrap();
             assert_eq!(
@@ -2731,6 +3009,13 @@ fn resident_fire_precedes_first_tick_lava_and_water_extinguishing() {
                 "clearing fire retains negative delay"
             );
         }
+        // The fluid scales the whole fall as the fall is checked (26.4), not in the base tick:
+        // lava by 0.5, water by 0.
+        assert_eq!(w.player.fall_distance, 8.0, "{name}: base tick");
+        let (at, below) = (BlockPos::new(20, 3, 20), w.block(BlockPos::new(20, 3, 20)));
+        w.check_fall_damage(0.0, false, below, at).unwrap();
+        let scaled = if name == "minecraft:lava" { 4.0 } else { 0.0 };
+        assert_eq!(w.player.fall_distance, scaled, "{name}: fall check");
     }
 }
 

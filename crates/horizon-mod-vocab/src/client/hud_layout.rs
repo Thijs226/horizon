@@ -11,6 +11,7 @@ pub enum PoseOp {
     Scale(f32, f32),
     /// `Matrix3x2fStack.rotate(angle)`: radians, a positive angle turning +x toward +y
     /// (clockwise on the screen, whose y grows downward).
+    #[wire(since = 1)]
     Rotate(f32),
 }
 /// The render pipeline of a texture blit.
@@ -47,6 +48,25 @@ pub struct GuiVertex {
     pub pos: [f32; 2],
     /// Corner colour as straight-alpha ARGB (`0xAARRGGBB`).
     pub argb: u32,
+}
+/// One corner of a textured GUI triangle: a position in GUI pixels, a UV in sprite/texture pixels,
+/// and a straight-alpha ARGB colour (`0xAARRGGBB`) tinting the texel.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct GuiTexturedVertex {
+    /// Corner position `[x, y]` in GUI pixels.
+    pub pos: [f32; 2],
+    /// Corner UV `[u, v]` in the sprite's own pixels.
+    pub uv: [f32; 2],
+    /// Corner tint colour as straight-alpha ARGB (`0xAARRGGBB`).
+    pub argb: u32,
+}
+impl GuiTexturedVertex {
+    /// Build a corner in GUI pixels with sprite-pixel UVs and a straight-alpha ARGB tint.
+    pub const fn new(pos: [f32; 2], uv: [f32; 2], argb: u32) -> Self {
+        Self { pos, uv, argb }
+    }
 }
 /// One `GuiGraphicsExtractor` call.
 /// Text deeper than 512 nodes refuses the whole command buffer at the game boundary.
@@ -94,6 +114,7 @@ pub enum GuiDraw {
     /// for a standalone texture outside the GUI atlas. `id` is the exact resource path
     /// (`assets/<namespace>/<path>`) from the active resource stack, never rewritten;
     /// a missing or undecodable image draws vanilla's missing texture in place.
+    #[wire(since = 3)]
     Texture {
         id: Identifier,
         x: i32,
@@ -149,6 +170,7 @@ pub enum GuiDraw {
     Pop,
     /// `PlayerFaceExtractor.extractRenderState`: a player's skin face by UUID,
     /// with optional hat layer, vertical flip, and ARGB tint.
+    #[wire(since = 3)]
     PlayerFace {
         uuid: u128,
         x: i32,
@@ -161,6 +183,7 @@ pub enum GuiDraw {
     /// Untextured triangles with a straight-alpha ARGB colour per corner, in the current pose
     /// and clip. Either winding draws. If any corner is non-finite (before or after the pose),
     /// nothing from this command is drawn.
+    #[wire(since = 3)]
     Triangles(Vec<[GuiVertex; 3]>),
 }
 

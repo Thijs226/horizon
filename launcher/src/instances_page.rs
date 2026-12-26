@@ -74,6 +74,8 @@ pub(super) struct InstanceDialog {
 #[derive(Default)]
 pub(super) struct Instances {
     pub(super) list: Vec<Instance>,
+    /// How long they were all played together, with the removed ones.
+    pub(super) total_played: std::time::Duration,
     /// The default instance's name while it is removed: the new-instance dialog offers it back.
     pub(super) removed: Option<String>,
     pub(super) dialog: Option<InstanceDialog>,
@@ -107,6 +109,7 @@ impl Instances {
 impl Launcher {
     pub(super) fn reload_instances(&mut self) {
         self.instances.list = instances::list();
+        self.instances.total_played = instances::total_played();
         self.instances.removed = instances::removed_default();
         // A picture may have come or gone with the change.
         self.instances
@@ -643,10 +646,15 @@ impl Launcher {
         .detach();
     }
 
-    pub(super) fn instance_dialog(&mut self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    pub(super) fn instance_dialog(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<crate::pad_nav::ViewportScope> {
         let t = self.theme;
         if t.glass {
-            return self.glass_instance_dialog(cx);
+            return self
+                .glass_instance_dialog(cx)
+                .map(crate::pad_nav::viewport_scope);
         }
         // The blocky look's dialog closes at once.
         self.instances.leaving = None;
@@ -921,7 +929,7 @@ impl Launcher {
         .max_w(px(600.))
         .child(body)
         .child(foot);
-        Some(
+        Some(crate::pad_nav::viewport_scope(
             div()
                 .id("instance-dialog")
                 .absolute()
@@ -939,7 +947,7 @@ impl Launcher {
                 .on_scroll(|_, _, cx| cx.stop_propagation())
                 .occlude()
                 .child(card),
-        )
+        ))
     }
 
     /// The Play page's row for the selected instance: its folder, and changing, copying or
@@ -1182,6 +1190,7 @@ impl Launcher {
                 self.reload_instances();
                 self.select_instance(&back);
                 self.go(Page::Play);
+                self.check_held();
                 crate::glass_toast::say(trf("{name} is back", &[("name", &back.name)]));
             }
             Err(e) => {

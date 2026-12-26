@@ -1980,7 +1980,6 @@ impl MeshTerrain {
         group0: &wgpu::BindGroupLayout,
         group1: &wgpu::BindGroupLayout,
         mdi_pipeline: Option<&wgpu::RenderPipeline>,
-        flat_pipeline: Option<&wgpu::RenderPipeline>,
         multi_draw: bool,
         mut cull: Option<&mut crate::gfx::cull::Cull>,
         color_cfg: (wgpu::TextureFormat, bool),
@@ -1999,7 +1998,6 @@ impl MeshTerrain {
             group0,
             group1,
             mdi_pipeline,
-            flat_pipeline,
             multi_draw,
             cull.as_deref_mut(),
             color_cfg,
@@ -2009,20 +2007,16 @@ impl MeshTerrain {
         ) else {
             return (None, None);
         };
-        if !on(device) {
-            return (None, Some(outcome.recommended_backend));
-        }
         if mode == Switch::Auto
             && outcome.recommended_backend != super::mesh_autotune::TerrainBackend::Mesh
         {
             log::info!(
-                "Horizon terrain autotune: Auto selected {} for {} ({:?}; mdi={:?}ns, flat={:?}ns); \
+                "Horizon terrain autotune: Auto selected {} for {} ({:?}; mdi={:?}ns); \
                  keeping non-mesh terrain pipeline",
                 outcome.recommended_backend.as_str(),
                 info.name,
                 info.backend,
                 outcome.mdi_baseline_ns,
-                outcome.flat_baseline_ns,
             );
             return (None, Some(outcome.recommended_backend));
         }
@@ -3895,8 +3889,10 @@ mod tests {
             rect_opaque(0.75, 0.125, uv_max, 0, 0xC4A8),
         ]);
         // 2x4-block extent exceeds 1 block, forcing `pack_quad` to return `None` -> `FULL` spilled record.
-        let spill_v = |x, z| TerrainVertex {
-            pos: [x, 2.25, z],
+        // A flat top, still in the up slice, but with more than two x positions: neither a
+        // record nor a box quad fits it.
+        let spill_v = |x: f32, z: f32| TerrainVertex {
+            pos: [x - x * z * 1.2e-7, 2.25, z],
             uv: [0, 0],
             layer: OPAQUE_LAYER,
             light: 0xF0F0,
@@ -5386,6 +5382,7 @@ mod tests {
             entity_maps: [None, None],
             looks: None,
             mesh: Some(&mesh_shape),
+            indirect: true,
         };
         let (mut pack, _) = NativePack::new(
             &device,
@@ -5595,8 +5592,10 @@ mod tests {
             rect_opaque(0.75, 0.875, uv_max, uv_max, 0xD4B8),
             rect_opaque(0.75, 0.125, uv_max, 0, 0xC4A8),
         ]);
-        let spill_v = |x, z| TerrainVertex {
-            pos: [x, 2.25, z],
+        // A flat top, still in the up slice, but with more than two x positions: neither a
+        // record nor a box quad fits it.
+        let spill_v = |x: f32, z: f32| TerrainVertex {
+            pos: [x - x * z * 1.2e-7, 2.25, z],
             uv: [0, 0],
             layer: OPAQUE_LAYER,
             light: 0xF0F0,

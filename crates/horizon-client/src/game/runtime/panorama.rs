@@ -1,5 +1,5 @@
 //! `panorama PATH [--size N] [--format cube|equirect]` and the client host's `panorama`
-//! (docs/agent-control.md): a 360-degree capture of the world from the player's eye, drawn by the
+//! (docs/agent-control.md): a 360-degree capture of the world, drawn by the
 //! renderer as six world views on six frames (`gfx::cube_capture`: no HUD, hand, screen or
 //! overlay pass runs for it), then written on a worker thread, so the window's frames never wait.
 
@@ -12,12 +12,15 @@ use serde_json::json;
 use std::{
     path::PathBuf,
     sync::mpsc::{Receiver, Sender, TryRecvError},
+    time::{Duration, Instant},
 };
 
 /// The face size when none is asked for.
 const DEFAULT_SIZE: u32 = 1024;
 /// How many finished captures a mod can still ask about.
 const KEPT: usize = 8;
+/// The longest a capture waits for the terrain around it.
+const TERRAIN_WAIT: Duration = Duration::from_secs(10);
 
 /// Who asked, and so who is told.
 pub(super) enum Origin {
@@ -34,6 +37,13 @@ pub(super) struct Capture {
     root: Option<PathBuf>,
     format: Format,
     origin: Origin,
+    /// Its terrain is waited for since then, once a frame has looked for what is missing.
+    held: Option<Held>,
+}
+
+enum Held {
+    Asked,
+    Since(Instant),
 }
 
 /// A capture being written on a worker.
@@ -176,12 +186,24 @@ impl Game<'_> {
         if self.panorama.is_some() || !self.panorama_writing.is_empty() {
             return Err("a panorama is already pending".into());
         }
-        renderer.start_cube_capture(size, self.yaw)?;
+        // Pin the control pose at request time, before the first frame supplies the
+        // player's eye. A mod's own capture always uses the player, even during a path.
+        let camera = match origin {
+            Origin::Control(_) => self.control_camera,
+            Origin::Mod(_) => None,
+        };
+        renderer.start_cube_capture(size, camera.map_or(self.yaw, |c| c.yaw))?;
+        if let Some(camera) = camera {
+            let p = camera.position;
+            renderer.set_cube_capture_eye(glam::DVec3::new(p.x, p.y, p.z));
+        }
+        renderer.hold_cube_capture(true);
         self.panorama = Some(Capture {
             path,
             root,
             format,
             origin,
+            held: Some(Held::Asked),
         });
         Ok(())
     }
@@ -226,9 +248,35 @@ impl Game<'_> {
         self.panorama_tickets.status(ticket)
     }
 
+    /// Lets the capture draw once the terrain it can see is there: after the camera jumps, what
+    /// cave culling newly reaches is still being meshed. Terrain that keeps changing holds it
+    /// for `TERRAIN_WAIT` at most.
+    fn release_panorama(&mut self) {
+        let waiting = !self.world.dirty_sections.is_empty()
+            || self.streaming.is_meshing_any()
+            || !self.pending_uploads.is_empty();
+        let (Some(capture), Some(renderer)) = (self.panorama.as_mut(), self.renderer.as_mut())
+        else {
+            return;
+        };
+        match capture.held {
+            None => {}
+            Some(Held::Asked) => capture.held = Some(Held::Since(Instant::now())),
+            Some(Held::Since(since))
+                if (!waiting && renderer.deferred_sections_settled())
+                    || since.elapsed() >= TERRAIN_WAIT =>
+            {
+                capture.held = None;
+                renderer.hold_cube_capture(false);
+            }
+            Some(Held::Since(_)) => {}
+        }
+    }
+
     /// Once a frame: takes the renderer's finished faces to a worker that writes them, and
     /// tells whoever asked about the capture that finished.
     pub(super) fn poll_panorama(&mut self) {
+        self.release_panorama();
         if self.panorama.is_some() {
             let finished = self
                 .renderer

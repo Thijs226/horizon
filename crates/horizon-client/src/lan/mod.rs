@@ -20,6 +20,7 @@ pub mod box_memo;
 pub mod brake;
 pub mod carried_sync;
 pub mod chunk_cache;
+pub mod chunk_ref;
 pub mod chunk_watch;
 pub mod chunks;
 pub mod clientbound_rewriter;
@@ -39,6 +40,7 @@ mod flood;
 pub mod forwarding;
 #[cfg(test)]
 pub(crate) mod fuzz_rng;
+pub mod geysers;
 pub mod guest;
 pub mod guest_list;
 pub mod handoff;
@@ -46,6 +48,7 @@ pub mod handshake_gate;
 pub mod hub;
 pub mod import;
 mod io_pool;
+pub mod lids;
 pub mod menu;
 pub mod menu_extra_rev;
 pub mod outgoing_watch;
@@ -65,6 +68,7 @@ mod recording;
 mod registry_names;
 mod restart;
 pub mod scoreboard;
+mod solids;
 mod sound_order;
 mod terrain_view;
 pub mod tracking;
@@ -79,6 +83,7 @@ use horizon_protocol::{
     GAME_VERSION, PROTOCOL_VERSION, crypto::uuid_string, packets::configuration::ClientInformation,
     text::translatable,
 };
+pub use io_pool::wait_for_disconnects;
 use std::{
     collections::{HashMap, HashSet},
     io,
@@ -307,6 +312,12 @@ pub struct NetConfig {
     /// allowed-connection-ids (empty: no gate): when non-empty, status and login handshakes
     /// must carry a matching `_id` query in their host.
     pub allowed_connection_ids: Vec<String>,
+    /// status-contact-details (empty: omitted): sent in the status response JSON
+    /// under `contact`, so server listings can show how to reach the owners.
+    pub status_contact_details: String,
+    /// enable-legacy-status: answer pre-1.7 (`0xFE`) legacy status pings, on top
+    /// of `enable_status` (vanilla's default is on).
+    pub enable_legacy_status: bool,
     pub hide_online_players: bool,
     /// server-icon.png (64x64 PNG bytes).
     pub favicon: Option<Vec<u8>>,
@@ -394,6 +405,8 @@ impl NetConfig {
             rate_limit: 0,
             enable_status: true,
             allowed_connection_ids: Vec::new(),
+            status_contact_details: String::new(),
+            enable_legacy_status: true,
             hide_online_players: false,
             favicon: None,
             secure_chat: None,
@@ -515,6 +528,8 @@ pub struct Shared {
     /// serves it.
     pub far: Option<crate::lod_net::Front>,
     motd: Mutex<String>,
+    /// The hashes of the chunks sent, for clients that keep them (`chunk_ref`).
+    pub chunk_refs: chunk_ref::Server,
     max_players: AtomicUsize,
     hide_online_players: AtomicBool,
     enable_status: AtomicBool,
@@ -892,8 +907,8 @@ impl Shared {
             hide_players: false,
         }
     }
-    /// `ServerStatus.CODEC`: the description, players with their sample, version, favicon and
-    /// enforcesSecureChat when true.
+    /// `ServerStatus.CODEC`: the description, players with their sample, version, favicon,
+    /// enforcesSecureChat when true and contact when configured.
     pub fn render_status(&self, parts: &StatusParts, protocol: i32) -> String {
         use crate::server::json::Json;
         let mut status = vec![("description".to_owned(), parts.description.clone())];
@@ -939,6 +954,25 @@ impl Shared {
         }
         if self.config.enforces_secure_chat() {
             status.push(("enforcesSecureChat".to_owned(), Json::Bool(true)));
+        }
+        if !self.config.status_contact_details.is_empty() {
+            status.push((
+                "contact".to_owned(),
+                Json::String(self.config.status_contact_details.clone()),
+            ));
+            // Vanilla's stringUtf8(32767) counts UTF-16 units: a contact that
+            // pushes the whole answer past it would make every ping unreadable,
+            // so it is dropped (logged once) and the rest still answers. This
+            // covers status_for's plain and fallback answers too, which render
+            // through here.
+            let encoded = Json::Object(status.clone()).compact();
+            if encoded.encode_utf16().count() > STATUS_ANSWER_LIMIT {
+                static CONTACT_TOO_LONG: AtomicBool = AtomicBool::new(false);
+                if !CONTACT_TOO_LONG.swap(true, Ordering::Relaxed) {
+                    log::warn!("[lan] status-contact-details too long; omitting contact");
+                }
+                status.pop();
+            }
         }
         Json::Object(status).compact()
     }
@@ -1068,10 +1102,16 @@ impl RosterEntry {
 pub struct RosterPlace {
     pub dimension: horizon_core::LevelName,
     pub position: [f64; 3],
+    /// Their eyes above `position`, by their pose.
+    pub eye_height: f64,
     pub rotation: [f32; 2],
     /// Their health and game mode then, for the native mods of the other hubs (`FarPlayer`).
     pub health: f32,
     pub game_mode: i32,
+    /// They watch the End credits, out of every level (`Guest::won_game`).
+    pub won_game: bool,
+    /// Whether this player's pearl may leave the End from another region.
+    pub seen_credits: bool,
 }
 
 /// A player another hub holds, as the roster has them: what a native mod running in this hub reads of them
@@ -1140,26 +1180,6 @@ impl SystemLine {
     ];
     pub const fn bit(self) -> u8 {
         1 << self as u8
-    }
-    /// The name a mod uses: `join`, `leave`, `death`, `advancement` or `whisper`.
-    pub fn from_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "join" => Self::Join,
-            "leave" => Self::Leave,
-            "death" => Self::Death,
-            "advancement" => Self::Advancement,
-            "whisper" => Self::Whisper,
-            _ => return None,
-        })
-    }
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Join => "join",
-            Self::Leave => "leave",
-            Self::Death => "death",
-            Self::Advancement => "advancement",
-            Self::Whisper => "whisper",
-        }
     }
 }
 
@@ -1507,6 +1527,7 @@ impl Lan {
         let shared = Arc::new(Shared {
             payload_local: crate::raw_payloads::Local::capture(crate::raw_payloads::Side::Server)
                 .map_err(io::Error::other)?,
+            chunk_refs: Default::default(),
             sync: Mutex::new(sync),
             events: tx,
             motd: Mutex::new(config.motd.clone()),
@@ -3063,6 +3084,129 @@ mod tests {
         }
         let reply = crate::net::ping_legacy(&format!("panel@{address}"), timeout).unwrap();
         assert_eq!(reply.motd, "Allowed");
+    }
+
+    /// status-contact-details: omitted from the status JSON while empty, and
+    /// JSON-escaped under `contact` when set.
+    #[test]
+    fn status_contact_details_omitted_when_empty_and_escaped_when_set() {
+        let plain = Lan::start_with(
+            Arc::new(data::SyncData::empty()),
+            NetConfig::loopback(0, "Plain".into(), 20),
+        )
+        .unwrap();
+        assert!(
+            !plain.shared.status_json().contains("\"contact\""),
+            "an empty contact stays out of the status JSON"
+        );
+
+        let config = NetConfig {
+            status_contact_details: "say \"hi\"\nthen bye".into(),
+            ..NetConfig::loopback(0, "Contacted".into(), 20)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let json = lan.shared.status_json();
+        assert!(
+            json.contains("\"contact\":\"say \\\"hi\\\"\\nthen bye\""),
+            "contact is escaped into the status JSON: {json}"
+        );
+
+        let config = NetConfig {
+            status_contact_details: "a".repeat(32_768),
+            ..NetConfig::loopback(0, "Huge".into(), 20)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let json = lan.shared.status_json();
+        assert!(
+            !json.contains("\"contact\""),
+            "an oversized contact is omitted"
+        );
+        assert!(
+            json.encode_utf16().count() <= STATUS_ANSWER_LIMIT,
+            "the answer stays within the status string limit"
+        );
+        assert!(
+            json.contains("Huge"),
+            "the rest of the answer survives: {json}"
+        );
+    }
+
+    /// enable-legacy-status: off silences only the `0xFE` ping (modern status
+    /// still answers); enable-status off silences both.
+    #[test]
+    fn enable_legacy_status_gates_only_the_legacy_ping() {
+        use std::io::Write;
+
+        let timeout = Duration::from_secs(5);
+        let legacy_reads_empty = |address: &str| {
+            let mut socket = TcpStream::connect(address).unwrap();
+            socket.set_read_timeout(Some(timeout)).unwrap();
+            socket.write_all(&[0xFE, 1]).unwrap();
+            socket.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut byte = [0];
+            socket.read(&mut byte).unwrap()
+        };
+        let modern_status = |address: &str, port: u16| -> Result<String, String> {
+            use horizon_protocol::packets::{Empty, handshake, status};
+
+            let mut c =
+                horizon_protocol::connection::Connection::connect("127.0.0.1", port, timeout)
+                    .map_err(|error| error.to_string())?;
+            c.reader
+                .set_read_timeout(Some(timeout))
+                .map_err(|error| error.to_string())?;
+            c.send(
+                &handshake::Serverbound::Intention(handshake::Intention {
+                    protocol: horizon_protocol::PROTOCOL_VERSION,
+                    host: address.into(),
+                    port,
+                    intent: handshake::STATUS,
+                })
+                .encode(),
+            )
+            .map_err(|error| error.to_string())?;
+            c.send(&status::Serverbound::StatusRequest(Empty).encode())
+                .map_err(|error| error.to_string())?;
+            let (id, payload) = c.recv().map_err(|error| error.to_string())?;
+            match status::Clientbound::decode(id, &payload) {
+                Ok(status::Clientbound::StatusResponse(response)) => Ok(response.json),
+                Ok(other) => Err(format!("unexpected status packet {other:?}")),
+                Err(error) => Err(error.to_string()),
+            }
+        };
+
+        let config = NetConfig {
+            enable_legacy_status: false,
+            ..NetConfig::loopback(0, "Modern".into(), 20)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let address = format!("127.0.0.1:{}", lan.port);
+        assert_eq!(
+            legacy_reads_empty(&address),
+            0,
+            "the legacy ping gets no reply"
+        );
+        let json = modern_status(&address, lan.port).unwrap();
+        assert!(
+            json.contains("Modern"),
+            "modern status still answers: {json}"
+        );
+
+        let config = NetConfig {
+            enable_status: false,
+            ..NetConfig::loopback(0, "Quiet".into(), 20)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let address = format!("127.0.0.1:{}", lan.port);
+        assert_eq!(
+            legacy_reads_empty(&address),
+            0,
+            "the legacy ping gets no reply"
+        );
+        assert!(
+            modern_status(&address, lan.port).is_err(),
+            "modern status is silenced too"
+        );
     }
 
     /// allowed-connection-ids gates status and login: a handshake without a matching

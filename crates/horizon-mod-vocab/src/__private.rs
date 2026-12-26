@@ -116,6 +116,30 @@ pub fn listened(hook: HookId) -> bool {
     crate::listened(hook)
 }
 
+/// Whether the named mod registered this hook, for manifest checks at load.
+pub fn subscribes_to(id: &str, hook: HookId) -> bool {
+    crate::mods().iter().any(|entry| {
+        entry.id == id
+            && crate::parts::heard(entry.hooks.subscribed()).any(|h| h as usize == hook as usize)
+    })
+}
+
+/// Whether any installed `serverbound_packet_body` listener selects `packet`.
+pub fn serverbound_packet_body_listened(packet: &ClientPacket) -> bool {
+    crate::runtime::serverbound_packet_body_listened(packet)
+}
+
+/// Whether any `serverbound_packet_body` listener hears every packet, and otherwise the packet
+/// type ids the listeners select. Not part of the mod surface.
+pub fn serverbound_packet_body_filters() -> (bool, Vec<&'static str>) {
+    crate::runtime::serverbound_packet_body_filters()
+}
+
+#[doc(hidden)]
+pub fn serverbound_packet_body_selections() -> Vec<(&'static str, &'static str)> {
+    crate::runtime::serverbound_packet_body_selections()
+}
+
 /// Record the native functions the installed mixin copies patched, at startup, so the
 /// hooks they inject into are dispatched as listened ones are. Each call adds to the earlier ones.
 #[doc(hidden)]
@@ -140,8 +164,8 @@ pub fn enabled_listened(hook: HookId) -> bool {
 pub fn entity_part_hooked(hook: HookId, name: &'static str, kind: &str) -> bool {
     crate::runtime::patched(hook)
         || crate::parts::parts(hook, name)
-        .for_hook(hook)
-        .is_some_and(|table| !table.entity(|| Some(kind)).is_empty())
+            .for_hook(hook)
+            .is_some_and(|table| !table.entity(|| Some(kind)).is_empty())
 }
 
 /// Whether any enabled part subscribed to the scoped block-entity hook `hook`

@@ -1,17 +1,23 @@
 //! `player_set_display_score`: a score under a player's name in one viewer's client only.
 use super::Game;
-use mod_api::PlayerRef;
+use mod_api::{PlayerRef, PlayerScoreSlot};
 
 impl Game<'_> {
-    /// Shows `score` for `target` in `slot` (0 Tab list, 2 below the name) on `viewer`'s client only;
-    /// None takes it out. False when either player is not online, or the slot is neither 0 nor 2.
+    /// Shows `score` for `target` in `slot` on `viewer`'s client only; None takes it out. False when
+    /// either player is not online.
     pub(super) fn player_set_display_score(
         &mut self,
         viewer: PlayerRef,
-        slot: u8,
+        slot: PlayerScoreSlot,
         target: PlayerRef,
         score: Option<i32>,
     ) -> bool {
+        // Vanilla's `DisplaySlot` ids.
+        let slot = match slot {
+            PlayerScoreSlot::TabList => 0,
+            PlayerScoreSlot::BelowName => 2,
+            _ => return false,
+        };
         if self.online_player_record(target).is_none() && self.far_of(target).is_none() {
             return false;
         }
@@ -20,8 +26,7 @@ impl Game<'_> {
             return self.send_display_score(viewer_id, slot, target_id, score);
         }
         // A viewer another region holds: their game sends it at its next tick.
-        matches!(slot, 0 | 2)
-            && self.far_of(viewer).is_some()
+        self.far_of(viewer).is_some()
             && self.forward_to_far_player(viewer_id, move |game| {
                 game.send_display_score(viewer_id, slot, target_id, score);
             })

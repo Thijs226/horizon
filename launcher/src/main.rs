@@ -379,7 +379,11 @@ struct Launcher {
     /// The build asked for (its base and back-up choice) while the permission question is open:
     /// Allow resumes it, not a plain build.
     native_consent_build: Option<(Option<String>, native_mods::BackUp)>,
+    /// The native update whose mods change with it: builds of its instance on its base use them.
+    native_along: Option<native_build::Along>,
     disk_for: Vec<String>,
+    /// What the installed versions take together, a file they share counted once.
+    disk_total: u64,
     install_error: Option<(String, String)>,
     /// Import a game build (`build_import`, on the Versions page): whether one is being copied in,
     /// and why the last one failed.
@@ -422,6 +426,8 @@ struct Launcher {
     /// The mods that stopped the last build (`native_mods::Failed::Mods`): their rows say Failed,
     /// the others keep their own state.
     native_failed_mods: Vec<String>,
+    /// The unreadable mods a build was refused for, with their files: the card removes them.
+    native_unreadable: Vec<(String, std::path::PathBuf)>,
     /// Mods the last build would have switched off that worlds were saved with: the choice
     /// between staying and backing those worlds up first, shown with `native_error`.
     native_worlds: Option<native_mods::AtStake>,
@@ -505,6 +511,7 @@ struct Launcher {
     location_error: Option<String>,
     location_note: Option<String>,
     settings: Settings,
+    settings_baseline: Settings,
     /// The last failed settings write, kept across page changes until a save succeeds.
     settings_save_error: Option<String>,
     /// The Discord, sponsor and website links: built in until links.json on main has been read.
@@ -552,6 +559,8 @@ struct Launcher {
     /// When page switches last checked every account's sign-in.
     auth_checked: Option<Instant>,
     sign_in_target: Option<account::Account>,
+    /// Why the restart the failed sign-in needs didn't happen.
+    sign_in_restart_failed: Option<String>,
     auth_busy: HashMap<String, u64>,
     auth_next: u64,
     /// An ownership recheck Play asked for while another account job for its account was
@@ -633,6 +642,8 @@ struct Launcher {
     download_seen: Option<(Instant, usize)>,
     /// The tab open under Home's hero (`home_tabs.rs`).
     home_tab: home_tabs::HomeTab,
+    /// The open Mods project was reached from Home's Installed mods tab.
+    mods_back_home: bool,
     /// Home's Play or folder menu, while open (glass look).
     home_menu: glass_home::HomeMenu,
     /// Whether the pointer is over Home's folder button, which then shows its ⋯.
@@ -743,11 +754,11 @@ actions!(horizon_launcher, [Quit, CloseWindow]);
 fn shut_down(cx: &mut App) {
     play_step::stop_on_quit();
     backend::prepare_job::stop_on_quit();
-    servers_page::stop_on_quit();
+    internet::stop_on_quit();
     telemetry::send_before_exit();
     // A downloaded launcher update goes in once this process has exited; the game keeps running.
     horizon_launcher::update_handoff::on_close();
-    cx.quit()
+    internet::quit(cx)
 }
 
 /// The macOS shortcuts: Cmd+Q quits, Cmd+W closes the window.

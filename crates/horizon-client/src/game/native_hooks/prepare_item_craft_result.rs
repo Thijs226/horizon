@@ -7,7 +7,7 @@ impl Game<'_> {
     /// Each listener may replace it or clear it with None before the player can take it.
     pub(in crate::game) fn native_prepare_item_craft_result(
         &mut self,
-        player: u128,
+        player: PlayerRef,
         name: &str,
         pos: Option<[i32; 3]>,
         inputs: &[Option<ItemStack>],

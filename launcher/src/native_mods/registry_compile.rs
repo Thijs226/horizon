@@ -1,5 +1,7 @@
 //! Cargo builds the mod dylibs and their shared dependencies without relinking the SDK.
-use super::{api, dependencies, internals, prebuilt, registry_plan, registry_rustc};
+use super::{
+    api, dependencies, internals, prebuilt, registry_plan, registry_rustc, stopped::Stopped,
+};
 use crate::{
     i18n::{tr, trf},
     rust_toolchain::Toolchain,
@@ -188,6 +190,10 @@ pub(super) struct Options<'a> {
     pub adapter: &'a Path,
     pub diagnostics: super::Diagnostics,
     pub on_timings: &'a dyn Fn(Option<PathBuf>),
+    /// Told cargo's units done and in all, as its progress bar counts them.
+    pub on_units: &'a dyn Fn(usize, usize),
+    /// Gets the mods that take the game's versions of crates they locked at others.
+    pub moved: &'a std::cell::RefCell<std::collections::BTreeSet<String>>,
 }
 
 fn configure_cargo_timings(command: &mut std::process::Command, timings: bool) {
@@ -251,7 +257,7 @@ pub(super) fn compile(
     declared: &[Vec<dependencies::Dependency>],
     resolution: &dependencies::Resolution,
     options: Options<'_>,
-) -> Result<(PathBuf, Vec<PathBuf>), String> {
+) -> Result<(PathBuf, Vec<PathBuf>), Stopped> {
     let sdk = prebuilt::identity(game)?;
     let lock = sdk.registry_lock.as_ref().ok_or_else(|| tr("The prebuilt SDK does not declare a locked registry graph; install an SDK that supports registry-bearing native mods").to_string())?;
     let mut patches = sdk.registry_patches.clone().ok_or_else(|| {
@@ -319,9 +325,10 @@ pub(super) fn compile(
         let project = &projects[index];
         let bundle = project.bundle;
         let id = &bundle.manifest.id;
+        let its_own = |error: String| Stopped::from(error).while_on(id);
         // Validate the whole local manifest closure without copying or executing its code.
         let inert = out.join("validation").join(id);
-        super::registry_generate::stage(bundle, &inert)?;
+        super::registry_generate::stage(bundle, &inert, false)?;
         let relative = format!("native-api/{id}");
         let dest = out.join(&relative);
         super::copy_bundle(bundle, &dest)?;
@@ -336,6 +343,7 @@ pub(super) fn compile(
                 .map_err(|e| e.to_string())?
                 .parse()
                 .map_err(|e| format!("Cargo.toml: {e}"))?;
+            prebuilt::leave_out_unused(&mut manifest);
             let mut named = super::registry_generate::rewrite_dependencies(
                 bundle,
                 &local,
@@ -373,7 +381,7 @@ pub(super) fn compile(
                     })
                     .collect();
                 let enabled = dependencies::rewrite(id, &mut manifest, &targets)
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| its_own(e.to_string()))?;
                 let dependency = wrapper_edge(
                     &relative,
                     &project.package,
@@ -385,7 +393,7 @@ pub(super) fn compile(
                     .entry("lib")
                     .or_insert_with(|| toml::Table::new().into())
                     .as_table_mut()
-                    .ok_or(tr("Invalid lib table"))?;
+                    .ok_or_else(|| its_own(tr("Invalid lib table").into()))?;
                 lib.insert(
                     "crate-type".into(),
                     vec![toml::Value::String("dylib".into())].into(),
@@ -411,8 +419,8 @@ pub(super) fn compile(
                     ),
                 )
                 .map_err(|e| e.to_string())?;
-                let mut source = fs::read_to_string(&root).map_err(|e| e.to_string())?;
-                prebuilt::check_entry_root(&source, id)?;
+                let mut source = fs::read_to_string(&root).map_err(|e| its_own(e.to_string()))?;
+                prebuilt::check_entry_root(&source, id).map_err(its_own)?;
                 source.push_str("\n#[allow(unsafe_code)]\n#[path = \"__horizon_entry.rs\"] mod __horizon_entry;\n");
                 fs::write(root, source).map_err(|e| e.to_string())?;
             }
@@ -594,6 +602,10 @@ pub(super) fn compile(
         .collect();
     let wanted = super::crates::wanted(out, &declared_paths)?;
     let mut plan = registry_plan::Plan::read(lock, projects, &wanted)?;
+    options.moved.replace(plan.moved.clone());
+    for note in &plan.notes {
+        super::append_log(note)?;
+    }
     plan.authorize_game_patches(&patches);
     registry_plan::apply_patches(out, &patches)?;
     fs::write(
@@ -614,13 +626,16 @@ pub(super) fn compile(
         }
     }
     super::crates::check_game_graph_names(out, &lock, &game_names)?;
-    let (inventory, providers) = metadata.inventory(
+    let (mut inventory, providers) = metadata.inventory(
         &super::registry_lock::RegistryLock::default(),
         links,
         &plan.game,
     )?;
-    if inventory.added_crates > 0 && !options.consent.is_some_and(|ask| ask(&inventory)) {
-        return Err(crate::i18n::tr("Registry dependency compilation was not approved").into());
+    let local_macros = metadata.local_macros(&out.join("native-api"))?;
+    let asks = inventory.added_crates > 0 || !local_macros.is_empty();
+    inventory.proc_macros.extend(local_macros);
+    if asks && !options.consent.is_some_and(|ask| ask(&inventory)) {
+        return Err(inventory.refusal().into());
     }
     let shared = stage_shared_libraries(
         out,
@@ -688,6 +703,10 @@ pub(super) fn compile(
     if options.diagnostics.timings {
         clear_stale_timing_report(target_dir);
     }
+    // Cargo draws its bar only on a terminal unless told to; into a pipe it needs a width too.
+    command
+        .env("CARGO_TERM_PROGRESS_WHEN", "always")
+        .env("CARGO_TERM_PROGRESS_WIDTH", "80");
     let wrapper = compiler_plan(rust, game, bindings);
     wrapper.configure(&mut command, &out.join("rustc-plan.json"), options.adapter)?;
     let messages = out.join("cargo-messages.jsonl");
@@ -698,7 +717,13 @@ pub(super) fn compile(
         command,
         tr("Compiling registry mod libraries"),
         verbose,
-        |_| {},
+        |line| {
+            for event in super::parse_cargo(line) {
+                if let super::Cargo::Progress(done, total) = event {
+                    (options.on_units)(done, total);
+                }
+            }
+        },
         |stdout| {
             streamed = Some(super::registry_runtime::Outputs::stream(
                 std::io::BufReader::new(stdout),
@@ -716,9 +741,9 @@ pub(super) fn compile(
     }
     let outputs = match (streamed.transpose(), &result) {
         (Ok(Some(outputs)), _) => outputs,
-        (Ok(None), Err(failure)) => return Err(failure.error.clone()),
-        (Ok(None), Ok(())) => return Err("Cargo build messages were not read".to_string()),
-        (Err(error), _) => return Err(streamed_failure(error, &result)),
+        (Ok(None), Err(failure)) => return Err(failure.error.clone().into()),
+        (Ok(None), Ok(())) => return Err("Cargo build messages were not read".into()),
+        (Err(error), _) => return Err(streamed_failure(error, &result).into()),
     };
     if let Some(patch) = &patch {
         patch.log()?;
@@ -729,7 +754,7 @@ pub(super) fn compile(
         if error.contains("E0277") || error.contains("E0308") {
             error.push_str(&format!("\n\n{}", crate::i18n::tr("SDK values keep the SDK's Rust crate identities. A registry-built copy of a trait or type is not interchangeable, even at the same version. Type mismatches are refused; SDK libraries are never substituted.")));
         }
-        return Err(error);
+        return Err(error.into());
     }
     let binary = game.join("bin").join(if cfg!(windows) {
         "horizon-client.exe"
@@ -806,7 +831,8 @@ pub(super) fn compile(
                 return Err(format!(
                     "Native runtime output {} conflicts with an immutable SDK library",
                     library.display()
-                ));
+                )
+                .into());
             }
         } else {
             runtime.push(library);
@@ -1276,6 +1302,8 @@ mod tests {
                 adapter: &adapter,
                 diagnostics: super::super::Diagnostics::default(),
                 on_timings: &|_| {},
+                on_units: &|_, _| {},
+                moved: &Default::default(),
             },
         );
         if approve {

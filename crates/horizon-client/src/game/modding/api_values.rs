@@ -836,15 +836,23 @@ impl super::Game<'_> {
         &self,
         pos: [i32; 3],
     ) -> Option<horizon_core::nbt::Compound> {
+        Self::mod_entity_components_in(&self.world, pos, || self.level(self.dim.id()))
+    }
+    /// [`Self::mod_entity_components`] for a caller that holds the world alone.
+    pub(in crate::game) fn mod_entity_components_in(
+        world: &horizon_client::world::World,
+        pos: [i32; 3],
+        level: impl FnOnce() -> Option<mod_api::LevelRef>,
+    ) -> Option<horizon_core::nbt::Compound> {
         if !mod_api::__private::has_part_hook(mod_api::HookId::BlockEntityCollectComponents) {
             return None;
         }
         let Some(crate::containers::BlockEntity::Mod(entity)) =
-            self.world.block_entities.get(&(pos[0], pos[1], pos[2]))
+            world.block_entities.get(&(pos[0], pos[1], pos[2]))
         else {
             return None;
         };
-        let (Some(level), Ok(api)) = (self.level(self.dim.id()), entity.try_into_api()) else {
+        let (Some(level), Ok(api)) = (level(), entity.try_into_api()) else {
             return None;
         };
         let mut added = None;
@@ -1207,6 +1215,7 @@ pub(crate) mod loot_values;
 #[path = "api_values/particle_values.rs"]
 mod particle_values;
 pub(in crate::game) use horizon_gameplay::api_values::package_snapshot::install_packages;
+pub(crate) use horizon_gameplay::api_values::package_snapshot::package_inventory;
 pub(crate) use loot_values::{dispatch_loot_condition, dispatch_loot_function};
 #[cfg(test)]
 #[path = "api_values/small_values.rs"]

@@ -78,7 +78,8 @@ impl Game<'_> {
         );
         let builtin = self.debug_entry("entity_hitboxes");
         if title {
-            return self.debug_gizmos(alpha as f32, camera, builtin);
+            let scratch = std::mem::take(&mut self.gizmo_scratch);
+            return self.debug_gizmos(alpha as f32, camera, builtin, scratch);
         }
         draw.set_model_cut(entities.len() as u32);
         // Seconds of game time, wrapping every hour (72,000 ticks) so f32 keeps sub-tick steps.
@@ -120,10 +121,12 @@ impl Game<'_> {
         }
         self.native_render_level_stage(*last, &view, draw);
         self.commit_model_instances(draw, DVec3::from(camera), entities);
+        let scratch = std::mem::take(&mut self.gizmo_scratch);
         let gizmos = self.debug_gizmos(
             alpha as f32,
             camera,
             builtin && !control.builtin_cancelled(),
+            scratch,
         );
         if let Some(mut hitboxes) = hitboxes {
             hitboxes.clear();
@@ -255,19 +258,21 @@ impl Game<'_> {
         draw.pipeline_screen(slot)
     }
     /// Supply a per-frame shader-pack uniform declared by a registered pipeline's `PackBinding`.
-    /// Unknown names or mismatched types are ignored without panicking.
+    /// False, changing nothing, for an unknown name or another type.
     pub(super) fn native_world_draw_set_pack_uniform(
         &self,
         draw: &mut WorldGeometry,
         name: &str,
         value: mod_api::PackUniformValue,
-    ) {
+    ) -> bool {
         if let Some((static_name, expected_ty)) =
             horizon_client_render::mod_pipelines::lookup_pack_uniform(name)
             && expected_ty == value.ty()
         {
             draw.set_pack_uniform(static_name, value);
+            return true;
         }
+        false
     }
     /// Report how the active shader pack (if any) handles `pipeline`.
     pub(super) fn native_world_draw_pack_override_state(
@@ -304,7 +309,9 @@ impl Game<'_> {
             .slot(pipeline)
             .map_err(PipelineDrawError::Pipeline)?;
         let Some(built) = pipelines.built()[slot as usize].as_ref() else {
-            return Err(PipelineDrawError::Pipeline(mod_api::RenderPipelineError::Invalid));
+            return Err(PipelineDrawError::Pipeline(
+                mod_api::RenderPipelineError::Invalid,
+            ));
         };
         draw.write_pipeline_buffer(slot, &built.buffers, buffer, offset, bytes)?;
         // Kept as it is queued, so a frame that never prepares it loses nothing.

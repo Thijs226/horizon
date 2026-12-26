@@ -1,7 +1,7 @@
 //! Exposed voxel-column faces, merged without changing their block-scale UVs.
 #[cfg(test)]
 use super::Column;
-use super::{Span, Spans, TileKey};
+use super::{SNOW_ON_TOP, Span, Spans, TileKey};
 use crate::{
     fast_hash::{FxHashMap, FxHashSet},
     mesher::{OPAQUE_LAYER, SectionMesh, TerrainVertex, as_fluid},
@@ -84,6 +84,8 @@ impl Look for [u32; 2] {
 #[derive(Default)]
 pub(super) struct Mesher {
     styles: FxHashMap<(BlockStateId, u8), Styles>,
+    /// The block whose top is drawn where snow lies (`SNOW_ON_TOP`).
+    snow: Option<BlockStateId>,
     /// Whether quads get their looks (`crate::mesher::QuadLook`), as the section mesher's
     /// `looks`: 0 not, 1 with the Overworld's face shades, 2 with the Nether's.
     pub(super) looks: u8,
@@ -123,6 +125,27 @@ impl Mesher {
         at: [i32; 2],
         context: &WorkerContext,
     ) -> Material<L> {
+        if span.light & SNOW_ON_TOP != 0 {
+            let bare = Span {
+                light: span.light & !SNOW_ON_TOP,
+                ..*span
+            };
+            let ground = self.material(&bare, direction, at, context);
+            if direction != Direction::Up || ground.fluid != 0 {
+                return ground;
+            }
+            let state = *self.snow.get_or_insert_with(|| {
+                let snow = context
+                    .assets
+                    .registry
+                    .default_state("minecraft:snow_block");
+                snow.unwrap_or(span.state)
+            });
+            let faces = self
+                .material(&Span { state, ..bare }, direction, at, context)
+                .faces;
+            return Material { faces, ..ground };
+        }
         let styles = *self
             .styles
             .entry((span.state, direction as u8))
@@ -590,15 +613,19 @@ fn mesh_columns_with_edges<L: Look>(
         }
     };
     let mut materials = Vec::new();
-    let prepared: Vec<Vec<Segment<'_, L>>> = filled
-        .iter()
-        .map(FilledSpans::as_slice)
-        .chain(neighbors.iter().flatten().map(|edge| edge.spans))
-        .enumerate()
-        .map(|(index, column)| {
-            let at = centre(index);
-            materials.clear();
-            materials.extend(column.iter().map(|s| material(s, Direction::Up, at)));
+    // Every column's segments in one buffer: a list a column, grown as the
+    // filter passed each span, was a tenth of the bytes a far build allocated.
+    let sources = || {
+        let edges = neighbors.iter().flatten().map(|edge| edge.spans);
+        filled.iter().map(FilledSpans::as_slice).chain(edges)
+    };
+    let mut segments: Vec<Segment<'_, L>> = Vec::with_capacity(sources().map(<[_]>::len).sum());
+    let mut ends = Vec::with_capacity(sources().count());
+    for (index, column) in sources().enumerate() {
+        let at = centre(index);
+        materials.clear();
+        materials.extend(column.iter().map(|s| material(s, Direction::Up, at)));
+        segments.extend(
             column
                 .iter()
                 .enumerate()
@@ -624,10 +651,14 @@ fn mesh_columns_with_edges<L: Look>(
                         top,
                         bottom,
                     }
-                })
-                .collect()
-        })
-        .collect();
+                }),
+        );
+        ends.push(segments.len());
+    }
+    let prepared = |i: usize| {
+        let start = i.checked_sub(1).map_or(0, |before| ends[before]);
+        &segments[start..ends[i]]
+    };
     let mut faces = Faces::<L>::new();
     let finer_keys: FxHashSet<_> = finer.iter().copied().collect();
     let mut finer_levels: Vec<_> = finer.iter().map(|key| key.level).collect();
@@ -648,8 +679,8 @@ fn mesh_columns_with_edges<L: Look>(
         for x in 0..CELLS {
             let (wx, wz) = (ox + x as i32 * stride, oz + z as i32 * stride);
             let step = cell_step(x, z);
-            let column = &prepared[z * CELLS + x];
-            let own_sky = column.last().map_or(0, |top| top.span.light & 0xff);
+            let column = prepared(z * CELLS + x);
+            let own_sky = column.last().map_or(0, |top| top.span.light & 0xf0);
             for dz in (0..stride).step_by(step as usize) {
                 for dx in (0..stride).step_by(step as usize) {
                     if is_covered(wx + dx, wz + dz) {
@@ -771,7 +802,7 @@ fn mesh_columns_with_edges<L: Look>(
                                     u0,
                                     u1,
                                     segment,
-                                    &prepared[nz as usize * CELLS + nx as usize],
+                                    prepared(nz as usize * CELLS + nx as usize),
                                     || material(segment.span, direction, centre(z * CELLS + x)),
                                     own_sky,
                                 );
@@ -812,7 +843,7 @@ fn mesh_columns_with_edges<L: Look>(
                                             start,
                                             end,
                                             segment,
-                                            &prepared[edge_offsets[edge_side] + i],
+                                            prepared(edge_offsets[edge_side] + i),
                                             || {
                                                 material(
                                                     segment.span,
@@ -832,8 +863,16 @@ fn mesh_columns_with_edges<L: Look>(
         }
     }
     let mut mesh = SectionMesh::default();
-    for (key, mut rects) in faces {
-        merge(&mut rects);
+    // Merged first, to size the vertex lists once; only a face `emit` cuts
+    // into pieces grows them.
+    let mut quads = [0usize; 2];
+    for ((key, _), rects) in &mut faces {
+        merge(rects);
+        quads[usize::from(key.translucent)] += rects.len();
+    }
+    mesh.solid.reserve(quads[0] * 4);
+    mesh.translucent.reserve(quads[1] * 4);
+    for (key, rects) in faces {
         for rect in rects {
             emit(&mut mesh, key, rect)
         }
@@ -1042,7 +1081,7 @@ fn add_side<L: Look>(
     own_sky: u16,
 ) {
     let (open, sky) = neighbor.last().map_or((f32::NEG_INFINITY, own_sky), |top| {
-        (f32::from(top.span.max), top.span.light & 0xff)
+        (f32::from(top.span.max), top.span.light & 0xf0)
     });
     let mut cached = None;
     let mut add = |v0: f32, v1: f32| {

@@ -61,6 +61,8 @@ pub(crate) struct TestLevel {
     /// What `adjust_should_redstone_wire_connect_to` answers at a position: whether
     /// redstone wire connects there.
     pub wire_connect: HashMap<BlockPos, bool>,
+    /// A mod's `IsSignalSource` listener: the answer for each state it is asked about.
+    pub signal_source: Option<Box<dyn Fn(BlockStateId) -> bool>>,
     /// What `adjust_connects_to` answers for a kind of connection and a
     /// neighbour state: whether the fence, wall or bars connect toward it.
     pub connect: HashMap<(ConnectionKind, BlockStateId), bool>,
@@ -135,6 +137,7 @@ impl TestLevel {
             analog: HashMap::new(),
             analog_states: HashSet::new(),
             wire_connect: HashMap::new(),
+            signal_source: None,
             connect: HashMap::new(),
             cake_answer: None,
             cake_asks: Default::default(),
@@ -245,6 +248,14 @@ impl LevelAccess for TestLevel {
     ) -> bool {
         self.weak_power_directions.borrow_mut().push(direction);
         self.weak_power.get(&pos).copied().unwrap_or(vanilla)
+    }
+    fn has_signal_source_hook(&self) -> bool {
+        self.signal_source.is_some()
+    }
+    fn adjust_signal_source(&self, state: BlockStateId, vanilla: bool) -> bool {
+        self.signal_source
+            .as_ref()
+            .map_or(vanilla, |listener| listener(state))
     }
     fn has_redstone_wire_connection_hook(&self) -> bool {
         !self.wire_connect.is_empty()
@@ -1499,6 +1510,41 @@ fn snowy_grass_and_chests_pair() {
     assert_eq!(w.prop(BlockPos::new(3, 1, 0), "type"), "single");
 }
 
+/// `FallingBlock.tick` runs the block's own `falling` hook: `AnvilBlock.falling`
+/// is `setHurtsEntities(2.0F, 40)`, so a falling anvil carries the distance
+/// damage and a falling sand block does not. Vanilla asks the class, not the
+/// name.
+#[test]
+#[ignore = "daily"]
+fn a_falling_anvil_carries_its_distance_damage_and_sand_does_not() {
+    let mut w = world!();
+    let anvil = w.id("anvil", &[("facing", "north")]);
+    let sand = w.id("sand", &[]);
+    // `set` is the path the game takes: it runs the neighbour update that
+    // schedules `FallingBlock.tick` (`Class::FallingBlock`, two ticks later).
+    // `put` only writes the state, and nothing ever falls.
+    w.set(BlockPos::new(0, 5, 0), anvil);
+    w.set(BlockPos::new(2, 5, 0), sand);
+    let hurt = |w: &World, state| {
+        w.level.events.iter().find_map(|e| match e {
+            LevelEvent::FallingBlock {
+                state: s,
+                hurt_per_distance,
+                ..
+            } if *s == state => Some(*hurt_per_distance),
+            _ => None,
+        })
+    };
+    for _ in 0..4 {
+        if hurt(&w, anvil).is_some() && hurt(&w, sand).is_some() {
+            break;
+        }
+        w.tick();
+    }
+    assert_eq!(hurt(&w, anvil), Some(Some(2.0)));
+    assert_eq!(hurt(&w, sand), Some(None));
+}
+
 #[test]
 #[ignore = "daily"]
 fn sand_falls_and_concrete_solidifies() {
@@ -2446,9 +2492,12 @@ fn game_event_sources(w: &World) -> Vec<(&'static str, BlockPos, bool)> {
 #[test]
 #[ignore = "daily"]
 fn neighbour_updates_post_game_events_without_a_source() {
-    // #20789: `LeverBlock.pull` posts `gameEvent(player, BLOCK_ACTIVATE)`, but the note
-    // block its wire powers plays `playNote(null, …)` from `NoteBlock.neighborChanged`, and
-    // a torch that loses its support goes through `Level.destroyBlock(pos, true, null)`.
+    // #20789: the note block its wire powers plays `playNote(null, …)` from
+    // `NoteBlock.neighborChanged`, a torch that loses its support goes through
+    // `Level.destroyBlock(pos, true, null)`, and the clicked lever itself calls
+    // `pull(state, level, pos, null)` (`LeverBlock.useWithoutItem` and
+    // `onExplosionHit`, read from the 26.3 and 26.4.1 jars' bytecode), so the
+    // player is null in all of their game events.
     let mut w = world!();
     w.floor(0, 8, "stone");
     let note = BlockPos::new(3, 1, 0);
@@ -2492,8 +2541,8 @@ fn neighbour_updates_post_game_events_without_a_source() {
     );
     let events = game_event_sources(&w);
     assert!(
-        events.contains(&("minecraft:block_activate", lever, false)),
-        "the lever's own event names the player: {events:?}"
+        events.contains(&("minecraft:block_activate", lever, true)),
+        "the lever's own event has no source: {events:?}"
     );
     assert!(
         events.contains(&("minecraft:note_block_play", note, true)),
@@ -4216,6 +4265,7 @@ fn jukebox_update_shape_syncs_playlist_mode() {
         above,
         w.id("chest", &[("facing", "north"), ("type", "single")]),
     );
+    w.level.containers.insert(above);
     f.behaviours
         .handle_neighbor_changed(&mut w.level, &mut w.ticks, pos, air_block);
     assert_eq!(w.get(pos), playing, "container above: playlist stays on");
@@ -5994,6 +6044,7 @@ fn fresh_chunk_sculk_charge_does_not_wait_for_ticking_readiness() {
 }
 
 mod barrel;
+mod brittle_ice;
 #[cfg(test)]
 mod removal {
     include!("tests/removal.rs");

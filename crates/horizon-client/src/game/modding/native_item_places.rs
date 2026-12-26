@@ -62,7 +62,10 @@ impl Game<'_> {
             return self.edit_cart_slots(id, |slots| edit(slots, position));
         }
         if let Some(super::BlockEntity::Chest(open)) = self.world.block_entities.get_mut(&key) {
-            return Some(edit(open, position));
+            let result = edit(open, position);
+            // The boat takes the menu's copy at once, so a save has it.
+            self.store_cart_items(key);
+            return Some(result);
         }
         let i = self.boats.iter().position(|b| b.id == id)?;
         Some(self.boats.update(i, |b| edit(&mut b.items, position)))
@@ -159,7 +162,7 @@ impl Game<'_> {
     /// type tag `tag` (`minecraft:cannot_be_pushed_onto_boats`).
     pub(super) fn entity_type_in_tag(&self, entity_type: &str, tag: &str) -> bool {
         let tag = horizon_client::command::args::normalize(tag);
-        self.res.mob_data().entity_has(&tag, entity_type)
+        self.entity_type_is(&tag, entity_type)
     }
     /// `DefaultAttributes.getSupplier(type).getValue(attribute)`: the entity type's default
     /// value of `attribute`, clamped to the attribute's range, before any saved values or
@@ -980,9 +983,8 @@ pub(super) mod tests {
             set(game, a, 1);
             let mut player = guest(1);
             player.inventory[0] = Some(ItemStack::new("minecraft:glass_bottle", 3));
-            player.inventory[5] = Some(
-                ItemStack::new("minecraft:potion", 1).with_potion("minecraft:awkward"),
-            );
+            player.inventory[5] =
+                Some(ItemStack::new("minecraft:potion", 1).with_potion("minecraft:awkward"));
             game.lan.as_mut().unwrap().hub.guests.push(player);
             let slot = |slot| ItemPlace::PlayerSlot { player: 123, slot };
             // Up to a bottle from the cauldron at `at` into the bottle in `slot`, or back.
@@ -1004,12 +1006,12 @@ pub(super) mod tests {
             assert_eq!(moved(game, a, &slot(0), true), Ok(333));
             assert_eq!(block(game, a), cauldron(game, 0));
             let held = inventory(game);
-            assert_eq!(
-                held[0],
-                Some(ItemStack::new("minecraft:glass_bottle", 2))
-            );
+            assert_eq!(held[0], Some(ItemStack::new("minecraft:glass_bottle", 2)));
             let water = ItemStack::new("minecraft:potion", 1).with_potion("minecraft:water");
-            let filled = held.iter().position(|s| s.as_ref() == Some(&water)).unwrap();
+            let filled = held
+                .iter()
+                .position(|s| s.as_ref() == Some(&water))
+                .unwrap();
             // The water bottle drains into the empty cauldron and is a glass bottle again.
             let filled = slot(i32::try_from(filled).unwrap());
             assert_eq!(moved(game, a, &filled, false), Ok(333));
@@ -2081,9 +2083,10 @@ pub(super) mod tests {
                 assert!(slots[0].is_none());
                 slots[0] = Some(ItemStack::new("minecraft:sand", 7));
             });
+            // The boat has it at once, not only when the menu closes.
             assert_eq!(
                 game.boats[0].items[0],
-                Some(ItemStack::new("minecraft:stone", 4))
+                Some(ItemStack::new("minecraft:sand", 7))
             );
             assert_eq!(
                 game.edit_entity_slots(600, |slots, _| slots[0].clone()),
@@ -2162,15 +2165,11 @@ pub(super) mod tests {
                 }),
                 Some(27)
             );
-            assert_eq!(
-                game.carts[0].items[0],
-                Some(ItemStack::new("minecraft:stone", 4))
-            );
             let Some(BlockEntity::Chest(open)) = game.world.block_entities.get(&key) else {
                 panic!("missing live menu");
             };
             assert_eq!(open[0], Some(ItemStack::new("minecraft:sand", 7)));
-            game.store_cart_items(key);
+            // The cart has it at once, not only when the menu closes.
             assert_eq!(
                 game.carts[0].items[0],
                 Some(ItemStack::new("minecraft:sand", 7))
@@ -2391,11 +2390,15 @@ pub(super) mod tests {
         impl Hooks for TrashCan {
             fn register(&self, r: &mut dyn Registrar, _: &mod_api::RegistrationContext) {
                 let lodestone = r.block_key("minecraft:lodestone");
-                r.block_capability(&mod_api::ITEMS, &lodestone, |_, _, _, _, entity, offer| {
-                    if entity.is_none() {
-                        offer.offer(|_, _| Box::new(Voids));
-                    }
-                });
+                r.block_capability_offer(
+                    &mod_api::ITEMS,
+                    &lodestone,
+                    |_, _, _, _, entity, offer| {
+                        if entity.is_none() {
+                            offer.offer(|_, _| Box::new(Voids));
+                        }
+                    },
+                );
             }
         }
         let mods: Mods = vec![ModEntry::new("trash_can", Box::new(TrashCan))].into();

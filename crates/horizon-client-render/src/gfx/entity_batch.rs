@@ -224,8 +224,10 @@ impl EntityDynamicTextures {
                 );
             }
         }
-        let sampler = store.sampler(ctx.device);
-        let make_group = |globals: &wgpu::Buffer, view: &wgpu::TextureView, label: &'static str| {
+        let make_group = |globals: &wgpu::Buffer,
+                          view: &wgpu::TextureView,
+                          sampler: &wgpu::Sampler,
+                          label: &'static str| {
             ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(label),
                 layout: ctx.entity_bindings,
@@ -240,7 +242,7 @@ impl EntityDynamicTextures {
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&sampler),
+                        resource: wgpu::BindingResource::Sampler(sampler),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
@@ -266,11 +268,17 @@ impl EntityDynamicTextures {
             })
         };
         for &(handle, _) in self.opaque_runs.iter().chain(self.translucent_runs.iter()) {
-            let (view, rev) = store.view_and_revision(ctx.device, uploads, encoder, handle);
+            let (view, sampler, rev) =
+                store.view_sampler_and_revision(ctx.device, uploads, encoder, handle);
             if rev == 0 {
                 self.groups.remove(&handle);
                 if self.missing.is_none() {
-                    self.missing = Some(make_group(ctx.globals, &view, "Entity dynamic missing"));
+                    self.missing = Some(make_group(
+                        ctx.globals,
+                        &view,
+                        &sampler,
+                        "Entity dynamic missing",
+                    ));
                 }
                 continue;
             }
@@ -280,7 +288,7 @@ impl EntityDynamicTextures {
                     handle,
                     (
                         rev,
-                        make_group(ctx.globals, &view, "Entity dynamic texture"),
+                        make_group(ctx.globals, &view, &sampler, "Entity dynamic texture"),
                     ),
                 );
             }
@@ -289,12 +297,17 @@ impl EntityDynamicTextures {
             let Some(handle) = handle else {
                 continue;
             };
-            let (view, rev) = store.view_and_revision(ctx.device, uploads, encoder, handle);
+            let (view, sampler, rev) =
+                store.view_sampler_and_revision(ctx.device, uploads, encoder, handle);
             if rev == 0 {
                 self.hand_groups.remove(&handle);
                 if self.hand_missing.is_none() {
-                    self.hand_missing =
-                        Some(make_group(ctx.hand_globals, &view, "Hand dynamic missing"));
+                    self.hand_missing = Some(make_group(
+                        ctx.hand_globals,
+                        &view,
+                        &sampler,
+                        "Hand dynamic missing",
+                    ));
                 }
                 continue;
             }
@@ -307,7 +320,7 @@ impl EntityDynamicTextures {
                     handle,
                     (
                         rev,
-                        make_group(ctx.hand_globals, &view, "Hand dynamic texture"),
+                        make_group(ctx.hand_globals, &view, &sampler, "Hand dynamic texture"),
                     ),
                 );
             }
@@ -373,6 +386,10 @@ pub const TRANSLUCENT_GLINT_ITEM_OVERLAY: u32 = 33;
 /// the glint still adds its shimmer, but the output alpha is the vertex alpha, with no
 /// glint-strength floor (overlay 33's `glint_over` would stop the fade at that floor).
 pub const FADED_GLINT_ITEM_OVERLAY: u32 = 46;
+/// `Vertex::glint_uv.y` of a plain item quad `WorldSink` hands to a pack's `core/item`
+/// (`core_models::World`); `glint_uv.x` holds the shade baked into its colour. Past every UV
+/// and positive, so neither a glint nor an entity model's source rect.
+pub const CORE_ITEM_QUAD: f32 = 2.0;
 /// The overlay of text in `Font.DisplayMode.POLYGON_OFFSET` (text displays):
 /// drawn like an ordinary entity, pulled toward the camera.
 pub const TEXT_POLYGON_OFFSET_OVERLAY: u32 = 35;

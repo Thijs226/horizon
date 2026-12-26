@@ -75,8 +75,8 @@ pub const PATH: &str = "docs/api/shaders-reference-0.2.md";
 /// The line's rules, after the introduction.
 const RULES: &str = "\
 **Preview** ([stability.md](stability.md)), final: `horizon-shader check` takes 0.2 packs, the registry lists them and
-the game draws them. The game alone refuses two keys for now, which a later Horizon draws: `[frame] primaries =
-\"bt2020\"` and `[motion]`. What this page says stays; a change that breaks a 0.2 pack only comes with a new line
+the game draws them. The game alone refuses one key for now, which a later Horizon draws: `[frame] primaries =
+\"bt2020\"`. What this page says stays; a change that breaks a 0.2 pack only comes with a new line
 (0.3), after a deprecation.
 The design: [hdr-linear-light.md](../design/hdr-linear-light.md).
 
@@ -179,6 +179,26 @@ a pixel. Rebuild points from `scene_depth` with `vec4<f32>(ndc.xy - frame.jitter
 `view_position` leaves the offset in, half a pixel at most), and reproject with `frame.previous_jitter`. Motion vectors
 stay unjittered. Under a pack the renderer resolves (no `[[post]]`, gamma light) the key changes nothing: the player's
 TAA jitters the world already.
+
+## `[frame] antialiasing`
+
+`antialiasing = \"engine\"`, only beside `[[post]]` (the check refuses it otherwise): the player's TAA resolves the
+picture the last `[[post]]` pass draws, as it resolves the world of a pack without a chain. With `taa` on, the world
+and the whole chain draw at the `upscaling` ratio's share of the scaled window, jittered by TAA's offset
+(`frame.jitter`), which `view_position` leaves in; the last pass draws at that size too, and TAA, or an upscaler a
+native mod hooked, rebuilds its picture at the scaled window's size before the `[tonemap]` reads it as `previous`. Its
+input is the chain's linear light, blended by a tone-mapped weight. Upscaled, the picture is not sharpened. With
+`taa` off the last pass draws the picture at the window's size, as without the key. So neither that pass nor a
+`[tonemap]` that reads `previous` may assume its size: work in `input.uv` or `input.color`.
+
+A pack with the key must not move the picture in a `[[post]]` pass (lens distortion, a wobble, a screen shake, a zoom):
+TAA and a mod's upscaler find each pixel's last place from the world's depth and motion, which stay where the world
+drew them. Such an effect goes in the `[tonemap]`, which runs after the resolve. Negative and NaN colours reach TAA as
+black.
+
+Without the key the engine anti-aliases nothing under a chain, for a pack that does it itself. That is the default in
+0.2; the next API version's is `\"engine\"`. The design's `\"spatial\"` and `\"temporal\"`
+(docs/design/shader-api-frame.md) are not read yet.
 
 ";
 
@@ -452,7 +472,8 @@ silhouette needs no `\"pack\"`, and neither do `[vertex]` and `[displacement]`, 
 A pack that only needs translucent terrain (such as alpha-0 glass) to reach `material` and decide its own opacity
 sets `translucent_coverage = \"pack\"` beside `coverage = \"engine\"`: translucent terrain skips the engine's
 alpha pre-cut and cuts on the returned alpha (below 0.01), while solid terrain keeps the engine's coverage and its
-depth pre-pass (so `discard` stays disallowed while `coverage = \"engine\"`).
+depth pre-pass (so `discard` stays disallowed while `coverage = \"engine\"`). Horizon times that pre-pass on the
+player's GPU and leaves it out where the frame is clearly faster without it; the picture is the same either way.
 The stage writes no depth of its own either way.
 
 ## `[entity] coverage`
@@ -620,19 +641,19 @@ const MOTION_NOTES: &str = "\
 How each pixel's surface moved since last frame, for temporal passes (TAA, denoisers, light caches) that reproject a
 kept resource of their own (`<name>_previous`). With `[motion]` in the manifest (it has no keys, and needs a
 `[[post]]` pass) every post pass's prelude also has the names below; a pack without the key has none of them, and no
-other stage does. `horizon-shader check` takes it; **the game doesn't draw it yet** and refuses a pack with
-`[motion]`.
+other stage does. The game draws it for a native pack's post passes; until it matches entities posed on the GPU,
+a pack with `[motion]` has its entities posed on the CPU.
 
 - `var scene_motion: texture_2d<f32>` (binding {binding}): the engine's objects (z 1 matched, xy the delta; w 1
-  nothing to match), and at depth 0 the sky's motion (xy; w 1 behind last frame's view). Read it through `motion_at`.
+  nothing to match), and at depth 0 the sky's motion (xy; w 1 behind last frame's view or without a last frame). Read it through `motion_at`.
 - `fn motion_at(texel: vec2<i32>) -> MotionData`: the motion at a pixel of the world's picture, as `scene_depth` holds it.
 - `struct MotionData { delta: vec2<f32>, kind: u32 }`. `delta` is where the surface was last frame less where it is
   now, in top-left UV of the world's picture (`frame.resolution`): `uv + delta` is its place in last frame's picture.
   `kind` says how far to trust it:
   - `MOTION_CAMERA` (0): everything that isn't one of the engine's objects (terrain, still block entities, the sky),
     moved by the camera alone, through `scene_depth`, `frame.previous_view_projection` and `frame.camera_motion`. The
-    sky (depth 0) is drawn without the view bob, so Horizon writes its motion into `scene_motion` itself, from the
-    unbobbed views. It assumes still geometry: terrain a `[vertex]` stage animates, drifting clouds and
+    sky (depth 0) has no depth to rebuild a point from, so Horizon writes its motion into `scene_motion` itself, from
+    the views it is drawn with. It assumes still geometry: terrain a `[vertex]` stage animates, drifting clouds and
     moving water are wrong here. Mark such surfaces with `set_surface`'s `data` and treat them as reactive.
   - `MOTION_OBJECT` (1): one of the engine's objects matched to last frame's, vertex by vertex, limbs and spin
     included: mobs, dropped items, boats, carts, item frames and their items, armour stands, piston blocks, animated
@@ -810,7 +831,8 @@ pub fn markdown() -> String {
             While a pack's `[[post]]` chain draws the frame, the player's anti-aliasing settings do not run: `taa`, `fxaa`\n\
             and `upscaling` in `horizon-graphics.txt` have no effect, and the frame's projection is not jittered unless the\n\
             pack asks (`[frame] jitter`), because the last post pass draws the picture itself and Horizon's own resolve, which\n\
-            does TAA, FXAA and TAA upscaling, is the step it replaces. The world is still rendered at `resolutionScale` before the pack reads it.\n\n\
+            does TAA, FXAA and TAA upscaling, is the step it replaces. The world is still rendered at `resolutionScale` before the pack reads it.\n\
+            A pack that asks for it with `[frame] antialiasing = \"engine\"` gets the player's TAA and upscaling back, after its chain.\n\n\
             A pack that wants smooth edges draws them itself, in a post pass: a spatial filter (FXAA, SMAA and the like) works on\n\
             `previous` as it is. A temporal pass cannot do what TAA does here, even though a kept resource and\n\
             `frame.previous_view_projection` give it the last frame: nothing moves the camera by a fraction of a texel from one\n\

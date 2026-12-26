@@ -375,6 +375,20 @@ impl Game<'_> {
                 "recipe {book_id} is not in the player's recipe book"
             ));
         }
+        match self.mod_recipe_fits(book_id) {
+            Some(true) => {}
+            Some(false) => {
+                let size = self.open_craft_size();
+                return Err(format!(
+                    "recipe {book_id} does not fit the {size}x{size} grid"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "recipe {book_id} is not in the player's recipe book"
+                ));
+            }
+        }
         self.mod_place_recipe(book_id, all);
         Ok(())
     }
@@ -714,6 +728,16 @@ impl Game<'_> {
                 conditions: &conditions,
                 files: &files,
                 hidden: &[],
+            };
+            let files = super::world_rest::without_invalid_recipes(
+                root,
+                &overlay,
+                self.res.items(),
+                &self.pack.data_changes,
+            )?;
+            let overlay = horizon_world::loot::PackOverlay {
+                files: &files,
+                ..overlay
             };
             let own = horizon_items::recipe_sources::sources(root, &overlay)?;
             let all = synced_sources(own, received, &types);

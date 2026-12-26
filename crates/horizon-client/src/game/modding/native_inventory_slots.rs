@@ -1,19 +1,29 @@
-//! Server-authoritative inventory mod slots (`horizon:menu_extra` revision 2).
+//! Server-authoritative inventory mod slots (`horizon:menu_extra` revision 2, shift-clicks 3).
 //! Registered slots are resolved per player, synchronized over `horizon:menu_extra`,
-//! and mutated transactionally on pickup requests without using window-0 slot indices.
+//! and mutated transactionally on click requests without using window-0 slot indices.
 use super::Game;
 use super::api_values::TryIntoEngine;
+use crate::game::lan_actions::PlayerObservation;
 use horizon_client::items::ItemStack;
 use horizon_protocol::{
     menu_extra,
     menu_extra_inventory::{self, Snapshot},
     packets::{custom_payload::CustomPayload, play::Clientbound as C},
 };
-use mod_api::{HostTransaction, InventorySlot, ItemPlace, MenuRef, PlayerRef, ServerHost};
+use mod_api::{
+    HostTransaction, InventorySlot, ItemPlace, MenuRef, ModPlace, PlayerRef, ServerHost,
+};
 
 /// Internal slot index base for mod inventory slots (`2000..2064`, above `Creative::DISPLAY` and
 /// 255-slot mount chests at `710..965`, and never mapped as window-0 slots).
 pub(in crate::game) const INVENTORY_EXTRA_SLOT_BASE: usize = 2000;
+
+/// What a client's click on a mod inventory slot asks for.
+#[derive(Clone, Copy, PartialEq)]
+enum ExtraClick {
+    Pickup { right: bool },
+    QuickMove,
+}
 
 /// A client-side mod inventory slot received from the server over `horizon:menu_extra`.
 #[derive(Clone, Debug, PartialEq)]
@@ -134,7 +144,7 @@ impl Game<'_> {
         let mut resolved = Vec::with_capacity(defs.len());
         let mut bindings = Vec::with_capacity(defs.len());
         for (id, def) in defs {
-            let Some((provider, key)) = def.behavior.place(self, player) else {
+            let Some(ModPlace { provider, key, .. }) = def.behavior.place(self, player) else {
                 continue;
             };
             bindings.push((
@@ -255,7 +265,7 @@ impl Game<'_> {
         }
     }
 
-    /// Handle a client's `horizon:menu_extra` pickup request for an inventory mod slot.
+    /// Handle a client's `horizon:menu_extra` pickup or shift-click on an inventory mod slot.
     pub(in crate::game) fn inventory_extra_slot_pickup(&mut self, conn: u32, payload: &[u8]) {
         let Some((uuid, rev, dead, spectator, carried_before)) =
             self.lan.as_ref().and_then(|lan| {
@@ -274,17 +284,37 @@ impl Game<'_> {
         if rev < 2 || dead || spectator {
             return;
         }
-        let Ok(pickup) = menu_extra_inventory::decode_pickup(payload) else {
-            log::debug!("Horizon: malformed inventory extra pickup from conn {conn}");
+        // The two layouts differ in length after the same prefix, so a payload reads as one only.
+        let (id, generation, click) = if let Ok(p) = menu_extra_inventory::decode_pickup(payload) {
+            (p.id, p.generation, ExtraClick::Pickup { right: p.right })
+        } else if rev >= 3
+            && let Ok(q) = menu_extra_inventory::decode_quick_move(payload)
+        {
+            (q.id, q.generation, ExtraClick::QuickMove)
+        } else {
+            log::debug!("Horizon: malformed inventory extra click from conn {conn}");
             return;
         };
         if self.guest_window_open(conn) {
             self.sync_guest_inventory_extra_slots(conn, true);
             return;
         }
+        // As in `AbstractContainerMenu.doClick`: the next click of a drag only ends it.
+        if let Some(lan) = self.lan.as_mut()
+            && let Some(menu) = (lan.menus.get_mut(&conn))
+                .and_then(|menus| menus.crafting.inventory.as_mut())
+                .filter(|menu| menu.quick_crafting())
+        {
+            menu.reset_quick_craft();
+            if let Some(gi) = lan.hub.guests.connection_index(conn) {
+                lan.hub.send_inventory(gi);
+            }
+            self.sync_guest_inventory_extra_slots(conn, true);
+            return;
+        }
         let Some((_, def)) = mod_api::__private::parts_installation::inventory_slots()
             .into_iter()
-            .find(|(id, _)| *id == pickup.id)
+            .find(|(slot, _)| *slot == id)
         else {
             self.sync_guest_inventory_extra_slots(conn, true);
             return;
@@ -296,7 +326,7 @@ impl Game<'_> {
             self.sync_guest_inventory_extra_slots(conn, true);
             return;
         };
-        let Some((provider, key)) = def.behavior.place(self, player) else {
+        let Some(ModPlace { provider, key, .. }) = def.behavior.place(self, player) else {
             self.sync_guest_inventory_extra_slots(conn, true);
             return;
         };
@@ -306,13 +336,13 @@ impl Game<'_> {
             .as_ref()
             .and_then(|lan| lan.menus.get(&conn))
             .is_some_and(|menu| {
-                menu.inventory_extra_generation == pickup.generation
+                menu.inventory_extra_generation == generation
                     && menu
                         .inventory_extra_bindings
                         .as_ref()
                         .is_some_and(|bindings| {
-                            bindings.iter().any(|(id, p, k, b)| {
-                                id == &pickup.id && *p == provider && *k == key && *b == backing
+                            bindings.iter().any(|(slot, p, k, b)| {
+                                slot == &id && *p == provider && *k == key && *b == backing
                             })
                         })
             });
@@ -349,35 +379,32 @@ impl Game<'_> {
         let at = ItemPlace::Mod { provider, key };
         let was = at.resource(self);
         let mut observation = self.provenance_player_before(conn, None);
-        if let Some(before) = observation.as_mut() {
-            let valid = match backing {
-                Some(
-                    ref place @ ItemPlace::PlayerSlot {
-                        player: owner,
-                        slot,
-                    },
-                ) if owner == uuid && matches!(slot, 0..=35 | 100..=103 | -106) => {
-                    matching_provenance_stacks(self, place, &ItemPlace::Mod { provider, key })
-                }
-                Some(
-                    ref place @ ItemPlace::BlockEntity {
-                        level,
-                        pos,
-                        side: None,
-                        slot,
-                    },
-                ) if player.level(self) == Some(level) => {
-                    matching_provenance_stacks(self, place, &ItemPlace::Mod { provider, key })
-                        && self.provenance_inventory_block_before(before, pos, slot)
-                }
-                _ => false,
-            };
-            if !valid {
-                self.sync_guest_inventory_extra_slots(conn, true);
-                return;
-            }
+        if let Some(before) = observation.as_mut()
+            && !self.provenance_backing_before(before, player, backing.as_ref(), &at)
+        {
+            self.sync_guest_inventory_extra_slots(conn, true);
+            return;
         }
-        if observation.is_some() {
+        let max = slot_stack
+            .as_ref()
+            .map_or(0, |stack| stack.max_stack_size(self.items()));
+        let act = |host: &mut dyn ServerHost| match click {
+            ExtraClick::Pickup { right } => {
+                click_inventory_extra_pickup(
+                    host,
+                    player,
+                    menu,
+                    &*def.behavior,
+                    provider,
+                    key,
+                    right,
+                );
+            }
+            ExtraClick::QuickMove => {
+                quick_move_to_inventory(host, uuid, &at, backing.as_ref(), max)
+            }
+        };
+        let done = if observation.is_some() {
             let place = backing.as_ref().expect("validated provenance backing");
             let concrete = match place.stack(self) {
                 Some(stack) => match stack.try_into_engine(self.items()) {
@@ -396,38 +423,37 @@ impl Game<'_> {
                 self.sync_guest_inventory_extra_slots(conn, true);
                 return;
             }
-            self.transaction(|host, _| {
-                click_inventory_extra_pickup(
-                    host,
-                    player,
-                    menu,
-                    &*def.behavior,
-                    provider,
-                    key,
-                    pickup.right,
-                );
-                if matching_provenance_stacks(host, place, &ItemPlace::Mod { provider, key }) {
-                    Ok(())
-                } else {
-                    Err(())
-                }
+            contain_slot_call(&id, || {
+                self.transaction(|host, _| {
+                    act(host);
+                    if matching_provenance_stacks(host, place, &ItemPlace::Mod { provider, key }) {
+                        Ok(())
+                    } else {
+                        Err(())
+                    }
+                })
+                .ok();
             })
-            .ok();
         } else {
-            click_inventory_extra_pickup(
-                self,
-                player,
-                menu,
-                &*def.behavior,
-                provider,
-                key,
-                pickup.right,
-            );
+            contain_slot_call(&id, || act(self))
+        };
+        if done.is_none() {
+            // Nothing moved; the client may have predicted that it did.
+            if let Some(lan) = self.lan.as_mut()
+                && let Some(gi) = lan.hub.guests.connection_index(conn)
+            {
+                lan.hub.send_inventory(gi);
+            }
+            self.sync_guest_inventory_extra_slots(conn, true);
+            return;
         }
         if let Some(observation) = observation {
             self.provenance_player_after(
                 observation,
-                horizon_core::provenance::Cause::Click { menu: 0, mode: 0 },
+                horizon_core::provenance::Cause::Click {
+                    menu: 0,
+                    mode: u8::from(click == ExtraClick::QuickMove),
+                },
                 None,
             );
         }
@@ -439,7 +465,7 @@ impl Game<'_> {
             .as_ref()
             .and_then(|lan| lan.hub.guest(conn).map(|g| g.carried.clone()));
         if let Some(carried_after) = carried_after
-            && carried_after != carried_before
+            && (click == ExtraClick::QuickMove || carried_after != carried_before)
             && let Some(lan) = self.lan.as_mut()
             && let Some(gi) = lan.hub.guests.connection_index(conn)
         {
@@ -447,6 +473,179 @@ impl Game<'_> {
         }
         self.sync_guest_inventory_extra_slots(conn, false);
     }
+
+    /// Whether `backing` is a place the ledger can follow and holds the same stack as the mod
+    /// place `at`. Adds a backing block's slots to `observation`.
+    fn provenance_backing_before(
+        &mut self,
+        observation: &mut PlayerObservation,
+        player: PlayerRef,
+        backing: Option<&ItemPlace>,
+        at: &ItemPlace,
+    ) -> bool {
+        match backing {
+            Some(
+                place @ ItemPlace::PlayerSlot {
+                    player: owner,
+                    slot,
+                },
+            ) if *owner == player.uuid() && matches!(slot, 0..=35 | 100..=103 | -106) => {
+                matching_provenance_stacks(self, place, at)
+            }
+            Some(
+                place @ ItemPlace::BlockEntity {
+                    level,
+                    pos,
+                    side: None,
+                    slot,
+                },
+            ) if player.level(self) == Some(*level) => {
+                matching_provenance_stacks(self, place, at)
+                    && self.provenance_inventory_block_before(observation, *pos, *slot)
+            }
+            _ => false,
+        }
+    }
+
+    /// A shift-click on main inventory or hotbar slot `slot` of the inventory menu: the stack goes
+    /// into the first empty registered slot that takes it, as much of it as the slot holds. False
+    /// leaves the click to `InventoryMenu.quickMoveStack`: for a stack vanilla would equip in an
+    /// empty armour or off-hand slot, and when no registered slot takes it. Worn armour and the
+    /// off hand always stay with vanilla, whose slots decide whether their stack may leave.
+    pub(in crate::game) fn quick_move_into_inventory_extra(
+        &mut self,
+        conn: u32,
+        slot: i16,
+    ) -> bool {
+        let Some(bindings) = self
+            .lan
+            .as_ref()
+            .and_then(|lan| lan.menus.get(&conn)?.inventory_extra_bindings.as_ref())
+            .filter(|bindings| !bindings.is_empty())
+            .cloned()
+        else {
+            return false;
+        };
+        let index = match slot {
+            9..=35 => slot as usize,
+            36..=44 => slot as usize - 36,
+            _ => return false,
+        };
+        let Some((uuid, stack)) = self.lan.as_ref().and_then(|lan| {
+            let g = lan.hub.guest(conn)?;
+            if g.sender.menu_extra_rev < 3 || g.dead || g.spectator() {
+                return None;
+            }
+            // The next click of a drag only ends it.
+            let menu = lan.menus.get(&conn)?.crafting.inventory.as_ref();
+            if menu.is_some_and(|menu| menu.quick_crafting()) {
+                return None;
+            }
+            let stack = g.inventory.get(index)?.clone()?;
+            // As `InventoryMenu`'s own shift-click asks: a mod may hold the stack in its slot.
+            let gives_up = horizon_client::menu::apply_menu_slot_pickup(
+                Some(&*self),
+                horizon_client::menu::PLAYER_INVENTORY_MENU,
+                index,
+                &stack,
+                horizon_client::menu::SlotContext {
+                    player: Some(g.uuid),
+                    pos: None,
+                    container: mod_api::MenuContainer::Player,
+                    slots: &[],
+                    main_crafting: None,
+                    grid: &g.craft_grid,
+                    result: std::slice::from_ref(&g.craft_result),
+                    snapshot: None,
+                },
+            );
+            if !gives_up {
+                return None;
+            }
+            let equips =
+                match horizon_client::item_sync::equippable_slot(&stack, self.items()).as_deref() {
+                    Some("head") => g.armor[0].is_none(),
+                    Some("chest") => g.armor[1].is_none(),
+                    Some("legs") => g.armor[2].is_none(),
+                    Some("feet") => g.armor[3].is_none(),
+                    Some("offhand") => g.offhand.is_none(),
+                    _ => false,
+                };
+            (!equips).then_some((g.uuid, stack))
+        }) else {
+            return false;
+        };
+        if self.quarantine_holds(&stack) {
+            return false;
+        }
+        let Some(player) = self.player(uuid) else {
+            return false;
+        };
+        let source = ItemPlace::PlayerSlot {
+            player: uuid,
+            slot: index as i32,
+        };
+        let Some(offered) = source.stack(self) else {
+            return false;
+        };
+        for (id, def) in mod_api::__private::parts_installation::inventory_slots() {
+            let Some(ModPlace { provider, key, .. }) = def.behavior.place(self, player) else {
+                continue;
+            };
+            let backing = def.behavior.provenance_place(self, player);
+            let at = ItemPlace::Mod { provider, key };
+            // Only a slot the player was shown, still backed by the same storage.
+            if !bindings
+                .iter()
+                .any(|(i, p, k, b)| *i == id && *p == provider && *k == key && *b == backing)
+                || at.stack(self).is_some()
+                || !contain_slot_call(&id, || def.behavior.may_place(self, player, &offered))
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            let mut observation = self.provenance_player_before(conn, None);
+            if let Some(before) = observation.as_mut()
+                && !self.provenance_backing_before(before, player, backing.as_ref(), &at)
+            {
+                continue;
+            }
+            let ledger_place = observation.as_ref().and(backing.as_ref());
+            let moved = contain_slot_call(&id, || {
+                quick_move_into_slot(self, &source, &at, ledger_place)
+            })
+            .unwrap_or(false);
+            if let Some(observation) = observation {
+                self.provenance_player_after(
+                    observation,
+                    horizon_core::provenance::Cause::Click { menu: 0, mode: 1 },
+                    None,
+                );
+            }
+            if moved {
+                // The client predicted vanilla's quick move.
+                if let Some(lan) = self.lan.as_mut()
+                    && let Some(gi) = lan.hub.guests.connection_index(conn)
+                {
+                    lan.hub.send_inventory(gi);
+                }
+                self.sync_guest_inventory_extra_slots(conn, false);
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Run a click's calls into the mod behind slot `id`. As for `menu_slot_rules`, a mod that panics
+/// fails the click, not the server: the panic is logged, the transaction it left is rolled back
+/// as it unwinds, and the answer is `None`.
+fn contain_slot_call<T>(id: &str, call: impl FnOnce() -> T) -> Option<T> {
+    horizon_client::crash::contain(call)
+        .inspect_err(|error| {
+            log::error!("inventory slot {id}: the mod failed a click ({error}); nothing moved");
+        })
+        .ok()
 }
 
 // Compare the saved representation, including provenance IDs; ordinary SDK equality
@@ -622,6 +821,97 @@ fn click_inventory_extra_pickup(
             }
             Ok(())
         });
+    }
+}
+
+/// Move the stack at the mod place `at` into the player's inventory as `moveItemStackTo(9, 45)`
+/// does: onto matching stacks, then into empty slots, main inventory before hotbar. What finds
+/// no room stays at `at`. `backing` is where `at` keeps its stack, which is no destination when
+/// it is a player slot itself; `max` is the stack's largest size.
+fn quick_move_to_inventory(
+    host: &mut dyn ServerHost,
+    player: u128,
+    at: &ItemPlace,
+    backing: Option<&ItemPlace>,
+    max: u32,
+) {
+    let _ = host.transaction(|host, tx| -> Result<(), ()> {
+        let held = at.resource(host).ok_or(())?;
+        let have = at.amount(host);
+        if have == 0 || at.extract(host, tx, &held, have) != have || at.resource(host).is_some() {
+            return Err(());
+        }
+        let mut left = have;
+        for merge in [true, false] {
+            for slot in (9..36).chain(0..9) {
+                let place = ItemPlace::PlayerSlot { player, slot };
+                if backing == Some(&place) {
+                    continue;
+                }
+                let here = place.resource(host);
+                if here.is_some() != merge || here.is_some_and(|here| here != held) {
+                    continue;
+                }
+                // Only what fits: a player's place passes the rest on to other slots, or drops it.
+                let put = left.min(max.saturating_sub(place.amount(host)));
+                if put > 0 {
+                    if place.insert(host, tx, &held, put) != put {
+                        return Err(());
+                    }
+                    left -= put;
+                }
+            }
+        }
+        if left == have {
+            return Err(());
+        }
+        if left > 0
+            && (at.insert(host, tx, &held, left) != left
+                || at.resource(host) != Some(held)
+                || at.amount(host) != left)
+        {
+            return Err(());
+        }
+        Ok(())
+    });
+}
+
+/// Move what fits of the stack at `source` into the empty mod place `at`. As for a pickup, a
+/// provider that puts part of it elsewhere is rolled back and asked for the part that landed.
+/// `ledger_place`, when provenance is tracked, must hold the same stack as `at` afterwards.
+fn quick_move_into_slot(
+    host: &mut dyn ServerHost,
+    source: &ItemPlace,
+    at: &ItemPlace,
+    ledger_place: Option<&ItemPlace>,
+) -> bool {
+    let Some(held) = source.resource(host) else {
+        return false;
+    };
+    let have = source.amount(host);
+    let mut attempt = |want: u32| {
+        host.transaction(|host, tx| -> Result<(), u32> {
+            let put = at.insert(host, tx, &held, want);
+            let landed = if at.resource(host).as_ref() == Some(&held) {
+                at.amount(host)
+            } else {
+                0
+            };
+            if put == 0 || landed != put {
+                return Err(if landed < put { landed } else { 0 });
+            }
+            if source.extract(host, tx, &held, put) != put
+                || ledger_place.is_some_and(|place| !matching_provenance_stacks(host, place, at))
+            {
+                return Err(0);
+            }
+            Ok(())
+        })
+    };
+    match attempt(have) {
+        Ok(()) => true,
+        Err(0) => false,
+        Err(landed) => attempt(landed).is_ok(),
     }
 }
 

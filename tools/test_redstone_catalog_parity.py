@@ -70,8 +70,15 @@ def fetch_schematics(entries):
             url = f'https://raw.githubusercontent.com/{ARCHIVE}/{COMMIT}/' + urllib.parse.quote(rel)
             path.parent.mkdir(parents=True, exist_ok=True)
             request = urllib.request.Request(url, headers={'User-Agent': 'horizon/0.1'})
-            with urllib.request.urlopen(request, timeout=120) as response:
-                data = response.read()
+            for attempt in range(6):
+                try:
+                    with urllib.request.urlopen(request, timeout=120) as response:
+                        data = response.read()
+                    break
+                except OSError:  # GitHub's file server now and then refuses one request with a 503
+                    if attempt == 5:
+                        raise
+                    time.sleep(2 ** attempt)
             # The shards download into the same folder at once: each writes its own part file.
             part = path.with_name(f'{path.name}.{os.getpid()}.part')
             part.write_bytes(data)

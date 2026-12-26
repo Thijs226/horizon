@@ -302,6 +302,8 @@ pub(super) mod sim {
         /// The write that stores only its first `.1` bytes and then
         /// fails, once.
         pub(crate) tear: Option<(usize, usize)>,
+        /// What other threads do while a sync waits for this drive.
+        pub(crate) meanwhile: Option<Rc<dyn Fn()>>,
     }
     impl Drive {
         pub(crate) fn new(cut: Option<(usize, u64)>, folder: PathBuf) -> Self {
@@ -389,6 +391,7 @@ pub(super) mod sim {
     }
 
     /// A handle on a [`Drive`], with its own position.
+    #[derive(Clone)]
     pub(crate) struct Handle {
         drive: Rc<RefCell<Drive>>,
         at: u64,
@@ -444,6 +447,10 @@ pub(super) mod sim {
             Ok(self.at)
         }
         pub(crate) fn sync_data(&self) -> io::Result<()> {
+            let meanwhile = self.drive.borrow().meanwhile.clone();
+            if let Some(meanwhile) = meanwhile {
+                meanwhile();
+            }
             let mut drive = self.drive.borrow_mut();
             if let Err(e) = drive.before_op() {
                 // As Linux after a failed fsync: what was written since
@@ -565,7 +572,7 @@ fn untag_record(record: &ChunkRecord) -> Option<(usize, u32)> {
 
 #[derive(Clone, Copy)]
 enum Order {
-    /// `write`, `clear` and `sync`.
+    /// `write`, `clear` and `sync_shared`, as the game saves.
     Synced,
     /// The order before it: the header written after each chunk's sectors
     /// with no sync between, the old sectors free at once, one sync a batch.
@@ -708,7 +715,11 @@ fn power_cut_run(
             }
         }
         match order {
-            Order::Synced => region.sync().unwrap(),
+            Order::Synced => {
+                let shared = Mutex::new(region);
+                RegionFile::sync_shared(&shared).unwrap();
+                region = shared.into_inner().unwrap();
+            }
             Order::Unsynced => region.file.sync_data().unwrap(),
         }
         for &(s, v, _) in &writes {
@@ -1070,6 +1081,107 @@ fn slot_0(codec: Compression, version: u32, oversized: bool) -> ChunkRecord {
         compressed: codec.encode(&tagged(0, version, len)).unwrap(),
         timestamp: version,
     }
+}
+
+/// Chunks load and generate while the disk works on a batch: a reader gets in
+/// during both syncs and finds what the region was given. Nobody else may
+/// change the region then.
+#[test]
+fn a_shared_sync_lets_readers_in_and_writers_not() {
+    let folder = scratch_folder();
+    let (mut region, drive) = sim_region(&folder);
+    let chunk = |slot| position(ChunkPos::new(0, 0), slot);
+    let record = |slot, version| ChunkRecord {
+        compression: Compression::None,
+        compressed: tagged(slot, version, 5000),
+        timestamp: version,
+    };
+    region.write(chunk(0), &record(0, 1)).unwrap();
+    region.sync().unwrap();
+    region.write(chunk(1), &record(1, 2)).unwrap();
+    let region = Rc::new(Mutex::new(region));
+    let syncs = Rc::new(std::cell::Cell::new(0));
+    let (shared, counted) = (region.clone(), syncs.clone());
+    drive.borrow_mut().meanwhile = Some(Rc::new(move || {
+        let mut region = shared.try_lock().expect("locked while the disk works");
+        let found: Vec<_> = (0..3)
+            .map(|slot| region.read(chunk(slot)).unwrap())
+            .map(|record| record.as_ref().and_then(untag_record))
+            .collect();
+        assert_eq!(found, [Some((0, 1)), Some((1, 2)), None]);
+        assert!(region.write(chunk(2), &record(2, 3)).is_err());
+        assert!(region.clear(chunk(0), 3).is_err());
+        assert!(region.flush().is_err());
+        assert!(region.sync().is_err());
+        counted.set(counted.get() + 1);
+    }));
+    RegionFile::sync_shared(&region).unwrap();
+    drive.borrow_mut().meanwhile = None;
+    assert_eq!(syncs.get(), 2, "the chunk's sectors, then the header");
+    assert_eq!(
+        read_image_slots(&folder, drive.borrow().synced_bytes(), 3),
+        [(Some((0, 1)), 1), (Some((1, 2)), 2), (None, 0)]
+    );
+    // And it can be written again.
+    region
+        .lock()
+        .unwrap()
+        .write(chunk(2), &record(2, 3))
+        .unwrap();
+}
+
+/// The disk refuses a batch while a reader is in: until then it finds what the
+/// region was given, a chunk replaced and one cleared, and afterwards what the
+/// disk has, never a mix. The batch written again is stored.
+#[test]
+fn a_reader_during_a_failed_shared_sync_finds_the_batch_until_it_is_dropped() {
+    let folder = scratch_folder();
+    let (mut region, drive) = sim_region(&folder);
+    let chunk = |slot| position(ChunkPos::new(0, 0), slot);
+    let record = |slot, version| ChunkRecord {
+        compression: Compression::None,
+        compressed: tagged(slot, version, 5000),
+        timestamp: version,
+    };
+    let change = move |region: &mut RegionFile| {
+        region.write(chunk(0), &record(0, 2)).unwrap();
+        assert!(region.clear(chunk(1), 2).unwrap());
+    };
+    let found = move |region: &Mutex<RegionFile>| {
+        let mut region = region.try_lock().expect("locked while the disk works");
+        [0, 1].map(|slot| {
+            let record = region.read(chunk(slot)).unwrap();
+            record.as_ref().and_then(untag_record)
+        })
+    };
+    let (before, after) = ([Some((0, 1)), Some((1, 1))], [Some((0, 2)), None]);
+    region.write(chunk(0), &record(0, 1)).unwrap();
+    region.write(chunk(1), &record(1, 1)).unwrap();
+    region.sync().unwrap();
+    change(&mut region);
+    let region = Rc::new(Mutex::new(region));
+    let reads = Rc::new(std::cell::Cell::new(0));
+    let (shared, counted) = (region.clone(), reads.clone());
+    drive.borrow_mut().meanwhile = Some(Rc::new(move || {
+        assert_eq!(found(&shared), after);
+        counted.set(counted.get() + 1);
+    }));
+
+    // The sync's first operation: the sectors' sync.
+    let ops = drive.borrow().ops;
+    drive.borrow_mut().fail = Some(ops);
+    assert!(RegionFile::sync_shared(&region).is_err());
+    assert_eq!(reads.get(), 1);
+    assert_eq!(found(&region), before);
+
+    change(&mut region.lock().unwrap());
+    RegionFile::sync_shared(&region).unwrap();
+    drive.borrow_mut().meanwhile = None;
+    assert_eq!(found(&region), after);
+    assert_eq!(
+        read_image_slots(&folder, drive.borrow().synced_bytes(), 2),
+        [(Some((0, 2)), 2), (None, 2)]
+    );
 }
 
 /// A sync whose header reached the file but whose own sync failed: the
@@ -1457,4 +1569,210 @@ fn a_read_only_handle_reads_a_pending_header_without_taking_its_commit() {
         read_image_slots(&folder, synced, 3),
         [(Some((0, 3)), 3), (Some((1, 1)), 1), (Some((2, 1)), 1)]
     );
+}
+
+/// A damaged chunk's place reaches into a healthy one's: replacing the first must not give the second's sector away.
+#[test]
+fn replacing_a_chunk_leaves_a_sector_another_chunk_shares() {
+    let folder = scratch_folder();
+    let path = folder.join("r.0.0.mca");
+    let record = |byte: u8| ChunkRecord {
+        compression: Compression::None,
+        compressed: vec![byte; 100],
+        timestamp: 1,
+    };
+    let [damaged, healthy] = [0, 1].map(|x| ChunkPos::new(x, 0));
+    let mut region = RegionFile::open_writable(&path, true).unwrap();
+    region.write(damaged, &record(1)).unwrap();
+    region.write(healthy, &record(2)).unwrap();
+    region.sync().unwrap();
+    drop(region);
+    // The first chunk claims sectors 2 and 3; the second is in 3.
+    let mut bytes = fs::read(&path).unwrap();
+    assert_eq!(bytes[..8], [0, 0, 2, 1, 0, 0, 3, 1]);
+    bytes[3] = 2;
+    fs::write(&path, bytes).unwrap();
+
+    let mut region = RegionFile::open_writable(&path, false).unwrap();
+    region.write(damaged, &record(3)).unwrap();
+    region.sync().unwrap();
+    for x in 2..6 {
+        region
+            .write(ChunkPos::new(x, 0), &record(x as u8 + 2))
+            .unwrap();
+    }
+    region.sync().unwrap();
+    drop(region);
+    let mut region = RegionFile::open(&path).unwrap();
+    let read = |region: &mut RegionFile, x| region.read(ChunkPos::new(x, 0)).unwrap().unwrap();
+    assert_eq!(read(&mut region, 1).compressed, vec![2; 100]);
+    assert_eq!(read(&mut region, 0).compressed, vec![3; 100]);
+    for x in 2..6 {
+        assert_eq!(read(&mut region, x).compressed, vec![x as u8 + 2; 100]);
+    }
+    // The sector only the damaged chunk had is used again.
+    assert_eq!(region.offsets[2] >> 8, 2);
+}
+
+/// The folder is listed once instead of a removal tried for every inline
+/// chunk, and that leaves the folder as removing each would: files no stub
+/// names go, before and after the listing, other regions' files stay, and
+/// an `.mcc` this handle writes after it goes when its chunk is inline again.
+#[test]
+fn unused_externals_go_without_a_removal_for_every_chunk() {
+    let dir = scratch_folder();
+    let path = dir.join("r.-1.0.mca");
+    let region_position = ChunkPos::new(-1, 0);
+    let record = |fill: u8, len: usize| ChunkRecord {
+        compression: Compression::None,
+        compressed: vec![fill; len],
+        timestamp: u32::from(fill),
+    };
+    let externals = || {
+        let mut names: Vec<_> = fs::read_dir(&*dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.ends_with(".mcc"))
+            .collect();
+        names.sort();
+        names
+    };
+    // Left by a crash: before the listing, right after it, and the last slot.
+    let leftovers = [3, REMOVALS_BEFORE_LISTING as usize, 1023];
+    for i in leftovers {
+        fs::write(external_path(&dir, position(region_position, i)), b"old").unwrap();
+    }
+    for name in ["c.5.0.mcc", "c.x.0.mcc"] {
+        fs::write(dir.join(name), b"not this region's").unwrap();
+    }
+    let mut region = RegionFile::open_writable(&path, true).unwrap();
+    for batch in 0..16 {
+        for i in batch * 64..(batch + 1) * 64 {
+            region
+                .write(position(region_position, i), &record(1, 10))
+                .unwrap();
+        }
+        region.sync().unwrap();
+    }
+    assert_eq!(externals(), ["c.5.0.mcc", "c.x.0.mcc"]);
+    // The first ones, the listing, and the two leftovers it found.
+    assert_eq!(region.removals_tried, REMOVALS_BEFORE_LISTING + 3);
+
+    let chunk = position(region_position, 500);
+    region.write(chunk, &record(2, 256 * SECTOR)).unwrap();
+    region.sync().unwrap();
+    assert!(external_path(&dir, chunk).exists());
+    region.write(chunk, &record(3, 10)).unwrap();
+    region.sync().unwrap();
+    assert!(!external_path(&dir, chunk).exists());
+    // Written oversized and inline in one batch, then oversized and cleared.
+    region.write(chunk, &record(4, 256 * SECTOR)).unwrap();
+    region.write(chunk, &record(5, 10)).unwrap();
+    region.sync().unwrap();
+    assert!(!external_path(&dir, chunk).exists());
+    region.write(chunk, &record(6, 256 * SECTOR)).unwrap();
+    region.sync().unwrap();
+    region.clear(chunk, 7).unwrap();
+    region.sync().unwrap();
+    assert_eq!(externals(), ["c.5.0.mcc", "c.x.0.mcc"]);
+    drop(region);
+}
+
+/// The slots a folder listing clears: any file name `remove_file` could match
+/// counts as there, whatever its case or kind.
+#[test]
+fn a_folder_listing_clears_only_slots_without_an_mcc() {
+    let dir = scratch_folder();
+    fs::write(dir.join("c.0.0.mcc"), b"").unwrap();
+    fs::write(dir.join("C.31.1.MCC"), b"").unwrap();
+    fs::create_dir(dir.join("c.31.31.mcc")).unwrap();
+    for other in ["c.32.0.mcc", "c.-1.0.mcc", ".c.2.0.mcc.tmp", "r.0.0.mca"] {
+        fs::write(dir.join(other), b"").unwrap();
+    }
+    let absent = slots_without_external(&dir, ChunkPos::new(0, 0)).unwrap();
+    let there: Vec<usize> = (0..1024)
+        .filter(|i| absent[i / 64] & (1u64 << (i % 64)) == 0)
+        .collect();
+    assert_eq!(there, [0, 63, 1023]);
+    assert!(slots_without_external(&dir.join("gone"), ChunkPos::new(0, 0)).is_err());
+}
+
+/// [`HeldChunks`] follows the header in memory through writes, a batch dropped
+/// by a failed sync, and a reopened file; a cleared chunk counts as held until
+/// the clear is in the file.
+#[test]
+fn held_chunks_follow_the_header_in_memory() {
+    let folder = scratch_folder();
+    let (mut region, drive) = sim_region(&folder);
+    let held = region.held_chunks();
+    let check = |region: &RegionFile, want: &[usize]| {
+        let found: Vec<usize> = (0..1024)
+            .filter(|&i| held.holds(position(region.position, i)))
+            .collect();
+        assert_eq!(found, want);
+        assert!((0..1024).all(|i| region.offsets[i] == 0 || found.contains(&i)));
+    };
+    check(&region, &[]);
+    for i in [0, 63, 64, 1023] {
+        region
+            .write(
+                position(region.position, i),
+                &slot_0(Compression::None, 1, i == 64),
+            )
+            .unwrap();
+    }
+    check(&region, &[0, 63, 64, 1023]);
+    region.sync().unwrap();
+    region.clear(position(region.position, 63), 2).unwrap();
+    region
+        .write(
+            position(region.position, 5),
+            &slot_0(Compression::None, 2, false),
+        )
+        .unwrap();
+    check(&region, &[0, 5, 63, 64, 1023]);
+    // The sectors can't be synced: the batch is dropped.
+    let next = drive.borrow().ops;
+    drive.borrow_mut().fail = Some(next);
+    assert!(region.sync().is_err());
+    check(&region, &[0, 63, 64, 1023]);
+    region.clear(position(region.position, 64), 3).unwrap();
+    check(&region, &[0, 63, 64, 1023]);
+    region.sync().unwrap();
+    check(&region, &[0, 63, 1023]);
+
+    let disk = Disk::Sim(sim::Handle::new(drive.clone()));
+    let reopened = RegionFile::from_file(folder.join("r.0.0.mca"), disk, false).unwrap();
+    let held = reopened.held_chunks();
+    for i in 0..1024 {
+        assert_eq!(
+            held.holds(position(region.position, i)),
+            [0, 63, 1023].contains(&i),
+            "slot {i}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_external_metadata_error_is_not_a_missing_record() {
+    let dir = scratch_folder();
+    let path = dir.join("r.0.0.mca");
+    let (chunk, mcc) = (ChunkPos::new(3, 4), dir.join("c.3.4.mcc"));
+    let mut region = RegionFile::open_writable(&path, true).unwrap();
+    region
+        .write(
+            chunk,
+            &ChunkRecord {
+                compression: Compression::None,
+                compressed: vec![7; 256 * SECTOR],
+                timestamp: 7,
+            },
+        )
+        .unwrap();
+    region.sync().unwrap();
+    fs::remove_file(&mcc).unwrap();
+    assert!(region.read(chunk).unwrap().is_none());
+    std::os::unix::fs::symlink(&mcc, &mcc).unwrap();
+    assert!(region.read(chunk).is_err());
 }

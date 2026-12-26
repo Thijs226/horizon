@@ -280,8 +280,8 @@ impl Game<'_> {
     /// `Entity.setPortalCooldown`: writes the value `entity_portal_cooldown`
     /// reads, where that read keeps it — the level's portal state for the
     /// kinds its portal walk carries (mobs, items, experience orbs, boats,
-    /// minecarts, primed TNT, fireworks, tridents, arrows and the thrown
-    /// items and fireballs a chunk saves). Server-only; a negative value or a
+    /// minecarts, primed TNT, fireworks, tridents, arrows and the other
+    /// projectiles a chunk saves). Server-only; a negative value or a
     /// client-side write is refused. A positive value blocks portal entry on
     /// the next tick (and is refilled while the entity stands in a portal);
     /// 0 lets it enter at once. The write refuses a player, an acting guest,
@@ -585,7 +585,7 @@ impl Game<'_> {
             .general
             .rows
             .iter_mut()
-            .find(|row| row.id == id)
+            .find(|row| row.id == id && !row.is_collidable())
             .is_some_and(|row| {
                 row.dimensions_override = Some((width, height));
                 true
@@ -615,6 +615,22 @@ impl Game<'_> {
             .find(|row| row.id == id)
             .is_some_and(|row| {
                 row.render_bounds_override = bounds;
+                true
+            })
+    }
+
+    /// Sets whether a declared general entity is pickable by the player crosshair (`Entity.isPickable`).
+    pub(super) fn entity_set_pickable(&mut self, entity: EntityRef, pickable: bool) -> bool {
+        let Some(Target::General(id)) = self.native_entity_target(entity) else {
+            return false;
+        };
+        self.resident_entities
+            .general
+            .rows
+            .iter_mut()
+            .find(|row| row.id == id)
+            .is_some_and(|row| {
+                row.pickable_override = Some(pickable);
                 true
             })
     }
@@ -858,7 +874,6 @@ impl Game<'_> {
     }
 }
 
-
 fn world_push_reaction_to_api(
     reaction: horizon_world::level::data::PushReaction,
 ) -> mod_api::PushReaction {
@@ -1009,11 +1024,11 @@ mod tests {
             }))
             .unwrap();
             // A player AddEntity is refused until player info registers its
-            // UUID in the roster (`tab_players`).
+            // UUID in the roster (`tab_players`), and with the client's own (42).
             game.handle_packet(C::PlayerInfoUpdate(play::PlayerInfoUpdate {
                 actions: 1,
                 entries: vec![play::PlayerInfo {
-                    uuid: 42,
+                    uuid: 44,
                     name: Some("Remote".into()),
                     listed: Some(false),
                     ..Default::default()
@@ -1022,7 +1037,7 @@ mod tests {
             .unwrap();
             game.handle_packet(C::AddEntity(play::AddEntity {
                 id: 42,
-                uuid: 42,
+                uuid: 44,
                 kind: player_kind,
                 position: [2.0, 64.0, 1.0],
                 velocity: [0.0, 0.0, 0.0],
@@ -1479,6 +1494,12 @@ mod tests {
             let arrow = game.creatures.projectiles[0].id;
             game.add_projectile(Projectile::new(ProjectileKind::Snowball, Vec3::ZERO, None));
             let snowball = game.creatures.projectiles[1].id;
+            game.add_projectile(Projectile::new(
+                ProjectileKind::WindCharge,
+                Vec3::ZERO,
+                None,
+            ));
+            let charge = game.creatures.projectiles[2].id;
             game.rockets
                 .push(Rocket::remote(44, Vec3::ZERO, Vec3::ZERO));
             game.tridents
@@ -1493,6 +1514,7 @@ mod tests {
                 (tnt, 300),
                 (arrow, 2),
                 (snowball, 2),
+                (charge, 2),
                 (44, 2),
                 (45, 2),
             ] {
@@ -1511,7 +1533,7 @@ mod tests {
                 .unwrap();
             game.next_entity += 1;
             let falling = game.next_entity;
-            game.falling.push(FallingBlock {
+            game.falling.push(Box::new(FallingBlock {
                 on_ground: false,
                 support: Default::default(),
                 attachment_lifetime: Default::default(),
@@ -1532,24 +1554,18 @@ mod tests {
                 drop_item: false,
                 fall_distance: 0.0,
                 stuck: Vec3::ZERO,
-                damage: horizon_client::falling_block::Damage::falling("minecraft:sand"),
+                touched_water: false,
+                damage: horizon_client::falling_block::Damage::falling(false, false),
                 saved: None,
                 size_answer: None,
-            });
+            }));
             let falling = game.entity(falling).unwrap();
             assert_eq!(falling.portal_cooldown(game), Some(25));
 
-            // No portal cooldown: an armor stand, a wind charge, a stale handle, a parked level.
+            // No portal cooldown: an armor stand, a stale handle, a parked level.
             game.armor_stands.push(ArmorStand::new(46, Vec3::ZERO, 0.0));
             let stand = game.entity(46).unwrap();
             assert_eq!(stand.portal_cooldown(game), None);
-            game.add_projectile(Projectile::new(
-                ProjectileKind::WindCharge,
-                Vec3::ZERO,
-                None,
-            ));
-            let charge = game.entity(game.creatures.projectiles[2].id).unwrap();
-            assert_eq!(charge.portal_cooldown(game), None);
             let stale = EntityRef::new(WorldEpoch::new(mob.epoch().get() + 1), mob.id());
             assert_eq!(stale.portal_cooldown(game), None);
             game.enter_level(Dim::Nether).unwrap();
@@ -1692,7 +1708,7 @@ mod tests {
                 .unwrap();
             game.next_entity += 1;
             let id = game.next_entity;
-            game.falling.push(FallingBlock {
+            game.falling.push(Box::new(FallingBlock {
                 on_ground: false,
                 support: Default::default(),
                 attachment_lifetime: Default::default(),
@@ -1713,10 +1729,11 @@ mod tests {
                 drop_item: false,
                 fall_distance: 0.0,
                 stuck: Vec3::ZERO,
-                damage: horizon_client::falling_block::Damage::falling("minecraft:sand"),
+                touched_water: false,
+                damage: horizon_client::falling_block::Damage::falling(false, false),
                 saved: None,
                 size_answer: None,
-            });
+            }));
             let falling = game.entity(id).unwrap();
             assert!(!falling.set_portal_cooldown(game, 40));
             assert_eq!(
@@ -1808,14 +1825,12 @@ mod tests {
         use horizon_core::geometry::Vec3;
 
         with_game(|game| {
-            game.add_projectile(Projectile::new(
-                ProjectileKind::WindCharge,
-                Vec3::ZERO,
-                None,
-            ));
-            let charge = game.entity(game.creatures.projectiles[0].id).unwrap();
-            assert!(!charge.set_portal_cooldown(game, 40));
-            assert_eq!(charge.portal_cooldown(game), None);
+            // A drowned's trident: no chunk saves it and no portal sends it on.
+            let kind = ProjectileKind::Trident { critical: false };
+            game.add_projectile(Projectile::new(kind, Vec3::ZERO, None));
+            let trident = game.entity(game.creatures.projectiles[0].id).unwrap();
+            assert!(!trident.set_portal_cooldown(game, 40));
+            assert_eq!(trident.portal_cooldown(game), None);
         });
     }
 
@@ -2396,15 +2411,18 @@ mod tests {
                 );
                 assert_eq!(cloud.is_hanging(game), Some(false));
 
-                assert!(game.spawn_entity_from_nbt(
-                    horizon_client::entity_nbt::ominous_item_spawner_to_nbt(
-                        &horizon_client::items::ItemStack::new("minecraft:air", 1),
-                        Vec3::new(7.0, 64.0, 1.0),
-                        0,
-                        [7, 6, 5, 4],
-                        None,
+                assert!(
+                    game.spawn_entity_from_nbt(
+                        horizon_client::entity_nbt::ominous_item_spawner_to_nbt(
+                            &horizon_client::items::ItemStack::new("minecraft:air", 1),
+                            Vec3::new(7.0, 64.0, 1.0),
+                            0,
+                            [7, 6, 5, 4],
+                            None,
+                        )
                     )
-                ).is_some());
+                    .is_some()
+                );
                 let spawner = game.entity(game.ominous_spawners[0].id).unwrap();
                 assert_eq!(
                     spawner.piston_push_reaction(game),
@@ -2453,7 +2471,7 @@ mod tests {
                         },
                         passengers: Vec::new(),
                     };
-                    game.load_general_tree(record.to_tag(), None).unwrap();
+                    game.load_general_tree(record.to_tag(), &mut None).unwrap();
                     game.resident_entities.general.rows.last().unwrap().id
                 };
                 let pushable_id = load_row(game, "testmod:pushable", [1, 2, 3, 4]);
@@ -2496,12 +2514,13 @@ mod detonate_tests {
     fn entity_detonate_explodes_primed_tnt_and_refuses_a_zombie() {
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
+            let id = game.take_entity_id();
             game.tnts.push(super::super::tnt::PrimedTnt {
                 ticks: 0,
                 attachment_lifetime: Default::default(),
                 rotation: [0.0, 0.0],
                 join: Default::default(),
-                id: 0,
+                id,
                 position: Vec3::ZERO,
                 previous: Vec3::ZERO,
                 velocity: Vec3::ZERO,
@@ -2550,12 +2569,13 @@ mod fuse_tests {
     fn entity_set_fuse_writes_primed_tnt_and_refuses_a_negative_count() {
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
+            let id = game.take_entity_id();
             game.tnts.push(super::super::tnt::PrimedTnt {
                 ticks: 0,
                 attachment_lifetime: Default::default(),
                 rotation: [0.0, 0.0],
                 join: Default::default(),
-                id: 0,
+                id,
                 position: Vec3::ZERO,
                 previous: Vec3::ZERO,
                 velocity: Vec3::ZERO,

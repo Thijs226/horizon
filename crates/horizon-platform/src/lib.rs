@@ -22,6 +22,8 @@ pub use horizon_core::version;
 
 /// The player's "no AI" switch, which the launcher, the game and their agent tools share.
 pub use horizon_core::no_ai;
+/// The staged save shared by the game and its tools for whole settings text files.
+pub use horizon_core::settings_file;
 
 /// The prepared folder's file of files (`prepared_files::FILE_NAME`).
 pub use horizon_core::prepared_files;
@@ -45,8 +47,8 @@ pub mod protocol {
     /// codecs, packets, ids, connection framing, encryption and the account-service hash; and the
     /// places a play packet names, for a mod's `connection::ClientboundRewriter`.
     pub use horizon_protocol::{
-        Error, PROTOCOL_VERSION, buf, connection, crypto, ids, login_client, login_server, packets,
-        places, rsa,
+        Error, PROTOCOL_VERSION, adapter, buf, connection, crypto, ids, login_client, login_server,
+        packets, places, rsa,
     };
     pub use horizon_protocol::{resolve_server_addresses, server_redirect, server_status};
 }
@@ -155,6 +157,11 @@ pub use horizon_mod_package as mod_package;
 /// Links supplied by installed products for their built-in mod entries.
 pub mod mod_links {
     pub use horizon_hooks::mod_links::{Links, register};
+}
+
+/// Source-agnostic in-game resource pack browser (`horizon_hooks::pack_browser`).
+pub mod pack_browser {
+    pub use horizon_hooks::pack_browser::{DownloadedPack, Filter, Hit, Provider, register};
 }
 
 /// Establish the executable stack policy before starting the game or supervisor.

@@ -13,13 +13,14 @@ import subprocess
 import sys
 from pathlib import Path
 
-# The repository root, appended so a script run finds `tools` without shadowing anything already importable.
-sys.path.append(str(Path(__file__).resolve().parents[1]))
+ROOT = Path(__file__).resolve().parents[1]
+# Append the repository root without shadowing anything already importable.
+sys.path.append(str(ROOT))
 from tools.ci import rust_changes, test_scope  # noqa: E402
 
 
 def git(*arguments):
-    return subprocess.check_output(["git", *arguments]).decode("utf-8")
+    return subprocess.check_output(["git", *arguments], cwd=ROOT).decode("utf-8")
 
 
 def local_changes(base):
@@ -64,15 +65,18 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="print the commands without running them")
     args = parser.parse_args()
     merge_base, paths = local_changes(args.base)
-    if not rust_changes.needs_rust(paths):
+    if not rust_changes.needs_rust(paths) and not any(
+        test_scope.reading_packages(path, test_scope.READERS)
+        for path in paths if test_scope.is_documentation(path)
+    ):
         print("No Rust change: nothing to check.")
         return 0
-    commands, why = plan(test_scope.Workspace(test_scope.cargo_metadata()), paths)
+    commands, why = plan(test_scope.Workspace(test_scope.cargo_metadata(cwd=ROOT)), paths)
     print(f"{len(paths)} files changed since {merge_base[:9]}")
     print("\n".join(why))
     for command in commands:
         print("$ " + shlex.join(command))
-        if not args.dry_run and subprocess.run(command).returncode:
+        if not args.dry_run and subprocess.run(command, cwd=ROOT).returncode:
             print("FAILED: " + shlex.join(command))
             return 1
     return 0

@@ -15,15 +15,15 @@ pub(crate) struct MenuBookDeclaration {
 /// The type stays visible across targets; registration is native-only (`#[cfg(not(target_arch = "wasm32"))]`),
 /// and backing `PlaceProvider` mutations must be journaled in `Transaction` to support rollback/retry.
 pub trait InventorySlot: Send + Sync + 'static {
-    /// Returns the registered `PlaceProvider` name and per-player key for `player`, or `None` when
-    /// unavailable (hiding the slot). Called during server ticks/syncs, so keep resolution cheap
+    /// The [`ItemPlace::Mod`](crate::ItemPlace::Mod) place holding `player`'s stack, keyed per
+    /// player, or `None` when unavailable (hiding the slot). Called during server ticks/syncs, so keep resolution cheap
     /// and player-scoped rather than using a fixed shared key. Change the key whenever its
     /// physical storage changes unless `provenance_place` exposes that change.
     fn place(
         &self,
         host: &mut dyn crate::ServerHost,
         player: crate::PlayerRef,
-    ) -> Option<(&'static str, u64)>;
+    ) -> Option<crate::ModPlace>;
     /// The concrete player-inventory or block-entity place holding this slot's stack.
     /// When provenance tracking is active, clicks are refused unless this resolves to the same
     /// stack as `place`. The block must be in the player's current level; other places are not
@@ -37,7 +37,7 @@ pub trait InventorySlot: Send + Sync + 'static {
         None
     }
     /// Whether `stack` may be placed into this slot (`count` is `1` for right-click single-item
-    /// placement, or the full cursor count for left-click placement/merge/swap).
+    /// placement, or the full count for left-click placement/merge/swap and for a shift-click).
     fn may_place(
         &self,
         host: &dyn crate::Host,
@@ -81,6 +81,48 @@ impl InventorySlotDefinition {
         self
     }
 }
+
+/// Most inventory slots all mods together may register.
+pub const MAX_INVENTORY_SLOTS: usize = 64;
+
+/// Why `MenusRegistrar::inventory_slot` refused a slot.
+// no wire: only native mods register inventory slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum InventorySlotRefusal {
+    /// Only native mods register inventory slots.
+    NotNative,
+    /// Registration is over.
+    Frozen,
+    /// The id is not a `namespace:path` of at most 256 bytes.
+    BadId,
+    /// The id's namespace belongs to another mod or the game.
+    NotOwned,
+    /// A slot with this id is registered already.
+    Duplicate,
+    /// [`MAX_INVENTORY_SLOTS`] slots are registered already.
+    TooMany,
+    /// The empty-slot sprite is not a `namespace:path` of at most 256 bytes.
+    BadSprite,
+}
+
+impl std::fmt::Display for InventorySlotRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotNative => "inventory slots require a native mod",
+            Self::Frozen => "registration is over",
+            Self::BadId => "the id must be a namespace:path of at most 256 bytes",
+            Self::NotOwned => "the id's namespace must be the registering mod's own",
+            Self::Duplicate => "a slot with this id is registered already",
+            Self::TooMany => "too many inventory slots",
+            Self::BadSprite => {
+                "the empty-slot sprite must be a namespace:path of at most 256 bytes"
+            }
+        })
+    }
+}
+
+impl std::error::Error for InventorySlotRefusal {}
 
 // no wire: registration contains native behavior and the owning mod index.
 #[derive(Clone)]
@@ -137,9 +179,14 @@ impl dyn Registrar + '_ {
 
 /// Registrar operations for menus.
 pub trait MenusRegistrar {
-    /// Not on wasm: register an inventory slot under an ID owned by this mod.
+    /// Not on wasm: register an inventory slot under an ID owned by this mod. A refused slot
+    /// refuses the mod's installation, even when the caller ignores the error.
     #[cfg(not(target_arch = "wasm32"))]
-    fn inventory_slot(&mut self, id: &str, slot: InventorySlotDefinition) -> Result<(), String>;
+    fn inventory_slot(
+        &mut self,
+        id: &str,
+        slot: InventorySlotDefinition,
+    ) -> Result<(), InventorySlotRefusal>;
 
     /// Declare this menu's book, authoritative recipe type and destination roles.
     /// The menu remains content-owned; loading checks these roles against its
@@ -158,6 +205,11 @@ pub trait MenusRegistrar {
         layout: crate::RecipeBookLayout,
         screen: crate::Screen,
     ) -> Result<(), String>;
+    /// Declare what the screens of this mod's menu type `menu` show beside their
+    /// [`crate::Screen`]: empty-slot icons and the player's equipment slots. It holds for the
+    /// menu's block screens, `menu_screen` and its recipe book's screen alike. A menu another mod
+    /// or the game owns, a second declaration or a position that isn't finite refuses the mod.
+    fn menu_screen_extras(&mut self, menu: &str, extras: crate::ScreenExtras);
     /// Attach `part`, of kind `kind`, to the mod menu type `menu`.
     fn attach_menu_part(&mut self, menu: &str, kind: &'static str, part: Arc<dyn MenuPart>);
 }

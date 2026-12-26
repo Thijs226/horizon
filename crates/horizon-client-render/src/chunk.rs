@@ -1,8 +1,10 @@
 //! Resident client chunk storage. Sections are reference-counted so worker
 //! threads can mesh and light immutable snapshots while the game thread edits
 //! (copy-on-write through `Arc::make_mut`).
+use horizon_client_core::block_entity_nbt::WAITING_LOOT;
 use horizon_core::nbt::{Compound, Tag};
 use horizon_core::paletted::{Kind, PalettedContainer, Strategy};
+use horizon_simd::prefetch::prefetch_read;
 use horizon_world::registry::BlockStateId;
 use std::sync::atomic::{AtomicI16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -566,7 +568,7 @@ pub fn share_uniform(sections: &mut [Arc<Section>]) {
 /// that changes, or the reverse below ground. A kind that varies is kept as
 /// a palette of rows ([`NibbleRows`]): a fifth of a `DataLayer` on average,
 /// read without decompressing.
-#[derive(Clone)]
+#[derive(Clone, Hash)]
 pub enum Light {
     Uniform(u8),
     /// Sky light per block, and one block light.
@@ -577,7 +579,7 @@ pub enum Light {
     Full(Box<FullLight>),
 }
 /// Both kinds of light of a section, per block.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug, Hash)]
 pub struct FullLight {
     pub sky: NibbleRows,
     pub block: NibbleRows,
@@ -1031,6 +1033,26 @@ impl ColumnCensus {
             + self.column_bytes
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EntityRead {
+    Ready,
+    Unreadable,
+    Damaged,
+}
+
+/// The steps of [`Chunk::prefetch_blocks`], in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockPrefetch {
+    /// The chunk's own fields.
+    Record,
+    /// The section list and the surface heights.
+    Lists,
+    /// The block storage of the sections up to the surface.
+    Sections,
+    /// Those sections' palettes.
+    Palettes,
+}
+
 #[derive(Clone)]
 pub struct Chunk {
     pub x: i32,
@@ -1061,6 +1083,9 @@ pub struct Chunk {
     /// Finished from a proto chunk just now, in any kind of world, not read
     /// from a save (`ChunkEvent.Load`'s `isNewChunk`).
     pub generated: bool,
+    /// Of a generated chunk, how many of `entities` its generation placed: they come first, then
+    /// the ones the save held for it.
+    pub generated_entities: usize,
     /// Block entities read from a save, moved into the world on arrival.
     pub block_entities: Vec<((i32, i32, i32), block_entity::BlockEntity)>,
     /// On a save snapshot, the store revision each of `block_entities` had
@@ -1075,6 +1100,9 @@ pub struct Chunk {
     pub saved: Option<Arc<ChunkExtras>>,
     /// Validated container limits, rebuilt on chunk admission and extras writes.
     pub container_stack_limits: std::collections::HashMap<(i32, i32, i32), u32>,
+    /// The entity record read with this column. A speculative read belongs
+    /// only to its result until the streamer accepts it.
+    pub entity_read: EntityRead,
     /// Entities read from a save (vanilla entity NBT), spawned on arrival.
     pub entities: Vec<horizon_core::nbt::Tag>,
     /// Structure starts reaching into this chunk (`structures.References`):
@@ -1205,6 +1233,8 @@ impl Chunk {
             light_loaded: false,
             fresh: false,
             generated: false,
+            generated_entities: 0,
+            entity_read: EntityRead::Ready,
             block_entities: Vec::new(),
             block_entity_revisions: Vec::new(),
             block_names: Vec::new(),
@@ -1291,6 +1321,50 @@ impl Chunk {
             Some(section) => section.get(index(x, y, z)),
             None => 0,
         }
+    }
+    /// Starts loading what a block read at a random height below the surface goes through. Each
+    /// stage reads what the one before it loads, so call them in order, some work apart.
+    #[inline]
+    pub fn prefetch_blocks(&self, stage: BlockPrefetch) {
+        match stage {
+            BlockPrefetch::Record => {
+                prefetch_read(&self.min_y);
+                prefetch_read(&self.sections);
+                prefetch_read(&self.surface);
+            }
+            BlockPrefetch::Lists => {
+                prefetch_read(self.sections.as_slice());
+                if self.surface.uniform.load(Ordering::Relaxed) == 0
+                    && let Some(heights) = self.surface.heights.get()
+                {
+                    prefetch_read(&**heights);
+                }
+            }
+            BlockPrefetch::Sections => {
+                for section in self.sections_below_surface() {
+                    prefetch_read(&section.blocks);
+                }
+            }
+            BlockPrefetch::Palettes => {
+                for section in self.sections_below_surface() {
+                    section.blocks.prefetch_palette();
+                }
+            }
+        }
+    }
+    /// The sections up to about the surface: one column's height stands for the chunk's, and
+    /// a map not built yet for none. Only a guess at what to prefetch.
+    fn sections_below_surface(&self) -> &[Arc<Section>] {
+        let uniform = self.surface.uniform.load(Ordering::Relaxed);
+        let top = if uniform != 0 {
+            i32::from(uniform as u16 as i16)
+        } else if let Some(heights) = self.surface.heights.get() {
+            i32::from(heights[0].load(Ordering::Relaxed))
+        } else {
+            return &[];
+        };
+        let count = (top.saturating_sub(self.min_y).max(0) >> 4) as usize + 1;
+        &self.sections[..count.min(self.sections.len())]
     }
     /// The block storage of the section holding `y`, with its section number.
     #[inline]
@@ -1628,11 +1702,7 @@ impl Chunk {
     /// Adds this column's heap bytes to `census` by what holds them. A
     /// section shared with another column (`share_uniform`, or a copy not yet
     /// written to) counts once: `seen` holds the sections counted so far.
-    pub fn census(
-        &self,
-        census: &mut ColumnCensus,
-        seen: &mut crate::fast_hash::FxHashSet<*const Section>,
-    ) {
+    pub fn census(&self, census: &mut ColumnCensus, seen: &mut crate::fast_hash::FxHashSet<usize>) {
         census.columns += 1;
         census.sections += self.sections.len();
         census.column_bytes += std::mem::size_of::<Self>()
@@ -1644,7 +1714,7 @@ impl Chunk {
             + usize::from(self.sky_sources.is_some()))
             * std::mem::size_of::<[i16; 256]>();
         for section in &self.sections {
-            if !seen.insert(Arc::as_ptr(section)) {
+            if !seen.insert(Arc::as_ptr(section) as usize) {
                 continue;
             }
             census.unique_sections += 1;
@@ -1710,9 +1780,26 @@ impl Chunk {
     /// Whether the column holds a biome per block (from a 26.4 server) rather than per quart cell:
     /// its biomes are read as they are, with no zoom.
     pub fn block_biomes(&self) -> bool {
+        self.block_biomes_at_y(self.min_y)
+    }
+    /// Whether the section sampled at `y` stores a biome per block.
+    pub fn block_biomes_at_y(&self, y: i32) -> bool {
+        let index = (y.saturating_sub(self.min_y).max(0) >> 4) as usize;
         self.sections
-            .first()
+            .get(index)
+            .or_else(|| self.sections.last())
             .is_some_and(|s| s.biomes.strategy().kind == horizon_core::paletted::Kind::BlockBiomes)
+    }
+    /// Sets one block's biome. Expand an older quart palette before the first block edit.
+    pub fn set_biome_block(&mut self, x: i32, y: i32, z: i32, biome: u16) {
+        let y = y - self.min_y;
+        let section = Arc::make_mut(&mut self.sections[(y >> 4) as usize]);
+        if section.biomes.strategy().kind != horizon_core::paletted::Kind::BlockBiomes {
+            let values: [u32; 4096] = std::array::from_fn(|i| section.biome_at_block(i));
+            section.biomes = PalettedContainer::from_values(BLOCK_BIOME_STRATEGY, &values);
+        }
+        let index = (y & 15) << 8 | (z & 15) << 4 | (x & 15);
+        section.biomes.set(index as usize, u32::from(biome));
     }
     /// Sets the biome of one quart cell (`qy` counts from the column's bottom).
     /// A column holding a biome per block takes it in each of the cell's 64 blocks.
@@ -1782,6 +1869,13 @@ pub struct PendingContainerLoot {
 impl PendingContainerLoot {
     /// Keep the original tags, including an absent or explicitly zero seed.
     pub fn from_tag(tag: &Tag) -> Option<Self> {
+        Self::read(tag).or_else(|| Self::read(tag.get(WAITING_LOOT)?))
+    }
+    /// Whether `tag` has a table and so no items to read (`tryLoadLootTable`).
+    pub fn hides_items(tag: &Tag) -> bool {
+        Self::read(tag).is_some()
+    }
+    fn read(tag: &Tag) -> Option<Self> {
         let table = tag.get("LootTable")?;
         let Tag::String(id) = table else { return None };
         horizon_client_core::identifier::normalize_id(&id.to_string_lossy())?;
@@ -1818,6 +1912,19 @@ impl PendingContainerLoot {
             map.insert("LootTableSeed".into(), seed.clone());
         }
         map.remove(&"Items".into());
+    }
+    /// The metadata of a container that got items while its table was missing. Both stay: the
+    /// roll fills the free slots once the table is back.
+    pub fn write_beside_items(&self, map: &mut Compound) {
+        let mut own = Compound::new();
+        self.write_tags(&mut own);
+        map.insert(WAITING_LOOT.into(), Tag::Compound(own));
+    }
+    /// Takes the metadata out of a container's saved tag, in either form.
+    pub fn clear_tags(map: &mut Compound) {
+        for key in ["LootTable", "LootTableSeed", WAITING_LOOT] {
+            map.remove(&key.into());
+        }
     }
 }
 
@@ -2424,6 +2531,19 @@ mod tests {
         assert_eq!(chunk.light(0, -65, 0), 0);
         chunk.set_biome_cell(0, 130 * 4 + 3, 0, 9);
         assert_eq!(chunk.biome(0, 5000, 0), 9);
+    }
+
+    #[test]
+    fn editing_one_block_preserves_neighbouring_legacy_biomes() {
+        let mut chunk = Chunk::with_layout(-1, 0, ColumnLayout::new(-16, 32).unwrap());
+        chunk.set_biome_cell(3, 4, 0, 7);
+
+        chunk.set_biome_block(-3, 1, 2, 9);
+
+        assert_eq!(chunk.biome(-3, 1, 2), 9);
+        assert_eq!(chunk.biome(-2, 1, 2), 7);
+        assert_eq!(chunk.biome(-5, 1, 2), 0);
+        assert_eq!(chunk.biome(-3, -1, 2), 0);
     }
 
     #[cfg(test)]

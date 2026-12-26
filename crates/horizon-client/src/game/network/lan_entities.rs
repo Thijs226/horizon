@@ -718,6 +718,14 @@ fn general_row_meta(
     if row.custom_name_visible {
         meta.push((3, serializer::BOOLEAN, Value::Bool(true)));
     }
+    // An override is never taken back, so it needs no default.
+    if let Some(pickable) = row.pickable_override {
+        meta.push((
+            horizon_protocol::general_entity::PICKABLE_DATA,
+            serializer::BOOLEAN,
+            Value::Bool(pickable),
+        ));
+    }
     defaults.push((2, serializer::OPTIONAL_COMPONENT, Value::OptText(None)));
     defaults.push((3, serializer::BOOLEAN, Value::Bool(false)));
 }
@@ -883,7 +891,7 @@ impl Game<'_> {
 
     /// Primed TNT, falling blocks, projectiles, tridents, firework rockets and
     /// end crystals, as guests track them.
-    fn lan_projectile_states(&mut self, out: &mut States, after: u32) {
+    pub(super) fn lan_projectile_states(&mut self, out: &mut States, after: u32) {
         // Cloud particles resolve against the game (block sprite/state, item
         // layers); do it before the host borrow below is taken.
         let cloud_particles: Vec<(
@@ -1257,7 +1265,7 @@ impl Game<'_> {
             e.defaults
                 .push((9, serializer::BOOLEAN, Value::Bool(false)));
         }
-        out.extend(self.lan_dragon_state());
+        out.extend(self.lan_dragon_states(after));
     }
 }
 
@@ -1424,6 +1432,7 @@ mod interaction_meta_tests {
             age: 0,
             dimensions_override: None,
             render_bounds_override: None,
+            pickable_override: None,
             fall_distance: 0.0,
             payload_version: 1,
             payload_bytes: Vec::new(),

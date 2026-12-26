@@ -1346,7 +1346,7 @@ pub fn main() -> horizon_client::Result<()> {
                     nearest_player: player.as_ref().filter(|p| !p.spectator).map(|p| p.position),
                     others: $snapshot,
                     live_mobs: None,
-                    dragon: None,
+                    dragons: Vec::new(),
                     armor_stands: &[],
                     leash_boats: &[],
                     who_lookup: None,
@@ -1358,6 +1358,7 @@ pub fn main() -> horizon_client::Result<()> {
                     village: None,
                     species_slots: None,
                     others_solid: None,
+                    solid_entities: &[],
                     daylight: (world.day_time.rem_euclid(24000)) < 12000,
                     monsters_burn: !(12542..23460).contains(&world.day_time.rem_euclid(24000)),
                     entity_tags: None,
@@ -1607,6 +1608,7 @@ pub fn main() -> horizon_client::Result<()> {
                             target,
                             amount,
                             source,
+                            ..
                         } => (Some((target, amount, source)), false),
                         // IronGolem.doHurtTarget: thrown up only if the hit landed.
                         MobEvent::IronGolemHit {

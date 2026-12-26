@@ -188,6 +188,8 @@ mod tests {
     #[ignore = "daily"]
     fn the_win_screen_ticks_the_music_and_sound_managers() {
         crate::game::native_entity_refs::tests::with_client_game(|game| {
+            // Without an output device the engine plays nothing until it counts as loaded.
+            game.audio.engine.loaded = true;
             let ticked = game.audio.engine.tick_count();
             game.tick_win_screen().unwrap();
             assert_eq!(

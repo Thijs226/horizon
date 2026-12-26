@@ -5,6 +5,7 @@ pub(crate) mod block_state_definition;
 // hidden: a module of game-side types; mods use their re-exports
 #[doc(hidden)]
 pub mod camera;
+pub(crate) mod camera_overlay;
 pub(crate) mod client_folder;
 pub(crate) mod client_reload;
 pub(crate) mod client_session;
@@ -14,6 +15,7 @@ pub(crate) mod closing_save;
 pub mod contextual_bar;
 pub(crate) mod cursor_shape;
 pub(crate) mod debug_entries;
+pub(crate) mod drawn_text;
 pub(crate) mod dynamic_texture;
 pub(crate) mod entity_layers;
 pub(crate) mod entity_renderers;
@@ -60,6 +62,7 @@ pub(crate) mod model_loader;
 #[doc(hidden)]
 pub mod music;
 pub(crate) mod narration;
+pub(crate) mod nausea_distortion;
 pub(crate) mod pack_finders;
 pub(crate) mod panorama;
 pub(crate) mod particle_keys;
@@ -68,10 +71,10 @@ mod particle_stacks;
 // hidden: a module of game-side types; mods use their re-exports
 #[doc(hidden)]
 pub mod particles;
+pub(crate) mod player_body_pose;
 // hidden: a module of game-side types; mods use their re-exports
 #[doc(hidden)]
 pub mod player_chat;
-pub(crate) mod player_body_pose;
 pub(crate) mod posed_parts;
 pub(crate) mod recipe_view;
 pub(crate) mod recording;

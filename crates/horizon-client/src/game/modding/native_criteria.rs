@@ -25,10 +25,9 @@ impl CriterionContext for NativeCriterion<'_> {
 
     /// Whether `stack` passes the item predicate under `key` in the
     /// conditions, as the game's own triggers read an `ItemPredicate`:
-    /// `items` (an id, a list or a `#tag`), `count`, the `potion_contents`
-    /// and `damage` components, and the `enchantments` and `damage`
-    /// predicates; other components and predicates aren't checked. A missing
-    /// key passes, as an absent `Optional<ItemPredicate>` does.
+    /// `items` (an id, a list or a `#tag`), `count`, and every entry of
+    /// `components` and `predicates`. A missing key passes, as an absent
+    /// `Optional<ItemPredicate>` does.
     fn item(&self, key: &str, stack: &mod_api::ItemStack) -> bool {
         let Ok(stack) = super::api_values::stack_value(stack) else {
             return false;
@@ -60,12 +59,7 @@ impl CriterionContext for NativeCriterion<'_> {
         {
             return false;
         }
-        adv::id_matches(
-            predicate,
-            "entity_type",
-            &id.to_string(),
-            self.world,
-        )
+        adv::id_matches(predicate, "entity_type", &id.to_string(), self.world)
     }
 }
 
@@ -231,8 +225,7 @@ fn passes(
         conditions,
         world,
         defaults: defaults.clone(),
-    })?
-        && adv::conditions(&conditions["player"], &player, world))
+    })? && adv::conditions(&conditions["player"], &player, world))
 }
 
 #[cfg(test)]
@@ -331,9 +324,24 @@ mod tests {
             stack: stack.clone(),
         };
         let c = criterion();
-        assert_eq!(passes(&c, &burning, &Plains, &Arc::new(std::collections::HashMap::new()), &pipe(&copper)), Ok(true));
         assert_eq!(
-            passes(&c, &calm, &Plains, &Arc::new(std::collections::HashMap::new()), &pipe(&copper)),
+            passes(
+                &c,
+                &burning,
+                &Plains,
+                &Arc::new(std::collections::HashMap::new()),
+                &pipe(&copper)
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            passes(
+                &c,
+                &calm,
+                &Plains,
+                &Arc::new(std::collections::HashMap::new()),
+                &pipe(&copper)
+            ),
             Ok(false),
             "the player predicate"
         );
@@ -343,7 +351,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            passes(&c, &burning, &Plains, &Arc::new(std::collections::HashMap::new()), &pipe(&one)),
+            passes(
+                &c,
+                &burning,
+                &Plains,
+                &Arc::new(std::collections::HashMap::new()),
+                &pipe(&one)
+            ),
             Ok(false),
             "the item's count"
         );
@@ -353,7 +367,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            passes(&c, &burning, &Plains, &Arc::new(std::collections::HashMap::new()), &pipe(&iron)),
+            passes(
+                &c,
+                &burning,
+                &Plains,
+                &Arc::new(std::collections::HashMap::new()),
+                &pipe(&iron)
+            ),
             Ok(false),
             "the tag"
         );
@@ -362,8 +382,26 @@ mod tests {
             key: "filter",
             stack: iron,
         };
-        assert_eq!(passes(&c, &burning, &Plains, &Arc::new(std::collections::HashMap::new()), &any), Ok(true));
-        assert_eq!(passes(&Value::Null, &calm, &Plains, &Arc::new(std::collections::HashMap::new()), &any), Ok(true));
+        assert_eq!(
+            passes(
+                &c,
+                &burning,
+                &Plains,
+                &Arc::new(std::collections::HashMap::new()),
+                &any
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            passes(
+                &Value::Null,
+                &calm,
+                &Plains,
+                &Arc::new(std::collections::HashMap::new()),
+                &any
+            ),
+            Ok(true)
+        );
         let context = NativeCriterion {
             conditions: &c,
             world: &Plains,

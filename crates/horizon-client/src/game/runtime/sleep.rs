@@ -23,13 +23,28 @@ impl Game<'_> {
         }
     }
 
+    /// `LivingEntity.hurtServer`'s `stopSleeping` for the acting player: a hit
+    /// that got past the refusals gets a sleeper up beside the bed, even one
+    /// that takes no health. The hit runs on the body, which only records it.
+    pub(super) fn wake_hurt_sleeper(&mut self) {
+        let pending = self
+            .player
+            .as_mut()
+            .is_some_and(|p| std::mem::take(&mut p.wake_pending));
+        if pending && self.sleeping.is_some() {
+            self.wake_up(true, true);
+        }
+    }
+
     pub(super) fn tick_sleep(&mut self) {
+        // What the player's own tick dealt (fire, drowning, starvation).
+        self.wake_hurt_sleeper();
         self.sleep_timer = tick_sleep_timer(self.sleep_timer, self.sleeping.is_some());
         if let Some(head) = self.sleeping {
             // LivingEntity.tick's checkBedExists: a sleeper whose bed is
             // gone gets up.
             let bed = self.world.block(head[0], head[1], head[2]);
-            let bed_gone = !self.res.facts().get(bed).name.ends_with("_bed");
+            let bed_gone = !self.is_bed(bed);
             // Vanilla has no Shift wake-up: the chat screen's capitals must
             // not get the sleeper up.
             let wake_immediately = bed_gone

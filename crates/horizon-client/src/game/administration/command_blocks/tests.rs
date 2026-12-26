@@ -246,6 +246,9 @@ fn a_placed_automatic_block_carrying_data_runs_on_the_next_tick() {
             (0, 0),
             std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
         );
+        game.block_ticks
+            .add_empty_chunk(horizon_core::position::ChunkPos::new(0, 0))
+            .unwrap();
         let place = |game: &mut Game<'_>, pos: Pos, block: &str, auto: bool, powered: bool| {
             let state = game.pack.assets.registry.default_state(block).unwrap();
             game.world.set(pos.0, pos.1, pos.2, state).unwrap();

@@ -24,6 +24,8 @@ pub const FILE: &str = "server.toml";
 
 /// The `backups.keep` values `config set` and `server.toml` both accept.
 pub const BACKUPS_KEEP: std::ops::RangeInclusive<i64> = 1..=1000;
+/// The `backups.replaced_keep` values `config set` and `server.toml` both accept (0 keeps all).
+pub const BACKUPS_REPLACED_KEEP: std::ops::RangeInclusive<i64> = 0..=1000;
 pub const PROPERTIES: &str = "server.properties";
 
 /// What `init` writes: every typed setting, with vanilla 26.4's defaults and what it means.
@@ -46,7 +48,7 @@ max_viewed_ticking_chunks = 441             # of them, ticking (one player's sim
 max_viewed_loaded_chunks_per_level = 16384  # the same for all players together, per level
 max_viewed_ticking_chunks_per_level = 3528  # ticking, all players together, per level
 admin_feedback_to_ops = true # operators see each other's commands ([name: ...], vanilla); false: only the log
-accept_older_clients = false # true: clients of 1.20.5 to 26.2 join and play too, their packets translated (docs/hosting.md)
+accept_older_clients = false # true: clients of 1.20.5 to 26.4 join and play too, their packets translated (docs/hosting.md)
 
 [world]
 name = "world"               # the world folder
@@ -74,8 +76,10 @@ low_memory = false           # true: no transparent huge pages, ~60 MB less idle
 parallel_tick = false        # true: the tick shares its work among helper threads; "auto": it decides (docs/hosting.md)
 
 [backups]
+path = "backups"             # backup folder: relative to the server folder, or an absolute path on another drive
 every = "6h"                 # automatic backups while the server runs: 30m, 6h, 1d...; "0" turns them off
 keep = 12                    # automatic backups kept (backups made by hand are never deleted)
+replaced_keep = 0            # replaced worlds kept in the backups folder (0: keep all)
 
 [updates]
 keep = 1                     # other releases kept by updates, besides the one in use and the one rollback goes to
@@ -823,11 +827,66 @@ impl Transfer {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Backups {
+    /// Relative to the server folder, or absolute (for a backup drive).
+    pub path: String,
     pub every: String,
     pub keep: u32,
+    /// `replaced-<time>/` worlds kept in the backup folder; 0 keeps all.
+    pub replaced_keep: u32,
 }
 
 impl Backups {
+    fn check(&self, world: &str) -> Result<(), String> {
+        if self.path.trim().is_empty() || self.path.contains('\0') {
+            return Err(
+                "backups.path must name a folder (use \"backups\" for the folder beside the server)"
+                    .into(),
+            );
+        }
+        let path = Path::new(&self.path);
+        if !path.is_absolute() && !path.has_root() {
+            // What the relative path names from the server folder: refuse the world and the
+            // supervisor's own `.horizon` folder, which holds restore scratch space. A leading
+            // `..` that leaves the server folder is not ours to judge lexically.
+            let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+            let mut above_server = false;
+            for part in path.components() {
+                match part {
+                    std::path::Component::Normal(part) => parts.push(part),
+                    std::path::Component::ParentDir => {
+                        if parts.pop().is_none() {
+                            above_server = true;
+                        }
+                    }
+                    std::path::Component::CurDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_) => {}
+                }
+            }
+            if !above_server {
+                if parts
+                    .first()
+                    .is_some_and(|part| *part == std::ffi::OsStr::new(world))
+                {
+                    return Err(format!(
+                        "backups.path {:?} must be outside the world folder {world:?}",
+                        self.path
+                    ));
+                }
+                if parts
+                    .first()
+                    .is_some_and(|part| *part == std::ffi::OsStr::new(".horizon"))
+                {
+                    return Err(format!(
+                        "backups.path {:?} must not be inside .horizon",
+                        self.path
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The automatic backup period, or `None` when disabled.
     pub fn interval(&self) -> Result<Option<std::time::Duration>, String> {
         let every = self.every.trim();
@@ -921,8 +980,10 @@ impl Default for Engine {
 impl Default for Backups {
     fn default() -> Self {
         Self {
+            path: "backups".into(),
             every: "6h".into(),
             keep: 12,
+            replaced_keep: 0,
         }
     }
 }
@@ -1012,13 +1073,15 @@ impl Config {
         // Not the server folder itself, nor one of the supervisor's own folders in it.
         if w.name.is_empty()
             || w.name.contains(['/', '\\'])
+            // `D:x` leaves the server folder for drive D on Windows.
+            || matches!(w.name.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
             || matches!(
                 w.name.as_str(),
                 "." | ".." | "backups" | "logs" | ".horizon"
             )
         {
             return Err(format!(
-                "world.name \"{}\" must be a folder name, without slashes",
+                "world.name \"{}\" must be a folder name, without slashes or a drive",
                 w.name
             ));
         }
@@ -1031,6 +1094,7 @@ impl Config {
                 w.generator_settings
             )
         })?;
+        self.backups.check(&w.name)?;
         self.backups.interval()?;
         self.panel.address()?;
         self.api.check()?;
@@ -1086,6 +1150,15 @@ impl Config {
             return Err(format!(
                 "backups.keep is {}: use {} to {} (to stop automatic backups, set backups.every = \"0\")",
                 self.backups.keep,
+                range.start(),
+                range.end()
+            ));
+        }
+        let range = BACKUPS_REPLACED_KEEP;
+        if !range.contains(&i64::from(self.backups.replaced_keep)) {
+            return Err(format!(
+                "backups.replaced_keep is {}: use {} to {} (0 keeps every replaced world)",
+                self.backups.replaced_keep,
                 range.start(),
                 range.end()
             ));
@@ -1304,8 +1377,10 @@ pub fn render(config: &Config) -> String {
         ("engine", "restart_on_crash"),
         ("engine", "low_memory"),
         ("engine", "parallel_tick"),
+        ("backups", "path"),
         ("backups", "every"),
         ("backups", "keep"),
+        ("backups", "replaced_keep"),
         ("updates", "keep"),
         ("panel", "bind"),
         ("panel", "allow_public"),
@@ -1656,13 +1731,15 @@ fn set(doc: &mut toml_edit::DocumentMut, section: &str, key: &str, value: &toml:
     else {
         return;
     };
-    let (table, leaf_key) = if section != "properties"
+    let (table, leaf_key): (&mut dyn toml_edit::TableLike, _) = if section != "properties"
         && let Some((sub, leaf)) = key.split_once('.')
     {
+        // Both normal and inline nested tables hold these settings. Editing the inline table
+        // in place keeps its other keys and surrounding comment.
         let Some(subtable) = section_table
             .entry(sub)
             .or_insert_with(toml_edit::table)
-            .as_table_mut()
+            .as_table_like_mut()
         else {
             return;
         };
@@ -1670,27 +1747,26 @@ fn set(doc: &mut toml_edit::DocumentMut, section: &str, key: &str, value: &toml:
     } else {
         (section_table, key)
     };
-    let mut new = match value {
-        toml::Value::String(s) => toml_edit::value(s.as_str()),
-        toml::Value::Integer(n) => toml_edit::value(*n),
-        toml::Value::Float(f) => toml_edit::value(*f),
-        toml::Value::Boolean(b) => toml_edit::value(*b),
-        // A list stays a list: a quoted `["chat", ...]` would not read back.
-        toml::Value::Array(items) => {
-            let mut array = toml_edit::Array::new();
-            for item in items {
-                array.push(match item {
-                    toml::Value::String(s) => toml_edit::Value::from(s.as_str()),
-                    toml::Value::Integer(n) => toml_edit::Value::from(*n),
-                    toml::Value::Float(f) => toml_edit::Value::from(*f),
-                    toml::Value::Boolean(b) => toml_edit::Value::from(*b),
-                    other => toml_edit::Value::from(other.to_string()),
-                });
+    // A list may contain inline tables (velocity rules), themselves holding lists.
+    fn editable(value: &toml::Value) -> toml_edit::Value {
+        match value {
+            toml::Value::String(s) => s.as_str().into(),
+            toml::Value::Integer(n) => (*n).into(),
+            toml::Value::Float(f) => (*f).into(),
+            toml::Value::Boolean(b) => (*b).into(),
+            toml::Value::Datetime(d) => (*d).into(),
+            toml::Value::Array(items) => {
+                toml_edit::Value::Array(items.iter().map(editable).collect())
             }
-            toml_edit::Item::Value(toml_edit::Value::Array(array))
+            toml::Value::Table(fields) => toml_edit::Value::InlineTable(
+                fields
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), editable(value)))
+                    .collect(),
+            ),
         }
-        other => toml_edit::value(other.to_string()),
-    };
+    }
+    let mut new = toml_edit::Item::Value(editable(value));
     if let (Some(old), Some(v)) = (
         table.get(leaf_key).and_then(|i| i.as_value()),
         new.as_value_mut(),
@@ -1908,6 +1984,50 @@ keep = {keep}
         assert!(with(1001).is_err());
         assert!(with(1).is_ok() && with(1000).is_ok());
         assert_eq!(Config::default().backups.keep, 12);
+    }
+
+    #[test]
+    fn backups_path_defaults_for_old_files_and_must_stay_clear_of_the_world() {
+        assert_eq!(Config::default().backups.path, "backups");
+        // A file written before `path` existed keeps its old behavior.
+        let old = Config::parse("[backups]\nevery = \"1d\"\nkeep = 2\n").unwrap();
+        assert_eq!(
+            (
+                old.backups.path.as_str(),
+                old.backups.every.as_str(),
+                old.backups.keep,
+                old.backups.replaced_keep,
+            ),
+            ("backups", "1d", 2, 0)
+        );
+        assert!(Config::parse("[backups]\nreplaced_keep = 1001\n").is_err());
+        assert!(Config::parse("[backups]\nreplaced_keep = 1000\n").is_ok());
+        let mut custom = Config::parse("[backups]\npath = \"/mnt/hdd/backups\"\n").unwrap();
+        custom.backups.replaced_keep = 3;
+        assert_eq!(custom.backups.path, "/mnt/hdd/backups");
+        assert_eq!(Config::parse(&render(&custom)).unwrap(), custom);
+        assert!(
+            Config::parse("[backups]\npath = \"archive\"\n")
+                .unwrap()
+                .backups
+                .path
+                == "archive"
+        );
+        // A relative path that leaves the server folder is not the server's own `world`.
+        assert!(Config::parse("[backups]\npath = \"../world/backups\"\n").is_ok());
+        for bad in [
+            "",
+            " ",
+            "world",
+            "world/archives",
+            "./world/archives",
+            "x/../world/backups",
+            ".horizon",
+            ".horizon/restore",
+        ] {
+            let text = format!("[backups]\npath = {bad:?}\n");
+            assert!(Config::parse(&text).is_err(), "{bad:?}");
+        }
     }
 
     /// The game parses these as Java ints and replaces what does not fit with its default, unannounced.
@@ -2292,6 +2412,21 @@ words_file = \"../a.txt\"
         assert!(!off.lines().any(|l| l.trim() == "[combat]"), "{off}");
         assert!(Config::parse("[combat]\nlegacy = 1\n").is_err());
         assert!(Config::parse("[combat]\nlegcy = true\n").is_err());
+    }
+
+    #[test]
+    fn a_world_name_cannot_name_another_drive() {
+        for name in ["D:", "D:elsewhere", "c:world"] {
+            let text = TEMPLATE.replace("name = \"world\"", &format!("name = \"{name}\""));
+            assert_ne!(text, TEMPLATE);
+            let refused = Config::parse(&text).unwrap_err();
+            assert!(refused.contains("world.name"), "{refused}");
+        }
+        // Only a letter names a drive: other worlds with a colon keep their names.
+        for name in ["sky: two", "1:world"] {
+            let text = TEMPLATE.replace("name = \"world\"", &format!("name = \"{name}\""));
+            assert_eq!(Config::parse(&text).unwrap().world.name, name);
+        }
     }
 
     #[test]

@@ -1055,6 +1055,21 @@ impl BlockEntities {
             .map(|(p, data)| (*p, data.clone()))
             .collect()
     }
+    /// Attachment maps in the given chunks, grouped by chunk for a save batch:
+    /// one pass over the map, keeping each chunk's map order.
+    pub fn chunk_attachments_by_chunk(
+        &self,
+        chunks: &FxHashSet<(i32, i32)>,
+    ) -> FxHashMap<(i32, i32), Vec<(Pos, horizon_mod_runtime::attachments::Attachments)>> {
+        let mut grouped: FxHashMap<(i32, i32), Vec<_>> = FxHashMap::default();
+        for (p, data) in &self.attachments {
+            let key = (p.0 >> 4, p.2 >> 4);
+            if chunks.contains(&key) {
+                grouped.entry(key).or_default().push((*p, data.clone()));
+            }
+        }
+        grouped
+    }
     /// Restore a loaded block entity's attachment map.
     pub fn restore_attachments(
         &mut self,
@@ -1102,7 +1117,8 @@ impl BlockEntities {
     /// far ones are skipped whole; the caller checks each distance).
     pub fn mods_near(&self, x: f64, z: f64, radius: f64) -> impl Iterator<Item = &Pos> {
         let far = move |c: i32, at: f64| {
-            let (lo, hi) = (f64::from(c * 16), f64::from(c * 16 + 16));
+            let lo = f64::from(c) * 16.0;
+            let hi = lo + 16.0;
             at < lo - radius || at > hi + radius
         };
         self.mods
@@ -1226,10 +1242,15 @@ impl BlockEntities {
     }
     /// Wakes the hoppers a block entity at `pos` can reach: the one below reads
     /// it, and one beside may be fed by it (a feeder reads the receiver's
-    /// `tickedGameTime`, so the receiver must keep ticking).
+    /// `tickedGameTime`, so the receiver must keep ticking). Positions wrap: a
+    /// server's menu with no block is kept at `i32::MIN`, which has no neighbour.
     fn wake_neighbours(&mut self, pos: &Pos) {
         for (dx, dy, dz) in [(0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)] {
-            self.wake(&(pos.0 + dx, pos.1 + dy, pos.2 + dz));
+            self.wake(&(
+                pos.0.wrapping_add(dx),
+                pos.1.wrapping_add(dy),
+                pos.2.wrapping_add(dz),
+            ));
         }
     }
     fn replace_taken(&mut self, pos: Pos) {
@@ -1661,6 +1682,26 @@ impl BlockEntities {
             self.bump_sign_revision();
         }
         self.retire_taken(gone);
+    }
+    /// Gives back, table by table, room far above what each holds ([`horizon_core::room`]).
+    pub fn trim(&mut self) {
+        self.map.trim();
+        horizon_core::room::map(&mut self.generations);
+        horizon_core::room::map(&mut self.by_chunk);
+        // Not `live`: `take_back`'s fallback registers tickers in its iteration order.
+        let need = self.asleep.len();
+        horizon_core::room::set(&mut self.asleep, need);
+        let need = self.ticker_orders.len();
+        horizon_core::room::vec(&mut self.ticker_orders, need);
+    }
+    /// Gives back the room the tables kept from a larger view.
+    pub fn shrink_to_fit(&mut self) {
+        self.map.shrink_to_fit();
+        self.generations.shrink_to_fit();
+        self.by_chunk.shrink_to_fit();
+        self.live.shrink_to_fit();
+        self.asleep.shrink_to_fit();
+        self.ticker_orders.shrink_to_fit();
     }
     pub fn clear(&mut self) {
         self.unload_attachments();
@@ -2267,6 +2308,23 @@ mod tests {
         assert!(b.is_asleep(&kept));
         b.retain(|_, _| true);
         assert!(!b.is_asleep(&kept));
+    }
+
+    /// `remote/menus.rs` keeps the menu of a server that no clicked block holds at this position.
+    #[test]
+    fn a_block_entity_at_the_edge_of_the_positions_wakes_no_one() {
+        let (none, asleep) = ((i32::MIN, 0, 0), (1, 64, 1));
+        let mut b = level();
+        b.insert(asleep, hopper());
+        b.sleep(asleep);
+        b.insert(none, hopper());
+        assert!(b.get(&none).is_some());
+        b.remove(&none);
+        assert!(b.get(&none).is_none() && b.is_asleep(&asleep));
+        let last = (i32::MAX, 0, 0);
+        b.insert(last, BlockEntity::Mod(Box::default()));
+        assert_eq!(near(&b, f64::from(i32::MAX), 0.0, 8.0), [last]);
+        assert!(near(&b, 0.0, 0.0, 8.0).is_empty());
     }
 
     fn near(b: &BlockEntities, x: f64, z: f64, radius: f64) -> Vec<Pos> {

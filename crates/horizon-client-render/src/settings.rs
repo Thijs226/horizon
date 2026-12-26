@@ -3,6 +3,7 @@
 //! The option screens live in `options_ui`.
 use crate::keybinds::KeyBinds;
 use crate::options_file::{OptionsFile, V};
+use horizon_core::settings_file;
 use horizon_optifine::better_grass::Mode as BetterGrassMode;
 use horizon_protocol::packets::configuration::ClientInformation;
 use std::{fs, path::Path};
@@ -19,8 +20,9 @@ pub fn set_source_volumes(volumes: [f32; 11]) {
 pub fn sound_source(event: &str) -> usize {
     let e = event.trim_start_matches("minecraft:");
     let index = |name: &str| SOUND_SOURCES.iter().position(|n| *n == name).unwrap_or(0);
-    const HOSTILE: [&str; 42] = [
+    const HOSTILE: [&str; 43] = [
         "zombie",
+        "frostbite",
         // ShulkerBullet.getSoundSource: HOSTILE (ShulkerBullet.java:63).
         "shulker_bullet",
         "skeleton",
@@ -249,6 +251,8 @@ pub struct Settings {
     pub horizon: crate::graphics::Graphics,
     /// The graphics API the game started with: `Options.preferredGraphicsBackendFromStartup`.
     pub startup_api: crate::graphics::GraphicsApi,
+    /// Previous launch's loss, handed to the window when the game takes over from loading.
+    pub device_loss_proof: crate::gfx::safe_start::Proof,
     /// `Monitor.videoModes` of the window's monitor, for the Video page (set by the game).
     pub video_modes: Vec<crate::window::VideoMode>,
     /// Fullbright is held off: this window plays on another's server (set by the game, not
@@ -350,6 +354,7 @@ impl Default for Settings {
             ctrl_click_emulates_right_click: false,
             horizon: Default::default(),
             startup_api: Default::default(),
+            device_loss_proof: Default::default(),
             video_modes: Vec::new(),
             fullbright_held: false,
             controller: Default::default(),
@@ -638,6 +643,7 @@ impl Settings {
                 },
                 ..Default::default()
             },
+            device_loss_proof: Default::default(),
             startup_api: match f.name("preferredGraphicsBackend").as_str() {
                 "opengl" => crate::graphics::GraphicsApi::OpenGl,
                 "vulkan" => crate::graphics::GraphicsApi::Vulkan,
@@ -824,6 +830,7 @@ impl Settings {
         let mut horizon = self.horizon.clone();
         if key == "preferredGraphicsBackend" {
             horizon.api = parsed.horizon.api;
+            horizon.clear_api_holds();
         }
         let mut next = Self {
             horizon,
@@ -864,6 +871,7 @@ impl Settings {
     }
     pub fn save(&self, path: &Path) {
         self.describe_for_crashes();
+        let mut keep_options = false;
         if let Some(dir) = path.parent() {
             self.horizon.save(dir);
             // Written by its store below, with the other stores' own files.
@@ -874,14 +882,25 @@ impl Settings {
             extras.fullbright_key = self.keys.get("key.fullbright").to_owned();
             if let Err(e) = extras.save(dir) {
                 log::warn!("Horizon: {} is not saved: {e}", crate::extras::FILE);
-                return;
+                // A setting that moved there from options.txt has only its old line left.
+                keep_options = match fs::read(path) {
+                    Ok(text) => {
+                        crate::extras::Extras::in_old_options(&String::from_utf8_lossy(&text))
+                    }
+                    Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+                };
             }
         }
-        if let Err(e) = fs::write(path, self.serialize()) {
+        if !keep_options && let Err(e) = settings_file::write(path, &self.serialize()) {
             log::warn!("Horizon: options.txt is not saved: {e}");
         }
         if let Some(dir) = path.parent() {
-            horizon_hooks::settings::engine::save_own(dir, &[crate::extras::FILE]);
+            let mut write = |path: &Path, text: &str| {
+                if let Err(e) = settings_file::write(path, text) {
+                    log::warn!("Horizon: {} is not saved: {e}", path.display());
+                }
+            };
+            horizon_hooks::settings::engine::save_own(dir, &[crate::extras::FILE], &mut write);
             self.mods.save(&crate::logging::shared_dir(dir));
         }
     }

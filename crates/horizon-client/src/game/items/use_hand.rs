@@ -276,7 +276,9 @@ impl Game<'_> {
                     && empty_template_ran
                     && branch == UseBranch::WithoutItem
                     && self.hand == Hand::Main
-                    && self.mod_menu_at((hit.pos[0], hit.pos[1], hit.pos[2])).is_some()
+                    && self
+                        .mod_menu_at((hit.pos[0], hit.pos[1], hit.pos[2]))
+                        .is_some()
                 {
                     self.open_block_effect_menu(hit.pos);
                     result = InteractionResult::Success;
@@ -575,9 +577,21 @@ impl Game<'_> {
             let name = self.acting_player_name().to_owned();
             let (hand, mut cancel) = (self.hand, false);
             self.native_arrow_nock(player, &name, &stack, hand, has_ammo, &mut cancel);
-            if has_ammo && !cancel {
-                self.start_using_item();
+            if cancel {
+                // `ArrowNockEvent` cancelled: fail the use, as the hook's
+                // contract promises, not a consuming success. FAIL does not
+                // consume the action, so the other hand still gets its turn
+                // (as the remote prediction already models it).
+                self.use_failed = true;
+                return Ok(false);
             }
+            if !has_ammo {
+                // `BowItem.use` FAIL: no use starts and nothing is consumed,
+                // and the other hand gets its turn.
+                self.use_failed = true;
+                return Ok(false);
+            }
+            self.start_using_item();
             return Ok(true);
         }
         // Block foods attempt placement before starting consumption.
@@ -763,7 +777,9 @@ impl Game<'_> {
                 .lan
                 .as_ref()
                 .is_some_and(|host| host.hub.provenance_on())
-            && super::storage::is_shulker_box(&stack.item)
+            && self.res.behaviours().is_shulker_box(state)
+            // Another item placing this block is consumed like any other.
+            && stack.item == self.res.facts().get(state).item
             && let Some(held) = self
                 .stack_in(source_slot)
                 .filter(|held| held.count == 1 && held.item == stack.item)
@@ -1095,7 +1111,9 @@ impl Game<'_> {
         // negative amount's split grew the stack by |amount| — except
         // i32::MIN, whose wrapping negation in vanilla `grow(-amount)`
         // stays i32::MIN and empties the stack instead.
-        if !self.creative && let Some(i) = arrow_slot {
+        if !self.creative
+            && let Some(i) = arrow_slot
+        {
             let cell = self.stack_in_mut(i);
             if let Some(s) = cell.as_mut() {
                 if ammo_use > 0 && !first_empty {

@@ -8,6 +8,7 @@ use crate::item_data::Levels;
 use crate::items::{ItemStack, Items};
 pub use holder_sets::HolderSetBinding;
 use horizon_client_core::{lang, text::Text};
+use horizon_core::identifier::full;
 use horizon_core::nbt::Tag;
 use horizon_core::random::{InvalidBound, LegacyRandom, RandomSource};
 use horizon_world::tag_layers::TagLayers;
@@ -652,19 +653,43 @@ impl Enchantments {
     pub fn get(&self, id: &str) -> Option<&Enchantment> {
         self.index.get(id).map(|&i| &self.list[i])
     }
-    /// The table a client plays a server with: this one and the server's
-    /// entries it lacks (a data pack's), from the definitions the registry
-    /// sync sent; `None` when there are none. The names then come from the
-    /// entries' own `description`, as `Enchantment.getFullname` reads it.
+    /// Apply the definitions sent by registry sync, including data pack
+    /// overrides of known ids. Entries sent by name alone are omitted by
+    /// the caller and keep their local definitions. With no data, return
+    /// `None` so the client can keep using the local table.
     pub fn with_entries<'a>(
         &self,
         entries: impl IntoIterator<Item = (&'a str, &'a Value)>,
     ) -> crate::Result<Option<Self>> {
-        let mut table = None::<Self>;
+        self.with_entries_and_tags(entries, None)
+    }
+    /// Apply synced definitions against the server's enchantment tags from the
+    /// same snapshot (`None` keeps this table's tags). Overrides of known ids
+    /// that cannot be parsed keep their local definitions instead of aborting
+    /// the registry sync; unknown invalid ids still return an error.
+    pub fn with_entries_and_tags<'a>(
+        &self,
+        entries: impl IntoIterator<Item = (&'a str, &'a Value)>,
+        tags: Option<HashMap<String, Vec<Arc<str>>>>,
+    ) -> crate::Result<Option<Self>> {
+        let mut table = tags
+            .filter(|server_tags| server_tags != &self.tags)
+            .map(|server_tags| {
+                let mut t = self.clone();
+                t.tags = server_tags;
+                t
+            });
         for (id, v) in entries {
-            if self.index.contains_key(id) {
-                continue;
-            }
+            let known = self.index.contains_key(id);
+            let active_tags = table.as_ref().map_or(&self.tags, |t| &t.tags);
+            let e = match parse_entry(id, v, active_tags, &self.lang) {
+                Ok(e) => e,
+                Err(error) if known => {
+                    eprintln!("synced enchantment {id}: {error}; keeping local definition");
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let nodes = match resolve_damage_effects(
                 &v["effects"],
                 DAMAGE_EFFECT_IDS.get().map_or(&[], Vec::as_slice),
@@ -676,12 +701,17 @@ impl Enchantments {
                 }
             };
             let t = table.get_or_insert_with(|| self.clone());
-            let e = parse_entry(id, v, &t.tags, &t.lang)?;
             if let Some(nodes) = nodes {
                 t.custom_damage.insert(e.id.clone(), nodes);
+            } else {
+                t.custom_damage.remove(id);
             }
-            t.index.insert(e.id.clone(), t.list.len());
-            t.list.push(e);
+            if let Some(&index) = t.index.get(id) {
+                t.list[index] = e;
+            } else {
+                t.index.insert(e.id.clone(), t.list.len());
+                t.list.push(e);
+            }
         }
         Ok(table)
     }
@@ -1179,6 +1209,28 @@ impl Enchantments {
         self.apply_filtered_value(&e.effects[component], level, ctx, (random, None), value)
     }
 
+    /// [`Self::modify_value`] with nobody to ask about: an effect whose requirements read a
+    /// victim, an attacker, a damage source or a place is left out, also under an `inverted`,
+    /// which would pass for the missing one.
+    pub fn modify_value_without_target(
+        &self,
+        stack: &ItemStack,
+        component: &str,
+        random: &mut LegacyRandom,
+        mut value: f32,
+    ) -> f32 {
+        for (id, level) in stack.all_enchantments().iter() {
+            let Some(effects) = self.get(id).and_then(|e| e.effects[component].as_array()) else {
+                continue;
+            };
+            let alone = effects.iter().filter(|e| !asks_context(&e["requirements"]));
+            let alone = Value::Array(alone.cloned().collect());
+            let ctx = EffectContext::default();
+            value = self.apply_filtered_value(&alone, *level, &ctx, (random, None), value);
+        }
+        value
+    }
+
     /// `Enchantment.modifyEntityFilteredValue`: requirements use the loot
     /// context's level random and the value effect uses the entity's random.
     pub fn modify_entity_value(
@@ -1246,6 +1298,24 @@ impl Enchantments {
             }
         }
         value
+    }
+
+    /// Bounds of [`Self::modify_unfiltered_value`] over every random draw of the
+    /// component's effects: equal for deterministic effects, and widened where a
+    /// `remove_binomial` can change the value. Reads no random stream.
+    pub fn modify_unfiltered_value_bounds(
+        &self,
+        stack: &ItemStack,
+        component: &str,
+        value: f32,
+    ) -> (f32, f32) {
+        let (mut lo, mut hi) = (value, value);
+        for (id, level) in stack.all_enchantments().iter() {
+            if let Some(effect) = self.get(id).and_then(|e| e.effects.get(component)) {
+                (lo, hi) = value_effect_bounds(effect, *level, (lo, hi));
+            }
+        }
+        (lo, hi)
     }
 
     /// `EnchantmentHelper.pickHighestLevel`: choose the highest-level
@@ -1408,6 +1478,37 @@ impl Enchantments {
         }
         rows
     }
+    /// `EnchantmentHelper.forEachModifier(ItemStack, EquipmentSlot, ...)`: the
+    /// `minecraft:attributes` effects of `stack`'s enchantments that apply in a slot, each
+    /// once (`Enchantment.matchingSlot`). `covers` answers whether a slot group holds the
+    /// slot; a row takes the first group of its enchantment that does.
+    pub fn modifier_rows_in_slot(
+        &self,
+        stack: &ItemStack,
+        covers: impl Fn(&str) -> bool,
+    ) -> Vec<crate::item_data::ModifierRow> {
+        let mut rows = Vec::new();
+        for (id, level) in stack.all_enchantments().iter() {
+            let Some(e) = self.get(id) else { continue };
+            let Some(slot) = e.slots.iter().find(|slot| covers(slot)) else {
+                continue;
+            };
+            for a in e.effects["minecraft:attributes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                rows.push(crate::item_data::ModifierRow::new(
+                    a["attribute"].as_str().unwrap_or(""),
+                    a["id"].as_str().unwrap_or(""),
+                    f64::from(level_value(&a["amount"], *level)),
+                    a["operation"].as_str().unwrap_or("add_value"),
+                    slot,
+                ));
+            }
+        }
+        rows
+    }
     /// Sum of `add_value` amounts of one attribute from enchantments on `stack`.
     pub fn attribute_add(&self, stack: Option<&ItemStack>, attribute: &str) -> f64 {
         stack.map_or(0.0, |s| {
@@ -1558,6 +1659,20 @@ impl Enchantments {
     }
 }
 
+/// Whether an effect's `requirements` need more than the enchantment's level and a random draw.
+fn asks_context(c: &Value) -> bool {
+    match c["type"].as_str().or(c["condition"].as_str()) {
+        Some("minecraft:random_chance") => false,
+        Some("minecraft:inverted") => asks_context(&c["term"]),
+        Some("minecraft:all_of" | "minecraft:any_of") => c["terms"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(asks_context),
+        _ => !c.is_null(),
+    }
+}
+
 /// A `location_check`'s HolderSet (the block, fluid, biome and structure
 /// sets a `LocationPredicate` names) against the item tables the context
 /// carries: block and fluid tags resolve there. A biome or structure tag
@@ -1674,7 +1789,7 @@ pub fn level_value(v: &Value, level: u32) -> f32 {
         Value::Number(n) => n.as_f64().unwrap_or(0.0) as f32,
         Value::Object(o) => {
             let f = |k: &str| o.get(k).and_then(Value::as_f64).unwrap_or(0.0) as f32;
-            match o.get("type").and_then(Value::as_str).unwrap_or("") {
+            match &*full(o.get("type").and_then(Value::as_str).unwrap_or("")) {
                 "minecraft:linear" => f("base") + f("per_level_above_first") * (l - 1.0),
                 "minecraft:levels_squared" => l * l + f("added"),
                 "minecraft:clamped" => {
@@ -1714,6 +1829,44 @@ pub fn level_value(v: &Value, level: u32) -> f32 {
         _ => 0.0,
     }
 }
+/// Bounds of a value effect's result over every random outcome, for an input
+/// known only to be in `value`: contains every value [`apply_value_effect`] can
+/// return for any random state.
+fn value_effect_bounds(effect: &Value, level: u32, value: (f32, f32)) -> (f32, f32) {
+    let (lo, hi) = value;
+    let span = |c: f32| {
+        let (a, b) = (lo * c, hi * c);
+        if a <= b { (a, b) } else { (b, a) }
+    };
+    match effect["type"].as_str().unwrap_or("") {
+        "minecraft:add" => {
+            let c = level_value(&effect["value"], level);
+            (lo + c, hi + c)
+        }
+        "minecraft:multiply" => span(level_value(&effect["factor"], level)),
+        "minecraft:set" => {
+            let c = level_value(&effect["value"], level);
+            (c, c)
+        }
+        "minecraft:remove_binomial" => {
+            // `remove_binomial` keeps `n - removed`: a negative `n` is unchanged,
+            // and for a non-negative `n` the result is between 0 and `n`.
+            let p = level_value(&effect["chance"], level);
+            if p <= 0.0 || hi < 0.0 {
+                (lo, hi)
+            } else {
+                (lo.min(0.0), hi)
+            }
+        }
+        "minecraft:all_of" => effect["effects"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .fold(value, |v, e| value_effect_bounds(e, level, v)),
+        _ => value,
+    }
+}
+
 /// `EnchantmentValueEffect.process`.
 pub fn apply_value_effect(
     effect: &Value,
@@ -1758,6 +1911,43 @@ pub fn apply_value_effect(
 pub mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn unfiltered_value_bounds_are_tight_for_deterministic_effects_and_widen_random_ones() {
+        let component = "minecraft:trident_spin_attack_strength";
+        let fixed = json!({"effects":{"minecraft:trident_spin_attack_strength":{
+            "type":"minecraft:all_of","effects":[
+                {"type":"minecraft:set","value":{"type":"minecraft:linear","base":1.5,"per_level_above_first":0.75}},
+                {"type":"minecraft:add","value":0.5}
+            ]
+        }}});
+        let random_effect = json!({"effects":{"minecraft:trident_spin_attack_strength":{
+            "type":"minecraft:all_of","effects":[
+                {"type":"minecraft:set","value":4.0},
+                {"type":"minecraft:remove_binomial","chance":0.5}
+            ]
+        }}});
+        let data = Enchantments::default()
+            .with_entries([("test:fixed", &fixed), ("test:random", &random_effect)])
+            .unwrap()
+            .unwrap();
+        let mut stack = ItemStack::new("minecraft:trident", 1);
+        stack
+            .data_mut()
+            .enchantments
+            .extend([("test:fixed".into(), 3)]);
+        assert_eq!(
+            data.modify_unfiltered_value_bounds(&stack, component, 0.0),
+            (3.5, 3.5)
+        );
+        let mut stack = ItemStack::new("minecraft:trident", 1);
+        stack
+            .data_mut()
+            .enchantments
+            .extend([("test:random".into(), 1)]);
+        let (lo, hi) = data.modify_unfiltered_value_bounds(&stack, component, 0.0);
+        assert!(lo <= 0.0 && hi >= 4.0, "{lo}..={hi}");
+    }
 
     #[test]
     fn level_value_clamping_uses_the_lower_bound_first() {
@@ -2625,6 +2815,11 @@ pub mod tests {
             level_value(&json!({"type":"minecraft:levels_squared","added":1.0}), 3),
             10.0
         );
+        // `Registry.byNameCodec`: a type without a namespace is `minecraft`'s.
+        assert_eq!(
+            level_value(&json!({"type":"levels_squared","added":1.0}), 3),
+            10.0
+        );
         assert_eq!(
             level_value(
                 &json!({"type":"minecraft:fraction","numerator":{"type":"minecraft:linear","base":1.0,"per_level_above_first":1.0},"denominator":{"type":"minecraft:linear","base":2.0,"per_level_above_first":1.0}}),
@@ -2722,6 +2917,36 @@ pub mod tests {
                 &pool
             )
             .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_value_without_a_target_leaves_out_every_effect_that_asks_for_one() {
+        let zombie = json!({"type":"minecraft:entity_properties","entity":"this",
+            "predicate":{"minecraft:entity_type":"minecraft:zombie"}});
+        let not_fire = json!({"type":"minecraft:damage_source_properties",
+            "predicate":{"tags":[{"id":"#minecraft:is_fire","expected":false}]}});
+        let always = json!({"type":"minecraft:random_chance","chance":1.0});
+        let add = |value: f32, requirements: Value| json!({"effect":{"type":"minecraft:add","value":value},"requirements":requirements});
+        let definition = json!({"effects":{"minecraft:damage":[
+            {"effect":{"type":"minecraft:add","value":1.0}},
+            add(2.0, always.clone()),
+            add(4.0, json!({"type":"minecraft:inverted","term":zombie})),
+            add(8.0, not_fire.clone()),
+            add(16.0, json!({"type":"minecraft:all_of","terms":[always, not_fire]})),
+            {"effect":{"type":"minecraft:multiply","factor":2.0}},
+        ]}});
+        let enchantments = Enchantments::default()
+            .with_entries([("test:mixed", &definition)])
+            .unwrap()
+            .unwrap();
+        let mut sword = ItemStack::new("minecraft:diamond_sword", 1);
+        sword.enchant("test:mixed", 1);
+        let mut random = LegacyRandom::new(1);
+        assert_eq!(
+            enchantments.modify_value_without_target(&sword, "minecraft:damage", &mut random, 7.0),
+            20.0,
+            "(7 + 1 + 2) * 2"
         );
     }
 
@@ -2942,21 +3167,15 @@ pub mod tests {
 
     /// A server's data-pack enchantment the game lacks is named by the
     /// `description` it sent (`Enchantment.getFullname`), with the level
-    /// numeral unless both the level and the maximum are 1; the game's own
-    /// entries keep their tables.
+    /// numeral unless both the level and the maximum are 1.
     #[test]
     fn synced_entries_name_themselves() {
         let e = sample();
         assert_eq!(e.full_name("enchex:drill", 2).0, "enchex:drill II");
         let drill = json!({"description":{"text":"Drill"},"max_level":3,"supported_items":"#minecraft:enchantable/mining"});
         let hex = json!({"description":"Hex","max_level":1});
-        let other = json!({"description":{"text":"Other"},"max_level":5});
         let synced = e
-            .with_entries([
-                ("enchex:drill", &drill),
-                ("enchex:hex", &hex),
-                ("minecraft:sharpness", &other),
-            ])
+            .with_entries([("enchex:drill", &drill), ("enchex:hex", &hex)])
             .unwrap()
             .unwrap();
         assert_eq!(synced.full_name("enchex:drill", 2).0, "Drill II");
@@ -2964,12 +3183,91 @@ pub mod tests {
         assert_eq!(synced.full_name("enchex:hex", 1).0, "Hex");
         assert_eq!(synced.full_name("minecraft:sharpness", 1).0, "sharpness I");
         assert_eq!(synced.list.len(), e.list.len() + 2);
-        // Nothing new: the game's table stays in use.
+        assert!(e.with_entries([]).unwrap().is_none());
+    }
+
+    #[test]
+    fn synced_definitions_replace_local_enchantments_only_for_that_server() {
+        let local = sample();
+        let id = "minecraft:sharpness";
+        let other = json!({"description":"Keen", "max_level":10, "anvil_cost":2});
+        let synced = local.with_entries([(id, &other)]).unwrap().unwrap();
+        assert_eq!(synced.get(id).unwrap().max_level, 10);
+        assert_eq!(synced.get(id).unwrap().anvil_cost, 2);
+        assert_eq!(synced.full_name(id, 1).0, "Keen I");
+        assert_eq!(synced.list.len(), local.list.len());
+        assert_eq!(local.get(id).unwrap().max_level, 5);
+        assert_eq!(local.full_name(id, 1).0, "sharpness I");
+    }
+
+    #[test]
+    fn synced_overrides_bind_exclusive_sets_to_server_tags() {
+        let local = sample();
+        let server_tag = "horizon:enchantment/minecraft/sharpness/exclusive_set";
+        let sharpness = json!({
+            "description": "Sharpness",
+            "max_level": 10,
+            "exclusive_set": format!("#{server_tag}"),
+        });
+        let smite = json!({"description": "Smite", "max_level": 5});
+        let server_tags =
+            HashMap::from([(server_tag.to_owned(), vec![Arc::from("minecraft:smite")])]);
+        let synced = local
+            .with_entries_and_tags(
+                [
+                    ("minecraft:sharpness", &sharpness),
+                    ("minecraft:smite", &smite),
+                ],
+                Some(server_tags),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!synced.compatible("minecraft:sharpness", "minecraft:smite"));
+        assert!(synced.compatible("minecraft:sharpness", "minecraft:unbreaking"));
+        assert!(!synced.in_tag("minecraft:curse", "minecraft:sharpness"));
+
+        // Without the server tag entry, the same override leaves the pair compatible.
+        let cleared = local
+            .with_entries_and_tags(
+                [
+                    ("minecraft:sharpness", &sharpness),
+                    ("minecraft:smite", &smite),
+                ],
+                Some(HashMap::new()),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(cleared.compatible("minecraft:sharpness", "minecraft:smite"));
+    }
+
+    #[test]
+    fn invalid_override_for_known_id_keeps_local_definition() {
+        let mut local = sample();
+        local
+            .custom_damage
+            .insert(Arc::from("minecraft:sharpness"), vec![]);
+        let invalid = json!({"exclusive_set": {"type": "neoforge:any"}});
+        let valid = json!({"description": "Smite II", "max_level": 7});
         assert!(
-            e.with_entries([("minecraft:sharpness", &other)])
+            local
+                .with_entries([("minecraft:sharpness", &invalid)])
                 .unwrap()
                 .is_none()
         );
+
+        let synced = local
+            .with_entries([
+                ("minecraft:sharpness", &invalid),
+                ("minecraft:smite", &valid),
+            ])
+            .unwrap()
+            .unwrap();
+        assert_eq!(synced.get("minecraft:sharpness").unwrap().max_level, 5);
+        assert!(synced.custom_damage.contains_key("minecraft:sharpness"));
+        assert_eq!(synced.get("minecraft:smite").unwrap().max_level, 7);
+
+        let unknown = local.with_entries([("example:invalid", &invalid)]);
+        assert!(unknown.is_err());
     }
 
     /// The enchantment's name and its level come from the selected language,

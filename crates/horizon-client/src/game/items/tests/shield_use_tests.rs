@@ -122,9 +122,10 @@ fn shield_edges_follow_the_float_table_and_vector_normalization_cutoff() {
             .unwrap_or(0.0)
     };
     game.yaw = 37.42;
-    // The first hit lies inside the unquantized arc but outside vanilla's.
-    assert_eq!(blocked(&game, Some([1.0, 0.0, 0.76515])), 0.0);
-    assert_eq!(blocked(&game, Some([1.0, 0.0, 0.7652])), 5.0);
+    // The second hit lies outside the unquantized arc (0.765111) but inside vanilla's, whose
+    // table lookup rounds since 26.4 (`Mth.sin`).
+    assert_eq!(blocked(&game, Some([1.0, 0.0, 0.76509])), 0.0);
+    assert_eq!(blocked(&game, Some([1.0, 0.0, 0.7651])), 5.0);
     game.yaw = 0.0;
     let cutoff = f64::from(1e-5_f32);
     assert_eq!(blocked(&game, Some([0.0, 1.0, -cutoff.next_down()])), 5.0);

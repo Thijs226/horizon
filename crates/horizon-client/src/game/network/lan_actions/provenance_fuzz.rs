@@ -2545,8 +2545,9 @@ fn run(plan: &Plan, at_step: &std::sync::atomic::AtomicU64) -> Done {
             .add_empty_chunk(horizon_core::position::BlockPos::new(0, 0, 0).chunk())
             .unwrap();
         // A floor that reaches into the chunks around, so that what is dropped stays: what a
-        // broken block spills flies a little, and nothing held may fall out of the world.
-        for (cx, cz) in (-1..=1).flat_map(|cx| (-1..=1).map(move |cz| (cx, cz))) {
+        // broken block spills flies a little, and nothing held may fall out of the world. A
+        // join waits for the 7x7 chunks around its spawn (`PrepareSpawnTask`).
+        for (cx, cz) in (-4..=4).flat_map(|cx| (-4..=4).map(move |cz| (cx, cz))) {
             if (cx, cz) != (0, 0) {
                 let chunk = horizon_client::chunk::Chunk::empty(cx, cz);
                 game.world.chunks.insert((cx, cz), Arc::new(chunk));

@@ -1,13 +1,17 @@
 //! `player_hide_messages` and `player_hidden_messages`: the server lines a player asked not to be sent.
 use super::Game;
 use horizon_client::lan::SystemLine;
-use mod_api::PlayerRef;
+use mod_api::{PlayerMessageKind, PlayerRef};
 
 impl Game<'_> {
-    /// Stops the server sending `player` the lines named in `kinds` (replacing what was set): the hubs
-    /// of every region read it by UUID. False, changing nothing, for an unknown name, a stale or offline
-    /// player, or no server list.
-    pub(super) fn player_hide_messages(&mut self, player: PlayerRef, kinds: &[&str]) -> bool {
+    /// Stops the server sending `player` the lines of `kinds` (replacing what was set): the hubs
+    /// of every region read it by UUID. False, changing nothing, for a stale or offline player, or no
+    /// server list.
+    pub(super) fn player_hide_messages(
+        &mut self,
+        player: PlayerRef,
+        kinds: &[PlayerMessageKind],
+    ) -> bool {
         let Some(uuid) = self.message_player_uuid(player) else {
             return false;
         };
@@ -16,8 +20,13 @@ impl Game<'_> {
         };
         let mut mask = 0;
         for kind in kinds {
-            let Some(line) = SystemLine::from_name(kind) else {
-                return false;
+            let line = match kind {
+                PlayerMessageKind::Join => SystemLine::Join,
+                PlayerMessageKind::Leave => SystemLine::Leave,
+                PlayerMessageKind::Death => SystemLine::Death,
+                PlayerMessageKind::Advancement => SystemLine::Advancement,
+                PlayerMessageKind::Whisper => SystemLine::Whisper,
+                _ => return false,
             };
             mask |= line.bit();
         }
@@ -25,8 +34,11 @@ impl Game<'_> {
         true
     }
 
-    /// The names `player_hide_messages` set; the outer None is a stale or offline player, or no server list.
-    pub(super) fn player_hidden_messages(&self, player: PlayerRef) -> Option<Vec<String>> {
+    /// The kinds `player_hide_messages` set; the outer None is a stale or offline player, or no server list.
+    pub(super) fn player_hidden_messages(
+        &self,
+        player: PlayerRef,
+    ) -> Option<Vec<PlayerMessageKind>> {
         let uuid = self.message_player_uuid(player)?;
         let host = self.lan.as_ref()?;
         let mask = host.hub.lan.shared.hidden_lines_of(uuid);
@@ -34,7 +46,13 @@ impl Game<'_> {
             SystemLine::ALL
                 .into_iter()
                 .filter(|line| mask & line.bit() != 0)
-                .map(|line| line.name().to_owned())
+                .map(|line| match line {
+                    SystemLine::Join => PlayerMessageKind::Join,
+                    SystemLine::Leave => PlayerMessageKind::Leave,
+                    SystemLine::Death => PlayerMessageKind::Death,
+                    SystemLine::Advancement => PlayerMessageKind::Advancement,
+                    SystemLine::Whisper => PlayerMessageKind::Whisper,
+                })
                 .collect(),
         )
     }
@@ -43,8 +61,9 @@ impl Game<'_> {
 #[cfg(test)]
 mod tests {
     use super::super::native_guest_turn_tests::with_guests;
+    use mod_api::PlayerMessageKind::{Death, Join};
 
-    /// What `player_hide_messages` sets reads back for that player only, and a bad name changes nothing.
+    /// What `player_hide_messages` sets reads back for that player only.
     #[test]
     #[ignore = "daily"]
     fn hidden_messages_read_back_for_that_player_only() {
@@ -52,14 +71,9 @@ mod tests {
             let a = game.player(12).unwrap();
             let b = game.player(13).unwrap();
             assert_eq!(game.player_hidden_messages(a), Some(vec![]));
-            assert!(game.player_hide_messages(a, &["death", "join"]));
-            assert_eq!(
-                game.player_hidden_messages(a),
-                Some(vec!["join".to_owned(), "death".to_owned()])
-            );
+            assert!(game.player_hide_messages(a, &[Death, Join]));
+            assert_eq!(game.player_hidden_messages(a), Some(vec![Join, Death]));
             assert_eq!(game.player_hidden_messages(b), Some(vec![]));
-            assert!(!game.player_hide_messages(a, &["nonsense"]));
-            assert_eq!(game.player_hidden_messages(a).map(|k| k.len()), Some(2));
             assert!(game.player_hide_messages(a, &[]));
             assert_eq!(game.player_hidden_messages(a), Some(vec![]));
         });

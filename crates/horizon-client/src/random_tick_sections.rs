@@ -213,6 +213,16 @@ impl RandomTickSections {
         self.empty.clear();
         self.empty_list = None;
     }
+    /// Gives back the room the tables kept from a larger view.
+    pub fn shrink_to_fit(&mut self) {
+        self.chunks.shrink_to_fit();
+        self.empty.shrink_to_fit();
+    }
+    /// Gives back room far above what the chunks read now call for.
+    pub fn trim(&mut self) {
+        horizon_core::room::map(&mut self.chunks);
+        horizon_core::room::map(&mut self.empty);
+    }
     pub fn remove(&mut self, key: &(i32, i32)) {
         self.chunks.remove(key);
         self.empty.remove(key);

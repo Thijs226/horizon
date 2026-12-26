@@ -95,8 +95,11 @@ impl From<(crate::Identifier, String)> for UdpSendError {
 pub trait UdpDatagramSocket: Send + Sync + 'static {
     /// The bound local address as `host:port` text, empty once closed.
     fn local_addr(&self) -> String;
-    /// Send one datagram to `destination` (`host:port`; the host is resolved per send).
-    /// Returns the bytes sent.
+    /// Send one datagram to `destination` (`host:port`). Returns the bytes sent. An IP address
+    /// (`203.0.113.7:24454`, `[2001:db8::1]:24454`) is sent to without waiting. A host name is looked
+    /// up again on every send, which blocks the calling thread until the name server answers: send
+    /// to the `source` of a received datagram, or to an address the server told the mod, or from a
+    /// thread of a native mod's own.
     fn send_to(&self, destination: &str, bytes: &[u8]) -> Result<u32, UdpSendError>;
     /// Drain up to [`MAX_UDP_POLL`] waiting datagrams without blocking; empty when none
     /// are waiting or the socket is closed.
@@ -110,8 +113,8 @@ crate::wire::wire_handlers::handler!(dyn UdpDatagramSocket, "UdpDatagramSocket")
 
 /// A held handle to an open client UDP socket (`ClientHost::open_udp_socket`).
 ///
-/// Native mods may send this handle to another thread and poll or send without waiting
-/// on the game thread. Dropping the last handle closes the socket.
+/// Native mods may send this handle to another thread, and poll and send there. Dropping the last
+/// handle closes the socket.
 // no wire: the alias uses the handler's held Arc slot, not a separate value codec.
 pub type UdpSocketRef = Arc<dyn UdpDatagramSocket>;
 

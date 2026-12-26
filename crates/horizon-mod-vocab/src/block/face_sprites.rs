@@ -50,7 +50,7 @@ impl<'a> PickedFace<'a> {
 
 /// What a face draws, as a [`FaceSpritePicker`] answers.
 #[derive(Clone, Copy, Debug, PartialEq)]
-// exhaustive: the mesher draws each case; a new one must be handled there
+#[non_exhaustive]
 // no wire: native-only, returned on a meshing worker.
 pub enum SpritePick {
     /// The face as its model draws it.
@@ -98,6 +98,8 @@ pub trait FaceSpritePickers {
 }
 
 /// One registration of a [`FaceSpritePicker`]: its blocks and its sprites.
+// hidden: what the game's registry keeps, not part of the mod surface
+#[doc(hidden)]
 #[derive(Clone)]
 #[non_exhaustive]
 // no wire: process-local registration storage; pickers run on the meshing workers.
@@ -111,6 +113,8 @@ pub struct FaceSpritePickerRegistration {
 }
 
 /// The game's [`FaceSpritePickers`]: the registrations in order.
+// hidden: the game's registry, not part of the mod surface
+#[doc(hidden)]
 #[derive(Default)]
 // exhaustive: its field is private; the game builds it
 // no wire: process-local registration storage; pickers run on the meshing workers.

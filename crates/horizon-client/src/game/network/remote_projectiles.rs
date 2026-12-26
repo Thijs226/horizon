@@ -2,6 +2,7 @@
 //! end crystals on a server's client (`ClientPacketListener.handleAddEntity`
 //! and `handleSetEntityData`): the server simulates them, the client draws
 //! them where it says and interpolates their moves.
+use super::remote::{TrackedKind, tracked_kind};
 use super::{FallStep, FallingBlock, Game, fireworks::fireworks_of};
 use horizon_client::items::ItemStack;
 use horizon_client::projectiles::{Hit, Projectile, ProjectileKind, ProjectileWorld};
@@ -453,7 +454,7 @@ impl Game<'_> {
                 size_answer: None,
             }),
             // FallingBlockEntity.recreateFromPacket: the block state is the data.
-            "minecraft:falling_block" => self.falling.push(FallingBlock {
+            "minecraft:falling_block" => self.falling.push(Box::new(FallingBlock {
                 attachment_lifetime: Default::default(),
                 rotation: [0.0, 0.0],
                 join: Default::default(),
@@ -471,10 +472,11 @@ impl Game<'_> {
                 on_ground: false,
                 support: Default::default(),
                 stuck: Vec3::ZERO,
+                touched_water: false,
                 damage: Default::default(),
                 saved: None,
                 size_answer: None,
-            }),
+            })),
             "minecraft:trident" => {
                 let mut t = super::trident::ThrownTrident::remote(id, at, yaw, pitch);
                 t.velocity = velocity;
@@ -549,6 +551,14 @@ impl Game<'_> {
 
     /// `handleSetEntityData` for these types: what changes how they look.
     pub(super) fn remote_projectile_data(&mut self, id: i32, values: &[(u8, i32, Value)]) {
+        let kind = self.tracked_entity_kind(id);
+        // A dropped item or experience orb is in none of the lists below.
+        if matches!(
+            kind,
+            TrackedKind::Item | TrackedKind::ExperienceOrb | TrackedKind::Discarded
+        ) {
+            return;
+        }
         let id = id as u32;
         self.remote_hook_data(id, values);
         if let Some(at) = self
@@ -661,9 +671,15 @@ impl Game<'_> {
             remote_projectile_item(&mut self.creatures.projectiles, id, stack);
         }
         for (index, _, value) in values {
-            if let Some(t) = self.tnts.iter_mut().find(|t| t.id == id) {
-                super::tnt_sync::apply_tnt_data(t, *index, value, self.pack.assets.registry);
-            } else if let Some(i) = self.falling.iter().position(|f| f.id == id) {
+            // Primed TNT and falling blocks through their indexes: a burst sends each of
+            // thousands its data, and a walk of the list per value freezes the frame.
+            if kind != TrackedKind::FallingBlock
+                && let Some(i) = self.tnt_index.find(&self.tnts, |t| t.id, id)
+            {
+                if let Some(t) = self.tnts.get_mut(i) {
+                    super::tnt_sync::apply_tnt_data(t, *index, value, self.pack.assets.registry);
+                }
+            } else if let Some(i) = self.falling_index.find(&self.falling, |f| f.id, id) {
                 // FallingBlockEntity.DATA_START_POS (the model's seed).
                 if let (8, Value::Pos(p)) = (index, value) {
                     self.falling
@@ -825,6 +841,7 @@ impl Game<'_> {
         // fuse down (the swell and flash follow it) between the server's
         // updates (every 10 ticks), and a client discards it when the fuse
         // runs out; only the server explodes it.
+        let mut discarded = Vec::new();
         let (world, collision, assets, facts, fluids, border, blocks) = (
             &self.world,
             self.collision,
@@ -846,8 +863,20 @@ impl Game<'_> {
                 border,
                 blocks,
             );
+            if t.fuse <= 0 {
+                discarded.push(t.id as i32);
+            }
             t.fuse > 0
         });
+        if let Some(r) = self.remote.as_mut() {
+            // Not an id that has since gone to another kind of entity.
+            let entities = &r.entities;
+            r.discarded.extend(discarded.into_iter().filter(|id| {
+                entities
+                    .get(id)
+                    .is_some_and(|t| tracked_kind(&t.kind) == TrackedKind::Tnt)
+            }));
+        }
         // PrimedTnt.tick: while the fuse is still lit, a client adds one SMOKE
         // particle at (x, y + 0.5, z). The server's Level.addParticle never
         // reaches this window.
@@ -862,8 +891,11 @@ impl Game<'_> {
         let mut falling = self.falling.lift();
         #[cfg(test)]
         nested_spawn_tests::after_lift(self, nested_spawn_tests::Point::Falling);
+        let mut air = self.air_moves(&falling).into_iter();
         falling.for_each_mut(|f| {
-            if let Ok(FallStep::Landed(_)) = self.fall_step(f, false, &[]) {
+            if let Some(moved) = air.next().flatten() {
+                moved.apply(f);
+            } else if let Ok(FallStep::Landed(_)) = self.fall_step(f, false, &[]) {
                 // Block.updateEntityMovementAfterFallOn, then getAirDrag 0.98F.
                 let drag = f64::from(0.98_f32);
                 f.velocity = Vec3::new(f.velocity.x * drag, 0.0, f.velocity.z * drag);

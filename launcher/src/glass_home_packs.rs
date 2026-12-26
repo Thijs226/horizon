@@ -146,6 +146,7 @@ impl Launcher {
                 danger_button(
                     format!("{key}-trash").into(),
                     tr("Click again to remove").into(),
+                    &t,
                 )
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let gone = gone.clone();
@@ -196,7 +197,7 @@ impl Launcher {
                 cx.notify();
             }))
         };
-        ui::list_row(key, hovered || confirming, hover, &t)
+        ui::list_row_static(key, hovered || confirming, hover, &t)
             .a11y_name(pack.title.clone())
             .child(picture(icon, "package-01"))
             .child(ui::list_text(pack.title.clone(), note.join(" · ")))

@@ -296,6 +296,8 @@ fn player_mob() -> Mob {
         water_slowdown: 0.8,
         air_speed: 0.02,
         baby_scale: 0.5,
+        always_baby: false,
+        experience_multiplier: 1.0,
         head_rot_speed: 10.0,
         max_head_x_rot: 40.0,
         max_head_y_rot: 75.0,
@@ -337,7 +339,7 @@ fn a_listed_player_is_named_once_whatever_custom_name_a_server_sets() {
     unlisted.id = 9;
     unlisted.custom_name = Some("Shopkeeper".to_owned());
     // The player list names 7 and knows nothing of 9.
-    let players = vec![(&listed, "Steve".to_owned())];
+    let players = vec![(&listed, "Steve")];
     let named = named_by_player_list(&players);
     assert!(
         named.contains(&listed.id),

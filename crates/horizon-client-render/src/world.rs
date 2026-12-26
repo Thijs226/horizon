@@ -138,6 +138,8 @@ pub struct World {
     /// rebuilt synchronously before the frame draws (`SectionRenderDispatcher.rebuildSectionSync`)
     /// so a placed or broken block appears on the same frame as its selection outline.
     pub immediate_sections: DirtySections,
+    /// The block states client mods have drawn in place of the stored ones, never part of `chunks`.
+    pub ghosts: Arc<crate::ghost_blocks::GhostBlocks>,
     /// Nesting depth of active local player block-edit scopes; only writes made while `> 0`
     /// are recorded in `immediate_sections`.
     player_edit_depth: u32,
@@ -421,6 +423,7 @@ impl World {
             fast_lava: false,
             dirty_sections: Default::default(),
             immediate_sections: Default::default(),
+            ghosts: Default::default(),
             player_edit_depth: 0,
             dirty_light: Default::default(),
             seam_light: Default::default(),
@@ -975,6 +978,13 @@ impl World {
             }
         }
     }
+    /// Queues the sections that draw the block at a stored position, or read it to draw theirs.
+    pub(crate) fn mark_drawn_dirty(&mut self, x: i32, y: i32, z: i32) {
+        if let Some(chunk) = self.chunks.get_chunk(x >> 4, z >> 4) {
+            let (min_y, sections) = (chunk.min_y(), chunk.sections.len() as i32);
+            self.mark_sections_dirty(x, y, z, min_y, sections);
+        }
+    }
     fn mark_sections_dirty(&mut self, x: i32, y: i32, z: i32, min_y: i32, sections: i32) {
         // The mesher reads a 3x3x3 neighbourhood for AO, so a write marks
         // the sections it can reach: this section, the one above/below
@@ -1427,6 +1437,15 @@ impl World {
             .1
             .get("lock")
     }
+    /// The table the container at `key` has yet to roll, whichever alias names it.
+    pub fn pending_loot(
+        &self,
+        key: (i32, i32, i32),
+    ) -> Option<&crate::chunk::PendingContainerLoot> {
+        let key = self.block_entities.stored(key);
+        let chunk = self.chunks.get_chunk(key.0 >> 4, key.2 >> 4)?;
+        chunk.saved.as_ref()?.pending_loot.get(&key)
+    }
     /// The tag a modelled block entity was loaded or set with: the fields
     /// Horizon keeps outside its model (`components`, `lock`, a container's
     /// name) survive on it for a save or a loot roll.
@@ -1535,8 +1554,7 @@ impl World {
             } else {
                 let mut source = tag.clone();
                 if let Tag::Compound(map) = &mut source {
-                    map.remove(&"LootTable".into());
-                    map.remove(&"LootTableSeed".into());
+                    crate::chunk::PendingContainerLoot::clear_tags(map);
                 }
                 extras.block_entity_sources.push((key, source));
             }

@@ -239,8 +239,7 @@ keeps drawing. What a pack works with:
   which in `primaries`, with that space's luminance weights in `luminance`, after `black_level`. `"bt2020"` passes
   the check, but the game doesn't serve it yet.
 - **`[motion]`** (no keys, needs `[[post]]`): every post pass gets `fn motion_at(texel: vec2<i32>) -> MotionData`, how
-  each pixel's surface moved since last frame, for temporal passes. The check takes it, but **the game doesn't draw
-  it yet** and refuses a pack that has it.
+  each pixel's surface moved since last frame, for temporal passes.
 - **`[material] coverage`**: `"engine"` (the default) or `"pack"`, whose alpha decides which points of terrain are
   drawn. Under `"engine"` solid and cutout terrain keep Horizon's alpha test on the texture's alpha and ignore the
   returned alpha, translucent terrain is cut on the texture's alpha too and takes the returned alpha as its opacity,
@@ -264,6 +263,9 @@ keeps drawing. What a pack works with:
   zeroed. A disabled compute or `[[before_world]]` pass creates no pipeline, and a disabled resource has no GPU
   allocation. Passes that read, write or use a gated resource as their output must use the same option. Changing
   the option rebuilds the pack.
+- **`[frame] antialiasing`**: `"engine"`, or no key (the default), only beside `[[post]]`: the player's TAA and
+  upscaling resolve the picture the last post pass draws, before the `[tonemap]`
+  ([reference](shaders-reference-0.2.md#frame-antialiasing)).
 - **`[frame] fog`**: `"engine"` (the default) or `"pack"`, which fogs what its stages draw itself. Under `"pack"`
   Horizon skips its fog on what `material` and `entity` return, and every stage gets `vanilla_fog(position)`,
   vanilla's fog at a point, with the frame's two fog distances it reads (`fog_environment`, `fog_render`), so a pack
@@ -297,7 +299,7 @@ jitter = false             # optional: true (or an option's id) moves the world 
 [ray_tracing]              # optional, needs [[post]], [[before_world]], [material] or [entity]: the post stage gets `trace` and `trace_any`, other supported stages get them where they call them
 lights = true              # optional, default false: the light sources (`ray_lights_near`, `ray_light`) in the stages that name them
 step = true                # optional, default false: `trace_step`, a ray query whose per-surface rule is the pack's `ray_step`, in the stages that name it
-[motion]                   # optional, needs [[post]]: the post stage's motion guide (not drawn yet)
+[motion]                   # optional, needs [[post]]: the post stage's motion guide
 ```
 
 API 0.1, the gamma line before it, is retired. To move a pack over, set `api = "0.2"` and treat every colour as
@@ -512,6 +514,12 @@ An overlay showing what each pass draws (F3 already shows what each costs).
   now reach `block_normal_map`, `block_specular_map`, `hit_normal_map` and `[displacement]`. The engine stacks the
   arrays into one texture per map for Horizon packs the first time one needs them. Before, every layer past the
   first array read the defaults, which hit packs with connected-texture variants (#21385).
+- 2026-12-07: API 0.2 (game, experimental): the game draws `[motion]`'s guide for a native pack's post passes
+  instead of refusing the pack; its entities are then posed on the CPU.
+- 2026-12-24: API 0.2 (addition, experimental): `[frame] antialiasing = "engine"` (only beside `[[post]]`):
+  the player's TAA, and its upscaling, resolve the picture the pack's last post pass draws, before its `[tonemap]`
+  (#16126 steps 6 and 7, after NikitaMGrimm's plan). A pack without the key is unchanged. Older 0.2 builds refuse
+  unknown `[frame]` keys.
 - 2026-11-24: API 0.2 (addition, experimental): `[frame] jitter` (off by default), `true` or an option's id: under
   the pack's own `[[post]]` chain the world moves by TAA's sub-pixel offset every frame, read in `frame.jitter` and
   `frame.previous_jitter`, so a temporal pass has sub-pixel detail to gather (#20296). A pack without the key is

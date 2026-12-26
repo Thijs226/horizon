@@ -8,7 +8,7 @@
 use super::{Game, lan::LanHost};
 use horizon_client::{
     items::ItemStack,
-    lan::{data::component_nbt, menu::NativeMenuEvent},
+    lan::{containers::MenuIcons, data::component_nbt, menu::NativeMenuEvent},
     text::Text,
 };
 use mod_api::__private::game::*;
@@ -73,11 +73,9 @@ pub(super) fn fit(
 impl Game<'_> {
     pub(super) fn native_conn(&self, uuid: u128) -> Option<u32> {
         let host = self.lan.as_ref()?;
-        let g = host
-            .hub
-            .guests
-            .iter()
-            .find(|g| g.placed && !g.disconnect_pending && g.receives_packets() && g.uuid == uuid)?;
+        let g = host.hub.guests.iter().find(|g| {
+            g.placed && !g.disconnect_pending && g.receives_packets() && g.uuid == uuid
+        })?;
         Some(g.conn)
     }
     /// Opens a chest menu of `rows` rows (1 to 6) titled `title` for the
@@ -103,10 +101,25 @@ impl Game<'_> {
                 stack.edit_provenance(&mut |id| *id = horizon_core::provenance::StackId::NONE);
             }
         }
+        let icons = self.menu_icons(items);
         self.open_player_window(conn, replace, |host| {
             host.hub
-                .open_native_menu(conn, rows, component_nbt(&title.component()), items)
+                .open_native_menu(conn, rows, component_nbt(&title.component()), icons)
         })
+    }
+
+    /// A mod's icons as the menu keeps them: a count above the item's limit is only shown,
+    /// and the stack stays at the limit, so nothing can take more.
+    fn menu_icons(&self, mut items: Vec<Option<ItemStack>>) -> MenuIcons {
+        let counts = items
+            .iter_mut()
+            .map(|stack| {
+                let stack = stack.as_mut()?;
+                let max = self.stack_max_size(stack);
+                (stack.count > max).then(|| std::mem::replace(&mut stack.count, max))
+            })
+            .collect();
+        MenuIcons { items, counts }
     }
 
     /// `ServerPlayer.openMenu` only replaces a non-inventory window. Otherwise the
@@ -134,8 +147,20 @@ impl Game<'_> {
             return None;
         }
         self.close_for_open(conn, replace);
+        let window = self.open_with_own_items(conn, open)?;
+        self.player_menu_opening(conn);
+        Some(window)
+    }
+
+    /// Runs `open`, which sends a menu's first contents, with the player's own inventory and
+    /// cursor in their record: in their own turn those are in the game's fields.
+    pub(in crate::game) fn open_with_own_items(
+        &mut self,
+        conn: u32,
+        open: impl FnOnce(&mut LanHost) -> Option<i32>,
+    ) -> Option<i32> {
         let host = self.lan.as_mut()?;
-        let window = if acting {
+        if self.lan_acting == Some(conn) {
             let index = host.hub.guests.connection_index(conn)?;
             let mut swap = |guest: &mut horizon_client::lan::guest::Guest| {
                 std::mem::swap(&mut self.inventory, &mut guest.inventory);
@@ -144,12 +169,10 @@ impl Game<'_> {
             host.hub.guests.update_nameless(index, &mut swap);
             let result = open(host);
             host.hub.guests.update_nameless(index, swap);
-            result?
+            result
         } else {
-            open(host)?
-        };
-        self.player_menu_opening(conn);
-        Some(window)
+            open(host)
+        }
     }
     /// [`Self::open_menu`] for a hopper's menu (`minecraft:hopper`, 5 slots).
     pub(super) fn open_hopper_menu(
@@ -191,9 +214,10 @@ impl Game<'_> {
                 stack.edit_provenance(&mut |id| *id = horizon_core::provenance::StackId::NONE);
             }
         }
+        let icons = self.menu_icons(items);
         self.open_player_window(conn, replace, |host| {
             host.hub
-                .open_native_menu_of(conn, menu, size, component_nbt(&title.component()), items)
+                .open_native_menu_of(conn, menu, size, component_nbt(&title.component()), icons)
         })
     }
     /// `ServerPlayer.openMenu(provider, extraDataWriter)` for a content mod menu type and no
@@ -278,20 +302,21 @@ impl Game<'_> {
         &mut self,
         uuid: u128,
         window: i32,
-        mut items: Vec<Option<ItemStack>>,
+        items: Vec<Option<ItemStack>>,
     ) -> Result<(), mod_api::MenuItemsRefusal> {
         use mod_api::MenuItemsRefusal;
         if self.remote.is_some() {
             return Err(MenuItemsRefusal::Client);
         }
         let conn = self.native_conn(uuid).ok_or(MenuItemsRefusal::NoPlayer)?;
+        let mut icons = self.menu_icons(items);
         let host = self.lan.as_mut().ok_or(MenuItemsRefusal::NoPlayer)?;
         if host.hub.provenance_on() {
-            for stack in items.iter_mut().flatten() {
+            for stack in icons.items.iter_mut().flatten() {
                 stack.edit_provenance(&mut |id| *id = horizon_core::provenance::StackId::NONE);
             }
         }
-        if host.hub.set_native_menu_items(conn, window, items) {
+        if host.hub.set_native_menu_items(conn, window, icons) {
             Ok(())
         } else {
             Err(MenuItemsRefusal::NotOpen)

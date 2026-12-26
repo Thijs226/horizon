@@ -274,6 +274,14 @@ pub(super) fn acts_on_player(e: &MobEvent) -> bool {
             }
             | MobEvent::Ignite(Who::Player, _)
             | MobEvent::IgniteIfHit(Who::Player, _)
+            | MobEvent::MaceHurtEnemyIfHit {
+                target: Who::Player,
+                ..
+            }
+            | MobEvent::PostPiercingAttack {
+                player_target: true,
+                ..
+            }
             | MobEvent::IronGolemHit {
                 target: Who::Player,
                 ..
@@ -1160,15 +1168,24 @@ mod tests {
 
         // Hidden survival guest closer than visible survival guest -> picks visible guest.
         let guests = vec![(7, hidden_near.clone()), (8, visible_far)];
-        assert_eq!(choose(MOB, false, false, false, None, &guests, None).0, Some(8));
+        assert_eq!(
+            choose(MOB, false, false, false, None, &guests, None).0,
+            Some(8)
+        );
 
         // Hidden survival guest closer than visible creative guest -> fallback picks creative, not hidden.
         let guests = vec![(7, hidden_near.clone()), (8, creative_far)];
-        assert_eq!(choose(MOB, false, false, false, None, &guests, None).0, Some(8));
+        assert_eq!(
+            choose(MOB, false, false, false, None, &guests, None).0,
+            Some(8)
+        );
 
         // Only hidden guest present on a server -> mob sees nobody.
         let guests = vec![(7, hidden_near.clone())];
-        assert_eq!(choose(MOB, false, false, false, None, &guests, None).0, None);
+        assert_eq!(
+            choose(MOB, false, false, false, None, &guests, None).0,
+            None
+        );
 
         // Recently hurt by a guest who then vanished -> keeps bound to the hidden
         // attacker while revenge state remains so retaliation never transfers to a bystander.
@@ -1217,6 +1234,8 @@ mod tests {
             water_slowdown: 0.8,
             air_speed: 0.02,
             baby_scale: 0.5,
+            always_baby: false,
+            experience_multiplier: 1.0,
             head_rot_speed: 10.0,
             max_head_x_rot: 40.0,
             max_head_y_rot: 75.0,

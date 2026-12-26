@@ -183,16 +183,86 @@ pub fn setting_row_stacked(
         .child(div().w_full().child(control))
 }
 
+/// Standard actions and settings controls. Toolbar pickers match their adjacent text field.
+pub const CONTROL_HEIGHT: f32 = 38.;
+pub const FIELD_HEIGHT: f32 = 44.;
+
+pub(super) fn control_face() -> Div {
+    div()
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .gap(px(8.))
+        .px(px(14.))
+        .rounded(px(radius::CONTROL))
+        .font_family(horizon_theme::glass::FONT)
+        .text_size(px(14.))
+        .line_height(px(20.))
+        .font_weight(FontWeight::MEDIUM)
+}
+
+/// A button that keeps its highlight while the associated menu or panel is open.
+pub fn disclosure(
+    id: &'static str,
+    h: f32,
+    open: bool,
+    label: SharedString,
+    t: &Theme,
+) -> Stateful<Div> {
+    let key = SharedString::from(id);
+    let face = control_face()
+        .h(px(h))
+        .id(id)
+        .cursor_pointer()
+        .text_color(white(ink::FULL))
+        .bg(white(if open { fill::ACTIVE } else { fill::BUTTON }))
+        .when(!open, |d| d.child(hover_edge(&key, radius::CONTROL, 0.06)))
+        .active(|s| s.bg(white(0.18)));
+    crate::a11y::control(
+        id,
+        keyboard(track_hover(face, key), t),
+        gpui::Role::Button,
+        label,
+    )
+}
+
+pub fn picker(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    h: f32,
+    open: bool,
+    t: &Theme,
+) -> Stateful<Div> {
+    let label = label.into();
+    disclosure(id, h, open, label.clone(), t)
+        .child(div().relative().child(label))
+        .child(
+            icon("arrow-down-01", 16., white(ink::NOTE))
+                .relative()
+                .with_transformation(gpui::Transformation::rotate(gpui::radians(if open {
+                    std::f32::consts::PI
+                } else {
+                    0.
+                }))),
+        )
+}
+
 /// The mockup's `WIDE_FIELD` look on a field built for the old one: 44 px, up to 560 px wide,
 /// 12 px corners, white at 7 % (11 % while typed in), 14 px Geist.
 pub fn wide_field(field: Stateful<Div>, focused: bool) -> Stateful<Div> {
     field
         .w_full()
         .max_w(px(560.))
-        .h(px(44.))
+        .h(px(FIELD_HEIGHT))
         .px(px(16.))
         .rounded(px(radius::ROW))
-        .bg(white(if focused { 0.11 } else { 0.07 }))
+        .bg(white(if focused {
+            fill::FIELD_FOCUS
+        } else {
+            fill::FIELD
+        }))
         .font_family(horizon_theme::glass::FONT)
         .text_size(px(14.))
         .relative()
@@ -1098,6 +1168,8 @@ pub fn pick_row(
         .id(id.clone())
         .relative()
         .flex()
+        // A capped popover scrolls instead of compressing every choice to fit.
+        .flex_none()
         .items_center()
         .justify_between()
         .gap(px(12.))
@@ -1173,24 +1245,13 @@ pub fn progress_button(
     let percent = fraction
         .filter(|f| *f > 0.)
         .map(|f| format!("{:.0}%", (f * 100.).clamp(0., 100.)));
-    div()
-        .id(id)
-        .relative()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .gap(px(8.))
+    control_face()
         .h(px(h))
+        .id(id)
         .min_w(px(120.))
-        .px(px(14.))
         .cut_straight()
-        .rounded(px(radius::CONTROL))
         .bg(white(fill::BUTTON))
         .cursor_default()
-        .font_family(horizon_theme::glass::FONT)
-        .text_size(px(14.))
-        .font_weight(FontWeight::MEDIUM)
         .text_color(white(ink::FULL))
         .child(bar)
         .child(div().relative().child(label.into()))
@@ -1211,23 +1272,12 @@ pub fn quiet_icon(
     let label: SharedString = label.into();
     let name = label.clone();
     let a11y_id = id.clone();
-    let d = div()
-        .id(id.clone())
-        .relative()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .gap(px(8.))
+    let d = control_face()
         .h(px(h))
-        .px(px(14.))
-        .rounded(px(radius::CONTROL))
+        .id(id.clone())
         .bg(white(fill::BUTTON))
         .active(|s| s.bg(white(0.18)))
         .cursor_pointer()
-        .font_family(horizon_theme::glass::FONT)
-        .text_size(px(14.))
-        .font_weight(FontWeight::MEDIUM)
         .text_color(white(ink::FULL))
         .child(hover_edge(&id, radius::CONTROL, 0.06))
         .children(icon_name.map(|n| icon(n, 16., white(ink::FULL)).relative()))
@@ -1240,7 +1290,8 @@ pub fn quiet_icon(
     )
 }
 
-/// A list row (`ROW`): `rounded-[12px] px-3 py-2.5`, white at 6 % under the pointer. `on_hover`
+/// An interactive list row (`ROW`): `rounded-[12px] px-3 py-2.5`, white at 6 % under the pointer.
+/// It runs an action on click, Enter or Space, so it is a Tab stop with a focus ring. `on_hover`
 /// hears the pointer come and go too, for rows that show their actions then. `held`: the row
 /// keeps its fill while the pointer is on one of its buttons or its menu is open, as CSS's
 /// `:hover` stays on a parent.
@@ -1249,6 +1300,28 @@ pub fn list_row(
     held: bool,
     on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
     t: &Theme,
+) -> Stateful<Div> {
+    list_row_impl(id, held, on_hover, t, true)
+}
+
+/// A container list row: the same look as [`list_row`], for rows whose actions all live on child
+/// controls. It keeps the subtle hover tint that reveals those controls, but is not a Tab stop
+/// and shows no focus ring.
+pub fn list_row_static(
+    id: impl Into<SharedString>,
+    held: bool,
+    on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
+    t: &Theme,
+) -> Stateful<Div> {
+    list_row_impl(id, held, on_hover, t, false)
+}
+
+fn list_row_impl(
+    id: impl Into<SharedString>,
+    held: bool,
+    on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
+    t: &Theme,
+    interactive: bool,
 ) -> Stateful<Div> {
     let id = id.into();
     let key = id.clone();
@@ -1275,7 +1348,8 @@ pub fn list_row(
             note_hover(&key, *hovered, window);
             on_hover(hovered, window, cx);
         });
-    crate::a11y::role(a11y_id, keyboard(d, t), gpui::Role::ListItem)
+    let d = if interactive { keyboard(d, t) } else { d };
+    crate::a11y::role(a11y_id, d, gpui::Role::ListItem)
 }
 
 /// A list row's two lines: the name (14 px medium) and a note (13 px, white at 55 %).
@@ -1362,7 +1436,7 @@ pub fn field(focused: bool, invalid: bool) -> Div {
         .relative()
         .flex()
         .items_center()
-        .h(px(44.))
+        .h(px(FIELD_HEIGHT))
         .px(px(16.))
         .cut_straight()
         .rounded(px(radius::ROW))
@@ -1443,27 +1517,20 @@ const SWITCH: horizon_theme::Motion = horizon_theme::Motion {
     curve: [0.3, 0.9, 0.3, 1.06],
 };
 
-/// The generic [`button`](crate::button) in the glass look, 36 px: `Primary` is the mockup's
+/// The generic [`button`](crate::button) in the glass look, 38 px: `Primary` is the mockup's
 /// `PLAY` (the accent, semibold), `Secondary` its `QUIET` (white at 8 %, 14 % under the pointer),
 /// `Ghost` its text button (white at 70 %, white on 6 % under the pointer).
 pub fn button(id: SharedString, label: SharedString, kind: Kind, t: &Theme) -> Stateful<Div> {
     let look = look();
     let name = label.clone();
     let a11y_id = id.clone();
-    let d = div()
-        .relative()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .gap(px(8.))
-        .h(px(36.))
-        .px(px(14.))
-        .rounded(px(radius::CONTROL))
-        .font_family(horizon_theme::glass::FONT)
-        .text_size(px(14.))
-        .line_height(px(20.))
-        .font_weight(FontWeight::MEDIUM);
+    // The focusable wrapper owns the height so compact and tall actions resize the face too.
+    let d = control_face().h_full();
+    #[cfg(all(test, debug_assertions))]
+    let d = d.debug_selector({
+        let id = id.clone();
+        move || format!("{id}-face")
+    });
     let d = match kind {
         Kind::Primary => {
             let id2 = id.clone();
@@ -1508,6 +1575,8 @@ pub fn button(id: SharedString, label: SharedString, kind: Kind, t: &Theme) -> S
         .relative()
         .flex()
         .flex_none()
+        .h(px(CONTROL_HEIGHT))
+        .rounded(px(radius::CONTROL))
         .cursor_pointer()
         .child(face);
     crate::a11y::control(
@@ -1695,9 +1764,7 @@ pub fn pill_strip(
     div().relative().children(pill).child(row)
 }
 
-/// A segmented control in the glass look (the site's): white at 4 % round at 12, 3 px around
-/// 32 px options round at 9; the chosen one's place is held by a pill in the accent's tint that
-/// slides to it when the choice changes, and the labels stay put.
+/// A 3 px inset keeps the moving pill concentric with the track.
 pub fn segments<T: Copy + PartialEq + 'static>(
     id: &'static str,
     options: &[(T, &'static str)],
@@ -1713,8 +1780,8 @@ pub fn segments<T: Copy + PartialEq + 'static>(
         .flex_none()
         .gap(px(2.))
         .p(px(3.))
-        .rounded(px(radius::LARGE))
-        .bg(white(0.04))
+        .rounded(px(radius::CONTROL))
+        .bg(white(fill::BUTTON))
         .child(pill_origin(&origin));
     for (i, &(value, label)) in options.iter().enumerate() {
         let active = current == value;
@@ -1728,12 +1795,12 @@ pub fn segments<T: Copy + PartialEq + 'static>(
             .flex_none()
             .items_center()
             .justify_center()
-            .h(px(32.))
+            .h(px(CONTROL_HEIGHT - 6.))
             .px(px(12.))
-            .rounded(px(radius::CONTROL - 1.))
+            .rounded(px(radius::CONTROL - 3.))
             .cursor_pointer()
             .font_family(horizon_theme::glass::FONT)
-            .text_size(px(13.5))
+            .text_size(px(14.))
             .line_height(px(20.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(white(if active { ink::FULL } else { ink::MUTED }))
@@ -1758,7 +1825,7 @@ pub fn segments<T: Copy + PartialEq + 'static>(
             .absolute()
             .top(px(3.))
             .bottom(px(3.))
-            .rounded(px(radius::CONTROL - 1.))
+            .rounded(px(radius::CONTROL - 3.))
             .bg(color(look().accent).opacity(0.2))
             .shadow(glows(vec![gpui::BoxShadow {
                 color: color(look().accent).opacity(0.8),
@@ -1953,6 +2020,38 @@ mod rounded_clip_tests {
         assert_eq!(clips, 1);
     }
 
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn button_faces_match_their_hit_targets(cx: &mut TestAppContext) {
+        let (_, visual) = cx.add_window_view(|_, _| {
+            Shown(|t| {
+                let action = |id: &'static str| {
+                    button(id.into(), "Action".into(), Kind::Secondary, t)
+                        .debug_selector(move || id.into())
+                };
+                div()
+                    .flex()
+                    .items_start()
+                    .child(action("compact").h(px(28.)))
+                    .child(action("small").h(px(32.)))
+                    .child(action("standard"))
+                    .child(action("large").h(px(44.)))
+            })
+        });
+        visual.run_until_parked();
+        for (id, face_id, height) in [
+            ("compact", "compact-face", 28.),
+            ("small", "small-face", 32.),
+            ("standard", "standard-face", 38.),
+            ("large", "large-face", 44.),
+        ] {
+            let target = visual.debug_bounds(id).unwrap();
+            let face = visual.debug_bounds(face_id).unwrap();
+            assert_eq!(target.size.height, px(height));
+            assert_eq!(face.size.height, target.size.height, "{id}");
+        }
+    }
+
     #[gpui::test]
     fn controls_never_need_a_curved_clip(cx: &mut TestAppContext) {
         let clips = curved_clips(cx, |t| {
@@ -1992,5 +2091,103 @@ mod rounded_clip_tests {
         let expected = 4000. - (4. - std::f32::consts::PI) * 14. * 14.;
         assert!((area - expected).abs() < 4., "{area} for {expected}");
         assert!(rows.iter().all(|r| bounds.intersect(r) == *r));
+    }
+}
+
+#[cfg(test)]
+mod row_focus_tests {
+    use super::*;
+    use gpui::{Context, FocusHandle, Render, TestAppContext};
+
+    struct Rows {
+        before: Option<FocusHandle>,
+        after: Option<FocusHandle>,
+        t: Theme,
+    }
+
+    impl Render for Rows {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let before = self
+                .before
+                .get_or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true))
+                .clone();
+            let after = self
+                .after
+                .get_or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true))
+                .clone();
+            div()
+                .child(
+                    div()
+                        .id("before")
+                        .track_focus(&before)
+                        .tab_index(0)
+                        .tab_stop(true)
+                        .size(px(20.)),
+                )
+                .child(list_row_static("static-row", false, |_, _, _| {}, &self.t))
+                .child(
+                    div()
+                        .id("after")
+                        .track_focus(&after)
+                        .tab_index(0)
+                        .tab_stop(true)
+                        .size(px(20.)),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn an_eleventh_choice_scrolls_instead_of_squeezing_the_first_ten(cx: &mut TestAppContext) {
+        struct Menu(gpui::ScrollHandle);
+
+        impl Render for Menu {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let t = Theme::for_appearance(
+                    horizon_launcher::backend::Appearance::Dark,
+                    Default::default(),
+                    gpui::WindowAppearance::Dark,
+                );
+                div()
+                    .id("choices")
+                    .flex()
+                    .flex_col()
+                    .max_h(px(360.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.0)
+                    .children(
+                        (0..11).map(|i| pick_row(format!("choice-{i}"), "English", false, &t)),
+                    )
+            }
+        }
+
+        let scroll = gpui::ScrollHandle::new();
+        let (_, visual) = cx.add_window_view(|_, _| Menu(scroll.clone()));
+        visual.run_until_parked();
+        assert_eq!(scroll.max_offset().y, px(36.));
+    }
+
+    #[gpui::test]
+    fn a_static_list_row_is_not_a_tab_stop(cx: &mut TestAppContext) {
+        let t = Theme::for_appearance(
+            horizon_launcher::backend::Appearance::Dark,
+            Default::default(),
+            gpui::WindowAppearance::Dark,
+        );
+        let (view, visual) = cx.add_window_view(|_, _| Rows {
+            before: None,
+            after: None,
+            t,
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let before = view.read(cx).before.clone().unwrap();
+            let after = view.read(cx).after.clone().unwrap();
+            window.focus(&before, cx);
+            window.focus_next(cx);
+            assert!(
+                after.is_focused(window),
+                "Tab must skip the static row and reach the next control"
+            );
+        });
     }
 }

@@ -7,7 +7,7 @@ impl Game<'_> {
     /// previous answer and may replace it or clear it with None.
     pub(in crate::game) fn native_prepare_smithing_result(
         &mut self,
-        player: u128,
+        player: PlayerRef,
         name: &str,
         pos: [i32; 3],
         inputs: &[Option<ItemStack>],

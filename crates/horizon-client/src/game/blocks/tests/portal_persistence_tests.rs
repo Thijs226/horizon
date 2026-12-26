@@ -37,9 +37,11 @@ fn portal_arrival_still_pending_after_destination_commit() {
         transferred: None,
         tnt_used_portal: false,
         retry_ticks: 0,
+        ticket: Default::default(),
     };
     let write_arrivals = |arrivals: &[Arrival]| {
-        let root = Tag::compound([("arrivals", Tag::List(arrival_tags(arrivals)))]);
+        let list = arrivals.iter().map(arrival_tag).collect();
+        let root = Tag::compound([("arrivals", Tag::List(list))]);
         save::write_dat(&file, root)
     };
     let pending = || {
@@ -163,7 +165,7 @@ fn live_and_saved_portal_counters_follow_runtime_and_data_updates() {
     game.handle_vehicle_portals();
     game.handle_entity_portals();
     // Projectiles run their portal pass after moving (`portal_after_move`).
-    game.handle_portals(false, true);
+    game.handle_portals(PortalPass::AfterMove);
     for id in &ids {
         assert_eq!(game.portals.entities.get(id).unwrap().cooldown, 4);
     }

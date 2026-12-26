@@ -225,9 +225,10 @@ impl Game<'_> {
             );
             warn_failed(a.id, "minecraft:armor_stand", changed);
         }
-        if let Some(d) = self.dragon.as_mut()
-            && !(d.equipment.is_empty() && !d.live.has_worn())
-        {
+        for d in self.dragon.iter_mut() {
+            if d.equipment.is_empty() && !d.live.has_worn() {
+                continue;
+            }
             let changed = d.live.collect_equipment_changes(
                 &catalog,
                 "minecraft:ender_dragon",
@@ -426,8 +427,7 @@ impl AttributeWrite {
                 // instance: with no stored base or modifier for the
                 // attribute, nothing is recorded (and nothing saves).
                 let recorded = m.extra.attributes.as_ref().is_some_and(|s| {
-                    s.bases.iter().any(|(x, _)| *x == a)
-                        || s.modifiers.iter().any(|x| x.attr == a)
+                    s.bases.iter().any(|(x, _)| *x == a) || s.modifiers.iter().any(|x| x.attr == a)
                 });
                 if recorded {
                     finalize::set_base(m, a, default);
@@ -463,10 +463,11 @@ impl Game<'_> {
     ///
     /// A mob's and a stand's live map (`living_attributes`, which the mod
     /// API's reads and the save use) takes the same write and keeps it
-    /// through a rebuild. A lower max health cuts a mob's health and a
-    /// lowered max absorption clamps its absorption amount at its next
-    /// tick (`LivingEntity.onAttributeUpdated` via
-    /// `refreshDirtyAttributes`).
+    /// through a rebuild. A lower max health cuts a mob's or a player's
+    /// health and a lowered max absorption clamps the absorption amount at
+    /// the entity's next tick (`LivingEntity.onAttributeUpdated` via
+    /// `refreshDirtyAttributes`), so a maximum lowered and raised again
+    /// within a tick costs nothing.
     ///
     /// None when the entity has no such attribute or takes no attribute writes
     /// (the dragon, as `/attribute` refuses it); `Some(false)` when an add
@@ -680,9 +681,12 @@ impl Game<'_> {
                 map.key(name)
                     .is_some_and(|key| map.lookup(Some(&key)).is_some())
             });
-            if !has_instance && !live.holds(name) && !seed.iter().any(|e| {
-                horizon_client_core::nbt_value::text(e.get("id")).as_deref() == Some(name)
-            }) {
+            if !has_instance
+                && !live.holds(name)
+                && !seed.iter().any(|e| {
+                    horizon_client_core::nbt_value::text(e.get("id")).as_deref() == Some(name)
+                })
+            {
                 return;
             }
         }

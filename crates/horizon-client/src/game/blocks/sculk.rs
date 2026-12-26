@@ -1154,7 +1154,7 @@ impl Game<'_> {
         match who {
             Some(who @ Who::Mob(_)) => self.save_who_uuid(who),
             Some(Who::Player) => self
-                .lan_acting_uuid
+                .current_sculk_player_uuid()
                 .map(horizon_client::lan::playerdata::uuid_ints),
             None => None,
         }
@@ -2082,7 +2082,11 @@ impl Game<'_> {
         {
             let key = (step.x, step.y, step.z);
             // The listener index is kept by stored position; `key` is where the entity stands.
-            if !self.sculk.index.contains(&self.world.block_entities.stored(key)) {
+            if !self
+                .sculk
+                .index
+                .contains(&self.world.block_entities.stored(key))
+            {
                 continue;
             }
             let state = self.world.block(key.0, key.1, key.2);
@@ -2469,17 +2473,34 @@ impl Game<'_> {
         (modifier, pulse.max(0.0) * scale)
     }
 
+    /// `GameRenderer.nightVisionScale` for a night vision effect of `duration`
+    /// ticks, then `night_vision_scale` listeners' answer.
+    pub(in crate::game) fn night_vision_scale(&self, duration: i32, partial: f32) -> f32 {
+        // MobEffectInstance.endsWithin(200); -1 is infinite.
+        let vanilla = if !(0..=200).contains(&duration) {
+            1.0
+        } else {
+            0.7 + ((duration as f32 - partial) * std::f32::consts::PI * 0.2).sin() * 0.3
+        };
+        if !mod_api::__private::listened(mod_api::HookId::NightVisionScale) {
+            return vanilla;
+        }
+        let mut scale = vanilla;
+        self.native_night_vision_scale(partial, &mut scale);
+        // NaN is in no range, so it is refused too.
+        if (0.0..=1.0).contains(&scale) {
+            scale
+        } else {
+            vanilla
+        }
+    }
+
     /// `LightmapRenderStateExtractor`: the night vision effect's intensity
     /// (`GameRenderer.nightVisionScale`), or conduit power's water vision.
-    pub(super) fn night_vision_intensity(&self, partial: f32) -> f32 {
+    pub(in crate::game) fn night_vision_intensity(&self, partial: f32) -> f32 {
         use mod_api::client::fog::FogType;
         if let Some(e) = self.potions.effects.get("night_vision") {
-            // MobEffectInstance.endsWithin(200); -1 is infinite.
-            return if e.duration < 0 || e.duration > 200 {
-                1.0
-            } else {
-                0.7 + ((e.duration as f32 - partial) * std::f32::consts::PI * 0.2).sin() * 0.3
-            };
+            return self.night_vision_scale(e.duration, partial);
         }
         if self.potions.effects.get("conduit_power").is_some()
             && let Some(eye) = self.eye_position()
@@ -2883,9 +2904,9 @@ impl Game<'_> {
             && let Some(EventSource::Mob(id)) = blast.source
             && self.mob_slot(id).is_none()
         {
-            ctx.targetable = blast.source_bounds.is_none_or(|b| {
-                warden_brain::box_within_border(Some(self.border.geometry()), b)
-            });
+            ctx.targetable = blast
+                .source_bounds
+                .is_none_or(|b| warden_brain::box_within_border(Some(self.border.geometry()), b));
         }
         self.post_game_event("minecraft:explode", at, ctx);
     }
@@ -3871,14 +3892,26 @@ mod tests {
 
     #[test]
     fn game_event_cause_uses_acting_guest() {
-        assert_eq!(event_cause(Some(Who::Player.into()), Some(42), None), Some(42));
+        assert_eq!(
+            event_cause(Some(Who::Player.into()), Some(42), None),
+            Some(42)
+        );
         assert_eq!(event_cause(Some(Who::Player.into()), None, None), None);
         // Nobody acting, but the context names the player by UUID (a guest
         // boat driver's splash): that guest is the cause.
-        assert_eq!(event_cause(Some(Who::Player.into()), None, Some(42)), Some(42));
+        assert_eq!(
+            event_cause(Some(Who::Player.into()), None, Some(42)),
+            Some(42)
+        );
         // An acting guest still wins over the named one.
-        assert_eq!(event_cause(Some(Who::Player.into()), Some(7), Some(42)), Some(7));
-        assert_eq!(event_cause(Some(Who::Mob(7).into()), Some(42), None), Some(7));
+        assert_eq!(
+            event_cause(Some(Who::Player.into()), Some(7), Some(42)),
+            Some(7)
+        );
+        assert_eq!(
+            event_cause(Some(Who::Mob(7).into()), Some(42), None),
+            Some(7)
+        );
         assert_eq!(
             event_cause(Some(EventSource::Entity(99)), Some(42), None),
             Some(99)

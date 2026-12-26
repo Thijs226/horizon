@@ -384,7 +384,11 @@ impl Game<'_> {
         motion
             .collision_exclusions
             .clone_from(&g.collision_exclusions);
-        let _ = motion.set_health(g.health, false);
+        // Only a health the record changed: the same one again would be cut to a maximum that
+        // is lowered for now, which `refreshDirtyAttributes` does at the end of the tick.
+        if motion.health.health().to_bits() != g.health.to_bits() {
+            let _ = motion.set_health(g.health, false);
+        }
         motion.health.food.food = g.food;
         motion.health.food.saturation = g.saturation;
         let mut player = Some(*motion);
@@ -552,7 +556,8 @@ impl Game<'_> {
         self.hook.begin_loan();
         std::mem::swap(&mut self.hook, &mut play.hook);
         let adv_loaded = std::mem::replace(&mut self.adv.loaded, true);
-        let last_inventory = std::mem::replace(&mut self.adv.last_inventory, play.last_inventory);
+        let last_inventory =
+            std::mem::replace(&mut self.adv.last_inventory, play.last_inventory.take());
         let levitation = std::mem::replace(&mut self.adv.levitation, play.levitation);
         let marks = std::mem::replace(&mut self.adv.marks, std::mem::take(&mut play.marks));
         // `ServerPlayer.readAdditionalSaveData`: the Nether entry and the last blast's
@@ -623,6 +628,7 @@ impl Game<'_> {
                     .all(|(a, b)| same(a.as_ref(), b.as_ref()))
                 && same(eq[self.armor.len()].as_ref(), selected_item)
         });
+        let absorption = self.new_body_absorption();
         if !unchanged && (play.equipped.is_none() || self.held_item_ticked()) {
             let mut equipped: Vec<Option<ItemStack>> = self.armor.to_vec();
             equipped.push(selected_item.cloned());
@@ -634,23 +640,30 @@ impl Game<'_> {
         // entity through a level change, with its attributes and effects.
         if fresh {
             self.apply_effect_status();
+            self.settle_new_body_absorption(absorption);
         }
         self.update_totem_ready();
         let building_boxes = std::mem::replace(&mut self.lan_building_boxes, other_boxes);
         #[cfg(test)]
         LOCAL_SWAPS.with(|n| n.set(n.get() + 1));
-        Ok(GuestSwap {
+        let outer = self.lan_outer_players.len();
+        self.lan_outer_players.push(OuterPlayer {
+            conn,
+            uuid: acting.2,
+            player,
+            selected,
             attachments,
+        });
+        Ok(GuestSwap {
+            outer,
             conn,
             i,
             play,
-            player,
             player_save_projection,
             warden_loaded,
             eye,
             yaw,
             pitch,
-            selected,
             mode,
             creative,
             previous_mode,
@@ -744,6 +757,8 @@ impl Game<'_> {
             if displaced {
                 return None;
             }
+            // A hit its hook cancelled leaves writes and no event.
+            self.apply_player_hit_writes();
             if !turn_events.is_empty() {
                 self.record_combat(&turn_events);
                 self.wear_armor(&turn_events);
@@ -802,17 +817,15 @@ impl Game<'_> {
             }
         }
         let GuestSwap {
-            attachments,
+            outer,
             conn,
             i,
             mut play,
-            mut player,
             player_save_projection,
             warden_loaded,
             eye,
             yaw,
             pitch,
-            selected,
             mode,
             creative,
             previous_mode: outer_previous,
@@ -877,6 +890,8 @@ impl Game<'_> {
             player_sounds,
             level_sounds,
         } = swap;
+        // A turn left open inside this one (above) left its entry behind this one's.
+        self.lan_outer_players.truncate(outer + 1);
         // `ServerPlayer.permissions()` back to the host's after the turn.
         self.ui.registries.permission = permission;
         self.sculk.swap_player(&mut play.sculk);
@@ -932,6 +947,16 @@ impl Game<'_> {
                 self.native_player_launch_projectile(uuid, &name, &item);
             }
         }
+        // After the listeners above: a hit one makes can still lend the displaced player.
+        let Some(OuterPlayer {
+            mut player,
+            selected,
+            attachments,
+            ..
+        }) = self.lan_outer_players.pop()
+        else {
+            unreachable!("a guest turn ends once, after the turns inside it");
+        };
         // The guest's swings are theirs: the host's own count stays the host's.
         play.swings += self.swings_started.wrapping_sub(swings);
         self.swings_started = swings;
@@ -1066,7 +1091,7 @@ impl Game<'_> {
             std::mem::replace(&mut self.command_block_screen, host_command_block).map(|s| s.pos());
         // A mount inventory the guest's action opened (shift + use, or the
         // inventory key while riding).
-        let guest_mount = std::mem::replace(&mut self.mount_menu, host_mount_menu).opened_mob();
+        let mut guest_mount_menu = std::mem::replace(&mut self.mount_menu, host_mount_menu);
         self.keys = host_keys;
         let new_mode = self.mode_id();
         let turn_previous = std::mem::replace(&mut self.previous_mode, outer_previous);
@@ -1363,7 +1388,10 @@ impl Game<'_> {
         if let Some(pos) = opened_table {
             self.lan_open_crafting(conn, pos);
         }
-        if let Some(mob) = guest_mount {
+        for (mob, replaced) in guest_mount_menu.take_written() {
+            self.mount_menu_written(mob, replaced);
+        }
+        if let Some(mob) = guest_mount_menu.opened_mob() {
             self.lan_open_mount(conn, mob);
         }
         // The turn's teleports are in the hub now: the mods hear them.

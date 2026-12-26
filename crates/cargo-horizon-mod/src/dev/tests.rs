@@ -70,6 +70,55 @@ fn classifies_api_and_registry_routes_and_validates_constraints() {
     assert_eq!(reg.route, NativeRoute::Registry);
     assert_eq!(reg.route.inputs(), "engine");
 
+    // So is one of a local crate
+    let sub_dir = tmp.path().join("sub_mod");
+    write_native_project(&sub_dir, "helper = { path = \"src/helper\" }\n", "");
+    let helper = sub_dir.join("src/helper");
+    fs::create_dir_all(&helper).unwrap();
+    fs::write(helper.join("Cargo.toml"), "[package]\nname = \"helper\"\n").unwrap();
+    fs::write(helper.join("build.rs"), "fn main() {}").unwrap();
+    assert!(
+        NativeProject::read(&sub_dir)
+            .unwrap_err()
+            .contains("E_NATIVE_BUILD_SCRIPT")
+    );
+
+    // Nor one inherited from the workspace, or in a folder only named like the SDK's
+    for (name, dependencies) in [
+        (
+            "ws_mod",
+            "[dependencies]\nhelper = { workspace = true }\n[workspace.dependencies]\nhelper = { path = \"src/helper.horizon\" }\n",
+        ),
+        (
+            "named_mod",
+            "[dependencies]\nhelper = { path = \"src/helper.horizon\" }\n",
+        ),
+    ] {
+        let mod_dir = tmp.path().join(name);
+        write_native_project(&mod_dir, "", "");
+        let cargo = mod_dir.join("Cargo.toml");
+        let mut text: toml::Table = fs::read_to_string(&cargo).unwrap().parse().unwrap();
+        for (key, value) in dependencies.parse::<toml::Table>().unwrap() {
+            match (
+                text.get_mut(&key).and_then(toml::Value::as_table_mut),
+                value,
+            ) {
+                (Some(into), toml::Value::Table(from)) => into.extend(from),
+                (_, value) => drop(text.insert(key, value)),
+            }
+        }
+        fs::write(&cargo, text.to_string()).unwrap();
+        let helper = mod_dir.join("src/helper.horizon");
+        fs::create_dir_all(&helper).unwrap();
+        fs::write(helper.join("Cargo.toml"), "[package]\nname = \"helper\"\n").unwrap();
+        fs::write(helper.join("build.rs"), "fn main() {}").unwrap();
+        let refused = NativeProject::read(&mod_dir).unwrap_err();
+        assert!(
+            refused.contains("E_NATIVE_BUILD_SCRIPT"),
+            "{name}: {refused}"
+        );
+    }
+
     // Build script is refused
     let bs_dir = tmp.path().join("bs_mod");
     write_native_project(&bs_dir, "", "");
@@ -203,6 +252,7 @@ fn assemble_run_plan_stages_native_mods_json_and_scratch_dirs() {
         "// mod root\n"
     );
     assert!(package.path.join("assets/greeter/test.txt").is_file());
+    assert!(package.icon.is_none());
     assert!(!package.path.join("target").exists());
 
     let record: serde_json::Value =
@@ -234,7 +284,13 @@ fn assemble_run_plan_stages_native_mods_json_and_scratch_dirs() {
         "--home".into(),
         "/my/home".into(),
     ];
+    // The smallest valid icon, one pixel, is staged too.
+    let icon = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\0\0\0\0:~\x9bU\0\0\0\nIDATx\xdac`\0\0\0\x02\0\x01\xe5'\xde\xfc\0\0\0\0IEND\xaeB`\x82";
+    fs::write(mod_dir.join("icon.png"), icon).unwrap();
     let custom = assemble_run_plan(&built, &mod_dir, None, &custom_extra).unwrap();
+    let packages = horizon_mod_package::packages::adjacent_manifests(&custom.program).unwrap();
+    let staged = packages[0].icon.as_ref();
+    assert_eq!(staged.map(|i| i.bytes()), Some(&icon[..]));
     let custom_args: Vec<String> = custom
         .args
         .iter()

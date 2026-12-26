@@ -7,8 +7,9 @@ pub struct PlayFound {
     /// owns the game (the window opens its owner screen); none when it wasn't asked or the
     /// keychain didn't answer.
     pub owner: Option<bool>,
-    /// What the window says although the game starts (playing offline, a sign-in the keychain
-    /// didn't keep, an unsigned developer build, an invite that can't be read).
+    /// What the window says although the game starts (playing offline, an unsigned developer
+    /// build, an invite that can't be read). A sign-in the keychain didn't keep is said whether it
+    /// starts or not (`account::with_unsaved`).
     pub notice: Option<String>,
     /// The instance's variables, for its after-exit command.
     pub vars: crate::launch::Vars,
@@ -50,14 +51,16 @@ pub enum Msg {
     Removed(String, Result<(), String>),
     /// `prune_old_versions` ended; these versions were deleted.
     Pruned(Vec<String>),
-    /// What each installed version takes on disk (`disk_use`).
-    DiskUse(Vec<(String, u64)>),
+    /// What each installed version takes on disk, and all of them together (`disk_use`).
+    DiskUse(Vec<(String, u64)>, u64),
     Line(Job, String),
     Exit(Job, Result<(), String>),
     /// Boxed: two releases, the largest message by far.
     Updates(Result<Box<Updates>, String>),
     LauncherProgress(f32),
     LauncherUpdated(Result<Option<Staged>, String>),
+    /// The restarted launcher could not start, and why.
+    LauncherRestartFailed(String),
     /// `reuse_prepared_everywhere` prepared these versions.
     Reused(Vec<(String, String)>),
     /// None when secrets are kept in the OS keychain, else what to say: they last only until
@@ -67,6 +70,10 @@ pub enum Msg {
     Owner(bool),
     /// Credential-free result from a background account operation.
     AccountStatus(String, u64, crate::account::session::Status),
+    /// Like [`Msg::AccountStatus`], and the job saved a changed profile name or skin to
+    /// accounts.json, or an explicit Refresh asked to reconcile it, so the window reloads its
+    /// account list and profile heads.
+    AccountRefreshed(String, u64, crate::account::session::Status),
     AccountProgress(String, u64, crate::account::session::Phase),
     AccountHead(String, Option<String>, Option<Vec<[u8; 4]>>, bool),
     AccountRemoved(String, u64, Result<bool, String>),

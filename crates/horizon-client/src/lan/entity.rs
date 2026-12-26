@@ -6,6 +6,7 @@
 //! date at the entity type's update interval (`tracking`); each client's
 //! `Tracker` is the set of entities it has been paired with.
 use super::tracking;
+use horizon_protocol::viewed_levels::MAX_ENTITIES;
 use horizon_protocol::{
     buf::pack_degrees,
     entity_data::{Particle, Value, serializer},
@@ -177,6 +178,33 @@ impl EntityState {
     }
 }
 
+/// Lists and tables with room for this many entities or fewer keep it.
+pub(super) const KEPT_ROOM: usize = 4096;
+/// The ticks a crowd must have been gone before its room is given back.
+pub(super) const ROOM_WAIT: u32 = 200;
+
+/// How long the room kept for entities has been far more than they need: a
+/// crowd that has gone leaves its peak behind, which ordinary comings and
+/// goings never do.
+#[derive(Default)]
+struct Slack(u32);
+
+impl Slack {
+    /// One tick with `used` entities in room for `room`: whether to give it back now.
+    fn due(&mut self, used: usize, room: usize) -> bool {
+        if room <= KEPT_ROOM || used > room / 4 {
+            self.0 = 0;
+            return false;
+        }
+        self.0 += 1;
+        if self.0 < ROOM_WAIT {
+            return false;
+        }
+        self.0 = 0;
+        true
+    }
+}
+
 /// The states a level describes its entities with, kept from tick to tick:
 /// each tick's are written over the last tick's in place, so the strings and
 /// vectors in them are reused instead of being made and freed again for every
@@ -191,11 +219,15 @@ pub struct States {
     /// None until the slot resolves; every `i32` (including `i32::MIN`) is a
     /// valid entity id.
     resolved: Vec<Option<(i32, u128)>>,
+    slack: Slack,
 }
 
 impl States {
     /// Start a new tick's states.
     pub fn clear(&mut self) {
+        if self.slack.due(self.len, self.list.len()) {
+            self.shrink_to_fit();
+        }
         self.len = 0;
     }
     /// The next entity's state, reset (`EntityState::reset`).
@@ -242,6 +274,14 @@ impl States {
                 *entry = Some((e.id, e.uuid));
             }
         }
+    }
+    /// Drops the states past this tick's, which are kept for the next ones to be written over:
+    /// after a larger view they are the entities that left with it (#19332).
+    pub fn shrink_to_fit(&mut self) {
+        self.list.truncate(self.len);
+        self.list.shrink_to_fit();
+        self.resolved.truncate(self.len);
+        self.resolved.shrink_to_fit();
     }
     pub fn as_slice(&self) -> &[EntityState] {
         &self.list[..self.len]
@@ -317,6 +357,17 @@ impl Riding {
             passengers: self.passengers(vehicle).to_vec(),
         })
     }
+}
+
+/// What the clients tracking an entity were last sent of its movement
+/// (`ServerEntity.getPositionBase`, `getLastSentMovement` and its packed rotations).
+#[derive(Clone, Copy)]
+struct LastSent {
+    position: [f64; 3],
+    velocity: [f64; 3],
+    /// Pitch and yaw.
+    rotation: (i8, i8),
+    head: i8,
 }
 
 /// What a level's clients were last told about one entity (ServerEntity's
@@ -455,6 +506,17 @@ fn full_precision_required(e: &EntityState, delta: [i64; 3]) -> bool {
     e.vertical_collision && vertical || e.horizontal_collision && horizontal
 }
 
+/// Where a client is told entity `e` at `at` is: a boat's or a raft's height on the 1/4096 grid
+/// its relative moves keep to. Told the exact height instead, as vanilla does after every 400
+/// ticks, the copy of a boat at rest on the water could rise by less than a step, and whoever
+/// stood on it dropped through it.
+fn standable(e: &EntityState, at: [f64; 3]) -> [f64; 3] {
+    if e.kind.ends_with("_boat") || e.kind.ends_with("_raft") {
+        return [at[0], encode(at[1]) as f64 / 4096.0, at[2]];
+    }
+    at
+}
+
 /// A mod's tracking range in whole blocks, rounded up; a range that is not finite or is negative
 /// counts as none.
 fn override_blocks(blocks: Option<f64>) -> Option<i32> {
@@ -539,15 +601,24 @@ impl ServerEntity {
         }
     }
 
+    /// Where the clients tracking it have it now.
+    fn last_sent(&self) -> LastSent {
+        LastSent {
+            position: self.base,
+            velocity: self.velocity,
+            rotation: self.rotation,
+            head: self.head,
+        }
+    }
+
     /// Encode the pairing packets for this entity: `horizon:general_entity` for
-    /// a general row (using `self.base` so a client paired between updates
-    /// decodes the next relative move like everyone else), or vanilla
-    /// `AddEntity` for ordinary types. Returns `None` if the entity cannot be
-    /// paired (unknown vanilla type or unencodable general spawn), in which
-    /// case no client tracks it.
+    /// a general row, or vanilla `AddEntity` for ordinary types, introduced at
+    /// `at`. Returns `None` if the entity cannot be paired (unknown vanilla type
+    /// or unencodable general spawn), in which case no client tracks it.
     fn pairing_bodies(
         &self,
         e: &EntityState,
+        at: LastSent,
         riding: &Riding,
         packets: &mut Vec<play::Clientbound>,
     ) -> Option<Bodies> {
@@ -558,10 +629,10 @@ impl ServerEntity {
                     id: e.id,
                     uuid: e.uuid,
                     kind: e.kind.clone(),
-                    position: self.base,
+                    position: at.position,
                     yaw: e.yaw,
                     pitch: e.pitch,
-                    velocity: self.velocity,
+                    velocity: at.velocity,
                 },
             );
             let data = match horizon_protocol::general_entity::encode(&spawn) {
@@ -581,6 +652,12 @@ impl ServerEntity {
                     data,
                 },
             ));
+            if !self.meta.is_empty() {
+                packets.push(play::Clientbound::SetEntityData(SetEntityData {
+                    id: e.id,
+                    values: self.meta.clone(),
+                }));
+            }
             if !riding.passengers(e.id).is_empty() {
                 packets.push(riding.set_passengers(e.id));
             }
@@ -596,15 +673,18 @@ impl ServerEntity {
             return Some(Bodies::of(packets));
         }
         let kind = self.kind?;
-        self.pairing(e, kind, riding, packets);
+        self.pairing(e, at, kind, riding, packets);
         Some(Bodies::of(packets))
     }
 
     /// ServerEntity.sendPairingData: the packets that introduce the entity
-    /// to a client that starts tracking it.
+    /// to a client that starts tracking it, at the place, rotation and motion
+    /// `at` last sent (`ClientboundAddEntityPacket(entity, serverEntity, data)`):
+    /// the next relative move counts from there for this client too.
     fn pairing(
         &self,
         e: &EntityState,
+        at: LastSent,
         kind: i32,
         riding: &Riding,
         out: &mut Vec<play::Clientbound>,
@@ -613,11 +693,11 @@ impl ServerEntity {
             id: e.id,
             uuid: e.uuid,
             kind,
-            position: e.position,
-            velocity: e.velocity,
-            pitch: pack_degrees(e.pitch),
-            yaw: pack_degrees(e.yaw),
-            head_yaw: pack_degrees(e.head_yaw),
+            position: standable(e, at.position),
+            velocity: at.velocity,
+            pitch: at.rotation.0,
+            yaw: at.rotation.1,
+            head_yaw: at.head,
             data: e.data,
         }));
         if !self.meta.is_empty() {
@@ -777,7 +857,10 @@ impl ServerEntity {
             self.ticks_since_step = 0;
             let sync = EntityPositionSync {
                 id: e.id,
-                path: path.clone(),
+                path: match &path {
+                    PositionPath::Linear(at) => PositionPath::Linear(standable(e, *at)),
+                    stepped => stepped.clone(),
+                },
                 yaw: e.yaw,
                 pitch: e.pitch,
                 head_yaw: e.head_yaw,
@@ -1339,6 +1422,7 @@ pub struct Entities {
     /// them reads these states instead of this tick's own.
     pub deferred_first: std::collections::HashMap<i32, EntityState>,
     states: slab::ServerEntities,
+    slack: Slack,
     /// The states a region's tracker gave back, until the server's pass takes them in ([`Entities::unpark`]).
     parked: Vec<(i32, ServerEntity)>,
     /// The level tick, stamped on every entity still in the level.
@@ -1655,13 +1739,14 @@ impl Entities {
             for v in &mut *viewers {
                 if v.entity_id == e.id
                     || v.tracker.is_tracking(e.id)
+                    || (v.sources.is_some() && v.tracker.len() >= MAX_ENTITIES)
                     || !sees(v, &probe, &chunks, &mut [0], &self.alias, None)
                 {
                     continue;
                 }
-                let Some(bodies) =
-                    bodies.get_or_insert_with(|| s.pairing_bodies(e, riding, &mut self.packets))
-                else {
+                let Some(bodies) = bodies.get_or_insert_with(|| {
+                    s.pairing_bodies(e, s.last_sent(), riding, &mut self.packets)
+                }) else {
                     continue;
                 };
                 v.out.extend(bodies.to(v).iter().cloned());
@@ -1989,7 +2074,7 @@ impl Entities {
                     }
                     let (chunks, held) = (&**chunks, &mut *held);
                     let mut kept = 0;
-                    let room = horizon_protocol::viewed_levels::MAX_ENTITIES;
+                    let room = MAX_ENTITIES;
                     // A client that moved (ChunkMap.move), or whose own entity
                     // appeared or changed section (ChunkMap.tick's movedPlayers), has
                     // every pair checked again.
@@ -2188,6 +2273,41 @@ impl Entities {
         if self.states.len() > stamped {
             self.states.retain(|s| s.seen == now);
         }
+        self.trim();
+    }
+
+    /// One pass toward giving back a crowd's room. [`Self::tick`] makes its own;
+    /// the hub makes one for a level nobody is sent, which runs no tick.
+    pub fn trim(&mut self) {
+        if self.slack.due(self.states.len(), self.states.room()) {
+            self.give_back_room();
+        }
+    }
+
+    /// How many entities the tracker has slots for.
+    #[cfg(test)]
+    pub(super) fn room(&self) -> usize {
+        self.states.room()
+    }
+
+    /// Frees what the lists and tables sized by the number of entities hold past
+    /// the ones here now. The next tick grows them to what it needs.
+    fn give_back_room(&mut self) {
+        self.states.compact();
+        self.probes = Vec::new();
+        self.chunks = Vec::new();
+        self.chunk_index = Default::default();
+        self.chunk_members = Vec::new();
+        self.moved = Vec::new();
+        self.is_moved = Vec::new();
+        self.quiet = Vec::new();
+        self.pairs = Vec::new();
+        self.flags = Vec::new();
+        self.starts_scratch = Vec::new();
+        self.active_scratch = Vec::new();
+        self.wanted_scratch = Vec::new();
+        self.needs_scratch = Vec::new();
+        self.made_scratch = Vec::new();
     }
 
     /// Whether this tick's send pass runs on several threads: with many clients and many
@@ -2226,6 +2346,8 @@ impl Entities {
                     .synced
                     .iter()
                     .any(|&(after, through)| e.id > after && e.id <= through);
+            // The changes of a synced one follow its pairing, so that is from before them.
+            let before = synced.then(|| s.last_sent());
             if !s.added || synced {
                 // ChunkMap.tick: sendChanges for an entity that changed
                 // section, needs sync or is in entity-ticking range. An idle
@@ -2274,7 +2396,8 @@ impl Entities {
                 } else if f & SEES != 0
                     && !e.bare
                     && let Some(bodies) = pairing.get_or_insert_with(|| {
-                        s.pairing_bodies(pairing_state, riding, &mut Vec::new())
+                        let at = before.unwrap_or_else(|| s.last_sent());
+                        s.pairing_bodies(pairing_state, at, riding, &mut Vec::new())
                     })
                 {
                     v.out.extend(bodies.to(v).iter().cloned());
@@ -2534,6 +2657,94 @@ mod tests {
         assert_eq!(states.as_slice(), [fresh, state(5.0), state(6.0)]);
     }
 
+    /// The room a crowd took is given back once it has been gone a while, and the entities
+    /// that stayed are sent what they would have been sent had there been no crowd worth
+    /// giving back.
+    #[test]
+    fn a_crowds_room_goes_without_changing_what_the_rest_are_sent() {
+        let chunks: crate::fast_hash::FxHashSet<(i32, i32)> = [(0, 0)].into_iter().collect();
+        // One crowd past the room kept, one within it, so only the first is given back.
+        let run = |crowd: i32| {
+            let mut level = Entities::default();
+            let mut states = States::default();
+            let mut tracker = Tracker::default();
+            let mut sent = Vec::new();
+            for tick in 0..ROOM_WAIT as i32 + 20 {
+                states.clear();
+                let ids = (1..=3).chain(10..10 + if tick == 0 { crowd } else { 0 });
+                states.extend(ids.map(|id| {
+                    let x = if id < 10 {
+                        f64::from(tick % 7) + 0.5
+                    } else {
+                        8.0
+                    };
+                    let mut e = state(x);
+                    (e.id, e.uuid) = (id, id as u128);
+                    e
+                }));
+                let refs: Vec<&EntityState> = states.as_slice().iter().collect();
+                let mut out = Vec::new();
+                let mut viewers = [Viewer {
+                    entity_id: 1_000_000,
+                    horizon: true,
+                    head_sync: false,
+                    general_entity: false,
+                    sources: None,
+                    spectator: false,
+                    permission: 0,
+                    moved: tick == 0,
+                    position: [0.0, 64.0, 0.0],
+                    view_distance: 4,
+                    chunks: &chunks,
+                    tracker: &mut tracker,
+                    out: &mut out,
+                    gone: None,
+                }];
+                level.tick(&refs, &Riding::default(), &mut viewers, |_| Some(5));
+                // The first two ticks hold the crowd's own spawns and removals.
+                if tick > 1 {
+                    sent.push(out);
+                }
+            }
+            (sent, level.states.room(), states.list.len())
+        };
+        let (after_crowd, room, listed) = run(KEPT_ROOM as i32 + 100);
+        let (after_few, few_room, _) = run(100);
+        assert_eq!(after_crowd, after_few);
+        assert!(after_crowd.iter().any(|out| !out.is_empty()));
+        assert_eq!((room, listed), (3, 3));
+        assert_eq!(few_room, 103);
+    }
+
+    #[test]
+    fn room_goes_only_after_an_unbroken_quiet_wait() {
+        let mut slack = Slack::default();
+        let room = KEPT_ROOM * 4;
+        for _ in 1..ROOM_WAIT {
+            assert!(!slack.due(3, room));
+        }
+        // One busy pass in place of the last quiet one starts the wait again.
+        assert!(!slack.due(room / 2, room));
+        for _ in 1..ROOM_WAIT {
+            assert!(!slack.due(3, room));
+        }
+        assert!(slack.due(3, room));
+    }
+
+    #[test]
+    fn states_past_this_ticks_go_when_room_is_given_back() {
+        let mut states = States::default();
+        states.extend((0..100).map(|n| state(f64::from(n))));
+        states.clear();
+        states.extend([state(5.0), state(6.0)]);
+        states.shrink_to_fit();
+        assert_eq!(states.as_slice(), [state(5.0), state(6.0)]);
+        assert_eq!((states.list.len(), states.resolved.len()), (2, 2));
+        assert!(states.list.capacity() < 100);
+        states.push(state(7.0));
+        assert_eq!(states.as_slice(), [state(5.0), state(6.0), state(7.0)]);
+    }
+
     /// The guest reset keeps equipment and attribute entries for an in-place rewrite.
     /// The ordinary `States::add` clears them while keeping their allocations.
     #[test]
@@ -2753,7 +2964,13 @@ mod tests {
     fn moves_go_out_every_update_interval() {
         let mut s = added(&state(0.0));
         let mut spawn = Vec::new();
-        s.pairing(&state(0.0), 100, &Riding::default(), &mut spawn);
+        s.pairing(
+            &state(0.0),
+            s.last_sent(),
+            100,
+            &Riding::default(),
+            &mut spawn,
+        );
         assert!(matches!(spawn[..], [play::Clientbound::AddEntity(_)]));
         // Tick 0 is due and a multiple of 60: the position goes out unchanged.
         assert!(matches!(
@@ -3012,7 +3229,7 @@ mod tests {
         e.attributes = vec![speed(0.23), armor];
         let mut s = added(&e);
         let mut spawn = Vec::new();
-        s.pairing(&e, 100, &Riding::default(), &mut spawn);
+        s.pairing(&e, s.last_sent(), 100, &Riding::default(), &mut spawn);
         let Some(play::Clientbound::UpdateAttributes(p)) = spawn.get(1) else {
             panic!("expected the attributes after the add");
         };
@@ -3449,6 +3666,50 @@ mod tests {
         assert_eq!(c.out[0], c.out[1]);
     }
 
+    /// ServerEntity.sendPairingData introduces an entity where its other clients have it
+    /// (getPositionBase, getLastSentYRot, getLastSentMovement), not where it is: a client
+    /// that starts tracking it between two updates adds the next relative move to that, so
+    /// introducing it where it is now would move it twice.
+    #[test]
+    fn a_client_pairing_between_updates_ends_where_the_others_do() {
+        let decode = |bytes: &[u8]| {
+            let mut r = horizon_protocol::buf::Reader::new(bytes);
+            let id = r.varint().unwrap();
+            play::Clientbound::decode(id, r.rest()).unwrap()
+        };
+        let mut level = Entities::default();
+        let mut c = Clients::new();
+        c.positions[1] = [500.0, 64.0, 0.0];
+        let mut e = state(0.0);
+        c.tick(&mut level, &[&e]);
+        // Its first update; the next one is three ticks later.
+        c.tick(&mut level, &[&e]);
+        // It falls and turns, and the second client comes into range before that is sent.
+        e.position[1] = 63.5625;
+        (e.yaw, e.head_yaw) = (90.0, 90.0);
+        e.velocity = [0.0, -0.5, 0.0];
+        c.positions[1] = [0.0, 64.0, 0.0];
+        c.tick(&mut level, &[&e]);
+        assert!(c.out[0].is_empty());
+        let play::Clientbound::AddEntity(add) = decode(&c.out[1][0]) else {
+            panic!("expected the entity's introduction");
+        };
+        assert_eq!(add.position, [0.0, 64.0, 0.0]);
+        assert_eq!((add.yaw, add.head_yaw), (0, 0));
+        c.tick(&mut level, &[&e]);
+        c.tick(&mut level, &[&e]);
+        // The same relative move for both: down 0.4375 once (in 1/4096 blocks).
+        assert_eq!(c.out[0], c.out[1]);
+        let moves: Vec<_> = c.out[1]
+            .iter()
+            .filter_map(|b| match decode(b) {
+                play::Clientbound::MoveEntityPosRot(MoveEntityPosRot(m)) => m.delta,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(moves, [VecDelta::Linear([0, -1792, 0])]);
+    }
+
     /// ChunkMap.tick runs sendChanges only for an entity in entity-ticking
     /// range, one that changed section or one that needs sync. An idle
     /// zombie sends nothing, not even the position every 60 ticks (its
@@ -3533,7 +3794,14 @@ mod tests {
         // Paired in the same pass: the bodies of ServerEntity.sendPairingData.
         c.tick(&mut level, &[&e]);
         let mut pairing = Vec::new();
-        added(&e).pairing(&e, 100, &Riding::default(), &mut pairing);
+        let paired = added(&e);
+        paired.pairing(
+            &e,
+            paired.last_sent(),
+            100,
+            &Riding::default(),
+            &mut pairing,
+        );
         let pairing: Vec<_> = pairing.into_iter().map(body).collect();
         assert!(!pairing.is_empty());
         assert_eq!(c.out, [pairing.clone(), pairing]);

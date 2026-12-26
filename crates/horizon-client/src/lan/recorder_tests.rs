@@ -322,8 +322,12 @@ fn the_writer_sweeps_with_no_window_to_write() {
     let writer = std::thread::spawn(move || write_loop(s, windows, Duration::from_millis(50)));
     let until = Instant::now() + Duration::from_secs(2);
     for name in ["start.acw", "later.acw"] {
-        let path = aged(dir.path(), name, 20 * 24);
-        while path.try_exists().unwrap() {
+        aged(dir.path(), name, 20 * 24);
+        // Windows can deny a metadata lookup while the writer deletes the file.
+        while std::fs::read_dir(dir.path())
+            .unwrap()
+            .any(|entry| entry.unwrap().file_name() == name)
+        {
             assert!(Instant::now() < until, "still present: {name}");
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -444,6 +448,7 @@ fn a_stop_writes_what_the_writer_holds() {
         r.send(
             Window {
                 legacy_status: false,
+                legacy_launch: false,
                 trigger_tick: tick,
                 ..window()
             },
@@ -755,6 +760,7 @@ fn a_stop_hears_no_more_blocks_past_its_deadline() {
 fn window() -> Window {
     Window {
         legacy_status: false,
+        legacy_launch: false,
         commit: "abc".into(),
         dimension: "minecraft:the_nether".into(),
         config: "[prediction]\ntolerance = 0.03\n".into(),

@@ -85,6 +85,35 @@ impl Game<'_> {
         ));
     }
 
+    /// Send a shift-click quick move on a mod inventory slot. Revision 3 only.
+    pub(in crate::game) fn send_inventory_extra_quick_move(&mut self, id: &str) {
+        if !self.shows_inventory_extra_slots()
+            || self
+                .remote
+                .as_ref()
+                .is_none_or(|r| r.registries.menu_extra_revision < 3)
+        {
+            return;
+        }
+        let Ok(data) = horizon_protocol::menu_extra_inventory::encode_quick_move(
+            &horizon_protocol::menu_extra_inventory::QuickMove {
+                id: id.to_owned(),
+                generation: self
+                    .remote
+                    .as_ref()
+                    .map_or(0, |remote| remote.inventory_extra_generation),
+            },
+        ) else {
+            return;
+        };
+        self.send(S::CustomPayload(
+            horizon_protocol::packets::custom_payload::CustomPayload {
+                channel: horizon_protocol::menu_extra::CHANNEL.into(),
+                data,
+            },
+        ));
+    }
+
     /// The server's open menu: its window id and menu type (0, "inventory"
     /// when none is open).
     pub(in crate::game) fn remote_menu_body(&self) -> (i32, String) {
@@ -114,6 +143,8 @@ impl Game<'_> {
             {
                 if *input == Input::Pickup && matches!(*button, 0 | 1) {
                     self.send_inventory_extra_pickup(&slot_id, *button == 1);
+                } else if *input == Input::QuickMove {
+                    self.send_inventory_extra_quick_move(&slot_id);
                 }
                 return true;
             }

@@ -95,7 +95,10 @@ impl OptionsUi {
         } else if page == Page::ControllerRadialName && self.radial.screen.naming.is_some() {
             ui::menu_background(batch, atlas, 0.0, 0.0, w.ceil(), h.ceil(), in_world);
             FrameDraw::RadialName
-        } else if let Some(shell) = self.shell_mut() {
+        } else if let Some(shell) = {
+            self.graphics.screen.framebuffer = [w, h].map(|v| (v * batch.scale).round() as i32);
+            self.shell_mut()
+        } {
             shell.draw_background(s, batch, atlas, in_world, waiting);
             self.size = (w, h);
             FrameDraw::Shell(page)
@@ -500,6 +503,34 @@ impl OptionsUi {
                         );
                     }
                     batch.text_styled(atlas, text, tx, wd.y + 4.0, u32::MAX, true);
+                }
+                WKind::Field {
+                    value,
+                    max_len,
+                    act,
+                    message,
+                } => {
+                    let focused_box = self.native_box.as_ref().filter(|((i, j, k), _)| {
+                        is_focused && *act == Act::NativeField(*i, *j, *k)
+                    });
+                    let mut edit = if let Some((_, edit)) = focused_box {
+                        edit.clone()
+                    } else {
+                        let mut edit = ui::EditBox::new(0.0, 0.0, wd.w, wd.h);
+                        edit.max_length = *max_len;
+                        edit.value.clone_from(value);
+                        edit.key(winit::keyboard::KeyCode::Home, false, false);
+                        edit.focused = false;
+                        edit
+                    };
+                    [edit.x, edit.y, edit.width, edit.height] = [wd.x, wd.y, wd.w, wd.h];
+                    let hovered = edit.hovered_at(cursor);
+                    edit.draw_hovered(batch, atlas, None, hovered);
+                    crate::widgets::last_narratable(|n| {
+                        if let crate::widgets::What::EditBox { message: named, .. } = &mut n.what {
+                            named.clone_from(message);
+                        }
+                    });
                 }
                 WKind::LanguageRow {
                     label, selected, ..

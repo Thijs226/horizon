@@ -74,14 +74,14 @@ schema:
 
 | option | meaning |
 |---|---|
-| `--metric-json-key a.b.0.c` | dotted path into the bench's JSON stdout (last JSON line wins) or its `--json out.json` file |
+| `--metric-json-key a.b.0.c` | dotted path into the bench's JSON stdout (last complete JSON object in mixed output wins) or its `--json out.json` file |
 | `--metric-regex '(?P<value>[0-9.]+)'` | first match with a `value` group in stdout |
 | *(neither)* | per-run wall seconds from the `.timing` sidecar |
 | `--checksum-json-key` / `--checksum-regex` | oracle value collected from every valid run; agreement is reported only when every valid run produced one (either option alone works) |
 
 Bench arguments go after `--`. Two placeholders are substituted on the box:
-`{RESOURCES}` (prepared client resources at `~/.local/horizon-client/26.3`,
-copied from `--copy-resources-from` or `<repo>/.local/horizon-client/26.3`)
+`{RESOURCES}` (prepared client resources at `~/.local/horizon-client/26.4.1`,
+copied from `--copy-resources-from` or `<repo>/.local/horizon-client/26.4.1`)
 and `{OUT}` (a per-run JSON path, for benches taking `--json out.json`).
 `TMPDIR` is redirected into the run directory so benches using
 `std::env::temp_dir()` never touch the box's `/tmp`.

@@ -314,7 +314,9 @@ fn std_units_are_the_wasm_units_build_std_marks() {
 
 #[test]
 fn staged_paths_keep_aliases_features_and_target_dependencies() {
-    let root = std::env::temp_dir().join(format!("horizon-group-paths-{}", std::process::id()));
+    // A Mac's temporary folder is behind a link, and the paths written are the real ones.
+    let root = dunce::canonicalize(std::env::temp_dir()).unwrap();
+    let root = root.join(format!("horizon-group-paths-{}", std::process::id()));
     let library = root.join("library");
     let ordinary = root.join("ordinary");
     std::fs::create_dir_all(&library).unwrap();
@@ -420,6 +422,59 @@ fn group_outputs_are_invalidated_only_after_every_manifest_validates() {
     assert!(!target.join("alpha.hmod").exists());
     assert!(!target.join("beta.hmod").exists());
     assert!(target.join("unrelated.hmod").is_file());
+}
+
+/// A wasm addon of a wasm library and a native one (AE2 and Mekanism): only the wasm library is
+/// linked into its group; the native one is declared, not a Cargo dependency, and links nothing.
+#[test]
+fn a_declared_native_mod_is_no_member_and_no_error() {
+    let member = |id: &str, deps: &str| {
+        Member {
+        root: PathBuf::from(id),
+        stage: PathBuf::from("group").join(id),
+        manifest: format!(
+            "id = '{id}'\nname = 'M'\nversion = '1.0.0'\napi = '0.2'\ncapabilities = ['registries']\n[dependencies]\n{deps}\n"
+        )
+        .parse()
+        .unwrap(),
+        krate: id.to_owned(),
+        lib: "lib.rs".into(),
+        package: id.to_owned(),
+    }
+    };
+    let members = [
+        member("bridge", "ae2 = '^1'\nmekanism = '^10'\n"),
+        member("ae2", ""),
+        member("unrelated", ""),
+    ];
+    let mut needed = std::collections::BTreeSet::from(["bridge".to_owned()]);
+    linked_members(&members, &mut needed).unwrap();
+    assert_eq!(
+        needed.into_iter().collect::<Vec<_>>(),
+        ["ae2", "bridge"],
+        "the native mekanism is no member"
+    );
+    // Only an edge Cargo compiles into the module is refused: not a dev, build or cfg-scoped one.
+    let edge = |kinds: &str| -> Value {
+        serde_json::from_str(&format!("{{\"dep_kinds\":{kinds}}}")).unwrap()
+    };
+    assert!(links_into_module(&edge(r#"[{"kind":null,"target":null}]"#)));
+    assert!(links_into_module(&edge(
+        r#"[{"kind":"dev","target":null},{"kind":null,"target":null}]"#
+    )));
+    assert!(links_into_module(&edge("[]")));
+    assert!(!links_into_module(&edge(
+        r#"[{"kind":"dev","target":null}]"#
+    )));
+    assert!(!links_into_module(&edge(
+        r#"[{"kind":"build","target":null}]"#
+    )));
+    assert!(!links_into_module(&edge(
+        r#"[{"kind":null,"target":"cfg(not(target_arch = \"wasm32\"))"}]"#
+    )));
+    let why = native_crate_refusal("bridge", "mekanism");
+    assert!(why.starts_with("bridge: mekanism is a native mod"), "{why}");
+    assert!(why.contains("horizon-mod.toml"), "{why}");
 }
 
 #[test]

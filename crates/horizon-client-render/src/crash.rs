@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
+use horizon_items::items::ItemStack;
 use horizon_system::{command_output, machine_arch};
 
 static REPORTED: AtomicBool = AtomicBool::new(false);
@@ -431,6 +432,72 @@ fn memory() -> String {
     }
 }
 
+/// `GuiGraphicsExtractor.item`'s catch category ("Item being rendered") keeps the stack being
+/// drawn. Its details are formatted only when a report is written: formatting a stack's
+/// components for every item of every frame cost more than drawing it.
+pub struct DrawnItem(Option<(ItemStack, Option<bool>)>);
+
+thread_local! {
+    /// The stack this thread is drawing and its item's own glint.
+    static DRAWN_ITEM: RefCell<Option<(ItemStack, Option<bool>)>> = const { RefCell::new(None) };
+}
+
+impl DrawnItem {
+    /// Names `stack` in reports until the guard drops, unwind included.
+    pub fn enter(stack: &ItemStack, item_glint: Option<bool>) -> Self {
+        Self(DRAWN_ITEM.replace(Some((stack.clone(), item_glint))))
+    }
+}
+
+impl Drop for DrawnItem {
+    fn drop(&mut self) {
+        DRAWN_ITEM.set(self.0.take());
+    }
+}
+
+/// The details of the stack being drawn (`ItemStack.getItem` / `getComponents` / `hasFoil`).
+pub fn drawn_item_details() -> Vec<(String, String)> {
+    DRAWN_ITEM.with(|item| {
+        let item = item.try_borrow();
+        let Some((stack, item_glint)) = item.as_ref().ok().and_then(|item| item.as_ref()) else {
+            return Vec::new();
+        };
+        // Vanilla's `DataComponentMap.toString`: `{}` when default.
+        let components = stack
+            .extra
+            .as_ref()
+            .map_or_else(|| "{}".to_owned(), |extra| format!("{extra:?}"));
+        vec![
+            ("Item Type".to_owned(), stack.item.to_string()),
+            ("Item Components".to_owned(), components),
+            (
+                "Item Foil".to_owned(),
+                stack.has_foil(*item_glint).to_string(),
+            ),
+        ]
+    })
+}
+
+/// Recovery replaces the active adapter and can push the original warning out of the
+/// report's log tail. Keep the first loss of this run and the most recent later one.
+pub(crate) fn record_device_loss(driver: &str, reason: wgpu::DeviceLostReason, message: &str) {
+    static SEEN: AtomicBool = AtomicBool::new(false);
+    let key = if SEEN.swap(true, Ordering::Relaxed) {
+        "Latest graphics device loss"
+    } else {
+        "First graphics device loss"
+    };
+    let time = Local::now().format("%H:%M:%S%.3f").to_string();
+    set_detail(
+        key,
+        format!(
+            "{time} {} ({reason:?}: {})",
+            one_line(driver),
+            one_line(message)
+        ),
+    );
+}
+
 /// The report's details: Horizon's and the machine's, then what the game set as it ran. A dedicated
 /// server renders nothing: it leaves out the render settings it read from options.txt.
 pub fn system_details(side: &str) -> Vec<(String, String)> {
@@ -450,6 +517,7 @@ pub fn system_details(side: &str) -> Vec<(String, String)> {
             .filter(|(k, _)| side != "server" || *k != "Render Settings")
             .map(|(k, v)| (k.to_owned(), v)),
     );
+    out.extend(drawn_item_details());
     out.extend(mod_lines(false));
     out
 }
@@ -933,6 +1001,19 @@ pub fn install(home: PathBuf, side: &'static str) {
             );
         }
     }));
+}
+
+/// Ends the game with `message` without unwinding the caller, whose values can't be dropped
+/// any more (a surface whose GPU never answers would panic again, which aborts before the world
+/// is saved). It panics on a worker thread instead: the hook (`install`) saves the report and
+/// the world, and exits with code 101. Returns only where no such hook is installed.
+pub fn end_from_worker(message: String) {
+    let worker = std::thread::Builder::new()
+        .name("horizon-worker-fatal".into())
+        .spawn(move || panic!("{message}"));
+    if let Ok(worker) = worker {
+        let _ = worker.join();
+    }
 }
 
 /// Vanilla's debug crash (`key.debug.crash` held for ten seconds): the error `main` gets back,

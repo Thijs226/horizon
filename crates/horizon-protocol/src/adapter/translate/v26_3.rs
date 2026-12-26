@@ -13,6 +13,9 @@ pub fn clientbound(
 ) -> Result<Option<Vec<u8>>> {
     use packet_ids::play::clientbound as cb;
     Ok(match (state, id) {
+        // 26.4 added the connection properties, a map: an older server's transfer has none.
+        (State::Configuration, packet_ids::configuration::clientbound::TRANSFER)
+        | (State::Play, cb::TRANSFER) => Some([payload, &[0]].concat()),
         (State::Play, cb::ADD_ENTITY) => {
             let mut r = Reader::new(payload);
             let entity = r.varint()?;
@@ -66,6 +69,51 @@ mod tests {
                 (20, serializer::VILLAGER_DATA, Value::Ids(vec![0, 1, 2])),
                 (21, serializer::BOOLEAN, Value::Bool(true)),
             ],
+        }
+    }
+
+    // The ids are the vanilla blocks reports': 26.4 gave the jukebox `playlist_mode`, first in each state.
+    #[test]
+    fn a_26_3_jukebox_keeps_its_record_state() {
+        let states = ServerVersion::V26_3.ids().unwrap().block_state;
+        assert_eq!(states.up(8633), Some(9045)); // has_record=true
+        assert_eq!(states.up(8634), Some(9047)); // has_record=false
+        for (pinned, old) in [(9044, 8633), (9045, 8633), (9046, 8634), (9047, 8634)] {
+            assert_eq!(states.down(pinned), Some(old));
+        }
+    }
+
+    // A state without a pinned counterpart reaches the player as air.
+    #[test]
+    fn every_block_of_a_server_from_26_1_on_is_shown() {
+        for version in [
+            ServerVersion::V26_3,
+            ServerVersion::V26_2,
+            ServerVersion::V26_1,
+        ] {
+            let ids = version.ids().unwrap();
+            let lost: Vec<_> = (0..ids.states.0 as i32)
+                .filter(|&state| ids.block_state.up(state).is_none())
+                .collect();
+            assert!(lost.is_empty(), "{}: {lost:?}", version.name());
+        }
+    }
+
+    // Sand, an anvil and deepslate: 121, 12962 and 33774 in 26.3.
+    #[test]
+    fn a_26_3_server_s_transient_block_takes_the_pinned_state() {
+        use packet_ids::play::clientbound::ADD_TRANSIENT_BLOCK;
+        let session = Session::new(ServerVersion::V26_3);
+        session.set_reading(State::Play);
+        let pos = [1, -60, 3];
+        for (old, pinned) in [(121, 121), (12962, 13375), (33774, 35891)] {
+            let block = play::AddTransientBlock { pos, state: old };
+            let body = strip_id(play::Clientbound::AddTransientBlock(block).encode());
+            // 37 on 26.3's wire.
+            let (id, body) = session.clientbound(37, body).unwrap().unwrap();
+            assert_eq!(id, ADD_TRANSIENT_BLOCK);
+            let shown = play::AddTransientBlock::read(&mut Reader::new(&body)).unwrap();
+            assert_eq!((shown.pos, shown.state), (pos, pinned), "state {old}");
         }
     }
 

@@ -44,7 +44,11 @@ impl FluidRayProvider for LevelFluidClip<'_> {
             .map_err(|_| ClipRayError::Shape)
     }
 
-    fn fluid_shape(&mut self, state: FluidState, pos: BlockPos) -> Result<VoxelShape, ClipRayError> {
+    fn fluid_shape(
+        &mut self,
+        state: FluidState,
+        pos: BlockPos,
+    ) -> Result<VoxelShape, ClipRayError> {
         self.0
             .fluid_shape(state, pos)
             .map_err(|_| ClipRayError::Shape)
@@ -157,8 +161,8 @@ impl RayWorld for LevelClipRays<'_, '_> {
                 horizon_client::mobs::VisualShape::Block => return Ok(VoxelShape::block()),
                 horizon_client::mobs::VisualShape::Outline(boxes) => {
                     let facts = self.facts.get(state);
-                    let shape =
-                        perspective::ray_shape_from_boxes(boxes).map_err(|_| ClipRayError::Shape)?;
+                    let shape = perspective::ray_shape_from_boxes(boxes)
+                        .map_err(|_| ClipRayError::Shape)?;
                     let offset = perspective::outline_offset(
                         self.tables,
                         state,
@@ -354,12 +358,18 @@ impl Game<'_> {
         let Some(target) = self.native_entity_read_target(entity) else {
             return Ok(empty);
         };
+        let loop_context = self.loop_context.as_ref();
+        let hook = crate::motion::powder_snow_walkable;
+        let network_id = entity.id();
         if let Target::Mob(id) = target {
             let Some(mob) = self.mobs.iter().find(|m| m.id == id && !m.removed) else {
                 return Ok(empty);
             };
             let (context, subject) = mob.clip_context();
-            return Ok((context, Some(subject)));
+            return Ok((
+                context,
+                Some(subject.with_walkable(loop_context, network_id, hook)),
+            ));
         }
         let Some([_, y, _]) = self.entity_position(entity) else {
             return Ok(empty);
@@ -372,7 +382,10 @@ impl Game<'_> {
                     item: &s.item,
                     count: i32::try_from(s.count).unwrap_or(i32::MAX),
                 });
-                let subject = self.player.as_ref().map(|p| p.powder_snow_subject());
+                let subject = self.player.as_ref().map(|p| {
+                    p.powder_snow_subject()
+                        .with_walkable(loop_context, network_id, hook)
+                });
                 (EntityContextKind::Player, Some(main_hand), subject)
             }
             Target::Guest(conn) => {
@@ -383,9 +396,10 @@ impl Game<'_> {
                         item: &s.item,
                         count: i32::try_from(s.count).unwrap_or(i32::MAX),
                     });
-                let subject = guest
-                    .and_then(|g| g.motion.as_deref())
-                    .map(|p| p.powder_snow_subject());
+                let subject = guest.and_then(|g| g.motion.as_deref()).map(|p| {
+                    p.powder_snow_subject()
+                        .with_walkable(loop_context, network_id, hook)
+                });
                 (EntityContextKind::Player, Some(main_hand), subject)
             }
             Target::Stand(id) => {
@@ -396,15 +410,7 @@ impl Game<'_> {
                             item: &s.item,
                             count: i32::try_from(s.count).unwrap_or(i32::MAX),
                         });
-                    let leather_boots = stand.equipment[horizon_items::equipment::FEET]
-                        .as_ref()
-                        .is_some_and(|s| s.count > 0 && &*s.item == "minecraft:leather_boots");
-                    let subject = PowderSnowSubject {
-                        fall_distance: stand.enchantment_fall_distance,
-                        leather_boots,
-                        position_class: !leather_boots,
-                        ..Default::default()
-                    };
+                    let subject = stand.powder_snow_subject(loop_context);
                     (EntityContextKind::Living, Some(main_hand), Some(subject))
                 } else {
                     (EntityContextKind::Living, Some(CollisionItem::EMPTY), None)
@@ -412,16 +418,23 @@ impl Game<'_> {
             }
             Target::Dragon(_) => (EntityContextKind::Living, Some(CollisionItem::EMPTY), None),
             Target::Item(id) => {
-                let subject = self
-                    .dropped
-                    .iter()
-                    .find(|i| i.id == id)
-                    .map(|i| PowderSnowSubject {
+                let subject = self.dropped.iter().find(|i| i.id == id).map(|i| {
+                    PowderSnowSubject {
                         fall_distance: i.fall_distance,
                         ..Default::default()
-                    });
+                    }
+                    .with_walkable(loop_context, network_id, hook)
+                });
                 (EntityContextKind::Item, None, subject)
             }
+            Target::Tnt(id) => (
+                EntityContextKind::Other,
+                None,
+                self.tnts
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| t.powder_snow_subject(loop_context)),
+            ),
             Target::Falling(_) => (
                 EntityContextKind::Other,
                 None,
@@ -514,26 +527,33 @@ pub(super) fn assert_entity_collision_context_clips(game: &mut Game<'_>, level: 
     game.world.set(8, 64, 0, powder_snow).unwrap();
     game.world.set(10, 64, 0, light).unwrap();
 
+    super::native_entity_refs::tests::bind_local_player(game, 1, 1);
     let player_ref = game.entity(1).unwrap();
     let player = game.player.as_mut().unwrap();
     player.position = Vec3::new(6.5, 65.0, 0.5);
     player.shift_key_down = false;
     player.leather_boots = false;
 
-    // Scaffolding: empty context misses; standing player above hits top; sneaking player misses.
+    // Scaffolding: the empty context is above every block (`CollisionContext.empty().isAbove`
+    // answers its default, true) and hits the top, as a standing player above does; a sneaking
+    // player misses.
     let scaff_from = [6.5, 65.5, 0.5];
     let scaff_to = [6.5, 63.5, 0.5];
-    assert_eq!(
-        level.clip_typed(
+    let ClipOutcome::Hit(scaff_hit) = level
+        .clip_typed(
             game,
             scaff_from,
             scaff_to,
             ClipBlock::Collider,
             ClipFluid::None,
             ApiCollisionContext::Empty,
-        ),
-        Ok(ClipOutcome::Miss)
-    );
+        )
+        .unwrap()
+    else {
+        panic!("expected scaffolding collider hit for the empty context");
+    };
+    assert_eq!(scaff_hit.block, [6, 64, 0]);
+    assert_eq!(scaff_hit.face, BlockFace::Up);
     let ClipOutcome::Hit(scaff_hit) = level
         .clip_typed(
             game,
@@ -649,9 +669,8 @@ pub(super) fn assert_entity_collision_context_clips(game: &mut Game<'_>, level: 
     assert_eq!(light_hit.face, BlockFace::Up);
 
     // Entity pick uses CollisionContext::Entity(entity): holding minecraft:light hits the placed light block.
-    let player = game.player.as_mut().unwrap();
-    player.position = Vec3::new(10.5, 65.0, 0.5);
-    player.pitch = 90.0;
+    game.player.as_mut().unwrap().position = Vec3::new(10.5, 65.0, 0.5);
+    game.pitch = 90.0;
     let pick_light = game
         .entity_pick_with_fluids(player_ref, 4.0, false)
         .expect("pick holding light");

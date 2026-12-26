@@ -214,7 +214,7 @@ impl Game<'_> {
             .map_err(refusal)?
         };
         if menu.mod_crafting().is_some() {
-            self.prepare_menu_craft(before.uuid, &name, craft_pos, &mut menu);
+            self.prepare_menu_craft(before.uuid, before.entity_id, &name, craft_pos, &mut menu);
             if !self.mod_book_placement_context(before, selection) || !graph.unchanged(self) {
                 return Err(R::Changed);
             }

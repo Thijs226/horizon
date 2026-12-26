@@ -8,7 +8,7 @@ pub use mod_api::world::mod_chunk_tickets::{
     ControllerTickets, ModTicket, TicketOwner, TicketSet, TicketValidation,
 };
 pub use mod_api::{ChunkLoader, TicketFootprint};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Compact-footprint ticket summary for a forced chunk that has at least one compact ticket.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -112,9 +112,9 @@ fn rank(
     operation: u128,
 ) -> Option<LoaderRank> {
     let radius = match footprint {
-        TicketFootprint::Vanilla => return None,
         TicketFootprint::Compact1x1 => 0,
         TicketFootprint::Compact3x3 => 1,
+        _ => return None,
     };
     loader.filter(|_| spawning).map(|l| LoaderRank {
         quiet: !l.monsters,
@@ -151,6 +151,8 @@ pub struct ModTickets {
     loaded: Vec<ModTicket>,
     /// Per chunk: active ticket counts by footprint and natural-spawning flag.
     per_chunk: HashMap<(i32, i32), ChunkCounts>,
+    /// The tickets released since `track_released`; `None` before it.
+    released: Option<BTreeSet<ModTicket>>,
 }
 
 impl ModTickets {
@@ -197,7 +199,27 @@ impl ModTickets {
             0,
         );
         self.uncount(ticket.chunk, footprint, ticket.natural_spawning, loader);
+        if let Some(released) = &mut self.released {
+            released.insert(ticket.clone());
+        }
         true
+    }
+    /// Remember what is released from now on: the level's saved tickets did
+    /// not read, so a later save may find these among them.
+    pub fn track_released(&mut self) {
+        self.released.get_or_insert_default();
+    }
+    /// A save has read the file and dropped the released tickets from what it carries: their
+    /// history goes, and tracking stops with nothing `carried` left to release.
+    pub fn forget_released(&mut self, carried: bool) {
+        self.released = self.released.take().filter(|_| carried);
+        if let Some(released) = &mut self.released {
+            released.clear();
+        }
+    }
+    /// The tickets released since [`Self::track_released`].
+    pub fn released(&self) -> impl Iterator<Item = &ModTicket> {
+        self.released.iter().flatten()
     }
     /// Hold a runtime-only `ticket` with [`TicketFootprint::Vanilla`]: true when it was new.
     pub fn insert_transient(&mut self, ticket: TransientTicket) -> bool {
@@ -270,9 +292,9 @@ impl ModTickets {
         }
         let counts = self.per_chunk.entry(chunk).or_default();
         match footprint {
-            TicketFootprint::Vanilla => counts.vanilla += 1,
             TicketFootprint::Compact1x1 => counts.compact_1x1 += 1,
             TicketFootprint::Compact3x3 => counts.compact_3x3 += 1,
+            _ => counts.vanilla += 1,
         }
         counts.loaders += u32::from(loader.is_some());
         counts.natural_spawning += u32::from(spawning);
@@ -299,9 +321,9 @@ impl ModTickets {
         }
         if let Some(counts) = self.per_chunk.get_mut(&chunk) {
             match footprint {
-                TicketFootprint::Vanilla => counts.vanilla -= 1,
                 TicketFootprint::Compact1x1 => counts.compact_1x1 -= 1,
                 TicketFootprint::Compact3x3 => counts.compact_3x3 -= 1,
+                _ => counts.vanilla -= 1,
             }
             counts.loaders -= u32::from(loader.is_some());
             counts.natural_spawning -= u32::from(spawning);
@@ -413,6 +435,25 @@ mod tests {
         assert!(tickets.remove(&ticket(1, a, (0, 0))));
         assert!(!tickets.holds((0, 0)));
         assert_eq!(tickets.chunks().count(), 0);
+    }
+
+    #[test]
+    fn released_tickets_are_kept_until_a_save_takes_them() {
+        let mut tickets = ModTickets::default();
+        let release = |tickets: &mut ModTickets, x| {
+            let held = ticket(0, TicketOwner::Entity(1), (x, 0));
+            tickets.insert(held.clone());
+            tickets.remove(&held);
+            tickets.released().count()
+        };
+        assert_eq!(release(&mut tickets, 0), 0);
+        tickets.track_released();
+        assert_eq!(release(&mut tickets, 1), 1);
+        assert_eq!(release(&mut tickets, 2), 2);
+        tickets.forget_released(true);
+        assert_eq!(release(&mut tickets, 3), 1);
+        tickets.forget_released(false);
+        assert_eq!(release(&mut tickets, 4), 0);
     }
 
     #[test]

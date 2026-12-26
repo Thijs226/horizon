@@ -101,6 +101,23 @@ pub trait Joined {
     fn touch(&mut self) {}
 }
 
+/// A boxed entity joins as what it holds: a list that takes rows out of its middle moves one
+/// pointer a row for a large kind.
+impl<T: Joined + ?Sized> Joined for Box<T> {
+    fn join_seq(&self) -> JoinSeq {
+        (**self).join_seq()
+    }
+    fn set_join_seq(&mut self, seq: JoinSeq) {
+        (**self).set_join_seq(seq);
+    }
+    fn grid_point(&self) -> Option<[f64; 3]> {
+        (**self).grid_point()
+    }
+    fn touch(&mut self) {
+        (**self).touch();
+    }
+}
+
 /// The existing pass-specific order of survivors and nested spawns.
 #[derive(Clone, Copy, Debug)]
 pub enum RestoreOrder {
@@ -436,6 +453,10 @@ impl<T> Default for ResidentList<T> {
 }
 
 impl<T: Joined> ResidentList<T> {
+    /// [`JoinList::trim`].
+    pub fn trim(&mut self) {
+        self.0.trim();
+    }
     /// Bind save visibility without activating membership producers.
     pub fn bind_visibility(&mut self, sink: &visibility::Visibility) {
         self.0.bind_visibility(sink);
@@ -760,6 +781,14 @@ impl<T, const DIRECT: bool> JoinList<T, DIRECT> {
             Default::default(),
             true,
         )
+    }
+    /// Gives back the room of rows that have left; the rows, their order and their numbers stay.
+    pub fn shrink_to_fit(&mut self) {
+        self.0.shrink_to_fit();
+    }
+    /// Gives back the room of a crowd that has left ([`horizon_core::room`]).
+    pub fn trim(&mut self) {
+        self.0.trim();
     }
     /// Move a batch back without changing its join numbers or order.
     pub fn append(&mut self, other: &mut Self) {
@@ -1184,6 +1213,11 @@ impl<T: Joined, const DIRECT: bool> JoinList<T, DIRECT> {
             return Some(index);
         }
         self.locate_plain(join)
+    }
+    /// [`Self::locate`], looked for at `hint` and before it first: a read or two
+    /// for a caller that walks the list in join order, not a search of the whole list.
+    pub fn locate_hinted(&self, join: JoinSeq, hint: usize) -> Option<usize> {
+        grid::locate_near(&self.0, join, hint).or_else(|| self.locate(join))
     }
     /// [`Self::locate`] by the search alone.
     fn locate_plain(&self, join: JoinSeq) -> Option<usize> {

@@ -45,14 +45,20 @@ impl Game<'_> {
     ) {
         let _save_lease = horizon_client::join_seq::visibility::PassLease::enter();
         let loaded = std::mem::take(&mut self.world.loaded_entities);
+        let arrivals = self.take_joining_arrivals();
         let provenance = self
             .lan
             .as_ref()
             .is_some_and(|host| host.hub.provenance_on());
+        let restored = restore.as_ref().map(|r| r.batch);
+        let mut from_disk = HashSet::new();
         for (batch, (key, tags)) in loaded.into_iter().enumerate() {
             let count = tags.len();
+            // What a player's file or the game itself brings is in no record yet.
+            let mut stored = Some(batch) != restored;
             for pending in tags {
                 let (tag, reason) = pending.into_parts();
+                stored &= !is_fresh(&tag);
                 self.spawn_loaded_entity_inner(key, tag, None, reason, provenance);
             }
             if provenance
@@ -61,19 +67,16 @@ impl Game<'_> {
                 if let Some(restore) = &restore
                     && restore.batch == batch
                     && let Some(host) = self.lan.as_ref()
-                    && let Some(sink) = host.hub.provenance()
+                    && let Some(ledger) = host.hub.provenance_host()
                 {
-                    use horizon_core::provenance::{Census, Pass};
+                    let (player, imported) = (restore.player, restore.imported);
                     for (place, held) in &census {
-                        sink.census_vehicle_restore(
-                            &Census {
-                                tick: host.hub.ticks,
-                                pass: Pass::Load,
-                                place: *place,
-                                held,
-                            },
-                            restore.player,
-                            restore.imported,
+                        ledger.census_vehicle_restore(
+                            host.hub.ticks,
+                            *place,
+                            held,
+                            player,
+                            imported,
                         );
                     }
                 } else {
@@ -81,6 +84,13 @@ impl Game<'_> {
                 }
             }
             self.native_entities_load(self.dim.id(), [key.0, key.1], count);
+            if stored {
+                from_disk.insert(key);
+            }
+        }
+        self.note_entities_stored(&from_disk);
+        for arrival in arrivals {
+            self.arrival_landed(arrival);
         }
     }
 
@@ -181,7 +191,7 @@ impl Game<'_> {
         // Live portal transfers carry their own ownership and passenger state.
         // What rides the copy may not be one: it is looked at on its own, and gets
         // off, as a rider of a vehicle that is not in the level is never saved. A
-        // mod's record is admitted or refused whole.
+        // mod's record is admitted whole, so whoever is live is taken out first.
         let whole = super::super::general::quarantined_kind(&kind)
             || super::super::general::general_type_catalog()
                 .slot(&kind)
@@ -197,6 +207,17 @@ impl Game<'_> {
                 for rider in riders {
                     self.spawn_loaded_entity_inner(key, rider, None, reason, disk_provenance);
                 }
+            }
+            return;
+        }
+        if from_disk
+            && !moved
+            && transferred.is_none()
+            && let Some(rest) = self.rest_of_general_tree(&tag)
+        {
+            log::warn!("loading the saved {kind} in chunk {key:?} without those of it that are live");
+            for tree in rest {
+                self.spawn_loaded_entity_inner(key, tree, None, reason, disk_provenance);
             }
             return;
         }

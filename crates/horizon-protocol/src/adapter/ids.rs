@@ -82,6 +82,8 @@ pub struct Ids {
     pub enchantment_effect_component_type: Remap,
     /// The data components the older version has and the pinned one lacks: their older ids and names.
     pub dropped_components: &'static [(u16, &'static str)],
+    /// The particle types the older version has and the pinned one lacks: their older ids and names.
+    pub dropped_particles: &'static [(u16, &'static str)],
     /// EntityDataSerializers' registration order (not a registry).
     pub entity_data_serializer: Remap,
     /// What a client of the older version is shown in place of pinned entries it lacks.
@@ -177,6 +179,10 @@ pub struct Quirks {
     pub vibration_source_identifier: bool,
     /// Through 1.21.8 these particle types carried no options at all.
     pub simple_spell_particles: bool,
+    /// Through 26.3 `current_down` and `bubble_column_up` carried no options; 26.4 gave each a float.
+    pub simple_water_particles: bool,
+    /// Through 26.3 `infested` was the last potion; 26.4 added `freezing` and `long_freezing` after it.
+    pub potions_end_at_infested: bool,
 }
 impl Quirks {
     pub const NONE: Self = Self {
@@ -204,6 +210,8 @@ impl Quirks {
         components_as_json: false,
         vibration_source_identifier: false,
         simple_spell_particles: false,
+        simple_water_particles: false,
+        potions_end_at_infested: false,
     };
 }
 
@@ -408,7 +416,7 @@ pub(crate) fn renumbering_up() -> bool {
 /// lacks becomes its stand-in.
 pub fn item(id: i32) -> i32 {
     match ACTIVE.get() {
-        Some((ids, Way::Down)) => {
+        Some((ids, Way::Down)) if !super::stand_in::Exact::active() => {
             down_or_substitute(ids.item, ids.substitutes.item, id).unwrap_or(-1)
         }
         _ => apply(id, |ids| ids.item),
@@ -438,6 +446,18 @@ pub fn dropped_component(id: i32) -> Option<&'static str> {
 /// A particle type id as read or about to be written on this thread.
 pub fn particle(id: i32) -> i32 {
     apply(id, |ids| ids.particle_type)
+}
+/// The name of the particle type an older server sent as `id` (its own number) that the pinned version no
+/// longer has, while such a server's packet is read on this thread.
+pub fn dropped_particle(id: i32) -> Option<&'static str> {
+    match ACTIVE.get() {
+        Some((ids, Way::Up)) => ids
+            .dropped_particles
+            .iter()
+            .find(|(old, _)| i32::from(*old) == id)
+            .map(|(_, name)| *name),
+        _ => None,
+    }
 }
 /// A block state id as read or about to be written on this thread.
 pub fn block_state(id: i32) -> i32 {
@@ -478,6 +498,12 @@ pub fn sound_event(id: i32) -> i32 {
 /// thread.
 pub fn attribute(id: i32) -> i32 {
     apply(id, |ids| ids.attribute)
+}
+/// A `minecraft:potion` id about to be written on this thread: `None` for one the other side lacks, whose
+/// decoder fails on it. The potions both have are numbered alike since 1.20.5.
+pub(crate) fn potion_down(id: i32) -> Option<i32> {
+    const INFESTED: i32 = 45;
+    (!quirks_written().potions_end_at_infested || id <= INFESTED).then_some(id)
 }
 /// An entity data serializer id as read on this thread.
 pub fn entity_data_serializer(id: i32) -> i32 {

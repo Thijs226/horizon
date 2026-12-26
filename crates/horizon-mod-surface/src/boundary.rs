@@ -64,6 +64,17 @@ pub const COMPATIBLE_CORES: &[CompatibleCore] = &[
     },
 ];
 
+/// The exported traits that list the hooks they subscribe to, and the method listing them. The game
+/// loads no mod that answers one of these differently, whether or not its source names it.
+pub const SUBSCRIBED: &[(&str, &str)] = &[
+    ("Hooks", "subscribed"),
+    ("BlockPart", "block_subscribed"),
+    ("BlockEntityPart", "block_entity_subscribed"),
+    ("ItemPart", "item_subscribed"),
+    ("MenuPart", "menu_subscribed"),
+    ("FluidPart", "fluid_subscribed"),
+];
+
 /// The calls of one build and its core fingerprint.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Boundary {
@@ -75,6 +86,40 @@ pub struct Boundary {
     /// receives).
     pub core_owned: Vec<Owned>,
     pub calls: Vec<Call>,
+    /// The API's own functions that make a host call inside, by the name a uses table has for
+    /// them, each with the calls' keys: a mod that uses one makes them
+    /// ([`UsedCalls::with_wrapped`](crate::uses::UsedCalls::with_wrapped)).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub wrappers: BTreeMap<String, Vec<String>>,
+    /// Which wasm mods built before it the game loads; `None` in the documents of the builds that
+    /// load only mods with the same core and the same calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loads: Option<Loads>,
+    /// The wire form's revision (`mod_api::wire::REVISION`); `None` before it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u32>,
+}
+
+/// The wasm mods a build loads though its own SDK's calls are others.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Loads {
+    /// The builds whose core the game takes as its own ([`COMPATIBLE_CORES`]).
+    pub sdks: Vec<String>,
+    /// Whether a changed or removed call refuses only the mods whose `uses.json` names it.
+    pub unused_calls: bool,
+}
+
+impl Loads {
+    /// What this build loads.
+    pub fn here() -> Self {
+        Self {
+            sdks: (COMPATIBLE_CORES.iter())
+                .flat_map(|core| core.sdks)
+                .map(|sdk| (*sdk).to_owned())
+                .collect(),
+            unused_calls: true,
+        }
+    }
 }
 
 /// One call both sides know.
@@ -84,6 +129,10 @@ pub struct Call {
     pub key: String,
     /// The generator's signature hash, an export's mixed with its id, as 16 hex digits.
     pub signature: String,
+    /// The signatures it had while fewer load phases could make it. The game loads their mods too:
+    /// they make it only where they still may.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub narrower: Vec<String>,
     /// The hash of the hand-written codecs it reaches, as 16 hex digits; `None` for none, and in
     /// the documents of the SDKs whose core fingerprint covered every codec.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -102,6 +151,39 @@ pub struct Owned {
     /// Its wire layout hash; `None` for a type that crosses by a hand-written codec, which
     /// [`Call::codecs`] or the core fingerprint covers.
     pub shape: Option<String>,
+    /// Its hashes before fields or cases marked `#[wire(since)]` were added: the game reads and
+    /// writes the type as the mods built then do.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub older: Vec<String>,
+}
+
+impl Owned {
+    /// Whether the game speaks to mods built when the type was `then`.
+    fn takes(&self, then: &Self) -> bool {
+        self.shape == then.shape
+            || (then.shape.as_ref()).is_some_and(|shape| self.older.contains(shape))
+    }
+
+    /// The earlier hashes the game spoke to when the type was `then`, and no longer does.
+    fn forgets<'a>(&self, then: &'a Self) -> Vec<&'a String> {
+        (then.older.iter())
+            .filter(|was| self.shape.as_ref() != Some(was) && !self.older.contains(was))
+            .collect()
+    }
+}
+
+impl Call {
+    /// Whether the game loads mods built when this call was signed `signature`.
+    pub fn takes(&self, signature: &str) -> bool {
+        self.signature == signature || self.narrower.iter().any(|was| was == signature)
+    }
+
+    /// Whether the game speaks to mods built when this call reached the types `then`.
+    pub fn takes_types(&self, then: &[Owned]) -> bool {
+        self.owned.len() == then.len()
+            && (self.owned.iter().zip(then))
+                .all(|(now, was)| now.path == was.path && now.takes(was))
+    }
 }
 
 impl Boundary {
@@ -118,6 +200,25 @@ impl Boundary {
     }
 }
 
+/// The types that grew since the SDK `published` without a new wire revision: mods built with it
+/// and with the next one would both count as that revision's, so the game would refuse one of them.
+pub fn grown_in_a_published_revision(published: &Boundary, new: &Boundary) -> BTreeSet<String> {
+    if published.revision.is_none() || published.revision != new.revision {
+        return BTreeSet::new();
+    }
+    let calls: BTreeMap<_, _> = new.calls.iter().map(|call| (&call.key, call)).collect();
+    (published.calls.iter())
+        .filter_map(|was| Some((was, *calls.get(&was.key)?)))
+        // By path: a type the call gained may sort before one it had.
+        .flat_map(|(was, now)| {
+            (was.owned.iter())
+                .filter_map(|was| Some((was, now.owned.iter().find(|now| now.path == was.path)?)))
+        })
+        .filter(|(was, now)| was.shape != now.shape && now.takes(was))
+        .map(|(was, _)| was.path.clone())
+        .collect()
+}
+
 /// The schema of a compiled layouts document; another number is refused.
 pub const COMPILED_SCHEMA: u32 = 1;
 
@@ -127,6 +228,10 @@ pub const COMPILED_SCHEMA: u32 = 1;
 pub struct Compiled {
     pub schema: u32,
     pub core: String,
+    /// How many revisions of the wire form the build speaks; 0 in the documents before
+    /// [`CompiledCall::revisions`].
+    #[serde(default)]
+    pub revisions: usize,
     pub calls: Vec<CompiledCall>,
 }
 
@@ -134,7 +239,63 @@ pub struct Compiled {
 pub struct CompiledCall {
     pub key: String,
     pub layout: String,
+    /// Its hashes in earlier builds whose mods the game loads as this one's ([`Call::narrower`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub older: Vec<String>,
+    /// The hashes the game takes from mods of each revision of the wire form, by revision; empty
+    /// when it is `layout` alone for all of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revisions: Vec<Vec<String>>,
     pub export: bool,
+}
+
+impl CompiledCall {
+    /// The hashes the game takes from mods of `revision`.
+    fn at(&self, revision: usize) -> &[String] {
+        match self.revisions.is_empty() {
+            true => std::slice::from_ref(&self.layout),
+            false => self.revisions.get(revision).map_or(&[], Vec::as_slice),
+        }
+    }
+}
+
+/// The calls that keep the mods of a revision `was` spoke from having one in `now`, by key, with
+/// that revision. The game speaks to a mod in one revision, so every call has to be there in the
+/// same. A call `now` no longer has in some form is left out: it is told by itself.
+fn split_revisions<'a>(was: &'a Compiled, now: &Compiled) -> BTreeMap<&'a str, Vec<usize>> {
+    let mut split = BTreeMap::<_, Vec<_>>::new();
+    // The newest revision may still grow until an SDK has it (`grown_in_a_published_revision`).
+    let settled = match was.revisions == now.revisions {
+        true => was.revisions.saturating_sub(1),
+        false => was.revisions,
+    };
+    if now.revisions == 0 {
+        return split;
+    }
+    let after: BTreeMap<&str, &CompiledCall> =
+        now.calls.iter().map(|c| (c.key.as_str(), c)).collect();
+    for revision in 0..settled {
+        let served: Vec<_> = (was.calls.iter())
+            .filter_map(|call| Some((call, *after.get(call.key.as_str())?)))
+            .filter(|(call, now_call)| {
+                (call.at(revision).iter())
+                    .all(|hash| (0..now.revisions).any(|to| now_call.at(to).contains(hash)))
+            })
+            .collect();
+        let missing = |to: usize| -> Vec<&str> {
+            (served.iter())
+                .filter(|(call, now)| !call.at(revision).iter().all(|h| now.at(to).contains(h)))
+                .map(|(call, _)| call.key.as_str())
+                .collect()
+        };
+        let nearest = (0..now.revisions)
+            .map(|to| (missing(to), to.abs_diff(revision)))
+            .min_by_key(|(missing, distance)| (missing.len(), *distance));
+        for key in nearest.into_iter().flat_map(|(missing, _)| missing) {
+            split.entry(key).or_default().push(revision);
+        }
+    }
+    split
 }
 
 impl Compiled {
@@ -234,11 +395,18 @@ pub fn apply(
     // the core as `None`).
     type Layouts = BTreeMap<String, (Option<String>, Option<String>, BTreeSet<Option<String>>)>;
     let mut layouts = Layouts::new();
+    // The earlier layouts a type is no longer read and written as, by its path.
+    let mut forgotten: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut compare = |before: &[Owned], after: &[Owned], by: Option<&str>| {
         for was in before {
-            if let Some(now) = after.iter().find(|o| o.path == was.path)
-                && now.shape != was.shape
-            {
+            let Some(now) = after.iter().find(|o| o.path == was.path) else {
+                continue;
+            };
+            let gone = now.forgets(was);
+            if !gone.is_empty() {
+                (forgotten.entry(was.path.clone()).or_default()).extend(gone.into_iter().cloned());
+            }
+            if !now.takes(was) {
                 layouts
                     .entry(was.path.clone())
                     .or_insert((was.shape.clone(), now.shape.clone(), BTreeSet::new()))
@@ -284,10 +452,18 @@ pub fn apply(
                         if now.export { "an export" } else { "an import" }
                     ));
                 }
-                if now.signature != call.signature {
+                // Types may be declared another way and still cross as they did (`#[wire(via)]`).
+                let served = compiled.is_some_and(|(was, now)| serves_all(was, now, &call.key));
+                if !served && !now.takes(&call.signature) {
                     said.push(format!(
                         "call `{}`: its signature hash changed (`{}` → `{}`), its arguments, answer or a borrowing record they reach: {USE_REFUSED}",
                         call.key, call.signature, now.signature
+                    ));
+                }
+                for was in call.narrower.iter().filter(|was| !now.takes(was)) {
+                    said.push(format!(
+                        "call `{}`: mods built while fewer phases could make it (`{was}`) are no longer served: {USE_REFUSED}",
+                        call.key
                     ));
                 }
                 if codecs_told && now.codecs != call.codecs {
@@ -296,9 +472,11 @@ pub fn apply(
                         call.key
                     ));
                 }
-                let key = format!("call `{}`", call.key);
-                said.extend(changed_set(&key, &call.owned, &now.owned));
-                compare(&call.owned, &now.owned, Some(&call.key));
+                if !served {
+                    let key = format!("call `{}`", call.key);
+                    said.extend(changed_set(&key, &call.owned, &now.owned));
+                    compare(&call.owned, &now.owned, Some(&call.key));
+                }
             }
         }
         if !said.is_empty() {
@@ -307,6 +485,16 @@ pub fn apply(
                 .or_default()
                 .extend(said);
         }
+    }
+    for (path, was) in forgotten {
+        let was = Vec::from_iter(was.iter().map(|was| format!("`{was}`"))).join(", ");
+        lines
+            .entry(type_id(&path, surfaces))
+            .or_default()
+            .push(format!(
+                "wire layout: no longer read and written as earlier SDKs had it ({was}): a \
+             `#[wire(since)]` mark is gone or changed, so {REFUSED}"
+            ));
     }
     // The owned types whose layout the source shows changed, by what reaches them (the core as `None`).
     let mut changed_types: BTreeMap<Option<String>, Vec<String>> = BTreeMap::new();
@@ -341,6 +529,7 @@ pub fn apply(
             }
             if raised {
                 change.class = Class::Breaking;
+                change.refuses_wasm = true;
             }
         }
         if !raised {
@@ -381,19 +570,48 @@ pub fn apply(
                     "call `{}` is gone from the compiled table: {REFUSED}",
                     call.key
                 ),
-                Some(n) if n.layout != call.layout || n.export != call.export => format!(
-                    "call `{}`: its compiled layout changed (`{}` → `{}`){}: {USE_REFUSED}",
-                    call.key,
-                    call.layout,
-                    n.layout,
-                    shown(Some(call.key.clone()))
-                ),
-                Some(_) => continue,
+                Some(n)
+                    if n.export != call.export
+                        || n.layout != call.layout && !n.older.contains(&call.layout) =>
+                {
+                    format!(
+                        "call `{}`: its compiled layout changed (`{}` → `{}`){}: {USE_REFUSED}",
+                        call.key,
+                        call.layout,
+                        n.layout,
+                        shown(Some(call.key.clone()))
+                    )
+                }
+                // The base served these too: mods of an SDK before the base's.
+                Some(n) => {
+                    let gone: Vec<_> = (call.older.iter())
+                        .filter(|was| n.layout != **was && !n.older.contains(was))
+                        .map(|was| format!("`{was}`"))
+                        .collect();
+                    if gone.is_empty() {
+                        continue;
+                    }
+                    format!(
+                        "call `{}`: the compiled layouts earlier SDKs had ({}) are no longer served: {USE_REFUSED}",
+                        call.key,
+                        gone.join(", ")
+                    )
+                }
             };
             lines
                 .entry(call_id(&call.key, surfaces))
                 .or_default()
                 .push(line);
+        }
+        for (key, revisions) in split_revisions(was, now) {
+            lines
+                .entry(call_id(key, surfaces))
+                .or_default()
+                .push(format!(
+                    "call `{key}`: no wire revision has it and every other call as mods of revision {} \
+                     do (a `#[wire(since)]` mark moved): {USE_REFUSED}",
+                    reachers(&revisions.iter().map(usize::to_string).collect())
+                ));
         }
         // A call only the new build compiled (a new hook, or another call the generator now
         // emits for a method that was there) refuses no mod built before: additive.
@@ -413,6 +631,7 @@ pub fn apply(
                     class: Class::Additive,
                     what: vec![line],
                     members: Vec::new(),
+                    refuses_wasm: false,
                     notes: Vec::new(),
                 }),
             }
@@ -423,12 +642,14 @@ pub fn apply(
             Some(change) => {
                 change.what.extend(said);
                 change.class = Class::Breaking;
+                change.refuses_wasm = true;
             }
             None => diff.changes.push(Change {
                 id,
                 kind: ChangeKind::Changed,
                 class: Class::Breaking,
                 what: said,
+                refuses_wasm: true,
                 members: Vec::new(),
                 notes: Vec::new(),
             }),
@@ -442,6 +663,16 @@ pub fn apply(
         Some(Class::Conditional) => Verdict::Conditional,
         Some(Class::Breaking) => Verdict::Breaking,
     };
+}
+
+/// Whether the game of `now` still takes call `key` in every form the one of `was` took.
+fn serves_all(was: &Compiled, now: &Compiled, key: &str) -> bool {
+    let call = |table: &Compiled| table.calls.iter().find(|call| call.key == key).cloned();
+    call(was).zip(call(now)).is_some_and(|(was, now)| {
+        was.export == now.export
+            && (was.older.iter().chain([&was.layout]))
+                .all(|form| *form == now.layout || now.older.contains(form))
+    })
 }
 
 #[cfg(test)]

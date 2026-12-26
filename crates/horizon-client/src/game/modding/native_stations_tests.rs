@@ -370,11 +370,11 @@ fn prepared_results_reach_recipe_placement_and_the_actual_take() {
     impl Hooks for Replace {
         fn prepare_item_craft_result(
             &self,
-            _: &mut dyn ServerHost,
+            host: &mut dyn ServerHost,
             event: &mut PrepareItemCraftResultEvent<'_>,
         ) {
             if let Some(result) = event.result.as_ref() {
-                assert_eq!(event.player, 123);
+                assert_eq!(event.player, host.player(123).unwrap());
                 assert_eq!(event.inputs.len(), if event.pos.is_some() { 9 } else { 4 });
                 assert_eq!(event.inputs.iter().flatten().count(), 1);
                 assert_eq!(
@@ -420,6 +420,7 @@ fn prepared_results_reach_recipe_placement_and_the_actual_take() {
             _: &mut dyn ServerHost,
             event: &mut PrepareSmithingResultEvent<'_>,
         ) {
+            assert_eq!(event.player.uuid(), 123);
             assert_eq!(event.inputs.len(), 3);
             if let Some(result) = event.result.take() {
                 SMITHED.store(true, Relaxed);

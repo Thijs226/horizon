@@ -14,6 +14,17 @@ fn plane(name: &str, children: Vec<Part>) -> Part {
         children,
     }
 }
+fn polygon_count(part: &Part) -> usize {
+    part.polygons.len() + part.children.iter().map(polygon_count).sum::<usize>()
+}
+fn empty_part(name: &str, children: Vec<Part>) -> Part {
+    Part {
+        name: name.into(),
+        pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        polygons: Vec::new(),
+        children,
+    }
+}
 fn get<'a>(part: &'a Part, name: &str) -> &'a Part {
     fn walk<'a>(p: &'a Part, name: &str) -> Option<&'a Part> {
         (p.name == name)
@@ -48,6 +59,9 @@ fn layer_names() {
         ("zombie_baby", "zombie_baby#main"),
         ("sheep_wool", "sheep#wool"),
         ("sheep_baby_wool", "sheep_baby#wool"),
+        ("player_cape", "player#cape"),
+        ("elytra", "elytra#main"),
+        ("elytra_baby", "elytra_baby#main"),
         ("drowned_baby_outer", "drowned_baby#outer"),
         ("cold_chicken", "cold_chicken#main"),
         ("puffer_fish_big", "pufferfish_big#main"),
@@ -86,6 +100,75 @@ fn layer_names() {
 }
 
 #[test]
+fn player_cape_and_elytra_reshape_their_layers_and_babies_fall_back() {
+    let root = std::env::temp_dir().join(format!("horizon-cem-player-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let cem_dir = root.join("assets/minecraft/optifine/cem");
+    fs::create_dir_all(&cem_dir).unwrap();
+    let box_ = r#""boxes": [{"coordinates": [0, 0, 0, 1, 1, 1], "textureOffset": [0, 0]}]"#;
+    fs::write(
+        cem_dir.join("player_cape.jem"),
+        format!(
+            r#"{{"texture": "textures/entity/player/cape_custom.png", "models": [{{"part": "cape", "id": "cape", {box_}, "animations": [{{"cape.tx": "8"}}]}}]}}"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        cem_dir.join("elytra.jem"),
+        format!(
+            r#"{{"models": [{{"part": "right_wing", "id": "right_wing", {box_}, "animations": [{{"right_wing.ty": "4"}}]}}]}}"#
+        ),
+    )
+    .unwrap();
+    let cape = Arc::new(empty_part("root", vec![empty_part("cape", vec![])]));
+    let wing = Arc::new(empty_part(
+        "root",
+        vec![
+            empty_part("left_wing", vec![]),
+            empty_part("right_wing", vec![]),
+        ],
+    ));
+    let vanilla: HashMap<&str, (&Arc<Part>, &str)> = [
+        ("player#cape", (&cape, "minecraft:player")),
+        ("elytra#main", (&wing, "minecraft:mannequin")),
+        ("elytra_baby#main", (&wing, "minecraft:mannequin")),
+    ]
+    .into_iter()
+    .collect();
+    let source = ResourceSource::directory(root.clone());
+    let (models, _) = CemModels::from_files(&source, &jem_files(&source), &vanilla);
+    fs::remove_dir_all(&root).unwrap();
+
+    let cape_layer = models
+        .layer("player#cape")
+        .expect("player_cape maps to player#cape");
+    assert_eq!(
+        polygon_count(&cape_layer.model),
+        6,
+        "the cape file's box is the drawn geometry"
+    );
+    assert_eq!(
+        cape_layer.texture.as_deref(),
+        Some("entity/player/cape_custom")
+    );
+    assert!(cape_layer.animation.is_some());
+    for key in ["elytra#main", "elytra_baby#main"] {
+        let layer = models.layer(key).unwrap_or_else(|| panic!("{key}"));
+        assert_eq!(
+            polygon_count(&layer.model),
+            6,
+            "{key}: the elytra file's box is the drawn geometry"
+        );
+        assert!(layer.animation.is_some());
+    }
+    assert!(
+        crate::mobs::species::def(Species::Mannequin)
+            .layer_prefixes()
+            .contains(&"elytra")
+    );
+}
+
+#[test]
 fn part_names() {
     for (model, part, vanilla) in [
         ("zombie", "headwear", "hat"),
@@ -97,6 +180,9 @@ fn part_names() {
         ("ghast", "tentacle1", "tentacle0"),
         ("blaze", "stick12", "part11"),
         ("camel", "back_left_leg", "left_hind_leg"),
+        ("hoglin", "front_right_leg", "right_front_leg"),
+        ("ravager", "leg2", "left_hind_leg"),
+        ("ravager", "back_left_leg", "left_hind_leg"),
         ("villager", "headwear2", "hat_rim"),
         ("wither", "head2", "right_head"),
         ("strider", "hair_left_top", "left_top_bristle"),
@@ -626,6 +712,50 @@ fn this_is_a_replacing_entrys_own_bone() {
     // `this.tx` writes the pack's bone; the vanilla head it replaces stays put.
     assert_eq!(poses.get("cem#0")[0], 7.0);
     assert_eq!(poses.get("head")[0], 0.0);
+}
+
+/// Fresh Animations' ravager empties the vanilla legs (`leg2`) and animates its own bones,
+/// named `back_left_leg` and so on, below the body.
+#[test]
+fn a_quadrupeds_bone_may_be_named_like_another_models_leg() {
+    let ravager = r#"{"models": [
+            {"part": "leg2"},
+            {"part": "body", "submodels": [{"id": "back_left_leg",
+                "boxes": [{"coordinates": [-4, 0, -4, 8, 37, 8], "uvNorth": [8, 8, 16, 16]}]}],
+            "animations": [{"back_left_leg.ty": "24"}]}]}"#;
+    let tree = plane(
+        "root",
+        vec![plane("body", vec![]), plane("left_hind_leg", vec![])],
+    );
+    let files = [("optifine/cem/ravager.jem", ravager)];
+    let models = models("quadruped-bone", &files, &["ravager#main"], &tree);
+    let layer = models.layer("ravager#main").unwrap();
+    let mut poses = super::super::anim::Poses::new(&layer.model);
+    let animation = layer.animation.as_ref().unwrap();
+    animation.run_with(1, 1, |_| {}, &mut poses);
+    let written: Vec<&str> = ["cem#0", "cem#1", "cem#2", "left_hind_leg"]
+        .into_iter()
+        .filter(|name| poses.get(name)[1] == 24.0)
+        .collect();
+    assert_eq!(written, ["cem#2"]);
+}
+
+/// An entry may target a quadruped's leg by another model's name for it.
+#[test]
+fn a_quadrupeds_leg_may_be_targeted_by_another_models_name() {
+    let ravager = r#"{"models": [{"part": "back_left_leg", "id": "leg",
+        "boxes": [{"coordinates": [-4, 0, -4, 8, 37, 8], "uvNorth": [8, 8, 16, 16]}],
+        "animations": [{"back_left_leg.ty": "24"}]}]}"#;
+    let tree = plane("root", vec![plane("left_hind_leg", vec![])]);
+    let files = [("optifine/cem/ravager.jem", ravager)];
+    let models = models("quadruped-target", &files, &["ravager#main"], &tree);
+    let layer = models.layer("ravager#main").unwrap();
+    let mut poses = super::super::anim::Poses::new(&layer.model);
+    let animation = layer.animation.as_ref().unwrap();
+    animation.run_with(1, 1, |_| {}, &mut poses);
+    let leg = &layer.model.children[0];
+    assert_eq!(leg.children.len(), 1, "the pack's bone hangs on the leg");
+    assert_eq!(poses.get("left_hind_leg")[1], 24.0);
 }
 
 /// Fresh Animations' horse armour reads `neck.ty` to tell rearing from standing: in the

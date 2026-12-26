@@ -8,7 +8,7 @@
 use crate::client::posed_parts::HumanoidPart;
 
 /// The parts [`PlayerBodyPose`] poses, in its order: the parts vanilla's `PlayerModel` animates.
-pub const POSABLE_PARTS: [HumanoidPart; 6] = [
+pub const POSABLE_PARTS: &[HumanoidPart] = &[
     HumanoidPart::Head,
     HumanoidPart::Body,
     HumanoidPart::RightArm,
@@ -18,7 +18,7 @@ pub const POSABLE_PARTS: [HumanoidPart; 6] = [
 ];
 
 /// The parts [`PlayerBodyPose`] bends half way down, at the elbow, knee or waist, in its order.
-pub const BENDABLE_PARTS: [HumanoidPart; 5] = [
+pub const BENDABLE_PARTS: &[HumanoidPart] = &[
     HumanoidPart::RightArm,
     HumanoidPart::LeftArm,
     HumanoidPart::RightLeg,
@@ -87,12 +87,29 @@ fn finite(p: &crate::PartPose) -> bool {
 }
 
 impl PlayerBodyPose {
-    /// A body no mod posed yet: each of [`POSABLE_PARTS`] at rest and as vanilla posed it this
-    /// frame, as `ModelPart`'s nine numbers (x, y, z, x rot, y rot, z rot, x, y, z scale).
-    pub fn new(at_rest: [[f32; 9]; 6], vanilla: [[f32; 9]; 6]) -> Self {
-        let vanilla = vanilla.map(part_pose);
+    /// A body no mod posed yet, for a mod's own tests: `at_rest` and `vanilla` give the pose of each
+    /// of [`POSABLE_PARTS`] at rest and as vanilla posed it.
+    pub fn new(
+        at_rest: impl Fn(HumanoidPart) -> crate::PartPose,
+        vanilla: impl Fn(HumanoidPart) -> crate::PartPose,
+    ) -> Self {
+        let read = |pose: &dyn Fn(HumanoidPart) -> crate::PartPose| {
+            std::array::from_fn(|i| pose(POSABLE_PARTS[i]))
+        };
+        Self::unposed(read(&at_rest), read(&vanilla))
+    }
+
+    /// Each of [`POSABLE_PARTS`] at rest and as vanilla posed it this frame, as `ModelPart`'s nine
+    /// numbers (x, y, z, x rot, y rot, z rot, x, y, z scale).
+    // hidden: the game builds the pose from its model, once a player and frame.
+    #[doc(hidden)]
+    pub fn from_model(at_rest: [[f32; 9]; 6], vanilla: [[f32; 9]; 6]) -> Self {
+        Self::unposed(at_rest.map(part_pose), vanilla.map(part_pose))
+    }
+
+    fn unposed(at_rest: [crate::PartPose; 6], vanilla: [crate::PartPose; 6]) -> Self {
         Self {
-            at_rest: at_rest.map(part_pose),
+            at_rest,
             vanilla,
             posed: vanilla,
             set: 0,
@@ -103,7 +120,7 @@ impl PlayerBodyPose {
     }
 
     /// `part`'s index in [`POSABLE_PARTS`], if it is one.
-    pub fn index(part: HumanoidPart) -> Option<usize> {
+    fn index(part: HumanoidPart) -> Option<usize> {
         POSABLE_PARTS.iter().position(|p| *p == part)
     }
 
@@ -135,7 +152,7 @@ impl PlayerBodyPose {
     }
 
     /// `part`'s index in [`BENDABLE_PARTS`], if it is one.
-    pub fn bend_index(part: HumanoidPart) -> Option<usize> {
+    fn bend_index(part: HumanoidPart) -> Option<usize> {
         BENDABLE_PARTS.iter().position(|p| *p == part)
     }
 
@@ -287,9 +304,22 @@ mod tests {
         [x, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
     }
 
+    /// What a mod's test builds reads back by part, in no order of its own.
+    #[test]
+    fn a_body_built_by_part_reads_back_by_part() {
+        let pose =
+            |x: f32| move |part| part_pose(nine(x + f32::from(part == HumanoidPart::LeftLeg)));
+        let body = PlayerBodyPose::new(pose(0.0), pose(4.0));
+        assert_eq!(body.at_rest(HumanoidPart::LeftLeg).unwrap().x, 1.0);
+        assert_eq!(body.get(HumanoidPart::LeftLeg).unwrap().x, 5.0);
+        assert_eq!(body.vanilla(HumanoidPart::Head).unwrap().x, 4.0);
+        assert!(body.is_empty());
+    }
+
     #[test]
     fn a_set_part_draws_as_set_and_the_rest_as_vanilla() {
-        let mut body = PlayerBodyPose::new(std::array::from_fn(|i| nine(i as f32)), [nine(9.0); 6]);
+        let mut body =
+            PlayerBodyPose::from_model(std::array::from_fn(|i| nine(i as f32)), [nine(9.0); 6]);
         assert!(body.is_empty());
         let arm = HumanoidPart::RightArm;
         assert_eq!(body.at_rest(arm).unwrap().x, 2.0);
@@ -313,7 +343,7 @@ mod tests {
 
     #[test]
     fn a_limb_bends_until_reset_and_nothing_else_does() {
-        let mut body = PlayerBodyPose::new([nine(0.0); 6], [nine(1.0); 6]);
+        let mut body = PlayerBodyPose::from_model([nine(0.0); 6], [nine(1.0); 6]);
         let knee = HumanoidPart::LeftLeg;
         assert_eq!(body.bend(knee), None);
         assert_eq!(body.set_bend(knee, 0.5, 1.2), Ok(()));
@@ -343,7 +373,7 @@ mod tests {
 
     #[test]
     fn the_whole_model_moves_until_reset() {
-        let mut body = PlayerBodyPose::new([nine(0.0); 6], [nine(1.0); 6]);
+        let mut body = PlayerBodyPose::from_model([nine(0.0); 6], [nine(1.0); 6]);
         assert_eq!(body.root(), None);
         // A back flip turns past a full turn; nothing clamps it.
         let flip = part_pose([0.0, -23.0, 0.0, 6.5, 0.0, 0.0, 1.0, 1.0, 1.0]);
@@ -364,11 +394,12 @@ mod tests {
     #[test]
     fn the_wire_keeps_a_set_pose_and_refuses_bad_ones() {
         use crate::wire::{Reader, Writer};
-        let mut body = PlayerBodyPose::new([nine(0.0); 6], [nine(1.0); 6]);
+        let mut body = PlayerBodyPose::from_model([nine(0.0); 6], [nine(1.0); 6]);
         body.set(HumanoidPart::Head, part_pose(nine(5.0))).unwrap();
         body.set_bend(HumanoidPart::RightArm, 0.25, -1.5).unwrap();
         body.set_bend(HumanoidPart::Body, 0.0, 0.5).unwrap();
-        body.set_root(part_pose([0.0, -20.0, 0.0, 6.0, 0.0, 0.0, 1.0, 1.0, 1.0])).unwrap();
+        body.set_root(part_pose([0.0, -20.0, 0.0, 6.0, 0.0, 0.0, 1.0, 1.0, 1.0]))
+            .unwrap();
         let mut w = Writer::new();
         w.put(&body);
         assert_eq!(

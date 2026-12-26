@@ -50,7 +50,7 @@ ITEMS = {
     'drop': [plain('stone', 5), plain('diamond'), plain('stick', 64), plain('oak_sapling', 3), plain('redstone', 2), plain('lead'),
              plain('wheat_seeds', 7)],
     'projectile': [plain('arrow', 3), potion('tipped_arrow', 'poison'), plain('spectral_arrow'), plain('egg', 2), plain('blue_egg'),
-                   plain('brown_egg'), plain('snowball', 4), plain('experience_bottle'), potion('splash_potion', 'healing'),
+                   plain('brown_egg'), plain('snowball', 4), plain('ice_ball', 4), plain('experience_bottle'), potion('splash_potion', 'healing'),
                    potion('lingering_potion', 'swiftness'), plain('firework_rocket', 2), plain('fire_charge', 2), plain('wind_charge', 3)],
     'bucket': [plain('water_bucket'), plain('lava_bucket'), plain('powder_snow_bucket'), plain('salmon_bucket'), plain('cod_bucket'),
                plain('pufferfish_bucket'), plain('tropical_fish_bucket'), plain('axolotl_bucket'), plain('tadpole_bucket'),
@@ -279,6 +279,23 @@ def vehicle_cases(states, seed, only):
         yield case
 
 
+def vehicle_item_cases(states, only):
+    """Boat and minecart items whose `entity_data` names another vehicle of their kind, one of the other kind, or was
+    removed (#28183): `TypedEntityData.getType` is what `PlaceBoatDispenseBehavior` and
+    `AbstractMinecart.createMinecart` make, and `drop_item` follows when that is nothing of theirs."""
+    for item, front, kinds in [('oak_boat', 'water', ['oak_boat', 'cherry_boat', 'oak_chest_boat', 'bamboo_raft', 'minecart', '']),
+                               ('minecart', 'rail', ['minecart', 'tnt_minecart', 'chest_minecart', 'spawner_minecart', 'oak_boat', ''])]:
+        if only and only not in 'minecraft:' + item:
+            continue
+        for facing in DIRECTIONS:
+            for kind in kinds:
+                patch = '"minecraft:entity_data":{id:"minecraft:%s"}' % kind if kind else '"!minecraft:entity_data":{}'
+                yield dict(seed=1, time=0, mode='dispense', pos=[0, 0, 0],
+                           cells=[[0, 0, 0, states.get('dispenser', facing=facing, triggered='false')],
+                                  [*STEP[facing], states.get(front)]],
+                           items=[[0, 0, 0, 0, '{id:"minecraft:%s",count:1,components:{%s}}' % (item, patch)]])
+
+
 def egg_and_pickup_cases(states, only):
     if not only or only in 'minecraft:pig_spawn_egg':
         for facing in DIRECTIONS:
@@ -387,6 +404,7 @@ def cases(facts, count, seed, only):
             case.pop('thundering', None)
             yield case
     yield from vehicle_cases(states, seed, only)
+    yield from vehicle_item_cases(states, only)
     yield from egg_and_pickup_cases(states, only)
     yield from sulfur_swallow_cases(states, only)
     kinds = list(ITEMS)

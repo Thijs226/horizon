@@ -616,6 +616,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     ) {
         let b = self.b;
         if !b.data(destroyed).is(Class::Ice)
+            // `BrittleIceBlock.meltsInto` is air.
+            || b.data(destroyed).is(Class::BrittleIce)
             || prevents_melting
             || self.level.dimension_type().water_evaporates
         {
@@ -863,7 +865,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let next = b.table.set_bool(
             state,
             b.props.playlist_mode,
-            self.jukebox_is_in_playlist_mode(pos),
+            b.jukebox_is_in_playlist_mode(&*self.level, pos),
         );
         if next != state {
             self.set_block(pos, next, 2);

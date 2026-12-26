@@ -10,7 +10,7 @@
 
 use super::*;
 use crate::glass_ui::{self as ui, white};
-use horizon_theme::glass::{ink, radius};
+use horizon_theme::glass::{fill, ink, radius};
 
 /// The index of Updates in [`SECTIONS`], for deep-linking straight to Settings → Updates.
 pub(super) const UPDATES_SECTION: usize = 3;
@@ -311,7 +311,7 @@ impl Launcher {
                 .w_full()
                 .gap(px(8.))
                 .child(field)
-                .child(
+                .child(crate::pad_nav::viewport_scope(
                     crate::glass::plate(radius::PANEL)
                         .id("settings-nav-strip")
                         .flex_none()
@@ -322,7 +322,7 @@ impl Launcher {
                         .gap(px(4.))
                         .p(px(6.))
                         .children(items),
-                )
+                ))
                 .into_any_element()
         };
         let sections = if found {
@@ -342,29 +342,31 @@ impl Launcher {
                         .child(tr("Try another word, or clear the search.")),
                 )]
         };
-        let pane = div()
-            .id("settings-pane")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.settings_pane)
-            // A scroll redraws the pane from its layer without rendering the page again, so the
-            // list follows it here: on the next frame, once the offset has moved, and only when
-            // the section changed.
-            .on_scroll(cx.listener(|_, _: &gpui::ScrollEvent, window, cx| {
-                cx.on_next_frame(window, |this, _, cx| {
-                    if this.settings_section(SECTIONS.len()) != this.settings_marked {
-                        cx.notify();
-                    }
-                });
-            }))
-            .rounded(px(radius::PANEL))
-            .flex()
-            .flex_col()
-            .gap(px(16.))
-            .pb(px(8.))
-            .children(sections);
+        let pane = crate::pad_nav::viewport_scope(
+            div()
+                .id("settings-pane")
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.settings_pane)
+                // A scroll redraws the pane from its layer without rendering the page again, so the
+                // list follows it here: on the next frame, once the offset has moved, and only when
+                // the section changed.
+                .on_scroll(cx.listener(|_, _: &gpui::ScrollEvent, window, cx| {
+                    cx.on_next_frame(window, |this, _, cx| {
+                        if this.settings_section(SECTIONS.len()) != this.settings_marked {
+                            cx.notify();
+                        }
+                    });
+                }))
+                .rounded(px(radius::PANEL))
+                .flex()
+                .flex_col()
+                .gap(px(16.))
+                .pb(px(8.))
+                .children(sections),
+        );
         let content = if wide {
             div()
                 .flex()
@@ -890,13 +892,17 @@ impl Launcher {
             .items_center()
             .gap(px(10.))
             .w_full()
-            .h(px(40.))
+            .h(px(ui::CONTROL_HEIGHT))
             .pl(px(12.))
             .pr(px(6.))
             .cut_straight()
-            .rounded(px(radius::ROW))
-            .bg(white(if focused { 0.11 } else { 0.06 }))
-            .child(ui::back_edge(radius::ROW, 0.))
+            .rounded(px(radius::CONTROL))
+            .bg(white(if focused {
+                fill::FIELD_FOCUS
+            } else {
+                fill::FIELD
+            }))
+            .child(ui::back_edge(radius::CONTROL, 0.))
             .cursor_text()
             .font_family(horizon_theme::glass::FONT)
             .text_size(px(14.))

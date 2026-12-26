@@ -143,6 +143,15 @@ pub trait ClientViewClientHost {
     #[access(ClientSetup)]
     fn map_data(&self, id: i32) -> Option<MapState>;
     /// Side: client.
+    /// A counter for filled map `id` as this client holds it that changes whenever
+    /// the data [`Self::map_data`] returns changes: when the map is created or received,
+    /// when its pixels change, and when its flags change. A value is never used again for
+    /// other data while the game runs, also not after joining another world or server. None in the same cases as
+    /// [`Self::map_data`]. Compare it with the last value you saw and call [`Self::map_data`]
+    /// only when it differs, so a mod caching map pixels does not clone them every tick.
+    #[access(ClientSetup)]
+    fn map_revision(&self, id: i32) -> Option<u64>;
+    /// Side: client.
     /// The 62 vanilla map base colours as ARGB integers, indexed by the upper six bits
     /// of each packed pixel in [`MapState::colors`]. Entry 0 is transparent and entries
     /// 1 to 61 are opaque. The lower two bits of a pixel are its shade (0 to 3);
@@ -234,6 +243,25 @@ pub trait ClientViewClientHost {
     /// `NotFinite`, changing nothing, for a NaN or infinite value; `NoWorld` outside a client world.
     #[access(WorldOnly)]
     fn set_local_rotation(&mut self, yaw: f32, pitch: f32) -> Result<(), LocalRotationError>;
+    /// Side: client.
+    /// Sets the local player's previous-frame view angles (`Entity.yRotO`, `Entity.xRotO`)
+    /// directly, as the fields are written: no wrapping or clamping, and the current view
+    /// ([`Self::set_local_rotation`]) is unchanged. The rendered model's previous head pitch and
+    /// the held lead's previous look follow the same value. `NotFinite`, changing nothing, for
+    /// a NaN or infinite value; `NoWorld` outside a client world.
+    #[access(WorldOnly)]
+    fn set_local_rotation_previous(
+        &mut self,
+        yaw: f32,
+        pitch: f32,
+    ) -> Result<(), LocalRotationError>;
+    /// Side: client.
+    /// The local player's body yaw as `[current, previous]`
+    /// (`LivingEntity.yBodyRot`, `yBodyRotO`), the body its model turns with; the head turns
+    /// against it. `[0.0, 0.0]` while the local body model has not been built yet. None outside
+    /// a logged-in client world or without a local player. Sends nothing.
+    #[access(ClientSetup)]
+    fn local_body_yaw(&self) -> Option<[f32; 2]>;
     /// Side: client.
     /// The entity the view follows (`Minecraft.getCameraEntity`): the entity a server attached
     /// the camera to, else the local player. None outside a client world.
@@ -330,6 +358,31 @@ pub trait ClientViewClientHost {
     /// native_view_hit, this never traces distant terrain.
     #[access(ClientSetup)]
     fn crosshair_target(&self) -> Option<CrosshairTarget>;
+
+    /// Side: client.
+    /// A read-only snapshot of the living entity `entity` as this client
+    /// holds it: the local player, or an entity the server tracks to this
+    /// window, for a Jade or WAILA style tooltip over the crosshair target.
+    /// `None` for a stale handle, an entity this client does not track, a
+    /// non-living entity (a dragon part included), or outside a client
+    /// world. Each field is filled only from state the client already
+    /// holds; a field the client was never sent, or that does not apply to
+    /// the kind, is `None` in the snapshot, never a seeded default. This
+    /// read asks the server for nothing and reveals no untracked entity.
+    /// It does not widen `Host::living`: on a client that still resolves
+    /// only the local player, because `LivingRef` carries writes and this
+    /// snapshot carries none.
+    #[access(ClientSetup)]
+    fn client_living_snapshot(&self, entity: EntityRef) -> Option<ClientLivingSnapshot>;
+    /// Side: client.
+    /// The text of the text display `entity`, as this client draws it from the entity data the
+    /// server sent (`TextDisplay.getText` with a string's legacy `§` codes applied as colours,
+    /// not kept as literal characters): servers use these as holograms. Empty text when the
+    /// server sent none (the default). `None` for a stale handle, an entity this client is not
+    /// shown, or another kind of entity, and an error for a text deeper than 512 component
+    /// nodes. Reads only; asks the server for nothing.
+    #[access(ClientSetup)]
+    fn client_display_text(&self, entity: EntityRef) -> Result<Option<Text>, TextFormError>;
     /// Side: client.
     /// Current targeting controls. Stale entity overrides are omitted. Reach comes from the
     /// player's vanilla interaction-range attributes, including server and equipment modifiers:
@@ -351,6 +404,14 @@ pub trait ClientViewClientHost {
     #[access(ClientSetup)]
     fn mining_destroy_delay(&self) -> u32;
     /// Side: client.
+    /// The invisible and glowing flags of the entity `entity` as the server has synced them to
+    /// this client (`Entity.DATA_SHARED_FLAGS_ID`), for telling an invisible armor stand that
+    /// carries a label from a visible entity. Only what was sent counts: an invisibility effect
+    /// the server does not sync to this client reads as visible. `None` for a stale handle, an
+    /// entity this client is not shown (the local player included), or outside a client world.
+    #[access(ClientSetup)]
+    fn client_entity_flags(&self, entity: EntityRef) -> Option<ClientEntityFlags>;
+    /// Side: client.
     /// The jumpable vehicle the local player currently controls
     /// (`LocalPlayer.jumpableVehicle`): a saddled horse, donkey, mule,
     /// skeleton/zombie horse, nautilus, or a saddled camel that is neither
@@ -359,6 +420,13 @@ pub trait ClientViewClientHost {
     /// client world.
     #[access(ClientSetup)]
     fn jumpable_vehicle(&self) -> Option<EntityRef>;
+    /// Side: client.
+    /// The stack a dropped item entity holds, as this client holds it from the entity data the
+    /// server sent (`ItemEntity.getItem`), for a loot HUD. `None` for a stale handle, an entity
+    /// this client is not shown, another kind of entity, an empty stack, or a stack this client
+    /// cannot read (components it did not negotiate). Reads only; asks the server for nothing.
+    #[access(ClientSetup)]
+    fn client_item_entity_stack(&self, entity: EntityRef) -> Option<ItemStack>;
     /// Side: client.
     /// Whether the client's locator bar currently tracks any waypoints
     /// (`ClientWaypointManager.hasWaypoints`). False outside a client world.

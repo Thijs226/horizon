@@ -77,6 +77,9 @@ thread_local! {
     static OWN_OPEN: Cell<bool> = const { Cell::new(false) };
     static WRONG_BACKING: Cell<bool> = const { Cell::new(false) };
     static LEAK_OPEN: Cell<bool> = const { Cell::new(false) };
+    /// The callback of the back provider or the dynamic slot that panics.
+    static PANIC_IN: Cell<&'static str> = const { Cell::new("") };
+    static HELD: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 /// Per-player journaled back-slot storage in player slot 20 (distinct from redirect's slot 21)
@@ -109,7 +112,9 @@ impl PlaceProvider for BackProvider {
         if want == 0 {
             return 0;
         }
-        place.insert(host, tx, resource, want)
+        let put = place.insert(host, tx, resource, want);
+        assert_ne!(PANIC_IN.get(), "insert", "after the write");
+        put
     }
     fn extract(
         &self,
@@ -119,7 +124,9 @@ impl PlaceProvider for BackProvider {
         resource: &mod_api::ItemResource,
         amount: u32,
     ) -> u32 {
-        Self::slot(key).extract(host, tx, resource, amount)
+        let took = Self::slot(key).extract(host, tx, resource, amount);
+        assert_ne!(PANIC_IN.get(), "extract", "after the write");
+        took
     }
 }
 
@@ -260,10 +267,10 @@ impl PlaceProvider for LeakProvider {
 
 struct LeakSlot;
 impl InventorySlot for LeakSlot {
-    fn place(&self, _: &mut dyn ServerHost, player: PlayerRef) -> Option<(&'static str, u64)> {
+    fn place(&self, _: &mut dyn ServerHost, player: PlayerRef) -> Option<ModPlace> {
         LEAK_OPEN
             .get()
-            .then_some((LEAK_PROVIDER, player.uuid() as u64))
+            .then(|| ModPlace::new(LEAK_PROVIDER, player.uuid() as u64))
     }
     fn may_place(&self, _: &dyn Host, _: PlayerRef, _: &mod_api::ItemStack) -> bool {
         true
@@ -272,9 +279,9 @@ impl InventorySlot for LeakSlot {
 
 struct BackSlot;
 impl InventorySlot for BackSlot {
-    fn place(&self, _: &mut dyn ServerHost, player: PlayerRef) -> Option<(&'static str, u64)> {
+    fn place(&self, _: &mut dyn ServerHost, player: PlayerRef) -> Option<ModPlace> {
         // Unavailable for player UUID 456; resolved per-player for others.
-        (player.uuid() != 456).then_some((BACK_PROVIDER, player.uuid() as u64))
+        (player.uuid() != 456).then(|| ModPlace::new(BACK_PROVIDER, player.uuid() as u64))
     }
     fn provenance_place(&self, _: &mut dyn ServerHost, player: PlayerRef) -> Option<ItemPlace> {
         if WRONG_BACKING.get() {
@@ -290,8 +297,8 @@ impl InventorySlot for BackSlot {
 
 struct RedirectSlot;
 impl InventorySlot for RedirectSlot {
-    fn place(&self, _: &mut dyn ServerHost, player: PlayerRef) -> Option<(&'static str, u64)> {
-        Some((REDIRECT_PROVIDER, player.uuid() as u64))
+    fn place(&self, _: &mut dyn ServerHost, player: PlayerRef) -> Option<ModPlace> {
+        Some(ModPlace::new(REDIRECT_PROVIDER, player.uuid() as u64))
     }
     fn provenance_place(&self, _: &mut dyn ServerHost, player: PlayerRef) -> Option<ItemPlace> {
         Some(RedirectProvider::slot(player.uuid() as u64))
@@ -303,17 +310,20 @@ impl InventorySlot for RedirectSlot {
 
 struct DynamicSlot;
 impl InventorySlot for DynamicSlot {
-    fn place(&self, _: &mut dyn ServerHost, player: PlayerRef) -> Option<(&'static str, u64)> {
-        DYNAMIC_OPEN.get().then_some((
-            if DYNAMIC_KEY_OFFSET.get() == 0 {
-                BACK_PROVIDER
-            } else {
-                REDIRECT_PROVIDER
-            },
-            player.uuid() as u64,
-        ))
+    fn place(&self, _: &mut dyn ServerHost, player: PlayerRef) -> Option<ModPlace> {
+        DYNAMIC_OPEN.get().then(|| {
+            ModPlace::new(
+                if DYNAMIC_KEY_OFFSET.get() == 0 {
+                    BACK_PROVIDER
+                } else {
+                    REDIRECT_PROVIDER
+                },
+                player.uuid() as u64,
+            )
+        })
     }
     fn may_place(&self, _: &dyn Host, _: PlayerRef, _: &mod_api::ItemStack) -> bool {
+        assert_ne!(PANIC_IN.get(), "may_place");
         true
     }
 }
@@ -323,13 +333,24 @@ impl InventorySlot for OwnSlot {
     fn provenance_place(&self, host: &mut dyn ServerHost, player: PlayerRef) -> Option<ItemPlace> {
         OwnBackProvider::place(host, player.uuid() as u64)
     }
-    fn place(&self, _: &mut dyn ServerHost, player: PlayerRef) -> Option<(&'static str, u64)> {
+    fn place(&self, _: &mut dyn ServerHost, player: PlayerRef) -> Option<ModPlace> {
         OWN_OPEN
             .get()
-            .then_some((OWN_PROVIDER, player.uuid() as u64))
+            .then(|| ModPlace::new(OWN_PROVIDER, player.uuid() as u64))
     }
     fn may_place(&self, host: &dyn Host, _: PlayerRef, stack: &mod_api::ItemStack) -> bool {
         stack.item().id(host) == "minecraft:shulker_box"
+    }
+}
+
+/// Holds the stack in inventory slot `HELD` where it is.
+struct Hold;
+#[mod_api::horizon_part]
+impl mod_api::MenuPart for Hold {
+    fn menu_slot_pickup(&self, _: &dyn Host, event: &mut mod_api::MenuSlotPickupEvent<'_>) {
+        if event.container == mod_api::MenuContainer::Player && HELD.get() == Some(event.slot) {
+            event.may_pickup = false;
+        }
     }
 }
 
@@ -339,6 +360,7 @@ impl Hooks for InventoryMod {
     fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
         let shulker = r.item_key("minecraft:shulker_box");
         r.item_container(&shulker, |_: &dyn Host| Some(27));
+        r.menu_part("horizon:player_inventory", Hold);
         r.place_provider(BACK_PROVIDER, Arc::new(BackProvider));
         r.place_provider(REDIRECT_PROVIDER, Arc::new(RedirectProvider));
         r.place_provider(OWN_PROVIDER, Arc::new(OwnBackProvider));
@@ -379,6 +401,8 @@ fn with_inv_mod(test: impl FnOnce(&mut Game<'_>)) {
     OWN_OPEN.set(false);
     WRONG_BACKING.set(false);
     LEAK_OPEN.set(false);
+    PANIC_IN.set("");
+    HELD.set(None);
     let mods: mod_api::Mods =
         vec![ModEntry::new("inv_slot_fixture", Box::new(InventoryMod))].into();
     mod_platform::testing::with_mods(mods, || with_base_game(test));
@@ -1431,5 +1455,325 @@ fn provenance_rolls_back_when_provider_writes_a_different_empty_place() {
             player.carried.as_ref().map(|s| &*s.item),
             Some("minecraft:shulker_box")
         );
+    });
+}
+
+fn lan_guest_rev(conn: u32, rev: u8) -> (horizon_client::lan::guest::Guest, mpsc::Receiver<Out>) {
+    let (tx, rx) = mpsc::channel();
+    let mut p = guest(conn);
+    p.sender = PlayerSender::new(tx, Arc::default());
+    p.sender.menu_extra_rev = rev;
+    (p, rx)
+}
+
+fn send_extra(game: &mut Game<'_>, conn: u32, data: Vec<u8>) {
+    game.lan_guest_packet(
+        conn,
+        S::CustomPayload(CustomPayload {
+            channel: menu_extra::CHANNEL.into(),
+            data,
+        }),
+    );
+}
+
+fn send_inventory_quick_move(game: &mut Game<'_>, conn: u32, slot: i16) {
+    game.lan_guest_packet(
+        conn,
+        S::ContainerClick(play::ContainerClick {
+            container: 0,
+            state: 0,
+            slot,
+            button: 0,
+            input: 1,
+            changed: Vec::new(),
+            carried: None,
+        }),
+    );
+}
+
+#[test]
+#[ignore = "daily"]
+fn shift_click_inventory_stack_equips_empty_accepting_registered_slot() {
+    with_inv_mod(|game| {
+        open_to_lan(game);
+        let (mut p, _rx) = lan_guest_rev(1, 3);
+        p.inventory[9] = Some(ItemStack::new("minecraft:shulker_box", 1));
+        game.lan.as_mut().unwrap().hub.guests.push(p);
+        game.sync_guest_inventory_extra_slots(1, true);
+        send_inventory_quick_move(game, 1, 9);
+        let g = game.lan.as_ref().unwrap().hub.guest(1).unwrap();
+        assert!(g.inventory[9].is_none(), "inventory slot empties");
+        assert_eq!(
+            g.inventory[20].as_ref().map(|s| (&*s.item, s.count)),
+            Some(("minecraft:shulker_box", 1))
+        );
+        let total: u32 = g.inventory.iter().flatten().map(|s| s.count).sum();
+        assert_eq!(total, 1, "no duplication");
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn shift_click_registered_slot_returns_stack_to_main_inventory_before_hotbar() {
+    with_inv_mod(|game| {
+        open_to_lan(game);
+        let (mut p, _rx) = lan_guest_rev(1, 3);
+        p.inventory[20] = Some(ItemStack::new("minecraft:shulker_box", 1));
+        game.lan.as_mut().unwrap().hub.guests.push(p);
+        game.sync_guest_inventory_extra_slots(1, true);
+        send_extra(
+            game,
+            1,
+            menu_extra_inventory::encode_quick_move(&menu_extra_inventory::QuickMove {
+                generation: 0,
+                id: "inv_slot_fixture:back".into(),
+            })
+            .unwrap(),
+        );
+        let g = game.lan.as_ref().unwrap().hub.guest(1).unwrap();
+        assert!(g.inventory[20].is_none());
+        assert_eq!(
+            g.inventory[9].as_ref().map(|s| &*s.item),
+            Some("minecraft:shulker_box"),
+            "main inventory is filled before the hotbar"
+        );
+        assert!(g.inventory[0].is_none());
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn armour_shift_click_still_equips_when_a_registered_slot_also_accepts() {
+    with_inv_mod(|game| {
+        DYNAMIC_OPEN.set(true);
+        open_to_lan(game);
+        let (mut p, _rx) = lan_guest_rev(1, 3);
+        p.inventory[9] = Some(ItemStack::new("minecraft:iron_helmet", 1));
+        game.lan.as_mut().unwrap().hub.guests.push(p);
+        game.sync_guest_inventory_extra_slots(1, true);
+        send_inventory_quick_move(game, 1, 9);
+        let g = game.lan.as_ref().unwrap().hub.guest(1).unwrap();
+        assert_eq!(
+            g.armor[0].as_ref().map(|s| &*s.item),
+            Some("minecraft:iron_helmet")
+        );
+        assert!(g.inventory[9].is_none());
+        assert!(
+            g.inventory[20].is_none(),
+            "armour wins over a registered slot that also accepts the stack"
+        );
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn full_registered_slot_leaves_shift_clicked_stack_in_inventory() {
+    with_inv_mod(|game| {
+        open_to_lan(game);
+        let (mut p, _rx) = lan_guest_rev(1, 3);
+        p.inventory[20] = Some(ItemStack::new("minecraft:shulker_box", 1));
+        p.inventory[9] = Some(ItemStack::new("minecraft:shulker_box", 1));
+        game.lan.as_mut().unwrap().hub.guests.push(p);
+        game.sync_guest_inventory_extra_slots(1, true);
+        send_inventory_quick_move(game, 1, 9);
+        let g = game.lan.as_ref().unwrap().hub.guest(1).unwrap();
+        assert_eq!(
+            g.inventory[20].as_ref().map(|s| &*s.item),
+            Some("minecraft:shulker_box")
+        );
+        assert_eq!(
+            g.inventory[9]
+                .as_ref()
+                .or(g.inventory[0].as_ref())
+                .map(|s| &*s.item),
+            Some("minecraft:shulker_box"),
+            "full registered slot does not take a partial or second stack"
+        );
+        assert_eq!(
+            g.inventory[20].as_ref().map(|s| s.count),
+            Some(1),
+            "no split into the registered slot"
+        );
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn revision_two_peer_keeps_pickup_and_ignores_shift_click() {
+    with_inv_mod(|game| {
+        open_to_lan(game);
+        let (mut p, rx) = lan_guest_rev(1, 2);
+        p.carried = Some(ItemStack::new("minecraft:shulker_box", 1));
+        p.inventory[9] = Some(ItemStack::new("minecraft:shulker_box", 1));
+        game.lan.as_mut().unwrap().hub.guests.push(p);
+        game.sync_guest_inventory_extra_slots(1, true);
+        send_extra(
+            game,
+            1,
+            menu_extra_inventory::encode_pickup(&menu_extra_inventory::Pickup {
+                generation: 0,
+                id: "inv_slot_fixture:back".into(),
+                right: false,
+            })
+            .unwrap(),
+        );
+        {
+            let g = game.lan.as_ref().unwrap().hub.guest(1).unwrap();
+            assert!(g.carried.is_none());
+            assert_eq!(
+                g.inventory[20].as_ref().map(|s| &*s.item),
+                Some("minecraft:shulker_box")
+            );
+        }
+        game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+            g.inventory[20] = None;
+            g.inventory[9] = Some(ItemStack::new("minecraft:shulker_box", 1));
+        });
+        let _ = sent_packets(&rx);
+        send_inventory_quick_move(game, 1, 9);
+        let g = game.lan.as_ref().unwrap().hub.guest(1).unwrap();
+        assert!(
+            g.inventory[20].is_none(),
+            "revision 2 shift-click does not reach a registered slot"
+        );
+        let shulker = Some(ItemStack::new("minecraft:shulker_box", 1));
+        game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+            g.inventory.fill(None);
+            g.inventory[20] = shulker.clone();
+        });
+        send_extra(
+            game,
+            1,
+            menu_extra_inventory::encode_quick_move(&menu_extra_inventory::QuickMove {
+                generation: 0,
+                id: "inv_slot_fixture:back".into(),
+            })
+            .unwrap(),
+        );
+        let g = game.lan.as_ref().unwrap().hub.guest(1).unwrap();
+        assert_eq!(g.inventory[20], shulker, "the registered slot keeps it");
+        assert_eq!(g.inventory.iter().flatten().count(), 1);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn stale_generation_quick_move_is_refused_and_resyncs() {
+    with_inv_mod(|game| {
+        DYNAMIC_OPEN.set(true);
+        open_to_lan(game);
+        let (mut p, rx) = lan_guest_rev(1, 3);
+        p.inventory[20] = Some(ItemStack::new("minecraft:dirt", 1));
+        p.inventory[21] = Some(ItemStack::new("minecraft:stone", 1));
+        game.lan.as_mut().unwrap().hub.guests.push(p);
+        game.sync_guest_inventory_extra_slots(1, true);
+        let snap = last_snapshot(&sent_packets(&rx)).expect("snapshot");
+        DYNAMIC_KEY_OFFSET.set(1);
+        game.flush_inventory_extra_slots();
+        let changed = last_snapshot(&sent_packets(&rx)).expect("changed binding");
+        assert_ne!(changed.generation, snap.generation);
+        send_extra(
+            game,
+            1,
+            menu_extra_inventory::encode_quick_move(&menu_extra_inventory::QuickMove {
+                generation: snap.generation,
+                id: "inv_slot_fixture:dynamic".into(),
+            })
+            .unwrap(),
+        );
+        let g = game.lan.as_ref().unwrap().hub.guest(1).unwrap();
+        assert_eq!(
+            g.inventory[20].as_ref().map(|s| &*s.item),
+            Some("minecraft:dirt")
+        );
+        assert_eq!(
+            g.inventory[21].as_ref().map(|s| &*s.item),
+            Some("minecraft:stone")
+        );
+        assert!(
+            last_snapshot(&sent_packets(&rx)).is_some(),
+            "refusal resyncs the snapshot"
+        );
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn client_revision_two_swallows_quick_move_and_revision_three_forwards_it() {
+    with_client_game(|game| {
+        let (mut reader, writer) = crate::game::remote::tests::connect_menu_test(game);
+        crate::game::remote::tests::spawn_menu_test(game);
+        game.screen = crate::game::Screen::Inventory;
+        let snapshot = menu_extra_inventory::Snapshot {
+            generation: 4,
+            slots: vec![menu_extra_inventory::Slot {
+                id: "inv_slot_fixture:back".into(),
+                x: 77,
+                y: 44,
+                empty_sprite: None,
+                stack: None,
+            }],
+        };
+        let bytes = menu_extra_inventory::encode_snapshot(&snapshot).unwrap();
+
+        Arc::make_mut(&mut game.remote.as_mut().unwrap().registries).menu_extra_revision = 2;
+        game.handle_packet(C::CustomPayload(CustomPayload {
+            channel: menu_extra::CHANNEL.into(),
+            data: bytes.clone(),
+        }))
+        .unwrap();
+        reader
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        sent_to_server(game, &mut reader);
+        assert!(game.remote_menu_ops(&[(
+            Some(INVENTORY_EXTRA_SLOT_BASE),
+            0,
+            horizon_client::menu::Input::QuickMove
+        )]));
+        assert!(
+            sent_to_server(game, &mut reader)
+                .iter()
+                .all(|packet| !matches!(packet, S::CustomPayload(cp) if cp.channel == menu_extra::CHANNEL)),
+            "revision 2 shift-click on a registered slot sends no menu_extra message"
+        );
+        assert!(game.remote_menu_ops(&[(
+            Some(INVENTORY_EXTRA_SLOT_BASE),
+            0,
+            horizon_client::menu::Input::Pickup
+        )]));
+        assert!(sent_to_server(game, &mut reader).iter().any(|packet| {
+            matches!(packet, S::CustomPayload(cp) if cp.channel == menu_extra::CHANNEL
+                && menu_extra_inventory::decode_pickup(&cp.data).is_ok())
+        }));
+
+        Arc::make_mut(&mut game.remote.as_mut().unwrap().registries).menu_extra_revision = 3;
+        game.handle_packet(C::CustomPayload(CustomPayload {
+            channel: menu_extra::CHANNEL.into(),
+            data: bytes,
+        }))
+        .unwrap();
+        sent_to_server(game, &mut reader);
+        assert!(game.remote_menu_ops(&[(
+            Some(INVENTORY_EXTRA_SLOT_BASE),
+            0,
+            horizon_client::menu::Input::QuickMove
+        )]));
+        let mut saw_quick = None;
+        for packet in sent_to_server(game, &mut reader) {
+            if let S::CustomPayload(cp) = packet
+                && cp.channel == menu_extra::CHANNEL
+            {
+                saw_quick = Some(menu_extra_inventory::decode_quick_move(&cp.data).unwrap());
+            }
+        }
+        assert_eq!(
+            saw_quick,
+            Some(menu_extra_inventory::QuickMove {
+                generation: 4,
+                id: "inv_slot_fixture:back".into(),
+            })
+        );
+        let _ = writer;
     });
 }

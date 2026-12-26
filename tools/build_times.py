@@ -479,7 +479,13 @@ def recover_pending(root):
             raise BuildTimesError(f"{path} was changed since a run was interrupted with an edit in it, so it is left "
                                   f"as it is; remove its `// build-times probe` line if it has one, then delete {note}")
         path.write_bytes(original)
-        os.utime(path, ns=(saved["atime_ns"], saved["mtime_ns"]))
+    # A touch probe changes only times, and a killed run may have already put back the original bytes.
+    times = (saved["atime_ns"], saved["mtime_ns"])
+    stat = path.stat()
+    if (stat.st_atime_ns, stat.st_mtime_ns) != times:
+        os.utime(path, ns=times)
+        restored = True
+    if restored:
         print(f"restored {path} from an interrupted run", file=sys.stderr)
     note.unlink()
     return path if restored else None
@@ -595,8 +601,8 @@ def incremental_builds(builder, profile, targets, args, report, root):
     load = sample_load(report, f"no-op {profile}")
     noop = builder.build(profile, f"noop-{profile}")
     report["noop"][profile] = measurement(noop, load)
-    print(f"no-op {profile}: {noop['seconds']:.1f} s", flush=True)
-    all_ok = True
+    print(f"no-op {profile}: {noop['seconds']:.1f} s" + ("" if noop["ok"] else "  FAILED"), flush=True)
+    all_ok = noop["ok"]
     for crate, path in targets:
         runs = []
         for n in range(args.repeats):
@@ -744,9 +750,30 @@ def seconds(value):
     return "-" if value is None else f"{value:.1f}"
 
 
+TABLE_CELL_MARKUP = re.compile(r"""
+    (?P<slashes>\\*)\|
+    | \\[\\`]  # Escaped backslash or backtick
+    | (?P<code>(?P<fence>`+)(?!`).*?(?<!`)(?P=fence)(?!`))
+    | `+  # Unmatched backtick run
+""", re.VERBOSE)
+
+
+def escape_table_cell(cell):
+    def escape(match):
+        if match["code"] is not None:
+            return re.sub(r"(?<!\\)\|", r"\\|", match[0])
+        # GFM consumes one backslash before a pipe before parsing the remaining inline text.
+        if match["slashes"] is not None and len(match["slashes"]) % 2 == 0:
+            return "\\" + match[0]
+        return match[0]
+
+    return TABLE_CELL_MARKUP.sub(escape, str(cell))
+
+
 def table(header, rows):
     out = ["| " + " | ".join(header) + " |", "|" + "|".join("---" for _ in header) + "|"]
-    out += ["| " + " | ".join(str(c) for c in row) + " |" for row in rows]
+    for row in rows:
+        out.append("| " + " | ".join(escape_table_cell(cell) for cell in row) + " |")
     return out
 
 

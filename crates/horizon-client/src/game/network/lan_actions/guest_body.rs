@@ -107,8 +107,13 @@ impl Game<'_> {
         // this window playing it too would double it.
         // The host's own copy is on the Players source too, as the packet is.
         if address != horizon_client::lan::conn::MEMORY_ADDRESS {
-            self.audio
-                .play_unshared_on(SoundSource::Players as usize, sound, Some(at), volume, pitch);
+            self.audio.play_unshared_on(
+                SoundSource::Players as usize,
+                sound,
+                Some(at),
+                volume,
+                pitch,
+            );
         }
         self.send_level_sound(
             LevelSound::new(sound, at, volume, pitch).in_source(SoundSource::Players),
@@ -125,7 +130,7 @@ impl Game<'_> {
     /// hazards (drowning, lava, fire blocks, suffocation, the void), and
     /// regeneration and the food tick (ServerPlayer.doTick). Their hurt
     /// sounds are heard at the guest.
-    pub(super) fn guest_server_tick(&mut self, conn: u32) {
+    pub(in crate::game) fn guest_server_tick(&mut self, conn: u32) {
         self.guest_replay(conn);
         self.guest_vehicle_tick(conn);
         // The last move's fall stands in for the server's delta movement.
@@ -156,7 +161,10 @@ impl Game<'_> {
         let (id, end) = (g.entity_id as u32, g.position);
         let vanished = self.staff_vanished(g.uuid);
         self.entity_section_walked(id, end, moves.iter().map(|m| m.delta()));
-        let g = self.lan.as_ref().unwrap().hub.guest(conn).unwrap();
+        let hub = &self.lan.as_ref().unwrap().hub;
+        let g = hub.guest(conn).unwrap();
+        // After the section hooks: a mod may take hold of the player in one.
+        let held_up = hub.held_up(g);
         if g.spectator() {
             // ServerPlayer.doTick runs the player's whole tick for a spectator
             // too, unless its box touches an unloaded chunk
@@ -186,6 +194,8 @@ impl Game<'_> {
                 // Entity.baseTick's clocks (hurtTime, invulnerableTime) run too.
                 player.health.advance_clock();
                 let _ = player.peaceful_regeneration(&game.loop_context, rules);
+                // LivingEntity.tick: refreshDirtyAttributes, after aiStep.
+                let _ = player.refresh_attributes();
                 let _ = player.food_tick(
                     &game.loop_context,
                     crate::game::entity::damage_level_of!(game),
@@ -196,6 +206,7 @@ impl Game<'_> {
                 // The food tick above runs after this tick's shoulder poll:
                 // its starvation hurt recorded the removal for this drain.
                 game.remove_pending_shoulder_entities();
+                game.wake_hurt_sleeper();
                 game.record_combat(&events);
             });
             if loaded && let Some(host) = self.lan.as_mut() {
@@ -217,23 +228,15 @@ impl Game<'_> {
         // `Entity.doCheckFallDamage` per move, at that move's end
         // (`handleMovePlayer`'s `setPos`): skipped whole — no fall distance
         // gained, landed or reset — while the box touches an unloaded chunk.
-        let move_touching: Vec<bool> = {
-            let mut at = Vec3::new(end[0], end[1], end[2]);
-            for m in moves.iter().rev() {
-                let d = m.delta();
-                at = Vec3::new(at.x - d[0], at.y - d[1], at.z - d[2]);
-            }
-            moves
-                .iter()
-                .map(|m| {
-                    let d = m.delta();
-                    at = Vec3::new(at.x + d[0], at.y + d[1], at.z + d[2]);
-                    touching_unloaded_chunk([at.x, at.y, at.z], dimensions, |x, z| {
-                        self.world.chunks.contains_key(&(x, z))
-                    })
+        // A teleport may have moved the player on since, so not from `end`.
+        let move_touching: Vec<bool> = moves
+            .iter()
+            .map(|m| {
+                touching_unloaded_chunk(m.to, dimensions, |x, z| {
+                    self.world.chunks.contains_key(&(x, z))
                 })
-                .collect()
-        };
+            })
+            .collect();
         let mut soul = None;
         // What the guest's record says before its turn: a turn that leaves it so, in the blocks'
         // quiet, needs no turn of its own for what follows it.
@@ -253,6 +256,9 @@ impl Game<'_> {
             let burn_immune = game.wears_burn_from_stepping_immunity();
             let breathes_under_water = game.player_breathes_under_water();
             let boat = game.riding_boat_fluid_box();
+            let portal_is_instant = (game.ui.rules)
+                .int_at(horizon_client::gamerules::vanilla::PLAYERS_NETHER_PORTAL_DEFAULT_DELAY)
+                == 0;
             // LivingEntity.getAirSupply reduction: the helmet's Respiration
             // level, which the window's sync_player_body sets but a served
             // guest's own body tick must set too.
@@ -270,6 +276,7 @@ impl Game<'_> {
             // not decayed by this tick's travel below. Snapshot it here;
             // a hurt this tick itself deals still goes out after travel.
             let marked_before = player.health.sync_velocity.then_some(player.velocity);
+            player.health.velocity_written = false;
             player.fluids.boat = boat;
             player.respiration = respiration;
             let mut w = MotionWorld {
@@ -331,10 +338,10 @@ impl Game<'_> {
             }
             let _ = w.server_stuck_in_blocks(start);
             let mut move_start = horizon_client::server_impulse::MoveStart::of(&w);
-            // Where the first move that went up ended, if one did, and whether the player
-            // was alive then: the hazards below may kill it later in this tick.
-            let mut rose = None;
-            let mut at = start;
+            // Where the first move that ended the tracked fall before landing (it went up, or
+            // passed a resetting block) ended, if one did, and whether the player was alive
+            // then: the hazards below may kill it later in this tick.
+            let mut fall_ended = None;
             let had_moves = !moves.is_empty();
             for ((queued, moved), touching) in moves
                 .into_iter()
@@ -343,7 +350,8 @@ impl Game<'_> {
             {
                 let on_ground = queued.on_ground;
                 let movement = Vec3::new(moved[0], moved[1], moved[2]);
-                at = at.add_vector(movement);
+                // Not counted back from the player: a teleport may have moved it on since.
+                let [from, at] = [queued.from, queued.to].map(|p| Vec3::new(p[0], p[1], p[2]));
                 let landed = (|| -> horizon_client::Result<()> {
                     w.set_on_ground_with_movement(
                         on_ground,
@@ -355,7 +363,18 @@ impl Game<'_> {
                     w.player.collision.below = queued.vertical_collision_below;
                     let pos = w.legacy_on_position()?;
                     let state = w.block_state(pos)?;
-                    if !touching {
+                    // ServerPlayer.updateFallDistanceAndCheckFallDamageForClientControlledEntity.
+                    if moved[1] < 0.0
+                        && !riding
+                        && w.server_fall_resets(from, at, portal_is_instant)?
+                    {
+                        fall_ended.get_or_insert((at, !w.player.health.dead_or_dying()));
+                    }
+                    if held_up {
+                        // A mod carries it: neither its way down nor its landing is a fall.
+                        w.player.fall_distance = 0.0;
+                        fall_ended.get_or_insert((at, !w.player.health.dead_or_dying()));
+                    } else if !touching {
                         w.check_fall_damage(moved[1], on_ground, state, pos)?;
                     }
                     // `Entity.move`'s emission for the move the client reported
@@ -369,7 +388,7 @@ impl Game<'_> {
                     // (`resetFallDistance`), after that move's own fall check.
                     if moved[1] > 0.0 {
                         w.player.fall_distance = 0.0;
-                        rose.get_or_insert((at, !w.player.health.dead_or_dying()));
+                        fall_ended.get_or_insert((at, !w.player.health.dead_or_dying()));
                     }
                     w.check_movement_statistics(movement)
                 })();
@@ -450,12 +469,15 @@ impl Game<'_> {
             // ends with updatePlayerPose — or, for a passenger, the rideTick
             // path that clears a swim (arismoko/horizon#4509 / arismoko/horizon#3308).
             let _ = if riding {
+                // Entity.rideTick runs the passenger's whole tick, its
+                // refreshDirtyAttributes too.
+                let _ = w.player.refresh_attributes();
                 w.passenger_pose_tick()
             } else {
                 w.server_player_pose_tick()
             };
             let mut events = std::mem::take(&mut w.player.events);
-            if let Some((at, alive)) = rose {
+            if let Some((at, alive)) = fall_ended {
                 game.end_tracked_fall(at, alive);
             }
             // Hidden bodies must not melt snow, drain cauldrons or broadcast a hiss.
@@ -523,7 +545,11 @@ impl Game<'_> {
                 rules,
             );
             events.append(&mut player.events);
-            player.carry_client_movement(tick_movement);
+            // The movement was the server copy's before this tick (`handleMovePlayer`): what a
+            // damage hook has written since comes after it.
+            if !player.health.velocity_written {
+                player.carry_client_movement(tick_movement);
+            }
             let _ = MotionWorld {
                 entities: &[],
                 player,
@@ -546,6 +572,7 @@ impl Game<'_> {
             // shoulder poll: a starvation or wall hurt recorded the removal
             // on the body for this drain, the same tick it landed in.
             game.remove_pending_shoulder_entities();
+            game.wake_hurt_sleeper();
             // LivingEntity.aiStep's pushEntities, after travel: the cramming damage (#20869).
             game.player_cramming();
             // Player.aiStep's entity contacts run with the player's body,
@@ -559,10 +586,12 @@ impl Game<'_> {
             events.append(&mut player.events);
             // ServerEntity.sendChanges sends a marked velocity: the snapshot
             // from before this travel when the hurt predates the tick
-            // (`marked_before`), else the velocity as this travel left it.
+            // (`marked_before`), else the velocity as this travel left it. A velocity a hook
+            // wrote in this tick is newer than the snapshot.
             let marked = std::mem::take(&mut player.health.sync_velocity);
+            let written = std::mem::take(&mut player.health.velocity_written);
             let velocity = match marked_before {
-                Some(before) if marked => Some(before),
+                Some(before) if marked && !written => Some(before),
                 _ => marked.then_some(player.velocity),
             };
             // Player.causeFallDamage: a fall of 2 blocks or more counts.
@@ -674,6 +703,10 @@ impl Game<'_> {
         }
         for event in events {
             match event {
+                // A vanished player cracks no ice.
+                MotionEvent::Fall(horizon_client::landing::FallEvent::BrittleIceStep {
+                    ..
+                }) if vanished => {}
                 MotionEvent::Health(horizon_client::health::HealthEvent::DamageBroadcast {
                     source,
                 }) => self.guest_damage_broadcast(conn, source),

@@ -5,7 +5,11 @@
 # One line per path: the path as internals.json writes it, then the issue, as `path  #issue`. A line for some of a
 # path's entries names their kind, their cfg or both: `path  kind=field  #issue`, `path  kind=fn  cfg=unix  #issue`
 # (`cfg=` alone: the unconditional ones). Lines starting with # are comments.
+# Moved to horizon_hooks::pack_browser::Hit; re-exported at horizon_client_render::pack_browser::Hit (#27811).
+horizon_client_render::pack_browser::Hit  kind=struct  #27811
 horizon_client::game::native_book_backings::Key  kind=struct  #22884
+horizon_client::game::native_teams::color_name  #27314
+horizon_client::game::native_panel_recipes::tab_places  #28064
 horizon_client::game::native_book_backings::Key::dimension  #22884
 horizon_client::game::native_book_backings::Key::pos  #22884
 horizon_client::game::native_book_backings::Key::slot  #22884
@@ -13,12 +17,62 @@ horizon_client::game::native_book_scope::MenuSnapshot::block  #22884
 horizon_client_render::audio::ModAudioChunk  #18600
 horizon_client_render::audio::ModAudioSource  #18600
 horizon_client::game::permission_service::PermissionService::query  #17822
+# Searches the maps of any roll now, held ones too (`search_loot_maps`).
+horizon_client::game::maps::Game<'_>::resolve_pending_map  #27684
+# A loot stack keeps its attribute modifiers as the component they are.
+horizon_world::loot::AttributeAddition  #27686
+# Moved into horizon-world, where loot tables test the same item predicates as the commands.
+horizon_client::game::commands::item_predicate::AttributeEntry  #27686
+horizon_client::game::commands::item_predicate::AttributeEntry::amount  #27686
+horizon_client::game::commands::item_predicate::AttributeEntry::attribute  #27686
+horizon_client::game::commands::item_predicate::AttributeEntry::id  #27686
+horizon_client::game::commands::item_predicate::AttributeEntry::operation  #27686
+horizon_client::game::commands::item_predicate::AttributeEntry::slot  #27686
+horizon_client::game::commands::item_predicate::EffectInstance  #27686
+horizon_client::game::commands::item_predicate::EffectInstance::ambient  #27686
+horizon_client::game::commands::item_predicate::EffectInstance::amplifier  #27686
+horizon_client::game::commands::item_predicate::EffectInstance::duration  #27686
+horizon_client::game::commands::item_predicate::EffectInstance::id  #27686
+horizon_client::game::commands::item_predicate::EffectInstance::visible  #27686
+horizon_client::game::commands::item_predicate::MAX_NESTING_DEPTH  #27686
+horizon_client::game::commands::item_predicate::canonical_id  #27686
+horizon_client::game::commands::item_predicate::double_of  #27686
+horizon_client::game::commands::item_predicate::eval_sub_predicate  #27686
+horizon_client::game::commands::item_predicate::extract_attribute_modifiers  #27686
+horizon_client::game::commands::item_predicate::extract_bundle_items  #27686
+horizon_client::game::commands::item_predicate::extract_container_items  #27686
+horizon_client::game::commands::item_predicate::extract_enchantment_levels  #27686
+horizon_client::game::commands::item_predicate::extract_potion_contents  #27686
+horizon_client::game::commands::item_predicate::filterable_raw_str  #27686
+horizon_client::game::commands::item_predicate::filterable_raw_tag  #27686
+horizon_client::game::commands::item_predicate::holder_set_matches  #27686
+horizon_client::game::commands::item_predicate::int_of  #27686
+horizon_client::game::commands::item_predicate::is_any_int_bounds  #27686
+horizon_client::game::commands::item_predicate::list_slice  #27686
+horizon_client::game::commands::item_predicate::matches_attribute_entry_predicate  #27686
+horizon_client::game::commands::item_predicate::matches_collection  #27686
+horizon_client::game::commands::item_predicate::matches_double_bounds  #27686
+horizon_client::game::commands::item_predicate::matches_enchantment_predicate  #27686
+horizon_client::game::commands::item_predicate::matches_firework_explosion_predicate  #27686
+horizon_client::game::commands::item_predicate::matches_int_bounds  #27686
+horizon_client::game::commands::item_predicate::matches_item_predicate_nbt  #27686
+horizon_client::game::commands::item_predicate::matches_mob_effects_predicate  #27686
+horizon_client::game::commands::item_predicate::matches_potions_predicate  #27686
+horizon_client::game::commands::item_predicate::tag_contains  #27686
+horizon_client::game::commands::item_predicate::tag_str  #27686
+horizon_client::game::commands::item_predicate::unsigned_byte_of  #27686
+horizon_client_core::potions::Category  #27686
+horizon_client_core::potions::EffectDef  #27686
+horizon_client_core::potions::EffectModifierDef  #27686
 horizon_client::game::dispenser::section_order  #19368
 horizon_client::game::dispenser::place_rotation  #22714
 horizon_client::game::native_replay::DEVICE_NAMES  #19310
 horizon_client::game::native_replay::MAX_RECORDING_ID  #19310
 horizon_client::game::native_replay::reparse_point  #19310
 horizon_client::game::native_replay::valid_id  #19310
+# A capture's memory snapshots wait over later frames, in `profile_capture::snapshot`.
+horizon_client::game::profile_capture::Game<'_>::poll_memory_snapshot  kind=method  #27096
+horizon_client::game::profile_capture::Game<'_>::take_memory_snapshot  kind=method  #27096
 # The old per-player square cache of the spawning pass: the counter it fed is gone (#16223).
 horizon_client::game::natural_spawning::SpawnScratch::holds  #16223
 horizon_client::game::natural_spawning::SpawnScratch::neighbours  #16223
@@ -100,6 +154,9 @@ horizon_client::game::native_entity_refs::dragon_parts_table::DragonSlot::replac
 horizon_client::game::native_entity_refs::dragon_parts_table::DragonSlot::retire_extracted  #16831
 horizon_client::game::native_entity_refs::dragon_parts_table::DragonSlot::slot  #16831
 horizon_client::game::native_entity_refs::dragon_parts_table::DragonSlot::table  #16831
+horizon_client::game::dragon::residency::Game<'_>::discard_resident_dragon  #16831
+horizon_client::game::dragon::residency::Game<'_>::replace_resident_dragon  #16831
+horizon_client::game::dragon::Game<'_>::dragon_target  kind=method  #16831
 horizon_client::game::tnt::Game<'_>::prime_tnt_event_checked  #21954
 horizon_client::entry::horizon_look  #15407
 horizon_client_render::sprites::Sprites::decode_file  kind=method  #20091
@@ -107,8 +164,13 @@ horizon_client_render::sprites::Sprites::decode_file_data  kind=method  #20091
 horizon_client::game::Game<'_>::block_reach  kind=field  #23127
 horizon_client::game::Game<'_>::entity_reach  kind=field  #23127
 horizon_client::game::hand::Game<'_>::update_interaction_ranges  kind=method  #23127
+horizon_client::game::hand::GameHands<'_,'_>::attack_kinetic  #28730
 horizon_client::game::lan_actions::GuestSwap::block_reach  kind=field  #23127
 horizon_client::game::lan_actions::GuestSwap::entity_reach  kind=field  #23127
+# The displaced player of a guest turn waits in `lan_outer_players`, where a hit can lend their body.
+horizon_client::game::lan_actions::GuestSwap::attachments  kind=field  #27460
+horizon_client::game::lan_actions::GuestSwap::player  kind=field  #27460
+horizon_client::game::lan_actions::GuestSwap::selected  kind=field  #27460
 horizon_client_render::mesher::mod_geometry::Renderer  kind=struct  #19713
 horizon_client::game::native_entity_layers::Game<'_>::mod_layers  #22892
 horizon_client::game::native_entity_layers::LayerRegistration<'_>::routed  kind=field  #22892
@@ -662,6 +724,7 @@ horizon_polytone::creative_tabs::Addition  kind=struct  #15370
 horizon_polytone::creative_tabs::ItemPredicate  kind=enum  #15370
 horizon_polytone::creative_tabs::TabModifier  kind=struct  #15370
 horizon_client::game::persist::Game<'_>::clear_crystal_fire  kind=method  #16909
+horizon_client::game::persist::Game<'_>::count_down_crystal_portal_cooldowns  #28733
 
 # The graphics benchmark's autotune groups, scene measurements and vsync profile variants.
 horizon_bench::autotune::Group  kind=enum  #25540
@@ -724,6 +787,18 @@ horizon_client_render::studio_ui::StudioUi  #18628
 horizon_client::game::combat::AirMemo::built  kind=field  #26085
 horizon_core::geometry::summed_volume::SummedVolume  kind=struct  #26085
 
+# The 26.4 F3 screen collects grouped facts (`debug_layout`) in place of lines.
+horizon_client::game::debug_keys::DensityCache::lines  kind=method  #26116
+horizon_client::game::debug_lines::Game<'_>::crosshair_entity_type  kind=method  #26116
+horizon_client_lib::debug_overlay::Displayer  kind=struct  #26116
+horizon_client_lib::vanillagen::VanillaTerrain::climate_debug_line  kind=method  #26116
+horizon_client_lib::vanillagen::VanillaTerrain::density_debug_line  kind=method  #26116
+
+# The region thread pool keeps its queue and its idle count under one lock (`Pool::state`), so a thread can end.
+horizon_client::game::region_pool::Pool::idle  kind=field  #27148
+horizon_client::game::region_pool::Pool::jobs  kind=field  #27148
+horizon_client::game::region_pool::Pool::queue  kind=field  #27148
+horizon_client::game::region_pool::Pool::started  kind=field  #27148
 # The numbers of a level's changes of hands are unique for the process, not for one split (`region_map::stamp`).
 horizon_client::game::region_map::SectionMap::changes  #26121
 horizon_client::game::region_map::SectionMap::stamp  #26121
@@ -737,6 +812,16 @@ horizon_client_lib::lan::far::Key  kind=type  #25993
 horizon_client_lib::lan::far::ReadBody  kind=type  #25993
 horizon_client_lib::lan::far::Reader  kind=type  #25993
 
+# An item's crash details are kept by reference and formatted only when a report is written.
+horizon_client::game::item_draw::ITEM_CRASH_KEYS  kind=const  #27090
+horizon_client::game::item_draw::ItemCrashGuard  kind=struct  #27090
+horizon_client::game::item_draw::ItemCrashGuard::new  kind=method  #27090
+horizon_client::game::item_draw::ItemCrashGuard::previous  kind=field  #27090
+horizon_client::game::item_draw::item_crash_details  kind=fn  #27090
+
+# A payload a busy guest refused waits at the head of its player's inbox, not in a map of the hub's.
+horizon_client_lib::lan::hub::raw_inbox::DeferredPayload  kind=struct  #27074
+
 # Every player list follows from one comparison (`Hub::sync_tab_list`), not from packets sent per event.
 horizon_client_lib::lan::hub::Hub::INFO_ACTIONS  kind=const  #25381
 horizon_client_lib::lan::hub::Hub::broadcast_watching  kind=method  #25381
@@ -747,3 +832,176 @@ horizon_client_lib::lan::hub::Hub::send_player_list  kind=method  #25381
 horizon_client_lib::lan::hub::Hub::sync_hidden  kind=method  #25381
 horizon_client_lib::lan::hub::Hub::sync_hidden_far  kind=method  #25381
 horizon_client_lib::lan::hub::Hub::tab_hidden_scratch  kind=field  #25381
+horizon_client::game::native_hooks::OpenNativeScreen::player_equipment  kind=field  #27003
+
+# A spawner's display mob is loaded from the whole next spawn data (`spawner_display_data`), not its id.
+horizon_client::game::spawner::Game<'_>::spawner_display_kind  kind=method  #27072
+horizon_client::game::regions::Game<'_>::answer_region_claims  kind=method  #27009
+
+# Every world open hands its data preload over (`finish_open_world_with_sync`); this one is left for tests.
+horizon_client::game::Game<'_>::finish_open_world  kind=method  #25257
+
+# The End credits flag moved to `lan::guest::Guest::won_game`, where the other regions can see it.
+horizon_client::game::lan_actions::GuestPlay::won_game  kind=field  #27230
+
+# ChunkBatchSizeCalculator moved to horizon_protocol::chunk_batch, which horizon-bots shares.
+horizon_client::game::remote::chunk_batch  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::aggregated_nanos_per_chunk  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::batch_open  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::between_polls  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::desired_chunks_per_tick  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::finish  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::last_poll_end  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::note_poll_end  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::note_poll_end_at  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::note_poll_start  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::note_poll_start_at  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::old_samples_weight  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::on_batch_finished  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::on_batch_finished_at  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::on_batch_start  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::on_batch_start_at  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::started  #27203
+horizon_client_lib::item_render::static_cache::StaticDisplayCache  #27387
+horizon_client::game::native_hooks::client_chat_receive_game  #27289
+horizon_client::game::native_hooks::client_chat_receive_game::Game<'_>::native_client_chat_receive_game  #27289
+horizon_client::game::native_hooks::client_chat_receive_overlay  #27289
+horizon_client::game::native_hooks::client_chat_receive_overlay::Game<'_>::native_client_chat_receive_overlay  #27289
+horizon_client::game::native_hooks::client_chat_send  #27289
+horizon_client::game::native_hooks::client_chat_send::Game<'_>::native_client_chat_send  #27289
+horizon_client::game::native_panel_recipes::RECIPE_PANEL  #27239
+# Every portal arrival is in the server's one list (`region_arrivals::ArrivalList`), which knows when it changed.
+horizon_client::game::nether_portal::Portals::dirty  #25473
+horizon_client::game::nether_portal::arrival_tags  #25473
+# A region's queues are taken from one entry at a time, and the ledger is reached through a guard that checks the region.
+horizon_client::game::region_tasks::Tasks::take_entities  #27702
+horizon_client::game::region_arrivals::let_go  #27702
+horizon_client::game::provenance_mint::MintHost<'_>::locked  #27702
+horizon_client::game::fangs::fangs_allied  #27366
+# Relocated 1:1 from horizon-client-lib to horizon-client-perf; original paths stay re-exported via `pub use` (#27349).
+horizon_client_lib::client_perf::ClientPerf  #27349
+horizon_client_lib::client_perf::Join  #27349
+horizon_client_lib::client_perf::request::GpuSwitch  #27349
+horizon_client_lib::client_perf::request::ProfileSide  #27349
+horizon_client_lib::client_perf::request::StartOptions  #27349
+horizon_client_lib::client_perf::request::Started  #27349
+horizon_client_lib::client_perf::request::Status  #27349
+horizon_client_lib::client_perf::request::Threads  #27349
+horizon_client_lib::perf_net::Link  #27349
+horizon_client_lib::perf_net::Outgoing  #27349
+horizon_client_lib::perf_net::Refusal  #27349
+horizon_client_lib::perf_net::Reply  #27349
+horizon_client_lib::perf_net::Request  #27349
+horizon_client_lib::perf_net::Unsent  #27349
+horizon_client_lib::perf_net::Wanted  #27349
+horizon_client_lib::perf_overlay::FrameGraph  #27349
+horizon_client_lib::perf_overlay::PresentedClock  #27349
+horizon_client_lib::profiler_chart::FrameProfile  #27349
+horizon_client_lib::profiler_chart::Node  #27349
+horizon_client_lib::profiler_chart::ProfilerChart  #27349
+horizon_client_lib::server_perf::CaptureEnd  #27349
+horizon_client_lib::server_perf::CaptureOptions  #27349
+horizon_client_lib::server_perf::Ending  #27349
+horizon_client_lib::server_perf::FinishError  #27349
+horizon_client_lib::server_perf::Role  #27349
+horizon_client_lib::server_perf::SamplerOptions  #27349
+horizon_client_lib::server_perf::Saved  #27349
+horizon_client_lib::server_perf::ServerPerf  #27349
+horizon_client_lib::server_perf::Session  #27349
+horizon_client_lib::server_perf::WorldCounts  #27349
+horizon_client_lib::server_perf::regions::Batch  #27349
+horizon_client_lib::server_perf::regions::Recording  #27349
+horizon_client_lib::server_perf::regions::RegionFeed  #27349
+horizon_client_lib::server_perf::report::FrameStats  #27349
+horizon_client_lib::server_perf::report::Phase  #27349
+horizon_client_lib::server_perf::report::Report  #27349
+horizon_client_lib::server_perf::report::Spike  #27349
+horizon_client_lib::server_perf::samples::linux::Sampling  #27349
+horizon_client_lib::server_perf::samples::other::Sampling  #27349
+horizon_client_lib::server_perf::spans::Key  #27349
+horizon_client_lib::server_perf::spans::SpanRecorder  #27349
+horizon_client_lib::server_perf::spans::Sum  #27349
+horizon_client_lib::server_perf::spans::Worst  #27349
+horizon_client_lib::server_perf::system::BackgroundProbe  #27349
+horizon_client_lib::server_perf::system::SystemProbe  #27349
+horizon_client_lib::server_perf::timeline::Caps  #27349
+horizon_client_lib::server_perf::timeline::TimelineRecorder  #27349
+horizon_client_lib::server_perf::traffic::Conn  #27349
+horizon_client_lib::server_perf::traffic::Player  #27349
+horizon_client_lib::server_perf::traffic::TrafficRecorder  #27349
+horizon_client_lib::server_perf::traffic::Wire  #27349
+horizon_client_lib::server_perf::world::LevelCounts  #27349
+horizon_client_lib::server_perf::world::MobCost  #27349
+horizon_client_lib::server_perf::world::MobCosts  #27349
+horizon_client_lib::server_perf::world::WorkerJobs  #27349
+# The entities of a stored tree that are written elsewhere are taken out one by one (`stored_tree::merge`).
+horizon_client::game::persist::tag_overlaps_uuids  #25473
+# One table of the mobs by id answers all three.
+horizon_client::game::persist::save_index::SaveIndex::mob_first  kind=field  #28978
+horizon_client::game::persist::save_index::SaveIndex::mob_live  kind=field  #28978
+horizon_client::game::persist::save_index::SaveIndex::mob_unremoved  kind=field  #28978
+horizon_client_render::font::Font::has_default  #27425
+# Every section draw goes through `draw_sections_from`, and whether translucent quads read the page is the device's flat answer.
+horizon_client_render::gfx::Renderer::draw_sections  #27536
+horizon_client_render::gfx::translucent_pulled  #27536
+# Moved into horizon-pregen-runner beside horizon-client (#18047).
+horizon_client::game::commands::pregen::PregenTask  #18047
+horizon_client::game::commands::pregen::PregenTask::dim  #18047
+horizon_client::game::commands::pregen::PregenTask::moved  #18047
+horizon_client::game::commands::pregen::PregenTask::owner  #18047
+horizon_client::game::commands::pregen::PregenTask::paused  #18047
+horizon_client::game::commands::pregen::PregenTask::pregen  #18047
+horizon_client::game::commands::pregen::PregenTask::progress  #18047
+horizon_client::game::commands::pregen::PregenTask::ran  #18047
+horizon_client::game::commands::pregen::PregenTask::reported  #18047
+horizon_client::game::commands::pregen::PregenTask::resumed  #18047
+horizon_client::game::commands::pregen::PregenTask::running_for  #18047
+horizon_client::game::commands::pregen::REPORT_EVERY  #18047
+horizon_client::game::commands::pregen::STALL  #18047
+horizon_client::game::commands::pregen::duration  #18047
+# What a perched dragon shrugs off goes by the damage type, so a hit carries no projectile and borrows nothing.
+horizon_client::game::dragon::DragonHitOrigin<'_>::direct  #27644
+horizon_client::game::dragon::DragonHitOrigin<'_>::entity_id  #27644
+horizon_client::game::dragon::DragonHitOrigin<'_>::from  #27644
+horizon_client::game::dragon::DragonHitOrigin<'_>::invulnerability_checked  #27644
+# The host starts the wasm mods itself, before registration, so that one that fails takes its dependents out.
+horizon_client::entry::CodeRuntime::initialize  #27537
+horizon_client::entry::initialize_code  #27537
+# The DualSense's audio thread ends by itself; what joined it on drop is gone.
+horizon_dualsense::haptics::Stream  #27792
+# The clouds' entity vertices and their indices: a quad is one instance in `cloud_instances` now.
+horizon_client_render::gfx::Renderer::cloud_buffer  #27879
+horizon_client_render::gfx::Renderer::cloud_capacity  #27879
+horizon_client_render::gfx::Renderer::cloud_index_buffer  #27879
+horizon_client_render::gfx::Renderer::cloud_index_capacity  #27879
+# A command's late answer remembers who asked in one place (`Asker`).
+horizon_client::game::commands::extra::Game<'_>::deliver_perf_lines  #28217
+horizon_client::game::commands::extra::PerfRecording::console  #28217
+horizon_client::game::commands::extra::PerfRecording::rcon  #28217
+horizon_client::game::commands::extra::PerfRecording::source  #28217
+horizon_client::game::commands::extra::PerfStart::console  #28217
+horizon_client::game::commands::extra::PerfStart::rcon  #28217
+horizon_client::game::commands::extra::PerfStart::source  #28217
+horizon_client::game::commands::extra::ProfileFetch::source  #28217
+horizon_client::game::raids::Game<'_>::load_raid_omen_position  #28288
+horizon_client::game::raids::Game<'_>::save_raid_omen_position  #28288
+horizon_client::game::raids::Raiding::omen_loaded  #28288
+horizon_client::game::raids::Raiding::omen_position  #28288
+horizon_client::game::levels::Game<'_>::clear_failed_entity_reads  #28454
+# Formatted wrapping now slices the span cursor directly; the old per-line split helper is gone.
+horizon_client_render::font::split_at  #28648
+# A hit's direct entity is named in the hit's own `PendingAttacker` entry (`direct_name`).
+horizon_client::game::combat::CombatTracker::pending_direct  #28736
+# The shader pack pre-pass tuner now also chooses per-quad culling: `gfx::tune`, `Tune`.
+horizon_client_render::gfx::prepass_tune  #28818
+horizon_client_render::gfx::prepass_tune::Key  #28818
+horizon_client_render::gfx::prepass_tune::PrepassTune  #28818
+horizon_client_render::gfx::prepass_tune::Trial  #28818
+horizon_client::game::memory::shared  #28806
+# Every `limit_slots` counts on its own, so a slot carries its filters and limits as ordered `checks`.
+horizon_client::game::commands::items::SlotCandidate::filters  #28931
+horizon_client::game::commands::items::SlotCandidate::limit  #28931
+# A crafter fires `trigger_recipe_crafted`, the player's own path, and `advancements::recipe_crafted` tests it.
+horizon_client::game::machines::crafter::Game<'_>::trigger_crafter_recipe_crafted  kind=method  #28909
+horizon_client::game::machines::crafter::recipe_matches  #28909

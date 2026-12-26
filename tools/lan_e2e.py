@@ -826,10 +826,10 @@ def check_distance(host, guest, out):
             seen[distance] = (host('status').get('render_distance'), guest('status').get('render_distance'))
     finally:
         host.raw('render-distance', 12)
-    # A client streams out to min(its render distance, the server's view distance + 1).
+    # `status` reports Options.getEffectiveRenderDistance: min(its render distance, the server's view distance).
     assert seen[48][0] == 48, f'the host at 48 streams {seen[48][0]} chunks out (all: {seen})'
     assert seen[6][0] == 6, f'the host at 6 streams {seen[6][0]} chunks out (all: {seen})'
-    assert seen[6][1] == 7, f'the guest streams {seen[6][1]} with the server at 6 (all: {seen})'
+    assert seen[6][1] == 6, f'the guest is at {seen[6][1]} with the server at 6 (all: {seen})'
     return seen
 
 

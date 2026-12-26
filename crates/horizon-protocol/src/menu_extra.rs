@@ -24,7 +24,8 @@ use crate::{
 /// The custom payload channel.
 pub const CHANNEL: &str = "horizon:menu_extra";
 /// The payload layout's revision: a boolean, then optionally the axes.
-pub const REVISION: u8 = 2;
+/// Revision 2 adds inventory extra slots and pickup; revision 3 adds quick move.
+pub const REVISION: u8 = 3;
 /// Bytes a mod may write at most.
 pub const MAX_DATA: usize = 32_768;
 
@@ -226,6 +227,16 @@ mod tests {
         assert_eq!(read_answer(&[ANSWER, 2]).unwrap(), 2);
         assert_eq!(read_answer(&[ANSWER, 0]).unwrap(), 0);
         assert!(negotiated_revision(&[QUERY, 1, 0]).is_err());
+    }
+
+    #[test]
+    fn revision_three_keeps_revision_two_compatible() {
+        // Revision 2 knows inventory extras and pickup, but not quick move.
+        assert_eq!(read_answer(&[ANSWER, 2]).unwrap(), 2);
+        assert_eq!(negotiated_revision(&[QUERY, 2]).unwrap(), 2);
+        assert_eq!(negotiated_revision(&[QUERY, 3]).unwrap(), 3);
+        assert_eq!(read_answer(&[ANSWER, 3]).unwrap(), 3);
+        assert_eq!(REVISION, 3);
     }
 
     #[test]

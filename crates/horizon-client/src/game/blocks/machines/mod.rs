@@ -3,7 +3,7 @@
 //! the vanilla dispense behaviours Horizon has entities for, and container
 //! comparator signals (`AbstractContainerMenu.getRedstoneSignalFromContainer`).
 mod loot_access;
-use super::{Game, composter::is_composter, spill, storage::is_shulker_box};
+use super::{Game, composter::is_composter, spill};
 use horizon_core::nbt::Tag;
 use mod_api::__private::game::*;
 
@@ -11,6 +11,8 @@ pub(in crate::game) mod cauldron_contents;
 #[cfg(test)]
 mod contents_changed_tests;
 mod crafter;
+#[cfg(test)]
+mod faces_follow_facing_tests;
 pub(in crate::game) mod native_energy;
 pub(in crate::game) mod native_fluids;
 pub(in crate::game) mod native_items;
@@ -19,8 +21,6 @@ mod prepare_block_craft_tests;
 mod screen;
 #[cfg(test)]
 mod tank_reopen_tests;
-#[cfg(test)]
-mod faces_follow_facing_tests;
 use horizon_client::{
     Result,
     block_contact::sweep_movement_segments,
@@ -102,19 +102,17 @@ impl Game<'_> {
     pub(super) fn hopper_cooldown(&self, pos: Pos) -> i32 {
         // Kept, and saved, at the stored position: `pos` may name any alias.
         let pos = self.world.block_entities.stored(pos);
-        self.hoppers
-            .get(&pos)
-            .map_or_else(
-                || {
-                    self.world
-                        .chunks
-                        .get(&(pos.0 >> 4, pos.2 >> 4))
-                        .and_then(|c| c.saved.as_deref())
-                        .and_then(|s| s.block_entity_sources.iter().find(|(p, _)| *p == pos))
-                        .map_or(-1, |(_, tag)| HopperState::load(tag).cooldown)
-                },
-                |s| s.cooldown,
-            )
+        self.hoppers.get(&pos).map_or_else(
+            || {
+                self.world
+                    .chunks
+                    .get(&(pos.0 >> 4, pos.2 >> 4))
+                    .and_then(|c| c.saved.as_deref())
+                    .and_then(|s| s.block_entity_sources.iter().find(|(p, _)| *p == pos))
+                    .map_or(-1, |(_, tag)| HopperState::load(tag).cooldown)
+            },
+            |s| s.cooldown,
+        )
     }
 }
 
@@ -313,6 +311,7 @@ pub(super) struct Containers<'a> {
     world: &'a World,
     behaviours: &'a Behaviours,
     items: &'a Items,
+    loop_context: &'a horizon_world::native_load_context::LoopContext,
     registry: &'static horizon_world::registry::BlockRegistry,
     /// Brewing recipes, for what a brewing stand accepts (not needed for signals).
     brewing: Option<&'a horizon_client::brewing::Brewing>,
@@ -393,10 +392,10 @@ impl Containers<'_> {
             (BlockEntity::ChiseledBookshelf(_), _) => Kind::Bookshelf,
             (BlockEntity::Jukebox(_), _) => Kind::Jukebox,
             (_, "minecraft:hopper") => Kind::Hopper,
-            (_, n) if is_shulker_box(n) => Kind::Shulker,
+            _ if self.behaviours.is_shulker_box(state) => Kind::Shulker,
             _ => Kind::Generic,
         };
-        if horizon_client::containers::is_chest_block(name) {
+        if self.behaviours.is_chest_block(state) {
             let is_blocked = |p: Pos| {
                 let above = self.world.block(p.0, p.1 + 1, p.2);
                 self.behaviours.facts(above).flags
@@ -451,7 +450,8 @@ impl Containers<'_> {
     /// The saved decorated-pot slot as a container: `DecoratedPotBlockEntity`
     /// is a `ContainerSingleItem`, but Horizon keeps pots out of generic
     /// container discovery (`world.block_entities`), so this is built on demand.
-    /// A pot with pending loot is left to its existing unpacking path.
+    /// A pot with pending loot is left to its existing unpacking path: hoppers,
+    /// comparators and the item capability all answer nothing until unpacked.
     fn saved_pot_view(&self, pos: Pos) -> Option<View> {
         if self.name(self.world.block(pos.0, pos.1, pos.2)) != "minecraft:decorated_pot"
             || spill::saved_entity(self.world, [pos.0, pos.1, pos.2])
@@ -546,8 +546,12 @@ impl Containers<'_> {
                         .get(&stack.item)
                         .is_some_and(|i| i.compostable.is_some())
             }
-            // ShulkerBoxBlockEntity.canPlaceItemThroughFace
-            Kind::Shulker => !is_shulker_box(&stack.item),
+            // ShulkerBoxBlockEntity.canPlaceItemThroughFace.
+            Kind::Shulker => horizon_client::menu::fits_inside_container_items(
+                self.loop_context,
+                self.items,
+                stack,
+            ),
             Kind::Crafter => match self.world.block_entities.get(&view.parts[0].0) {
                 Some(BlockEntity::Crafter(c)) => slot < 9 && !c.disabled[slot],
                 _ => false,
@@ -595,7 +599,7 @@ impl Containers<'_> {
         if !self.accepts(view, slot, stack) {
             return false;
         }
-        let held = self.get(view, slot);
+        let held = self.insertion_item(view, slot);
         let is_bucket = |s: &ItemStack| &*s.item == "minecraft:bucket";
         match view.kind {
             _ if view.container.is_some() => true,
@@ -607,7 +611,7 @@ impl Containers<'_> {
                     // fuel is fuel, so it may go onto a bucket already there.
                     || horizon_client::providers::cooking_fuel(self.items, stack).is_some()
                     || !is_bucket(stack)
-                    || !held.is_some_and(is_bucket)
+                    || !held.as_deref().is_some_and(is_bucket)
             }
             Kind::Crafter => match self.world.block_entities.get(&view.parts[0].0) {
                 Some(BlockEntity::Crafter(c)) => {
@@ -640,7 +644,7 @@ impl Containers<'_> {
         }
         room(
             self.capacity(view, slot, stack),
-            self.get(view, slot),
+            self.insertion_item(view, slot).as_deref(),
             stack,
         )
     }
@@ -841,6 +845,7 @@ pub(super) fn container_signal(level: &mut super::GameLevel<'_>, pos: BlockPos) 
         world: &*level.world,
         behaviours: level.behaviours,
         items: level.items,
+        loop_context: level.loop_context,
         registry: level.registry,
         brewing: None,
         mobs: level.entities().mobs,
@@ -858,6 +863,7 @@ pub(super) fn container_signal(level: &mut super::GameLevel<'_>, pos: BlockPos) 
         world: &*level.world,
         behaviours: level.behaviours,
         items: level.items,
+        loop_context: level.loop_context,
         registry: level.registry,
         brewing: None,
         mobs: level.entities().mobs,
@@ -921,6 +927,7 @@ impl Game<'_> {
             world: &self.world,
             behaviours: self.res.behaviours(),
             items: self.items(),
+            loop_context: &self.loop_context,
             registry: self.pack.assets.registry,
             brewing: Some(&self.stations().brewing),
             mobs: &self.mobs,
@@ -955,33 +962,44 @@ impl Game<'_> {
         }
         for &(pos, _) in &view.parts {
             self.container_changed(pos);
-            // `ShelfBlockEntity.setChanged()` (the no-argument override posts
-            // `BLOCK_ACTIVATE`): a container writing a shelf's slot is heard.
-            if matches!(
-                self.world.block_entities.get(&pos),
-                Some(BlockEntity::Shelf(_))
-            ) {
-                let state = self.world.block(pos.0, pos.1, pos.2);
-                self.post_block_game_event(
-                    "minecraft:block_activate",
-                    [pos.0, pos.1, pos.2],
-                    None,
-                    Some(state),
-                );
-            }
+            self.post_shelf_activation(pos);
         }
     }
-    /// `BlockEntity.setChanged` at `pos`: comparators re-read the container.
-    pub(super) fn container_changed(&mut self, pos: Pos) {
-        if pos.1 == super::minecarts::CART_KEY_Y {
-            return;
+    /// `ShelfBlockEntity.setChanged` posts BLOCK_ACTIVATE for the no-argument call.
+    pub(super) fn post_shelf_activation(&mut self, pos: Pos) {
+        if matches!(
+            self.world.block_entities.get(&pos),
+            Some(BlockEntity::Shelf(_))
+        ) {
+            let state = self.world.block(pos.0, pos.1, pos.2);
+            self.post_block_game_event(
+                "minecraft:block_activate",
+                [pos.0, pos.1, pos.2],
+                None,
+                Some(state),
+            );
         }
+    }
+    pub(super) fn notify_contents_changed(&mut self, pos: Pos) {
         if mod_api::__private::has_scoped_hook(mod_api::HookId::ContentsChanged)
             && let Some(level) = self.native_level_here()
         {
             let at = BlockPos::new(pos.0, pos.1, pos.2);
             self.native_contents_changed(level, at, self.world.block(pos.0, pos.1, pos.2));
         }
+    }
+    /// Hopper and furnace writes that skip `BlockEntity.setChanged` still
+    /// reach hooks, sleeping hoppers and chunk saves.
+    pub(super) fn container_written_without_signal(&mut self, pos: Pos) {
+        self.notify_contents_changed(pos);
+        self.mark_container_dirty(pos);
+    }
+    /// `BlockEntity.setChanged` at `pos`: comparators re-read the container.
+    pub(super) fn container_changed(&mut self, pos: Pos) {
+        if pos.1 == super::minecarts::CART_KEY_Y {
+            return;
+        }
+        self.notify_contents_changed(pos);
         let entity = self.world.block_entities.get(&pos);
         // A double chest's halves are 27-slot chest block entities. A hopper (5), dropper (9)
         // or another container cannot pair; a missing entity is left to `chest_partner` as
@@ -1000,12 +1018,15 @@ impl Game<'_> {
             self.container_changed_at(other);
         }
     }
-    /// [`Self::container_changed`] at one position: the chunk is modified and the
-    /// container's comparators re-read it.
-    fn container_changed_at(&mut self, pos: Pos) {
+    fn mark_container_dirty(&mut self, pos: Pos) {
         // A hopper asleep below reads this container.
         self.world.block_entities.wake_below(&pos);
         self.world.mark_dirty((pos.0 >> 4, pos.2 >> 4));
+    }
+    /// [`Self::container_changed`] at one position: the chunk is modified and the
+    /// container's comparators re-read it.
+    pub(super) fn container_changed_at(&mut self, pos: Pos) {
+        self.mark_container_dirty(pos);
         self.with_level(|b, level, ticks| {
             b.container_changed(level, ticks, BlockPos::new(pos.0, pos.1, pos.2))
         });
@@ -1230,15 +1251,28 @@ impl Game<'_> {
     }
     /// `ContainerSingleItem.removeItem(0, 1)` on a decorated pot's saved slot.
     fn pot_take_one(&mut self, pos: Pos) -> Option<ItemStack> {
+        self.pot_take_amount(pos, 1)
+    }
+    /// Up to `amount` from a decorated pot's saved slot. A partial take leaves
+    /// the remaining stack's provenance identity in the pot, matching `one_of`.
+    pub(super) fn pot_take_amount(&mut self, pos: Pos, amount: u32) -> Option<ItemStack> {
+        if amount == 0 {
+            return None;
+        }
         let mut tag = spill::saved_entity(&self.world, [pos.0, pos.1, pos.2])?;
         let mut item = self.pot_item_for_transfer(&tag)?;
         if item.count == 0 || self.quarantine_holds(&item) {
             return None;
         }
-        let one = Self::one_of(&item);
-        item.count -= 1;
+        let take = amount.min(item.count);
+        let mut out = item.clone();
+        out.count = take;
+        if take < item.count {
+            out.stack_id = horizon_core::provenance::StackId::NONE;
+        }
+        item.count -= take;
         self.pot_store(pos, &mut tag, (item.count > 0).then_some(item));
-        Some(one)
+        Some(out)
     }
     /// Undo `pot_take_one` after a failed move.
     fn pot_put_back(&mut self, pos: Pos, one: ItemStack) {
@@ -3542,7 +3576,6 @@ mod mod_container_tests {
                 inputs: vec![0, 1],
                 outputs: vec![2],
                 menu: None,
-                facing: None,
             })),
         };
         assert_eq!(
@@ -3656,6 +3689,8 @@ mod capacity_tests {
             world: &world,
             behaviours: &behaviours,
             items: &items,
+            loop_context: &crate::game::test_server_load()
+                .loop_context(horizon_world::native_load_context::LoopSide::Server, []),
             registry,
             brewing: Some(&brewing),
         };
@@ -3946,6 +3981,7 @@ mod hopper_cart_transfer_tests {
                 },
             ));
             game.adv.loaded = true;
+            game.load_server_loot();
             let ai = game.adv.tree.by_id["parity:boat_loot"];
             for player in [false, true] {
                 game.next_entity += 1;
@@ -3979,6 +4015,7 @@ mod hopper_cart_transfer_tests {
     #[ignore = "daily"]
     fn chest_boat_with_items_drops_pending_table_without_rolling() {
         with_game(|game| {
+            game.load_server_loot();
             let sentinel = Some(ItemStack::new("minecraft:diamond", 17));
             for open in [false, true] {
                 for occupied in [1, 24, 27] {
@@ -4025,14 +4062,9 @@ mod hopper_cart_transfer_tests {
                         })
                         .unwrap();
                     assert_eq!(items[12], sentinel);
-                    // Horizon-only mixed state: never fill even the free slots.
-                    assert_eq!(items.iter().flatten().count(), occupied);
-                    assert!(
-                        items
-                            .iter()
-                            .flatten()
-                            .all(|item| Some(item) == sentinel.as_ref())
-                    );
+                    // `LootTable.fill`: what is there stays, and the roll takes free slots.
+                    assert_eq!(items.iter().filter(|s| **s == sentinel).count(), occupied);
+                    assert_eq!(items.iter().flatten().count() > occupied, occupied < 27);
                     assert!(game.persist.raw[&id].get("LootTable").is_none());
                     assert!(game.persist.raw[&id].get("LootTableSeed").is_none());
                     assert_eq!(game.boats.last().unwrap().items, items);
@@ -4343,6 +4375,10 @@ mod pot_hopper_insertion_tests {
 #[cfg(test)]
 #[path = "machines_pot_signal_tests.rs"]
 mod pot_signal_tests;
+
+#[cfg(test)]
+#[path = "pot_capability_tests.rs"]
+mod pot_capability_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4861,6 +4897,7 @@ mod can_take_tests {
                 world: &game.world,
                 behaviours: game.res.behaviours(),
                 items,
+                loop_context: &game.loop_context,
                 registry: game.pack.assets.registry,
                 brewing: None,
                 mobs: &[],
@@ -5131,11 +5168,11 @@ mod stack_size_tests {
         use crate::game::api_values::{TryIntoEngine, install_parts};
         use horizon_client::containers::{ModBlockEntity, ModContainer};
         use horizon_world::registry::BlockStateId;
+        use mod_api::BlockState as ApiBlockState;
         use mod_api::{
             BlockEntityPart, BlockKey, BlockPart, BlockPos as ApiBlockPos, CanPlaceItemEvent,
             Hooks, ItemKey, ModEntry, Mods, Registrar, RegistrationContext,
         };
-        use mod_api::BlockState as ApiBlockState;
         use std::sync::{Arc, Mutex};
 
         struct StateAwareFilter {

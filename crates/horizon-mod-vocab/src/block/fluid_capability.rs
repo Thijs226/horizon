@@ -254,6 +254,7 @@ pub const FLUIDS: CapabilityKey<dyn ResourceHandler<FluidResource>> = Capability
             .map(|_| Box::new(GameFluids(at)) as Box<dyn ResourceHandler<FluidResource>>)
     }),
     fallback: None,
+    crossing: None,
     handler: PhantomData,
 };
 
@@ -345,6 +346,7 @@ pub const ITEM_FLUIDS: ItemCapabilityKey<dyn ResourceHandler<FluidResource>> = I
         }) as Box<dyn ResourceHandler<FluidResource>>)
     }),
     fallback: None,
+    crossing: None,
     handler: PhantomData,
 };
 
@@ -486,10 +488,10 @@ impl GameBottle {
         if stack.item() != self.potion {
             return false;
         }
-        let Some(contents) = stack
-            .components()
-            .and_then(|c| c.as_nbt().get(&JavaString::from("minecraft:potion_contents")))
-        else {
+        let Some(contents) = stack.components().and_then(|c| {
+            c.as_nbt()
+                .get(&JavaString::from("minecraft:potion_contents"))
+        }) else {
             return false;
         };
         match contents {

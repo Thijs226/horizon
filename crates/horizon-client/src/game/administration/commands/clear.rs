@@ -107,16 +107,16 @@ impl Game<'_> {
         }) else {
             return;
         };
-        let (uuid, name) = {
+        let (uuid, id, name) = {
             let Some(host) = self.lan.as_ref() else {
                 return;
             };
             let g = &host.hub.guests[gi];
-            (g.uuid, g.name.clone())
+            (g.uuid, g.entity_id, g.name.clone())
         };
         // The menu engine's result goes through `PrepareItemCraft` before the
         // guest's result slot keeps it, as a click's does.
-        self.prepare_menu_craft(uuid, &name, None, &mut menu);
+        self.prepare_menu_craft(uuid, id, &name, None, &mut menu);
         let result = menu.slot(0).cloned();
         let Some(host) = self.lan.as_mut() else {
             return;

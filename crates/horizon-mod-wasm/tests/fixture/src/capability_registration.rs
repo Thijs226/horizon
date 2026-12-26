@@ -65,7 +65,7 @@ pub fn covered(r: &mut dyn Registrar, index: usize, expected: bool) {
 pub fn provide(r: &mut dyn Registrar, index: usize) {
     let block = r.block_key(BLOCKS[index]);
     let capacity = (index as u32 + 1) * 100;
-    r.block_capability(&BLOCK, &block, move |_, _, _, _, _, offer| {
+    r.block_capability_offer(&BLOCK, &block, move |_, _, _, _, _, offer| {
         offer.offer(move |_, _| battery(PLACE, capacity));
     });
     r.item_capability(&ITEM, ITEMS[index], move |_, place| {
@@ -101,7 +101,7 @@ pub fn register(r: &mut dyn Registrar, cx: &RegistrationContext) {
         let capacity = (index as u32 + 1) * 100;
         let block = r.block_key(BLOCKS[index]);
         if !r.is_block_capability_registered(&BLOCK, &block) {
-            r.block_capability(&BLOCK, &block, move |_, _, _, _, _, offer| {
+            r.block_capability_offer(&BLOCK, &block, move |_, _, _, _, _, offer| {
                 offer.offer(move |_, _| battery(PLACE, capacity));
             });
         }
@@ -123,12 +123,14 @@ pub fn register(r: &mut dyn Registrar, cx: &RegistrationContext) {
     covered(r, 3, false);
     let container = r.item_key(ITEMS[1]);
     assert!(!r.is_item_capability_registered(&mod_api::ITEM_ITEMS, &container));
+    assert!(!r.is_item_capability_registered(&mod_api::ITEM_STORAGE, &container));
     r.item_container(&container, |host: &dyn mod_api::Host| {
         CONTAINER_CALLS.fetch_add(1, Ordering::Relaxed);
         host.is_loaded("capability_dynamic_slots").then_some(3)
     });
     for _ in 0..2 {
         assert!(r.is_item_capability_registered(&mod_api::ITEM_ITEMS, &container));
+        assert!(r.is_item_capability_registered(&mod_api::ITEM_STORAGE, &container));
     }
     // Declaration coverage must not execute the dynamic callback, even to test for None.
     assert_eq!(CONTAINER_CALLS.load(Ordering::Relaxed), 0);
@@ -179,6 +181,23 @@ pub fn started(host: &mut dyn ServerHost) {
             1
         );
     }
+    // The game seeds its five built-in transfer capabilities proxyable.
+    for name in [
+        "horizon:items",
+        "horizon:fluids",
+        "horizon:energy",
+        "horizon:energy_long",
+        "horizon:storage",
+    ] {
+        assert!(proxyable.iter().any(|entry| entry == name), "{proxyable:?}");
+        assert!(mod_api::block_capability_proxyable(host, name));
+    }
+    assert!(mod_api::ITEMS.is_proxyable(host));
+    assert!(mod_api::FLUIDS.is_proxyable(host));
+    assert!(mod_api::ENERGY.is_proxyable(host));
+    assert!(mod_api::ENERGY_LONG.is_proxyable(host));
+    assert!(mod_api::STORAGE.is_proxyable(host));
+    assert!(!mod_api::KINETIC.is_proxyable(host));
     assert!(!mod_api::block_capability_proxyable(host, BLOCK.name));
     assert!(mod_api::block_capability_proxyable(host, PROXY.name));
     assert!(!mod_api::block_capability_proxyable(host, NON_PROXY.name));

@@ -9,6 +9,8 @@ use std::sync::{Arc, atomic::AtomicI32, mpsc};
 
 #[path = "tests/fall_reset.rs"]
 mod fall_reset;
+#[path = "tests/other_player_predicates.rs"]
+mod other_player_predicates;
 #[path = "tests/sounds.rs"]
 mod sounds;
 #[path = "tests/travel_marks_saved.rs"]
@@ -135,7 +137,8 @@ fn accepted_hit_moves_through_teleport_restore_but_not_respawn() {
             "initialization consumes the pending owner once"
         );
         assert_eq!(
-            player.motion.as_ref().unwrap().no_gravity, restore_all,
+            player.motion.as_ref().unwrap().no_gravity,
+            restore_all,
             "no-gravity follows a teleport restore, not a respawn"
         );
         assert!(

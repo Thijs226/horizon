@@ -84,9 +84,9 @@ fn client_game<'a>(resources: &'a mut Option<std::sync::Arc<crate::game::Resourc
 }
 
 /// The `item/compass_NN` sprite the renderer draws for the frame's item: the
-/// item quad's four atlas corners fall inside exactly one of the 32 compass
+/// item quad's four atlas corners are those of one of the 32 compass
 /// sprites `compass.json` dispatches over.
-fn drawn_needle(game: &mut Game<'_>, frame: ItemFrame) -> String {
+fn drawn_needles(game: &mut Game<'_>, frame: ItemFrame) -> Vec<String> {
     game.item_frames = Default::default();
     game.item_frames.push(frame);
     // The camera sits at the frame, so the frame passes `shouldRender`.
@@ -113,8 +113,9 @@ fn drawn_needle(game: &mut Game<'_>, frame: ItemFrame) -> String {
         })
         .map(|(name, _)| name.as_str())
         .collect();
-    assert_eq!(drawn.len(), 1, "the frame's item drew {drawn:?}");
-    drawn[0].to_owned()
+    // Sprites with the same picture share one place in the atlas.
+    assert!(!drawn.is_empty(), "the frame's item drew no compass");
+    drawn.into_iter().map(str::to_owned).collect()
 }
 
 #[test]
@@ -131,19 +132,22 @@ fn a_framed_lodestone_compass_needle_turns_with_its_frame() {
     // angle to the lodestone's centre (0.25) into 0.5 - (0.5 - 0.25 - 0.25) =
     // 0.5, and the 32-step dispatch at 0.5 * 32 = 16 picks compass_00.
     let south = framed_compass(1, [5, 64, 1], 3, 0);
-    assert_eq!(drawn_needle(&mut game, south), "item/compass_00");
+    assert_eq!(drawn_needles(&mut game, south), ["item/compass_00"]);
     // Facing north instead: the yaw fraction drops to 0, the rotation to 0.
     let north = framed_compass(2, [5, 64, 1], 2, 0);
-    assert_eq!(drawn_needle(&mut game, north), "item/compass_16");
+    assert_eq!(drawn_needles(&mut game, north), ["item/compass_16"]);
     // A frame east of the lodestone: the angle opens up to 0.5305, so
     // 0.5305 * 32 = 16.98 clears the 16.5 threshold and picks compass_01.
     let east = framed_compass(3, [8, 64, 1], 3, 0);
-    assert_eq!(drawn_needle(&mut game, east), "item/compass_01");
+    assert_eq!(drawn_needles(&mut game, east), ["item/compass_01"]);
     // The frame's own item rotation turns it too: one 45 degree step takes the
     // yaw to -135, its fraction to 0.625, the rotation to 0.375, and
     // 0.375 * 32 = 12 clears the 11.5 threshold to pick compass_28.
     let rotated = framed_compass(4, [5, 64, 1], 3, 1);
-    assert_eq!(drawn_needle(&mut game, rotated), "item/compass_28");
+    let mut needles = drawn_needles(&mut game, rotated);
+    needles.sort();
+    // Vanilla ships one picture for both.
+    assert_eq!(needles, ["item/compass_27", "item/compass_28"]);
 }
 
 #[test]

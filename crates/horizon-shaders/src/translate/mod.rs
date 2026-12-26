@@ -40,7 +40,7 @@ mod integer_bounds;
 mod interface_blocks;
 mod ordering;
 mod reachability;
-mod rewrite;
+pub(crate) mod rewrite;
 mod scan;
 mod varyings;
 
@@ -4837,6 +4837,24 @@ in VertexData {{ {member} }} vIn;
         let fsh = "#version 430\nout vec4 color;\nfloat noise(vec2 p) { return fract(p.x * 3.1); }\n\
                    void main() {\n    float a = noise(gl_FragCoord.xy * 0.1).x;\n    float s = a.r * 2.0;\n    \
                    vec2 w = s.xx + noise(vec2(a)).ss;\n    color = vec4(w, a, s);\n}\n";
+        let p = program(
+            &[("composite.vsh", VSH_120), ("composite.fsh", fsh)],
+            Target::Buffers,
+        );
+        assert!(p.is_ok(), "{:?}", p.err());
+    }
+
+    /// A float literal with an `f` suffix and no decimal point or exponent (`1f`, `0F`) is taken
+    /// by GL drivers and shader packs; naga's lexer splits it into an integer and `f`, which
+    /// broke whole programs (path-tracing Iris packs).
+    #[test]
+    fn float_suffixes_without_a_point_translate() {
+        let fsh = "#version 330\nout vec4 color;\nvoid main() {\n    \
+                   float a = 1f;\n    \
+                   vec3 b = vec3(0F, 2.f, 3e0f);\n    \
+                   float c = clamp(a, 0f, 1.0f);\n    \
+                   int h = 0x1f;\n    \
+                   color = vec4(b, c + float(h));\n}\n";
         let p = program(
             &[("composite.vsh", VSH_120), ("composite.fsh", fsh)],
             Target::Buffers,

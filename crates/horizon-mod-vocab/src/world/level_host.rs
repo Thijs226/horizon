@@ -156,26 +156,15 @@ pub trait LevelHost {
     fn enabled_features(&self) -> FeatureFlags {
         unimplemented!("LevelHost::enabled_features")
     }
-    /// The entity `living_incoming_damage` is about (the hurt entity), as a read-only
-    /// snapshot of [`HitEntity`]. Only that hook's level host answers it, and only for the
-    /// call in progress. `living_incoming_damage` is the hit's, not the
-    /// entity's, so it cannot hand out an entity or living handle: the entity is in the
-    /// middle of its own tick and lives in code the level does not own. This reads the
-    /// values it had when the hit reached the hook, without borrowing it: its id,
-    /// position, health and maximum health, absorption and whether it is alive. Read it
-    /// to decide a hit from the victim's own state in the same tick, for example to scale
-    /// damage by its health fraction. `None` in every other hook, the other damage hooks
-    /// (`living_damage_pre`, `living_damage_post`, `living_knockback` and the rest) and
-    /// block callbacks included.
-    fn hit_entity(&self) -> Option<HitEntity> {
-        None
-    }
     /// Whether the resident block at `pos` offers the item capability (`ITEMS`) on `side`,
     /// without constructing a handler, inspecting slots, opening loot, or loading chunks.
     /// `None` for `side` is an unsided query, not a search through faces.
     /// Returns `Some(true)` when a provider offers an item handler, `Some(false)` when the
-    /// position is resident with no provider, and `None` when the view cannot resolve the
+    /// position is resident and none does, and `None` when the view cannot resolve the
     /// position (unloaded chunk, outside world bounds, or unavailable residency context).
+    /// A mod's provider counts only if it was registered with `block_capability_offer` or
+    /// `block_entity_capability_offer`. One registered without `_offer` needs the server host,
+    /// so this doesn't ask it: `Some(false)` can be a block whose items `LevelRef::capability` finds.
     fn has_item_capability(&self, _pos: [i32; 3], _side: Option<Direction>) -> Option<bool> {
         None
     }

@@ -51,6 +51,7 @@ use std::{
     sync::Arc,
 };
 mod exclusions;
+mod fall_resets;
 mod restitution;
 
 /// A living entity jumped (`LivingEvent.LivingJumpEvent`).
@@ -157,6 +158,31 @@ pub fn native_player_stays_on_ground_surface(
     staying: &mut bool,
 ) {
     crate::native_client_hooks::player_stays_on_ground_surface(context, entity, staying);
+}
+
+pub fn powder_snow_walkable(context: &LoopContext, id: u32, pos: BlockPos, can_walk: &mut bool) {
+    if let Some(epoch) = context.prediction_epoch {
+        native_powder_snow_walkable(
+            context,
+            mod_api::EntityRef::new(mod_api::WorldEpoch::new(epoch), id),
+            pos,
+            can_walk,
+        );
+    }
+}
+
+/// Whether `entity` can walk on the powder snow block at `pos`
+/// (`PowderSnowBlock.canEntityWalkOnPowderSnow`; beyond NeoForge: there is no
+/// counterpart). Mods may change `can_walk`. Fires on replayed ticks too, so a
+/// listener must be a pure function of its inputs.
+#[inline(never)]
+pub fn native_powder_snow_walkable(
+    context: &LoopContext,
+    entity: mod_api::EntityRef,
+    pos: BlockPos,
+    can_walk: &mut bool,
+) {
+    crate::native_client_hooks::powder_snow_walkable(context, entity, pos, can_walk);
 }
 
 /// The current a fluid block pushes with (`FlowingFluid.getFlow`) is about to push an entity
@@ -595,6 +621,10 @@ pub struct PlayerMotion {
     /// worked out by the caller (which knows the blocks); applied before the
     /// move.
     pub nudge: [Option<f64>; 2],
+    /// The server's replay of a client: the next tick meets the shulker boxes' lids as they were
+    /// after this server tick, the second whether they push the player before it. Taken by the
+    /// caller, which has them.
+    pub lids: Option<(u64, bool)>,
     pub last_climbable: Option<BlockPos>,
     /// Result of the latest `LivingEntity.onClimbable` query.
     pub on_climbable: bool,
@@ -622,6 +652,9 @@ pub struct PlayerMotion {
     /// where no Game funnel respawns the parrots: the game drains this at
     /// its shoulder step the same tick, refused and zeroed hits included.
     pub shoulder_removal_pending: bool,
+    /// A hit reached `LivingEntity.stopSleeping` while this body slept: the
+    /// game takes it and gets the player up (`Game::wake_hurt_sleeper`).
+    pub wake_pending: bool,
     pub attributes: LiveAttributes<Box<dyn horizon_world::attributes::live::Identities>>,
     pub impulse: ImpulseContext,
     /// `ServerPlayer.spawnExtraParticlesOnFall`: a mace smash on a grounded
@@ -635,6 +668,8 @@ pub struct PlayerMotion {
     /// `Entity.isInPowderSnow` / `wasInPowderSnow`.
     pub in_powder_snow: bool,
     pub was_in_powder_snow: bool,
+    /// Last powder snow contact, retained for the next tick's lift after movement.
+    pub powder_snow_contact: Option<BlockPos>,
     /// `Entity.DATA_TICKS_FROZEN`.
     pub ticks_frozen: i32,
     /// Leather boots on the feet (`PowderSnowBlock.canEntityWalkOnPowderSnow`).
@@ -917,7 +952,10 @@ impl PlayerMotion {
         present: bool,
     ) -> Result<()> {
         self.set_modifier_unclamped(attribute, id, amount, operation, present)?;
-        if attribute == "minecraft:max_health" {
+        if matches!(
+            attribute,
+            "minecraft:max_health" | "minecraft:max_absorption"
+        ) {
             self.clamp_health_to_max()?;
         }
         Ok(())
@@ -942,13 +980,18 @@ impl PlayerMotion {
             present,
         )
     }
-    /// `LivingEntity.onAttributeUpdated` for `max_health`: a health above the
-    /// new maximum drops to it (#8573: health_boost ending at 24/24 leaves 20).
+    /// `LivingEntity.onAttributeUpdated`: a health above the new `max_health`
+    /// drops to it (#8573: health_boost ending at 24/24 leaves 20), and golden
+    /// hearts above the new `max_absorption` drop to that. Without anything
+    /// that raises it that maximum is 0, so Absorption takes its hearts along.
     pub fn clamp_health_to_max(&mut self) -> Result<()> {
         let max = self.attribute("minecraft:max_health")? as f32;
-        let health = self.health.health();
-        if health > max {
+        if self.health.health() > max {
             self.set_health(max, false)?;
+        }
+        let max = self.attribute("minecraft:max_absorption")? as f32;
+        if self.health.absorption() > max {
+            self.set_health(max, true)?;
         }
         Ok(())
     }
@@ -1202,11 +1245,24 @@ impl MotionWorld<'_, '_, '_> {
             false,
         )
     }
+    fn player_powder_snow_subject<'a>(
+        player: &PlayerMotion,
+        loop_context: &'a LoopContext,
+    ) -> crate::collisions::PowderSnowSubject<'a> {
+        player.powder_snow_subject().with_walkable(
+            loop_context,
+            player.entity_id as u32,
+            powder_snow_walkable,
+        )
+    }
     fn collisions(&self) -> SceneCollisions<'_, '_> {
         SceneCollisions {
             world: self.scene,
             binding: self.collision_binding,
-            subject: Some(self.player.powder_snow_subject()),
+            subject: Some(Self::player_powder_snow_subject(
+                self.player,
+                self.loop_context,
+            )),
         }
     }
     fn movement_collisions(
@@ -1380,7 +1436,11 @@ impl MotionWorld<'_, '_, '_> {
             self.player.ground.on_ground = false;
         }
         if self.player.flying {
-            self.player.fall_distance = 0.0;
+            // `Player.aiStep`: `abilities.flying && !isPassenger()` resets
+            // the fall distance; a flying passenger keeps accumulating it.
+            if !self.player.is_passenger {
+                self.player.fall_distance = 0.0;
+            }
             if self.player.ground.on_ground && !self.player.spectator {
                 self.player.flying = false;
             }
@@ -1455,6 +1515,13 @@ impl MotionWorld<'_, '_, '_> {
                 .run_sprint_tick(keys, conditions, sprint_window)
         })
     }
+    /// A client's push by its own shulker box ([`Self::lid_push`]) played again: no hook hears it.
+    pub fn replayed_lid_push(&mut self, movement: Vec3) -> Result<()> {
+        self.player.replaying = true;
+        let result = entity_move::move_entity(self, MoverType::ShulkerBox, movement);
+        self.player.replaying = false;
+        result
+    }
     /// A client's tick played again by the server's movement prediction: the
     /// client's own keys, and the sprinting it said it had (its
     /// ServerboundPlayerCommandPacket comes before the tick's move).
@@ -1500,6 +1567,11 @@ impl MotionWorld<'_, '_, '_> {
             .border
             .as_ref()
             .is_some_and(|b| b.distance_to_border(pos.x, pos.z) <= f64::from(width) * 0.5 + 1.0)
+        {
+            return false;
+        }
+        if self.loop_context.prediction_epoch.is_some()
+            && mod_api::__private::listened(mod_api::HookId::PowderSnowWalkable)
         {
             return false;
         }
@@ -2144,6 +2216,28 @@ impl MotionWorld<'_, '_, '_> {
         self.player.old_position = from;
         self.effects_from_blocks(BlockPass::ServerStuck)
     }
+    /// `ServerPlayer.fallDamageResettingHack` for a downward move its client sent, before that
+    /// move's fall check: portals and `#fall_damage_resetting` blocks its centre passes through
+    /// forget the fall, water its box touches zeroes it with the move's own drop. True if the
+    /// fall was forgotten. `portal_is_instant`: `players_nether_portal_default_delay` is 0.
+    pub fn server_fall_resets(
+        &mut self,
+        from: Vec3,
+        to: Vec3,
+        portal_is_instant: bool,
+    ) -> Result<bool> {
+        let mut resets = fall_resets::ServerFallResets {
+            m: self,
+            portal_is_instant,
+        };
+        use horizon_world::world_ray::{FallHackError, fall_reset_hack};
+        let count =
+            fall_reset_hack(&mut resets, to, from, 1_000_000).map_err(|error| match error {
+                FallHackError::Traversal(error) => error.into(),
+                FallHackError::World(error) => error,
+            })?;
+        Ok(count > 0)
+    }
     /// What `applyEffectsFromBlocks` does to a server's player along the
     /// moves its client sent since `from` (in its history): the damage of
     /// magma, cactus, lit campfires and grown sweet berry bushes, and powder
@@ -2319,6 +2413,25 @@ impl MotionWorld<'_, '_, '_> {
                     )
                     .map_err(|e| e.to_string())?;
             }
+            // BrittleIceBlock.stepOn: the server's level only, and not inside
+            // spawn protection.
+            if !self.player.client_side
+                && under.is_some_and(|s| s.name == "minecraft:brittle_ice")
+                && !self.tag_items.is_some_and(|items| {
+                    items
+                        .entity_type_tags
+                        .get("minecraft:does_not_break_brittle_ice")
+                        .is_some_and(|kinds| kinds.contains("minecraft:player"))
+                })
+                && !self
+                    .player
+                    .spawn_protection
+                    .is_some_and(|protection| protection.contains(on))
+            {
+                self.player.events.push(MotionEvent::Fall(
+                    crate::landing::FallEvent::BrittleIceStep { position: on },
+                ));
+            }
             // SlimeBlock.stepOn: a slow walk on slime drags the horizontal
             // speed (the client moves its own player, so not the server's copy).
             if slime && !damage_only && !self.player.shift_key_down {
@@ -2440,6 +2553,11 @@ impl MotionWorld<'_, '_, '_> {
         // `applyEffectsFromBlocks` sums the tick's movement records for the
         // fall update it runs after the inside blocks.
         let fall_dy: f64 = movements.iter().map(|m| m.to.y - m.from.y).sum();
+        // The water those moves touched, which the same walk tells the fall update of.
+        let touched_water = pass == BlockPass::Client
+            && had_history
+            && (fall_dy < 0.0 || self.player.fall_distance > 0.0)
+            && movements.iter().any(|m| self.move_touches_water(*m));
         drop(Restore(movements, visited, effects));
         sweep_result?;
         // `applyAndClear`: the plan applies in order, in this tick, until the
@@ -2480,9 +2598,37 @@ impl MotionWorld<'_, '_, '_> {
             let on_ground = self.player.ground.on_ground;
             let pos = self.legacy_on_position()?;
             let state = self.block(pos);
+            if touched_water {
+                self.player
+                    .fluids
+                    .interaction
+                    .visited_fluid_during_movement(horizon_world::fluid::FluidKind::Water);
+            }
             self.check_fall_damage(fall_dy, on_ground, state, pos)?;
         }
         Ok(())
+    }
+    /// `Entity.checkInsideBlocks`' fluid half over one move: whether the player's box touches
+    /// water on the way (`visitedFluidDuringMovement`).
+    fn move_touches_water(&mut self, movement: horizon_world::entity_move::MovementRecord) -> bool {
+        use crate::block_contact::{FallBreak, FallCell};
+        use horizon_world::fluid::FluidKind;
+        let dimensions = self.player.dimensions;
+        FallBreak::along(
+            movement,
+            |at| dimensions.bounds(at),
+            |at| {
+                let fluid = self.fluid_at(at);
+                let water = matches!(fluid.kind(), FluidKind::Water | FluidKind::FlowingWater)
+                    .then(|| fluid.height_at(self, [at.x, at.y, at.z]).ok())
+                    .flatten();
+                FallCell {
+                    resets: false,
+                    water: water.map(|height| FallCell::fluid_box(at, height)),
+                }
+            },
+        )
+        .water
     }
     /// `Entity.rideTick`: clear motion and run the passenger's base tick
     /// before the local player's flight toggle and travel.
@@ -2858,12 +3004,13 @@ impl MotionWorld<'_, '_, '_> {
         self.player.velocity = fall_flying_movement(v, self.player.pitch, self.player.yaw, gravity);
         let movement = self.player.velocity;
         self.move_self(gate, movement)?;
-        // LivingEntity.handleFallFlyingCollisions: the fall-damage sound plays
-        // on both sides (a glider's own travel is client-side, and the sound
-        // must reach its own ears, #8906), only the server hurts, and it
-        // compares the horizontal speed before `updateFallFlyingMovement`
-        // with the delta `Entity.move` leaves (the collided axes zeroed).
-        if self.player.collision.horizontal {
+        // LivingEntity.travelFallFlying only calls handleFallFlyingCollisions
+        // when `!this.level().isClientSide()`. On the server it compares the
+        // horizontal speed before `updateFallFlyingMovement` with the delta
+        // `Entity.move` leaves (the collided axes zeroed), plays
+        // `getFallDamageSound((int) dmg)` (which `Player.playSound` broadcasts
+        // excluding the glider), and deals `fly_into_wall` damage.
+        if !self.player.client_side && self.player.collision.horizontal {
             let v = self.player.velocity;
             let after_h = (v.x * v.x + v.z * v.z).sqrt();
             let dmg = fly_into_wall_damage(move_h, after_h);
@@ -2883,31 +3030,28 @@ impl MotionWorld<'_, '_, '_> {
                         volume: 1.0,
                         pitch: 1.0,
                     }));
-                // Only the server hurts; the sound is shared.
-                if !self.player.client_side {
-                    let id = self
-                        .resources
-                        .health
-                        .damage
-                        .id("minecraft:fly_into_wall")
-                        .ok_or("missing fly_into_wall damage type")?;
-                    let rules = self.scene.health_rules;
-                    self.player.hurt(
-                        &mut crate::health::DamageLevel::of(
-                            self.scene,
-                            self.assets.registry,
-                            self.tag_items,
-                            self.block_registries,
-                            self.damage_hooks,
-                        ),
-                        self.health,
-                        rules,
-                        id,
-                        dmg,
-                    )?;
-                    if self.player.server_copy {
-                        self.player.wall_hit_events = Some(first..self.player.events.len());
-                    }
+                let id = self
+                    .resources
+                    .health
+                    .damage
+                    .id("minecraft:fly_into_wall")
+                    .ok_or("missing fly_into_wall damage type")?;
+                let rules = self.scene.health_rules;
+                self.player.hurt(
+                    &mut crate::health::DamageLevel::of(
+                        self.scene,
+                        self.assets.registry,
+                        self.tag_items,
+                        self.block_registries,
+                        self.damage_hooks,
+                    ),
+                    self.health,
+                    rules,
+                    id,
+                    dmg,
+                )?;
+                if self.player.server_copy {
+                    self.player.wall_hit_events = Some(first..self.player.events.len());
                 }
             }
         }
@@ -3344,7 +3488,10 @@ impl EntityMoveWorld for MotionWorld<'_, '_, '_> {
         let mut collisions = SceneCollisions {
             world: self.scene,
             binding: self.collision_binding,
-            subject: Some(self.player.powder_snow_subject()),
+            subject: Some(Self::player_powder_snow_subject(
+                self.player,
+                self.loop_context,
+            )),
         };
         self.player.ground.set_with_movement(
             below,
@@ -4115,6 +4262,7 @@ impl crate::block_contact::InsideWalk for PlayerInside<'_, '_, '_, '_> {
                 } else {
                     self.m.powder_snow_inside(p)?;
                 }
+                self.m.player.powder_snow_contact = Some(p);
                 effects.apply(mod_api::InsideEffect::Freeze);
                 effects.apply(mod_api::InsideEffect::Extinguish);
                 // The burning player melts the snow it is told about, at the
@@ -4130,23 +4278,21 @@ impl crate::block_contact::InsideWalk for PlayerInside<'_, '_, '_, '_> {
             }
             _ => {}
         }
-        // ServerPlayer.onInsideBlock: the server's pass reports it too, as the
-        // enter_block trigger is the server's to fire.
+        if !self.damage_only() {
+            match name {
+                "minecraft:cobweb" => self.m.web_inside(),
+                "minecraft:sweet_berry_bush" => self.m.sweet_berry_bush_inside(state)?,
+                "minecraft:bubble_column" => self.m.bubble_column_inside(state, p, precise)?,
+                "minecraft:nether_portal" => self
+                    .m
+                    .player
+                    .events
+                    .push(MotionEvent::InsidePortal { pos: p }),
+                _ => {}
+            }
+        }
+        // Entity invokes ServerPlayer.onInsideBlock after BlockState.entityInside.
         self.m.player.events.push(MotionEvent::EnterBlock { state });
-        if self.damage_only() {
-            return Ok(());
-        }
-        match name {
-            "minecraft:cobweb" => self.m.web_inside(),
-            "minecraft:sweet_berry_bush" => self.m.sweet_berry_bush_inside(state)?,
-            "minecraft:bubble_column" => self.m.bubble_column_inside(state, p, precise)?,
-            "minecraft:nether_portal" => self
-                .m
-                .player
-                .events
-                .push(MotionEvent::InsidePortal { pos: p }),
-            _ => {}
-        }
         Ok(())
     }
 }

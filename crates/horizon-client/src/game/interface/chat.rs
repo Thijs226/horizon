@@ -1406,6 +1406,36 @@ impl Game<'_> {
             .chat
             .remove_keyed(&self.gui.atlas, owner, tag, focused)
     }
+    /// `ChatComponent.clearMessages`, as a mod asks for it.
+    pub(super) fn clear_chat(&mut self, clear_sent: bool) {
+        if clear_sent {
+            self.ui.chat.clear_with_history();
+        } else {
+            self.ui.chat.clear();
+        }
+    }
+    /// The game's own clear of the chat: a `client_chat_clear` listener may
+    /// keep it. Whether it was cleared.
+    pub(super) fn clear_chat_unless_kept(&mut self, clear_sent: bool) -> bool {
+        let mut cancel = false;
+        if mod_api::__private::listened(mod_api::HookId::ClientChatClear) {
+            self.native_client_chat_clear(mod_api::__private::ClientChatClearCall {
+                clear_sent,
+                cancel: &mut cancel,
+            });
+        }
+        if !cancel {
+            self.clear_chat(clear_sent);
+        }
+        !cancel
+    }
+    /// `clear_chat_unless_kept` as the world or connection changes: lines kept
+    /// from the old one can no longer run commands on the new one.
+    pub(super) fn clear_chat_for_new_session(&mut self, clear_sent: bool) {
+        if !self.clear_chat_unless_kept(clear_sent) {
+            self.ui.chat.retire_server_clicks();
+        }
+    }
     /// A player's chat line on the window's own chat: a guest's message on
     /// the server's own chat (`HostEvent::Chat`). `ChatListener`
     /// checks `canReceivePlayerMessages` for these, so Commands Only and
@@ -2049,11 +2079,11 @@ impl Game<'_> {
         // on a draft) reaches mods by the next frame.
         self.ask_chat_suggestions();
         self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
+        let chat = self.gui_layer("minecraft:chat", batch, |g, batch| g.draw_chat(batch));
+        // The mod layers above the chat, under the screen's own widgets.
+        self.end_hud_layers(batch);
         // A mod that hid the chat's layer hid its links with it.
-        if self
-            .gui_layer("minecraft:chat", batch, |g, batch| g.draw_chat(batch))
-            .is_some()
-        {
+        if chat.is_some() {
             self.register_chat_log_targets(batch.height as i32);
         }
         let Some(mut screen) = self.ui.chat_screen.take() else {
@@ -2155,7 +2185,7 @@ impl Game<'_> {
             .and_then(horizon_client::item_data::stack_from_hover)
             .filter(|s| self.items().get(&s.item).is_some())
         {
-            self.draw_stack_tooltip(batch, &stack, at.0, at.1);
+            self.draw_unsplit_stack_tooltip(batch, &stack, at.0, at.1);
         } else if let Some(entity) = style
             .hover_entity
             .as_deref()
@@ -2263,6 +2293,14 @@ impl Game<'_> {
             self.world.end_clock,
             &self.ui.command_clocks,
         )
+    }
+    /// Every clock this world has met with its total, for a loot roll's `time_check`.
+    pub(in crate::game) fn loot_clocks(&self) -> Vec<(String, i64)> {
+        [self.active_clock(), "minecraft:the_end"]
+            .into_iter()
+            .chain(self.ui.command_clocks.keys().map(String::as_str))
+            .map(|clock| (clock.to_owned(), self.command_clock_time(clock)))
+            .collect()
     }
     /// The named clock's total the sky samples a timeline on: a remote
     /// client's `ClientClockManager` total, else the integrated server's.
@@ -2516,7 +2554,7 @@ impl Game<'_> {
         let clock = self.level_clock_name(self.dim);
         self.world.day_time = self.switch_clock(&clock);
         self.sync_hub_clocks();
-        self.ui.chat.clear();
+        self.clear_chat_for_new_session(false);
         self.build_registries();
         self.load_scoreboard();
         // `ServerClockManager.init`: one instance per registered world clock,

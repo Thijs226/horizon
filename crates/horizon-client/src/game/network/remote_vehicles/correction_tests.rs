@@ -364,7 +364,9 @@ fn driven_mount_tracks_relative_targets_through_corrections() {
         );
         assert_eq!(game.mobs[0].position.x, 0.5);
         game.remote_ride(Keys::default(), 7).unwrap();
-        assert!((game.mobs[0].position.x - 1.5).abs() < 1.0e-6);
+        // `InterpolationData.advance`: two three-tick steps left over three ticks walk two of the
+        // first step's three, 0.5 + 3.0 * 2 / 3.
+        assert!((game.mobs[0].position.x - 2.5).abs() < 1.0e-6);
         // A far teleport calls setPos, not interpolation.cancel(). The
         // immediate reply still carries the outstanding destination.
         game.handle_packet(teleport(65.0, 0.0, 0.0)).unwrap();

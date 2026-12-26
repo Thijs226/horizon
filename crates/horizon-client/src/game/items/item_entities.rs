@@ -102,7 +102,9 @@ pub(in crate::game) struct OrbGrid {
     tick: u64,
     valid: bool,
     max_half_extent: f64,
-    cells: FxHashMap<(i32, i32), Vec<crate::join_seq::JoinSeq>>,
+    /// Each orb's join number and the index it was filed at, which is still its index
+    /// until an orb before it leaves the list.
+    cells: FxHashMap<(i32, i32), Vec<(crate::join_seq::JoinSeq, usize)>>,
 }
 
 impl OrbGrid {
@@ -130,19 +132,19 @@ impl OrbGrid {
                 bucket.clear();
             }
         }
-        for orb in orbs.iter() {
+        for (index, orb) in orbs.iter().enumerate() {
             use horizon_core::geometry::Axis;
             let b = orb.bounds();
             let hx = (b.max(Axis::X) - orb.position.x).max(orb.position.x - b.min(Axis::X));
             let hz = (b.max(Axis::Z) - orb.position.z).max(orb.position.z - b.min(Axis::Z));
             self.max_half_extent = self.max_half_extent.max(hx).max(hz);
             let key = Self::cell_key(orb.position.x, orb.position.z);
-            self.cells.entry(key).or_default().push(orb.join);
+            self.cells.entry(key).or_default().push((orb.join, index));
         }
     }
 
     #[inline]
-    fn insert(&mut self, orb: &ExperienceOrb) {
+    fn insert(&mut self, orb: &ExperienceOrb, index: usize) {
         use horizon_core::geometry::Axis;
         let b = orb.bounds();
         let hx = (b.max(Axis::X) - orb.position.x).max(orb.position.x - b.min(Axis::X));
@@ -151,13 +153,15 @@ impl OrbGrid {
         self.cells
             .entry(Self::cell_key(orb.position.x, orb.position.z))
             .or_default()
-            .push(orb.join);
+            .push((orb.join, index));
     }
 
+    /// The orbs filed round `area` that `keep` takes, in list order.
     fn collect_near_ordered(
         &self,
         area: Aabb,
         orbs: &horizon_client::join_seq::JoinList<ExperienceOrb>,
+        keep: impl Fn(&ExperienceOrb) -> bool,
         out: &mut Vec<(usize, crate::join_seq::JoinSeq)>,
     ) {
         use horizon_core::geometry::Axis;
@@ -168,9 +172,17 @@ impl OrbGrid {
         for cx in cx0..=cx1 {
             for cz in cz0..=cz1 {
                 if let Some(bucket) = self.cells.get(&(cx, cz)) {
-                    for &join in bucket {
-                        if let Some(idx) = orbs.locate(join) {
-                            out.push((idx, join));
+                    for &(join, at) in bucket {
+                        // A search only for an orb that has moved in the list: a crowded
+                        // cell is read many times a tick.
+                        let at = match orbs.get(at) {
+                            Some(orb) if orb.join == join => Some(at),
+                            _ => orbs.locate(join),
+                        };
+                        if let Some(at) = at
+                            && keep(&orbs[at])
+                        {
+                            out.push((at, join));
                         }
                     }
                 }
@@ -423,8 +435,8 @@ impl Game<'_> {
                 // `moveTowardsClosestSpace` draws the speed from the item's own random.
                 let escape_speed = no_physics.then(|| item.random.next_float() * 0.2 + 0.1);
                 let mut entered = Vec::new();
-                let (alive, discarded, landed, original, bubble_surfaces) =
-                    self.tick_item_with_block_contacts(
+                let (alive, discarded, landed, original, bubble_surfaces) = self
+                    .tick_item_with_block_contacts(
                         item,
                         escape_speed,
                         &nearby,
@@ -566,6 +578,31 @@ impl Game<'_> {
                 }
             }
             if start.y >= void {
+                // Powder snow and cauldrons put a burning item out (`isOnFire`: one fire can
+                // hurt) and melt or lose a level for it.
+                if merging && !no_physics && item.fire_ticks > 0 && in_fire {
+                    let blocks = horizon_client::block_contact::put_out_by(
+                        item.previous,
+                        item.position,
+                        item.bounds(),
+                        item.fall_distance,
+                        |p| (self.pack.assets.registry).state(self.world.block(p.x, p.y, p.z)),
+                    );
+                    if !blocks.is_empty() {
+                        item.fire_ticks = 0;
+                        for pos in blocks {
+                            self.put_out_by_block(pos);
+                        }
+                        let pitch =
+                            1.6 + (item.random.next_float() - item.random.next_float()) * 0.4;
+                        self.audio.play(
+                            "minecraft:entity.generic.extinguish_fire",
+                            Some([item.position.x, item.position.y, item.position.z]),
+                            0.7,
+                            pitch,
+                        );
+                    }
+                }
                 // Entity.applyEffectsFromBlocks asks `isInRain` after the block
                 // contacts, which may have ignited the item this tick, so the
                 // question is asked every tick. Like Level.precipitationAt, skip
@@ -839,22 +876,27 @@ impl Game<'_> {
         let area = Aabb::new(centre.subtract(half), centre.add_vector(half));
         // A server's orbs are its own; a LAN or server guest only shows them.
         if self.remote.is_none() {
-            let candidates: Option<Vec<crate::join_seq::JoinSeq>> = if self.orbs.len() >= 16 {
+            let candidates = if self.orbs.len() >= 16 {
                 let tick = self.ticks;
                 let orbs = &self.orbs;
                 self.orb_grid.ensure(tick, orbs);
                 let mut near = Vec::new();
-                self.orb_grid.collect_near_ordered(area, orbs, &mut near);
-                Some(near.into_iter().map(|(_, join)| join).collect())
+                self.orb_grid
+                    .collect_near_ordered(area, orbs, |_| true, &mut near);
+                Some(near)
             } else {
                 None
             };
             let count = candidates.as_ref().map_or(self.orbs.len(), Vec::len);
             for slot in 0..count {
-                let Some(i) = candidates
-                    .as_ref()
-                    .map_or(Some(slot), |list| self.orbs.locate(list[slot]))
-                else {
+                // Where the grid found it, unless a merge hook has moved it in the list.
+                let Some(i) = candidates.as_ref().map_or(Some(slot), |list| {
+                    let (at, join) = list[slot];
+                    match self.orbs.get(at) {
+                        Some(o) if o.join == join => Some(at),
+                        _ => self.orbs.locate(join),
+                    }
+                }) else {
                     continue;
                 };
                 let o = &self.orbs[i];
@@ -944,17 +986,13 @@ impl Game<'_> {
             let orbs = &self.orbs;
             self.orb_grid.ensure(tick, orbs);
             let mut near = Vec::new();
-            self.orb_grid.collect_near_ordered(area, orbs, &mut near);
-            near.into_iter()
-                .map(|(_, join)| join)
-                .filter(|&join| {
-                    join != into_join
-                        && self
-                            .orbs
-                            .locate(join)
-                            .is_some_and(|j| self.orbs[j].bounds().intersects(area))
-                })
-                .collect()
+            self.orb_grid.collect_near_ordered(
+                area,
+                orbs,
+                |o| o.join != into_join && o.bounds().intersects(area),
+                &mut near,
+            );
+            near.into_iter().map(|(_, join)| join).collect()
         } else {
             self.orbs
                 .iter()
@@ -1040,7 +1078,7 @@ impl Game<'_> {
         };
         let at = self.unstuck_orb([0, 1, 2].map(|a| at[a] + unit[a] * 0.25));
         let mut r = random_source::entity();
-        let _yaw = r.next_float();
+        let yaw = r.next_float() * 360.0;
         let p = Vec3::new(at[0], at[1], at[2]);
         let mut velocity = Vec3::new(
             (r.next_double() * 0.2 - 0.1) * 2.0,
@@ -1055,7 +1093,7 @@ impl Game<'_> {
         self.orbs.push(ExperienceOrb {
             attachment_lifetime: Default::default(),
             fall_distance: 0.0,
-            rotation: [0.0, 0.0],
+            rotation: [yaw, 0.0],
             join: Default::default(),
             section_order: 0,
             no_gravity: false,
@@ -1081,7 +1119,7 @@ impl Game<'_> {
             && self.orb_grid.tick == self.ticks
             && let Some(orb) = self.orbs.last()
         {
-            self.orb_grid.insert(orb);
+            self.orb_grid.insert(orb, self.orbs.len() - 1);
         }
         // ServerLevel.addFreshEntity.
         self.native_joins_flush(false, 0);
@@ -1318,7 +1356,7 @@ impl Game<'_> {
 
     /// Block.popResource
     pub(super) fn pop_resource(&mut self, pos: [i32; 3], mut stack: ItemStack) {
-        self.pending.attach(pos, &mut stack);
+        self.pending.attach(self.res.items(), pos, &mut stack);
         // Block.popResource: Mth.nextDouble offsets from the level random; the
         // motion is `new ItemEntity(..)`'s own, from the item's random.
         let p = spill::pop_position(&mut self.world.random, pos);
@@ -1361,7 +1399,7 @@ impl Game<'_> {
         face: [i32; 3],
         mut stack: ItemStack,
     ) {
-        self.pending.attach(pos, &mut stack);
+        self.pending.attach(self.res.items(), pos, &mut stack);
         let (p, v) = spill::pop_position_from_face(&mut self.world.random, pos, face);
         // The private overload checks the gamerule after the offsets are drawn.
         if !self
@@ -1406,7 +1444,12 @@ impl Game<'_> {
             .is_some_and(|(slot, _)| {
                 slot == self.selected && self.inventory[self.selected].is_none()
             })
-            .then(|| self.use_start.item.clone().unwrap_or_else(|| thrown.clone()));
+            .then(|| {
+                self.use_start
+                    .item
+                    .clone()
+                    .unwrap_or_else(|| thrown.clone())
+            });
         if let Some(stack) = &stop_stack {
             self.stop_using_item(stack);
         }
@@ -1560,7 +1603,7 @@ impl Game<'_> {
         };
         self.award_recipes(recipes);
         for recipe in recipes {
-            self.trigger_recipe_crafted(recipe, &items);
+            self.trigger_recipe_crafted("minecraft:recipe_crafted", recipe, &items);
         }
     }
 }

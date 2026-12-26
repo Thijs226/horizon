@@ -44,6 +44,8 @@ mod glass_mods;
 pub(super) enum Event {
     /// A search's answer, for the search it was (stale answers are dropped) at that offset.
     Found(u64, usize, Result<browser::SearchPage, String>),
+    /// The game's description arrived after that search went without it: the page is asked again.
+    Described(u64, usize),
     Progress(String, f32),
     Done(Result<String, String>, bool),
     ConfirmPack {
@@ -282,7 +284,7 @@ pub(super) struct Mods {
     reload_gen: u64,
     /// A reload was asked for while the home lock was busy: the next tick
     /// runs it in the background instead of blocking the draw on it.
-    reload_pending: bool,
+    pub(super) reload_pending: bool,
     confirm_remove: Option<String>,
     /// The project the glass look's detail card shows; the first result when none is.
     pub(super) picked: Option<String>,
@@ -540,6 +542,13 @@ impl Mods {
         }
     }
 
+    /// Whether the results are the one project the search named (`#pvc-plus`), not a search's.
+    fn named(&self) -> bool {
+        self.submitted
+            .as_ref()
+            .is_some_and(|query| self.source().named(&query.text).is_some())
+    }
+
     fn new_query(&self) -> Query {
         let everything = self.everything && self.source() != SourceId::Horizon;
         match self.java_for(self.kind) {
@@ -558,7 +567,12 @@ impl Mods {
         }
     }
 
+    /// Asks page `offset`, whatever asks: a check still running for an earlier request, this page's
+    /// or another's, may have judged without the game's description.
     fn begin_page(&mut self, offset: usize) -> Option<Query> {
+        self.submitted.as_ref()?;
+        self.forget_offers();
+        self.results_list.reset();
         let query = self.submitted.as_mut()?;
         query.offset = offset;
         self.asked = true;
@@ -577,9 +591,22 @@ impl Mods {
                 .is_some_and(|query| query.text.is_empty() && !query.everything)
     }
 
-    fn start_search(&mut self, keep: bool) {
+    /// Drops what the running check found and whatever it still sends.
+    fn forget_offers(&mut self) {
         self.discovery = Arc::default();
         self.about.clear();
+    }
+
+    /// One project's answer from the check started as `search`; a replaced check's is dropped.
+    fn found_about(&mut self, search: &Weak<()>, id: String, about: Option<horizon::fit::About>) {
+        if search.upgrade().is_some() {
+            self.about.insert(id, about);
+            self.results_list.reset();
+        }
+    }
+
+    fn start_search(&mut self, keep: bool) {
+        self.forget_offers();
         let query = self.new_query();
         self.page = 0;
         self.auto_scan = true;
@@ -641,9 +668,8 @@ impl Mods {
     }
 
     fn reset_search(&mut self) {
-        self.discovery = Arc::default();
+        self.forget_offers();
         self.asked = false;
-        self.about.clear();
         self.browse.open = None;
         self.world_picker_open = false;
         self.picked = None;
@@ -775,10 +801,11 @@ impl Mods {
         let show_other_apis = self.can_filter_build()
             && self.kind == PackKind::Shader
             && !self.browse.filters.works_on;
+        let every = self.everything || show_other_apis || self.named();
         // Registry gaps stay visible while being checked and on failure: the player can
         // inspect the target and the other releases even when Install isn't available.
         // One that turned out not to fit leaves, unless the player lifts the filter.
-        shown(&self.results, self.everything || show_other_apis, |p| {
+        shown(&self.results, every, |p| {
             let ruled_out = self.browse.filters.works_on
                 && self
                     .about(p)
@@ -816,7 +843,10 @@ impl Mods {
             );
         }
         if self.java_for(p.kind).is_some() {
-            return Support::Works;
+            return match &p.blocked {
+                Some(why) => Support::No(why.clone()),
+                None => Support::Works,
+            };
         }
         let metadata = p.support();
         if p.kind == PackKind::Mod && p.source == SourceId::Horizon && metadata.installable() {
@@ -1066,6 +1096,7 @@ impl Launcher {
     ) -> bool {
         let mut changed = false;
         let mut next_page = None;
+        let mut described = None;
         let mut to_check = Vec::new();
         let mut loaded = Vec::new();
         let mut done = false;
@@ -1114,6 +1145,11 @@ impl Launcher {
                     }
                 }
                 Event::Found(..) => {}
+                Event::Described(search, offset) => {
+                    if search == m.search && !m.searching {
+                        described = Some(offset);
+                    }
+                }
                 Event::Progress(line, f) => {
                     if let Some(busy) = &mut m.busy {
                         busy.1 = line;
@@ -1199,12 +1235,7 @@ impl Launcher {
                     m.results_list.reset();
                 }
                 Event::Loaded(l) => loaded.push(l),
-                Event::About(search, id, about) => {
-                    if search.upgrade().is_some() {
-                        m.about.insert(id, about);
-                        m.results_list.reset();
-                    }
-                }
+                Event::About(search, id, about) => m.found_about(&search, id, about),
                 Event::AutoUpdated(lines) => {
                     if !lines.is_empty() {
                         m.report = Some(lines.join("\n"));
@@ -1243,7 +1274,7 @@ impl Launcher {
                 }
             }
         }
-        if let Some(offset) = next_page {
+        if let Some(offset) = next_page.or(described) {
             self.fetch_mods_page(offset);
         }
         self.mods_check(to_check);
@@ -1297,8 +1328,9 @@ impl Launcher {
             return;
         };
         let (tx, search) = (m.tx.clone(), m.search);
+        let java = m.java_for(m.kind).filter(|_| m.named()).cloned();
         let discovery = Arc::downgrade(&m.discovery);
-        let retained = (offset == 0 && source == SourceId::Horizon)
+        let retained = (source == SourceId::Horizon)
             .then(|| m.shown.as_ref().map(|p| p.id.clone()))
             .flatten();
         std::thread::spawn(move || {
@@ -1312,9 +1344,18 @@ impl Launcher {
             if let Some(i) = &instance {
                 query.for_instance(source, i);
             }
+            let undescribed = (source == SourceId::Horizon)
+                .then(horizon::wasm::undescribed)
+                .flatten();
             let result = browser::source(source)
                 .ok_or_else(|| trf("{source} isn't set up.", &[("source", source.label())]))
-                .and_then(|s| s.search_page(&query));
+                .and_then(|s| {
+                    let mut page = s.search_page(&query)?;
+                    if let Some(target) = &java {
+                        target.mark(&mut page.projects, |p| s.versions(p));
+                    }
+                    Ok(page)
+                });
             let ids: Vec<_> = match (&result, source) {
                 (Ok(page), SourceId::Horizon) if page.projects.is_empty() => {
                     // picked_project keeps the last card. Its previous worker expired
@@ -1326,10 +1367,17 @@ impl Launcher {
                 }
                 _ => Vec::new(),
             };
-            if tx.send(Event::Found(search, offset, result)).is_err()
-                || ids.is_empty()
-                || discovery.strong_count() == 0
-            {
+            let sent = tx.send(Event::Found(search, offset, result)).is_ok();
+            if let Some(version) = undescribed.filter(|_| sent) {
+                // Beside the page, which neither waits for it nor fails with it.
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    if horizon::wasm::describe(&version) {
+                        let _ = tx.send(Event::Described(search, offset));
+                    }
+                });
+            }
+            if !sent || ids.is_empty() || discovery.strong_count() == 0 {
                 return;
             }
             let browser = horizon::fit::Browser::new(
@@ -1490,7 +1538,7 @@ impl Launcher {
 
     /// Checks the Java mods among `found` that aren't checked yet, a few at a time, on threads:
     /// a cached check answers at once, else the jar is downloaded and read.
-    fn mods_check(&mut self, found: Vec<Project>) {
+    pub(super) fn mods_check(&mut self, found: Vec<Project>) {
         let m = &mut self.mods;
         if m.java.is_some() {
             return;
@@ -2216,6 +2264,38 @@ impl Launcher {
         }
     }
 
+    /// Opens a project's page from Home's installed list; Back returns to Home's Installed mods tab.
+    pub(super) fn mods_open_from_home(&mut self, project: Project) {
+        self.mods_load();
+        self.mods_open_page(project, false);
+        self.go(Page::Mods);
+        self.mods_back_home = true;
+    }
+
+    /// Reopens a project after an error without losing the page from which it was reached.
+    pub(super) fn mods_reopen(&mut self, project: Project) {
+        let back_home = self.mods_back_home;
+        // One the installed list opened, whose source never answered, is looked up again.
+        let looked_up = self.mods.browse.looked_up();
+        self.mods_open_page(project, looked_up);
+        self.mods_back_home = back_home;
+    }
+
+    /// Whether Back from the open project page should return to Home.
+    pub(super) fn mods_back_to_home(&self) -> bool {
+        self.mods_back_home
+    }
+
+    /// Closes the project page and returns to the page that opened it.
+    pub(super) fn mods_close_project(&mut self) {
+        self.mods.browse.open = None;
+        if self.mods_back_home {
+            self.mods_back_home = false;
+            self.home_tab = home_tabs::HomeTab::Mods;
+            self.go(Page::Play);
+        }
+    }
+
     /// Opens a kind's tab: its first source, its own filters, a new search.
     pub(super) fn mods_set_kind(&mut self, kind: PackKind) {
         if self.mods.set_kind(kind) {
@@ -2551,7 +2631,7 @@ impl Launcher {
                     },
                 )));
             }
-            picker = picker.child(choices);
+            picker = picker.child(crate::pad_nav::viewport_scope(choices));
         }
         div().child(picker)
     }
@@ -3041,6 +3121,8 @@ impl Launcher {
                 tr("Searching…").into()
             } else if !m.results.is_empty() {
                 tr("Nothing found that runs in Horizon. Show everything lists the rest.").into()
+            } else if m.named() {
+                tr("Nothing found.").into()
             } else if let Some(target) = m.java_for(m.kind) {
                 trf(
                     "Nothing found for {target}.",
@@ -3590,6 +3672,27 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_project_asked_for_by_name_stays_listed_when_it_doesnt_run(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let mut mods = Mods::new(cx);
+            mods.set_kind(PackKind::ResourcePack);
+            assert_eq!(mods.source(), SourceId::Modrinth);
+            let mut p = project(mods.kind, mods.source());
+            p.blocked = Some("Incompatible".into());
+            for (text, listed) in [("pvc-plus", false), ("#", false), ("#pvc-plus", true)] {
+                mods.text.set(text.into());
+                mods.start_search(false);
+                mods.results = vec![p.clone()];
+                assert_eq!(mods.shown().len(), usize::from(listed), "{text}");
+            }
+            assert!(!mods.support(&p).installable());
+            // Typing on doesn't change what the results came from.
+            mods.text.set("something else".into());
+            assert_eq!(mods.shown(), [0]);
+        });
+    }
+
+    #[gpui::test]
     fn cleared_resource_pack_search_scans_with_the_submitted_filters(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -3688,6 +3791,35 @@ mod tests {
             mods.set_target(Some("other".into()), None, None);
             assert!(old.upgrade().is_none());
             assert!(mods.checking(&p));
+        });
+    }
+
+    #[gpui::test]
+    fn a_check_of_an_earlier_page_request_cannot_replace_the_new_offers(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let mut mods = Mods::new(cx);
+            let p = project(PackKind::Mod, SourceId::Horizon);
+            mods.results.push(p.clone());
+            mods.submitted = Some(mods.new_query());
+            mods.begin_page(0).unwrap();
+            let slow = Arc::downgrade(&mods.discovery);
+            mods.found_about(&slow, p.id.clone(), None);
+            assert!(!mods.checking(&p));
+
+            // The same page again, as when the game's description arrives, and over another page.
+            for pages in [&[0][..], &[PAGE, 0]] {
+                for offset in pages {
+                    mods.begin_page(*offset).unwrap();
+                    assert!(mods.checking(&p), "the old answer is gone");
+                }
+                mods.found_about(&slow, p.id.clone(), None);
+                assert!(mods.checking(&p), "and the old check can't bring it back");
+                let new = Arc::downgrade(&mods.discovery);
+                mods.found_about(&new, p.id.clone(), None);
+                assert!(!mods.checking(&p));
+            }
         });
     }
 

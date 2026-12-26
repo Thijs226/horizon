@@ -7,6 +7,7 @@ use crate::{
     enchant::Enchantments,
     items::{ItemStack, Items},
 };
+use horizon_core::identifier::full;
 use horizon_core::random::{RandomSource, XoroshiroRandom, mix_stafford13, seed_from_hash};
 use horizon_world::loot::PackOverlay;
 mod offer;
@@ -537,7 +538,7 @@ pub use horizon_world::loot::ExplorationMap;
 fn int_provider<R: RandomSource>(v: &Value, random: &mut R) -> i32 {
     match v {
         Value::Number(n) => n.as_i64().unwrap_or(0) as i32,
-        Value::Object(o) => match o.get("type").and_then(Value::as_str).unwrap_or("") {
+        Value::Object(o) => match &*full(o.get("type").and_then(Value::as_str).unwrap_or("")) {
             "minecraft:uniform" => {
                 let (min, max) = (
                     o["min"].as_i64().unwrap_or(0) as i32,
@@ -571,7 +572,7 @@ fn int_provider<R: RandomSource>(v: &Value, random: &mut R) -> i32 {
 fn float_provider<R: RandomSource>(v: &Value, random: &mut R) -> f32 {
     match v {
         Value::Number(n) => n.as_f64().unwrap_or(0.0) as f32,
-        Value::Object(o) => match o.get("type").and_then(Value::as_str).unwrap_or("") {
+        Value::Object(o) => match &*full(o.get("type").and_then(Value::as_str).unwrap_or("")) {
             "minecraft:uniform" => {
                 let min = float_provider(&o["min"], random);
                 let max = float_provider(&o["max"], random);
@@ -706,7 +707,7 @@ impl Trades {
                 _ => e.list.iter().map(|x| x.id.clone()).collect(),
             }
         };
-        match m["type"].as_str().or(m["function"].as_str()).unwrap_or("") {
+        match &*full(m["type"].as_str().or(m["function"].as_str()).unwrap_or("")) {
             "minecraft:set_enchantments" => {
                 // SetEnchantmentsFunction.run: transmute books with their
                 // count/components intact, then set (rather than upgrade) levels.
@@ -813,7 +814,10 @@ impl Trades {
                     && needs("minecraft:map_id", data.is_some_and(|d| d.map_id.is_some()));
                 if ok {
                     Some((stack, 0))
-                } else if m["on_fail"]["type"] == "minecraft:discard" {
+                } else if m["on_fail"]["type"]
+                    .as_str()
+                    .is_some_and(|k| full(k) == "minecraft:discard")
+                {
                     None
                 } else {
                     Some((stack, 0))
@@ -1357,6 +1361,45 @@ mod enchant_select_tests {
     use super::*;
     use horizon_core::random::{LegacyRandom, RandomSource};
     use serde_json::json;
+
+    /// A trade's number providers and item modifier are read by `Registry.byNameCodec`, so a
+    /// type written without a namespace is `minecraft`'s.
+    #[test]
+    fn a_type_without_a_namespace_is_minecrafts() {
+        let mut random = LegacyRandom::new(1);
+        let count = json!({"type":"binomial","n":{"type":"constant","value":7},"p":1.0});
+        assert_eq!(int_provider(&count, &mut random), 7);
+        let discount = json!({"type":"uniform","min":2.0,"max":2.0});
+        assert_eq!(float_provider(&discount, &mut random), 2.0);
+
+        let items = crate::enchant::tests::sample_items();
+        let e = crate::enchant::tests::sample();
+        let trades = Trades {
+            trades: HashMap::new(),
+            tags: HashMap::new(),
+            sets: HashMap::new(),
+            professions: std::sync::Arc::new(crate::mobs::villager::ResolvedProfessions::vanilla()),
+            potion_tags: HashMap::new(),
+        };
+        let ctx = TradeContext {
+            items: &items,
+            enchantments: &e,
+            variant: "minecraft:plains",
+            origin: [0.0; 3],
+            maps: None,
+        };
+        let filtered = json!({"type":"filtered","item_filter":{"items":"minecraft:stone"},
+            "on_fail":{"type":"discard"}});
+        for discards in [json!({"type":"discard"}), filtered] {
+            let stick = ItemStack::new("minecraft:stick", 1);
+            assert!(
+                trades
+                    .apply_modifier(&ctx, &discards, stick, &mut random)
+                    .is_none(),
+                "{discards}"
+            );
+        }
+    }
 
     #[test]
     fn trade_removed_enchantable_preserves_random() {

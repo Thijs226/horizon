@@ -1,5 +1,5 @@
-//! A resource pack's `core/text` on world text, as vanilla 26.3's `TEXT_POLYGON_OFFSET` and
-//! `TEXT_SEE_THROUGH` draw text displays, name tags and their backgrounds.
+//! A resource pack's `core/text` on world text, as vanilla's `RenderPipelines.text` draws text
+//! displays, name tags and their backgrounds.
 
 use super::oit::Stage;
 use crate::core_shader::{CoreProgram, Glue};
@@ -12,13 +12,10 @@ pub(crate) mod uniforms;
 // would also light the pixels the pack discarded. Finish the live fragment instead.
 // `hdr_look.wgsl`: glow ink is the low tier, with an 8-bit mark and 1.6 peak gain.
 pub(crate) const WORLD_COLOR: crate::core_shader::FragmentGlue = crate::core_shader::FragmentGlue {
-    prelude: "layout(std140,set=0,binding=10) uniform HorizonTextFrame { vec4 hz_reserved[3]; vec4 hz_text; };
+    prelude: concat!(
+        "layout(std140,set=0,binding=10) uniform HorizonTextFrame { vec4 hz_reserved[3]; vec4 hz_text; };
 vec4 hz_text_color(vec4 color) {
     vec3 rgb = max(color.rgb, vec3(0.0));
-    #ifdef OIT_ACCUMULATE
-    if (color.a <= 0.0) return color;
-    rgb /= color.a;
-    #endif
     if (hz_text.x != 0.0) {
         rgb = pow(rgb, vec3(2.2));
     } else if (hz_text.y != 0.0) {
@@ -36,13 +33,16 @@ vec4 hz_text_color(vec4 color) {
         }
         rgb = pow(light, vec3(1.0 / 2.2));
     }
-    #ifdef OIT_ACCUMULATE
-    rgb *= color.a;
-    #endif
     return vec4(min(rgb, vec3(65504.0)), color.a);
 }",
-    color: "hz_text_color(hz_color)",
+        include_str!("core_text/oit.glsl")
+    ),
+    color: "hz_text_stage(hz_color)",
 };
+
+/// What `oit.glsl` reads for each `Stage`.
+pub(crate) const STAGE_DEFINES: [&str; 3] =
+    ["HZ_OIT_BOUNDS", "HZ_OIT_TRANSMITTANCE", "HZ_OIT_ACCUMULATE"];
 
 /// The entity vertices' light bytes are sky then block; vanilla's `UV2` is block then sky.
 pub(crate) const WORLD_GLUE: Glue = Glue {
@@ -91,7 +91,7 @@ impl TextShaders {
         self.gui.is_some() || self.gui_grayscale.is_some()
     }
 
-    pub(crate) fn has_world(&self) -> bool {
+    pub fn has_world(&self) -> bool {
         self.has_normal() || self.see_through.is_some() || self.see_through_grayscale.is_some()
     }
 
@@ -174,7 +174,11 @@ impl super::Renderer {
 
     pub(super) fn prepare_world_text(&mut self) {
         if let Some(core) = &mut self.core_text {
-            core.prepare(&self.device, (&self.lightmap_view, &self.lightmap_sampler));
+            core.prepare(
+                &self.device,
+                (&self.lightmap_view, &self.lightmap_sampler),
+                self.hud.atlas_texture.as_ref(),
+            );
         }
     }
 
@@ -234,6 +238,8 @@ pub(super) struct CoreText {
     pages: Option<FontPages>,
     page_generation: u64,
     groups: Vec<(PageKind, wgpu::BindGroup)>,
+    /// The atlas that sprite glyphs (`hud::ATLAS_PAGE`) sample, and its bindings.
+    atlas: Option<(wgpu::Texture, wgpu::BindGroup)>,
     uniform: wgpu::Buffer,
 }
 
@@ -457,7 +463,7 @@ impl CoreText {
                         "Resource pack see-through grayscale text",
                         program,
                         depth(false, wgpu::CompareFunction::Always, Default::default()),
-                        None,
+                        alpha,
                     )
                 }),
         ];
@@ -480,6 +486,7 @@ impl CoreText {
             pages: shaders.pages.clone(),
             page_generation: 0,
             groups: Vec::new(),
+            atlas: None,
             uniform,
         })
     }
@@ -488,7 +495,28 @@ impl CoreText {
         self.normal.iter().any(Option::is_some) || self.oit.iter().flatten().any(Option::is_some)
     }
 
-    fn prepare(&mut self, device: &wgpu::Device, lightmap: (&wgpu::TextureView, &wgpu::Sampler)) {
+    fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        lightmap: (&wgpu::TextureView, &wgpu::Sampler),
+        atlas: Option<&wgpu::Texture>,
+    ) {
+        if let Some(texture) = atlas
+            && self
+                .atlas
+                .as_ref()
+                .is_none_or(|(bound, _)| bound != texture)
+        {
+            let view = texture.create_view(&Default::default());
+            let group = Self::group(
+                device,
+                &self.layout,
+                &self.uniform,
+                (&view, &self.sampler),
+                lightmap,
+            );
+            self.atlas = Some((texture.clone(), group));
+        }
         let Some(pages) = &self.pages else { return };
         let generation = pages.generation();
         if self.page_generation != generation {
@@ -610,11 +638,20 @@ impl CoreText {
                 end += 1;
             }
             let (page, glowing) = page;
-            let pack = page.checked_sub(1).and_then(|id| {
-                let (kind, group) = self.groups.get(id as usize)?;
-                let index = usize::from(*kind == PageKind::Grayscale);
-                Some((pipeline(index)?, group, if glowing { 768 } else { 0 }))
-            });
+            let offset = if glowing { 768 } else { 0 };
+            let pack = if page == crate::hud::ATLAS_PAGE {
+                // `RenderTypes.text(atlas)`: a sprite glyph is colour, never grayscale.
+                let group = self.atlas.as_ref().map(|(_, group)| group);
+                pipeline(0)
+                    .zip(group)
+                    .map(|(pipeline, group)| (pipeline, group, offset))
+            } else {
+                page.checked_sub(1).and_then(|id| {
+                    let (kind, group) = self.groups.get(id as usize)?;
+                    let index = usize::from(*kind == PageKind::Grayscale);
+                    Some((pipeline(index)?, group, offset))
+                })
+            };
             draw(start..end, pack);
             start = end;
         }

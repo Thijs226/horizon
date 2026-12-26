@@ -8,12 +8,14 @@ pub use crate::render_geometry::Vertex;
 pub use block_layers::BlockLayerTable;
 pub use mod_api::client::mesher::TintSource;
 mod fluid;
+pub mod fluid_records;
 mod leaf_culling;
 mod lighting;
 pub mod meshlet;
 mod mod_geometry;
 mod mod_sprites;
 mod mod_tint;
+pub mod narrow;
 pub mod packed;
 mod pane;
 pub mod part_tables;
@@ -26,7 +28,7 @@ use crate::connected::{Pick, TileLayer};
 use crate::{
     assets::{Assets, RenderAssets},
     biome::{Biomes, GrassModifier},
-    blocks::{BlockFacts, RenderShape},
+    blocks::{BlockFacts, RenderShape, StateFacts},
     chunk::{Chunk, MIN_Y},
     graphics::LeafCullingMode,
     models::catalog::{BakedFace, CullFlags},
@@ -63,6 +65,18 @@ pub fn set_greedy_meshing(on: bool) {
 /// Whether opt-in near-terrain coplanar greedy meshing is enabled.
 pub fn greedy_meshing() -> bool {
     GREEDY_MESHING.load(Ordering::Relaxed)
+}
+
+static DISTANT_MERGING: AtomicBool = AtomicBool::new(false);
+
+/// Whether Simple Distant Chunks is on, whose sections merge their faces.
+pub fn set_distant_merging(on: bool) {
+    DISTANT_MERGING.store(on, Ordering::Relaxed);
+}
+
+/// Whether some sections' faces are merged where the renderer can read that.
+pub(crate) fn merges_faces() -> bool {
+    greedy_meshing() || DISTANT_MERGING.load(Ordering::Relaxed)
 }
 
 /// `Vertex::normal` of a baked-colour quad of an `entitySolid` model: the render type culls
@@ -502,6 +516,7 @@ mod section_mesh_tests {
             translucent: expected.translucent.clone(),
             packed: vec![[1; 6]],
             packed_far: true,
+            narrow: true,
             solid_tints: vec![0xFF_FFFF; 3],
             meshlets: meshlet::build_section_meshlets(&expected.sides, &expected.solid, &[]),
             ..Default::default()
@@ -510,7 +525,7 @@ mod section_mesh_tests {
         recycled.sort_solid_for_lod();
         assert!(recycled.meshlets.is_empty());
         assert!(recycled.packed.is_empty());
-        assert!(!recycled.packed_far);
+        assert!(!recycled.packed_far && !recycled.narrow);
         assert!(recycled.solid_tints.is_empty());
         assert_eq!(recycled.sides, expected.sides);
         assert_eq!(recycled.bounds, expected.bounds);
@@ -625,6 +640,12 @@ pub struct SectionMesh {
     /// `solid` in the compact layout (`packed`), when the renderer reads it and it is
     /// smaller; empty otherwise. Made by `sort_solid`.
     pub packed: Vec<[u32; 6]>,
+    /// `packed` is in the narrow form (`narrow`).
+    pub narrow: bool,
+    /// The narrow records carry each quad's source (`narrow::source_quads`).
+    pub narrow_sourced: bool,
+    /// The translucent quads as records (`fluid_records`), where they are smaller.
+    pub translucent_packed: Vec<[u32; 6]>,
     /// Pre-built sub-section meshlets (`meshlet`) when hardware mesh shaders are enabled
     /// (`meshlet::packing_meshlets()`), built on the meshing worker thread in `sort_solid`.
     pub meshlets: Vec<meshlet::MeshletDesc>,
@@ -634,6 +655,9 @@ pub struct SectionMesh {
     /// Per-quad `[size_u, size_w]` dimensions for greedy-merged solid quads; empty when no
     /// quads were merged.
     pub(crate) solid_greedy: Vec<[u8; 2]>,
+    /// Merge this mesh's faces in `sort_solid` without the Greedy Meshing option: a distant
+    /// section of Simple Distant Chunks.
+    pub(crate) merge: bool,
     /// VisGraph: bit `a * 6 + b` is set when faces `a` and `b` (Direction
     /// order) are connected through non-opaque blocks.
     pub visibility: u64,
@@ -652,6 +676,9 @@ pub struct SectionMesh {
     /// A far mesh was clipped around finer tiles or resident chunks. Keep
     /// the previous GPU mesh while its replacements fade in.
     pub keep: bool,
+    /// Visibility only: the section's geometry is meshed once cave culling
+    /// reaches it (`gfx::deferred`).
+    pub deferred: bool,
 }
 impl Default for SectionMesh {
     fn default() -> Self {
@@ -666,14 +693,19 @@ impl Default for SectionMesh {
             packed: Vec::new(),
             meshlets: Vec::new(),
             packed_far: false,
+            narrow: false,
+            narrow_sourced: false,
+            translucent_packed: Vec::new(),
             solid_tints: Vec::new(),
             solid_greedy: Vec::new(),
+            merge: false,
             visibility: ALL_VISIBLE,
             block_entities: Vec::new(),
             lights: Vec::new(),
             sprite_layers: Vec::new(),
             bounds: None,
             keep: false,
+            deferred: false,
         }
     }
 }
@@ -710,8 +742,12 @@ impl SectionMesh {
         self.packed.clear();
         self.meshlets.clear();
         self.packed_far = false;
+        self.narrow = false;
+        self.narrow_sourced = false;
+        self.translucent_packed.clear();
         self.solid_tints.clear();
         self.solid_greedy.clear();
+        self.merge = false;
         self.block_entities.clear();
         self.lights.clear();
         self.sprite_layers.clear();
@@ -719,6 +755,7 @@ impl SectionMesh {
         self.visibility = ALL_VISIBLE;
         self.bounds = None;
         self.keep = false;
+        self.deferred = false;
     }
     pub(crate) fn capacity_bytes(&self) -> usize {
         self.solid.capacity() * std::mem::size_of::<TerrainVertex>()
@@ -727,7 +764,8 @@ impl SectionMesh {
                 * std::mem::size_of::<TerrainSource>()
             + (self.solid_looks.capacity() + self.translucent_looks.capacity())
                 * std::mem::size_of::<QuadLook>()
-            + self.packed.capacity() * std::mem::size_of::<[u32; 6]>()
+            + (self.packed.capacity() + self.translucent_packed.capacity())
+                * std::mem::size_of::<[u32; 6]>()
             + self.meshlets.capacity() * std::mem::size_of::<meshlet::MeshletDesc>()
             + self.solid_tints.capacity() * std::mem::size_of::<u32>()
             + self.solid_greedy.capacity() * std::mem::size_of::<[u8; 2]>()
@@ -740,10 +778,14 @@ impl SectionMesh {
     /// Then lays them out compactly (`packed`) while the renderer reads that.
     pub fn sort_solid(&mut self) {
         self.solid_greedy.clear();
-        if greedy_meshing() && packed::packing() && packed::greedy_decodable() {
+        if (self.merge || greedy_meshing()) && packed::packing() && packed::greedy_decodable() {
             self.greedy_merge_solid();
         }
         let quads = self.solid.len() / 4;
+        // Quads past the last block's have none; the sort needs one a quad.
+        if !self.solid_sources.is_empty() {
+            self.solid_sources.resize(quads, TerrainSource::default());
+        }
         if !self.solid_tints.is_empty() {
             self.solid_tints.resize(quads, packed::UNKNOWN_TINT);
         }
@@ -756,6 +798,8 @@ impl SectionMesh {
         );
         self.packed.clear();
         self.packed_far = false;
+        self.narrow = false;
+        self.narrow_sourced = false;
         if packed::packing() && quads > 0 && self.solid_tints.len() == quads {
             packed::layout_into_with_greedy(
                 &self.solid,
@@ -781,6 +825,21 @@ impl SectionMesh {
             Some((min, max)) => Some(self.finish_bounds(min, max)),
             None => self.compute_bounds(),
         };
+        // After the meshlets, which read the 24-byte records.
+        if narrow::narrowing() && !self.packed.is_empty() {
+            let sources = if narrow::sourcing() {
+                &self.solid_sources[..]
+            } else {
+                &[]
+            };
+            self.narrow = narrow::narrow(&mut self.packed, quads, sources);
+            self.narrow_sourced = self.narrow && !sources.is_empty();
+        }
+        self.translucent_packed.clear();
+        // A shader pack draws translucent vertices.
+        if narrow::narrowing() && !narrow::sourcing() {
+            fluid_records::pack(&self.translucent, &mut self.translucent_packed);
+        }
     }
 
     /// Finishes section bounds by folding `translucent` vertices and `BOUNDS_PAD`
@@ -816,6 +875,9 @@ impl SectionMesh {
         self.packed.clear();
         self.meshlets.clear();
         self.packed_far = false;
+        self.narrow = false;
+        self.narrow_sourced = false;
+        self.translucent_packed.clear();
     }
 
     /// Merges coplanar opaque unit-cube faces into maximal rectangles within each
@@ -1245,20 +1307,16 @@ impl SectionMesh {
         if self.solid.is_empty() && self.translucent.is_empty() {
             return None;
         }
-        let mut min = glam::Vec3::splat(f32::INFINITY);
-        let mut max = glam::Vec3::splat(f32::NEG_INFINITY);
-        for v in &self.solid {
-            let p = glam::Vec3::from(v.pos);
-            min = min.min(p);
-            max = max.max(p);
-        }
-        for v in &self.translucent {
-            let p = glam::Vec3::from(v.pos);
+        // Four lanes at once: `Vec3`'s three scalar comparisons a vertex were 4 % of meshing.
+        let mut min = glam::Vec3A::splat(f32::INFINITY);
+        let mut max = glam::Vec3A::splat(f32::NEG_INFINITY);
+        for v in self.solid.iter().chain(&self.translucent) {
+            let p = glam::Vec3A::from_array(v.pos);
             min = min.min(p);
             max = max.max(p);
         }
         let pad = glam::Vec3::splat(Self::BOUNDS_PAD);
-        Some([min - pad, max + pad])
+        Some([glam::Vec3::from(min) - pad, glam::Vec3::from(max) + pad])
     }
 }
 pub const ALL_VISIBLE: u64 = (1 << 36) - 1;
@@ -1446,9 +1504,14 @@ struct Info {
     blocks_flow: bool,
     /// `instanceof IceBlock` (frosted ice too): fluids read it.
     ice: bool,
+    /// A plant of no consequence far away: see [`small_plant`].
+    small_plant: bool,
     /// Regular ice, the block the Opaque Ice option draws opaque; frosted ice
     /// keeps its see-through, cracking look.
     opaque_ice: bool,
+    /// `MangroveRootsBlock`: vanilla skips only the up and down faces two of them share; leaf
+    /// culling takes the sides too.
+    roots: bool,
     sturdy: u8,
     /// Occlusion face per direction: 0 empty, 1 the full-block singleton, 2 partial.
     face: [u8; 6],
@@ -1486,6 +1549,8 @@ impl horizon_core::interned_table::Interned for Info {
             blocks_flow,
             ice,
             opaque_ice,
+            small_plant,
+            roots,
             sturdy,
             face,
             cover,
@@ -1506,6 +1571,8 @@ impl horizon_core::interned_table::Interned for Info {
                 blocks_flow,
                 ice,
                 opaque_ice,
+                small_plant,
+                roots,
             ],
             (shade.to_bits(), emission, tier, tint_count, sturdy),
             fluid,
@@ -1519,7 +1586,7 @@ impl horizon_core::interned_table::Interned for Info {
 }
 #[derive(PartialEq, Eq, Hash)]
 struct InfoKey(
-    [bool; 14],
+    [bool; 16],
     (u32, u8, u8, u8, u8),
     FluidState,
     [Tint; 2],
@@ -1528,6 +1595,34 @@ struct InfoKey(
     [u8; 6],
     [u32; 6],
 );
+/// Whether Simple Distant Chunks leaves the state out: grass, ferns, flowers, bushes, saplings,
+/// mushrooms and nether plants, by vanilla class. Nothing with a block entity, light, fluid or
+/// full collision, and no crop, stem, cane, vine or tall flower.
+fn small_plant(s: &StateFacts, fluid: FluidState, tint_count: u8) -> bool {
+    const CLASSES: [&str; 9] = [
+        "TallGrassBlock",
+        "DryVegetationBlock",
+        "BushBlock",
+        "FlowerBlock",
+        "MushroomBlock",
+        "SaplingBlock",
+        "NetherRootsBlock",
+        "NetherSproutsBlock",
+        "NetherFungusBlock",
+    ];
+    // Tall grass and large ferns are plain `DoublePlantBlock`s, as the pitcher plant is,
+    // which has no tint.
+    let tall_grass = s
+        .classes
+        .first()
+        .is_some_and(|c| &**c == "DoublePlantBlock")
+        && tint_count > 0;
+    !s.block_entity
+        && s.emission == 0
+        && !s.full_collision
+        && fluid.kind() == FluidKind::Empty
+        && (tall_grass || CLASSES.iter().any(|c| s.has_class(c)))
+}
 /// Per-state flags read in hot meshing and leaf-culling loops, packed into one
 /// byte (~30 KiB total) so the table stays in L1D instead of striding across
 /// the ~3 MiB [`Info`] table.
@@ -1539,6 +1634,8 @@ impl StateFlags {
     const BLOCK_ENTITY: u8 = 1 << 2;
     const EMITS_LIGHT: u8 = 1 << 3;
     const OPAQUE_ICE: u8 = 1 << 4;
+    const SMALL_PLANT: u8 = 1 << 5;
+    const ROOTS: u8 = 1 << 6;
     const SPECIAL: u8 = Self::BLOCK_ENTITY | Self::EMITS_LIGHT;
     const LEAF_OR_OPAQUE: u8 = Self::LEAF | Self::OPAQUE_CUBE;
 
@@ -1559,6 +1656,12 @@ impl StateFlags {
         }
         if info.opaque_ice {
             bits |= Self::OPAQUE_ICE;
+        }
+        if info.small_plant {
+            bits |= Self::SMALL_PLANT;
+        }
+        if info.roots {
+            bits |= Self::ROOTS;
         }
         Self(bits)
     }
@@ -1583,8 +1686,18 @@ impl StateFlags {
     }
 
     #[inline]
+    const fn is_small_plant(self) -> bool {
+        self.0 & Self::SMALL_PLANT != 0
+    }
+
+    #[inline]
     const fn is_opaque_ice(self) -> bool {
         self.0 & Self::OPAQUE_ICE != 0
+    }
+
+    #[inline]
+    const fn is_roots(self) -> bool {
+        self.0 & Self::ROOTS != 0
     }
 
     #[inline]
@@ -1911,6 +2024,8 @@ impl MeshTables {
                     .entry((face_id, d as u8))
                     .or_insert_with(|| fluid::coverage(shape, d));
             }
+            let fluid = FluidState::from_block(state)?;
+            let small_plant = small_plant(s, fluid, tint_count);
             info.push(Info {
                 solid: s.solid_render,
                 full: s.full_collision,
@@ -1919,7 +2034,7 @@ impl MeshTables {
                 emission: s.emission,
                 tier: hdr_tier(name, s.emission),
                 emissive,
-                fluid: FluidState::from_block(state)?,
+                fluid,
                 model: s.render_shape == RenderShape::Model,
                 block_entity: s.block_entity,
                 tints,
@@ -1939,6 +2054,8 @@ impl MeshTables {
                 blocks_flow: assets.blocks_fluid_flow.contains(&*s.name),
                 ice: s.has_class("IceBlock"),
                 opaque_ice: s.has_class("IceBlock") && !s.has_class("FrostedIceBlock"),
+                small_plant,
+                roots: s.has_class("MangroveRootsBlock"),
                 sturdy: s.sturdy_full,
                 face,
                 cover,
@@ -2459,7 +2576,57 @@ pub struct MeshScratch {
     solid_rows: Vec<u32>,
     tints: TintScratch,
     pub(crate) better_grass_mode: horizon_optifine::better_grass::Mode,
+    /// Leave out small plants, for a distant section.
+    pub drop_small_plants: bool,
+    /// Give every block its state's same model, for a distant section: randomly turned
+    /// textures would keep its faces from merging.
+    pub one_variant: bool,
+    /// Without cutout leaves, keep the faces toward leaves outside the section: the
+    /// neighbour there may draw cutout ones.
+    pub seal_leaf_borders: bool,
 }
+impl MeshTables {
+    /// `SectionMesh::visibility` alone: it depends on the section's own blocks only,
+    /// so it needs no neighbours and no geometry.
+    pub fn section_visibility(
+        &self,
+        section: &crate::chunk::Section,
+        hidden_states: &[bool],
+    ) -> u64 {
+        let opaque = |id: u32| {
+            self.solid[id as usize] && !hidden_states.get(id as usize).is_some_and(|&h| h)
+        };
+        if section.blocks.bits() == 0 {
+            return if opaque(section.blocks.get(0)) {
+                0
+            } else {
+                ALL_VISIBLE
+            };
+        }
+        let mut blocks = [0; 4096];
+        section.unpack(&mut blocks);
+        let mut open = [0; 256];
+        for (row, cells) in open.iter_mut().zip(blocks.as_chunks::<16>().0) {
+            for (x, &id) in cells.iter().enumerate() {
+                *row |= u16::from(!opaque(id)) << x;
+            }
+        }
+        visibility_rows(&open)
+    }
+    /// Whether a section's mesh may wait: not one with block entities, which
+    /// some draw from outside their section (beacon beams), nor with mods'
+    /// section geometry.
+    pub(crate) fn may_defer(&self, section: &crate::chunk::Section) -> bool {
+        !self.has_section_geometry()
+            && !section.blocks.is_global()
+            && !section.blocks.maybe_has(|id| {
+                self.info
+                    .get(id as usize)
+                    .is_some_and(|info| info.block_entity)
+            })
+    }
+}
+
 /// Fills `rows` with the padded section's `isSolidRender` blocks, one bit each (`MeshScratch::solid_rows`).
 fn solid_rows(pad: &Padded, solid: &[bool], rows: &mut Vec<u32>) {
     rows.clear();
@@ -2735,9 +2902,10 @@ struct Tints<'a> {
     biomes: &'a Biomes,
     model_data: &'a ModelData,
     zoom: BiomeZoom,
-    /// The columns hold a biome per block (a 26.4 server's, zoomed by it): 26.4's
-    /// `ClientLevel.calculateBlockTint` reads those as they are, and `zoom` goes unused.
+    /// All loaded sections in the blend neighbourhood store a biome per block.
     blocks: bool,
+    /// The neighbourhood contains both per-block and quart palettes.
+    mixed: bool,
     radius: i32,
     plains: u16,
     /// Chunk x, chunk z and the section's lowest block y.
@@ -2760,6 +2928,33 @@ struct Tints<'a> {
     /// Each colormap's own colour by block, before the blend averages them.
     cells: crate::fast_hash::FxHashMap<(u16, [i32; 3]), Option<u32>>,
 }
+
+/// A blend square can reach columns with different section palettes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BiomeSampling {
+    Quart,
+    Block,
+    Mixed,
+}
+impl BiomeSampling {
+    fn for_section(region: &[[Option<&Chunk>; 3]; 3], y: i32) -> Self {
+        let mut block = false;
+        let mut quart = false;
+        for column in region.iter().flatten().flatten() {
+            if column.block_biomes_at_y(y) {
+                block = true;
+            } else {
+                quart = true;
+            }
+        }
+        match (block, quart) {
+            (true, true) => Self::Mixed,
+            (true, false) => Self::Block,
+            (false, _) => Self::Quart,
+        }
+    }
+}
+
 impl<'a> Tints<'a> {
     fn new(
         region: &'a [[Option<&'a Chunk>; 3]; 3],
@@ -2769,12 +2964,14 @@ impl<'a> Tints<'a> {
         origin: [i32; 3],
         model_data: &'a ModelData,
     ) -> Self {
+        let sampling = BiomeSampling::for_section(region, origin[2]);
         Self {
             region,
             biomes,
             model_data,
             zoom,
-            blocks: region[1][1].is_some_and(Chunk::block_biomes),
+            blocks: sampling == BiomeSampling::Block,
+            mixed: sampling == BiomeSampling::Mixed,
             radius: radius.clamp(0, 7),
             plains: biomes.id("minecraft:plains"),
             origin,
@@ -2810,12 +3007,14 @@ impl<'a> Tints<'a> {
         if !cells.is_empty() {
             cells.clear();
         }
+        let sampling = BiomeSampling::for_section(region, origin[2]);
         Self {
             region,
             biomes,
             model_data,
             zoom,
-            blocks: region[1][1].is_some_and(Chunk::block_biomes),
+            blocks: sampling == BiomeSampling::Block,
+            mixed: sampling == BiomeSampling::Mixed,
             radius: radius.clamp(0, 7),
             plains: biomes.id("minecraft:plains"),
             origin,
@@ -2828,6 +3027,15 @@ impl<'a> Tints<'a> {
             water_colormap: None,
             sampled,
             cells,
+        }
+    }
+    fn sampling(&self) -> BiomeSampling {
+        if self.mixed {
+            BiomeSampling::Mixed
+        } else if self.blocks {
+            BiomeSampling::Block
+        } else {
+            BiomeSampling::Quart
         }
     }
     /// Moves this [`Tints`]'s heap buffers back into `scratch` for the next section.
@@ -2895,7 +3103,7 @@ impl<'a> Tints<'a> {
             Some(biome) => biome,
             None => Self::biome_id(
                 &self.zoom,
-                self.blocks,
+                self.sampling(),
                 self.region,
                 self.plains,
                 self.origin,
@@ -2925,7 +3133,7 @@ impl<'a> Tints<'a> {
     fn biome(&self, x: i32, y: i32, z: i32) -> &'a str {
         let id = Self::biome_id(
             &self.zoom,
-            self.blocks,
+            self.sampling(),
             self.region,
             self.plains,
             self.origin,
@@ -2938,32 +3146,43 @@ impl<'a> Tints<'a> {
     /// while it holds a layer.
     fn biome_id(
         zoom: &BiomeZoom,
-        blocks: bool,
+        sampling: BiomeSampling,
         region: &[[Option<&Chunk>; 3]; 3],
         plains: u16,
         [cx, cz, base_y]: [i32; 3],
         [x, y, z]: [i32; 3],
     ) -> u16 {
         let block = [cx * 16 + x, base_y + y, cz * 16 + z];
-        if blocks {
-            return Self::block_biome(region, plains, [cx, cz], block);
+        if let Some(biome) = Self::block_biome(sampling, region, plains, [cx, cz], block) {
+            return biome;
         }
         let q = zoom.quart_at_block(BlockPos::new(block[0], block[1], block[2]));
         Self::quart_biome(region, plains, [cx, cz], q)
     }
-    /// The biome of block `b` in the loaded columns around chunk `(cx, cz)` that hold one per
-    /// block, plains where there is none.
+    /// The biome of block `b` when the sampled section stores one per block.
+    /// Legacy sections use the quart lookup instead.
     fn block_biome(
+        sampling: BiomeSampling,
         region: &[[Option<&Chunk>; 3]; 3],
         plains: u16,
         [cx, cz]: [i32; 2],
         b: [i32; 3],
-    ) -> u16 {
+    ) -> Option<u16> {
+        if sampling == BiomeSampling::Quart {
+            return None;
+        }
         let (rx, rz) = ((b[0] >> 4) - cx + 1, (b[2] >> 4) - cz + 1);
-        if (0..3).contains(&rx) && (0..3).contains(&rz) {
-            region[rz as usize][rx as usize].map_or(plains, |c| c.biome(b[0], b[1], b[2]))
-        } else {
-            plains
+        let column = region
+            .get(rz as usize)
+            .and_then(|row| row.get(rx as usize))
+            .copied()
+            .flatten();
+        match column {
+            Some(c) if sampling == BiomeSampling::Block || c.block_biomes_at_y(b[1]) => {
+                Some(c.biome(b[0], b[1], b[2]))
+            }
+            _ if sampling == BiomeSampling::Block => Some(plains),
+            _ => None,
         }
     }
     /// The biome of quart cell `q` in the loaded chunks around chunk `(cx, cz)`, plains where
@@ -2990,6 +3209,10 @@ impl<'a> Tints<'a> {
     fn uniform_biome(&mut self) -> Option<u16> {
         if let Some(uniform) = self.uniform {
             return uniform;
+        }
+        if self.mixed {
+            self.uniform = Some(None);
+            return None;
         }
         if self.blocks {
             // Every column's section at this height holding one biome, the same (a missing
@@ -3051,6 +3274,7 @@ impl<'a> Tints<'a> {
                 Resolver::Water => return info.water & 0xFF_FFFF,
             }
         }
+        let sampling = self.sampling();
         let r = self.radius;
         let dim = (16 + 2 * r) as usize;
         let yi = y as usize;
@@ -3114,9 +3338,16 @@ impl<'a> Tints<'a> {
                     if cells[cell] == UNSET {
                         let wx = bx + rx as i32 - r;
                         let mut biome = layer.zoomed[cell];
-                        if biome == NO_BIOME && self.blocks {
-                            biome =
-                                Self::block_biome(self.region, self.plains, [cx, cz], [wx, by, wz]);
+                        if biome == NO_BIOME
+                            && let Some(id) = Self::block_biome(
+                                sampling,
+                                self.region,
+                                self.plains,
+                                [cx, cz],
+                                [wx, by, wz],
+                            )
+                        {
+                            biome = id;
                             layer.zoomed[cell] = biome;
                         }
                         if biome == NO_BIOME {
@@ -3206,8 +3437,16 @@ impl<'a> Tints<'a> {
                 }
                 let wx = bx + x + dx;
                 let mut biome = layer.zoomed[cell];
-                if biome == NO_BIOME && self.blocks {
-                    biome = Self::block_biome(self.region, self.plains, [cx, cz], [wx, by, wz]);
+                if biome == NO_BIOME
+                    && let Some(id) = Self::block_biome(
+                        sampling,
+                        self.region,
+                        self.plains,
+                        [cx, cz],
+                        [wx, by, wz],
+                    )
+                {
+                    biome = id;
                     layer.zoomed[cell] = biome;
                 }
                 if biome == NO_BIOME {
@@ -3439,6 +3678,9 @@ impl Mesher<'_> {
             scratch.leaf.deactivate();
         }
         let leaf = &scratch.leaf;
+        let (drop_small_plants, seal_leaf_borders) =
+            (scratch.drop_small_plants, scratch.seal_leaf_borders);
+        let one_variant = scratch.one_variant;
         let has_special = section.blocks.is_global()
             || section
                 .blocks
@@ -3559,12 +3801,22 @@ impl Mesher<'_> {
                             }
                         }
                     }
-                    if !state.model {
+                    if !state.model
+                        || drop_small_plants && state_flags[id as usize].is_small_plant()
+                    {
                         continue;
                     }
                     let world = BlockPos::new(center.x * 16 + x, base_y + y, center.z * 16 + z);
                     if catalog
-                        .model_slots_at_small(BlockStateId(id), world, &mut model_slots)
+                        .model_slots_at_small(
+                            BlockStateId(id),
+                            if one_variant {
+                                BlockPos::new(0, 0, 0)
+                            } else {
+                                world
+                            },
+                            &mut model_slots,
+                        )
                         .is_err()
                     {
                         continue;
@@ -3602,6 +3854,8 @@ impl Mesher<'_> {
                             let mut skip = false;
                             if state.leaves && state_flags[neighbor as usize].is_leaf() {
                                 skip = !self.cutout_leaves
+                                    && (!seal_leaf_borders
+                                        || leaf_culling::in_section(x + dx, y + dy, z + dz))
                                     || match self.leaf_culling {
                                         LeafCullingMode::Hollow => {
                                             leaf_culling::in_section(x + dx, y + dy, z + dz)
@@ -3618,6 +3872,23 @@ impl Mesher<'_> {
                                         }
                                         _ => false,
                                     };
+                            } else if state.roots
+                                && state_flags[neighbor as usize].is_roots()
+                                && leaf_culling::in_section(x + dx, y + dy, z + dz)
+                            {
+                                // Mangrove roots, cutout cubes like leaves, by the same rules. The
+                                // solid modes leave them alone: their texture is mostly holes.
+                                skip = match self.leaf_culling {
+                                    LeafCullingMode::Hollow => true,
+                                    LeafCullingMode::Hidden => leaf_culling::roots_backed(
+                                        pad,
+                                        state_flags,
+                                        region,
+                                        base_y,
+                                        [x + 2 * dx, y + 2 * dy, z + 2 * dz],
+                                    ),
+                                    _ => false,
+                                };
                             }
                             if !skip
                                 && self.opaque_ice
@@ -3984,45 +4255,58 @@ impl Mesher<'_> {
                 &mut push,
             )
         };
-        let vertex = |tint: Option<u32>, i: usize, uv: [u16; 2]| {
-            let g = gray[i] as u32;
-            let rgb = match tint {
-                Some(t) => [16, 8, 0].map(|shift| g * (t >> shift & 255) / 255),
-                None => [g; 3],
-            };
+        // What the four corners hold besides their UVs, worked out once per face: a closure
+        // returning one vertex at a time was not inlined, and copying each back through the
+        // stack was a tenth of meshing.
+        let position: [[f32; 3]; 4] = std::array::from_fn(|i| {
             let p = q.positions[i];
-            let color = if self.separate_ao {
-                let ao_byte = u32::from(crate::fast_round::round_f32_to_u8(ao_factor[i] * 255.0));
-                ao_byte << 24 | (pack_rgb(rgb) & 0x00FF_FFFF)
-            } else if self.shader_pack {
-                for_shaders_format(emitting(pack_rgb(rgb), tier), None)
-            } else {
-                giving_off(emitting(pack_rgb(rgb), tier), state.emission)
-            };
-            TerrainVertex::packed_uv(
-                [p[0] + origin[0], p[1] + origin[1], p[2] + origin[2]],
-                uv,
-                0,
-                color,
-                pack_coords(lighting::with_min(coords[i], q.light)),
-            )
+            [p[0] + origin[0], p[1] + origin[1], p[2] + origin[2]]
+        });
+        let light: [u16; 4] =
+            std::array::from_fn(|i| pack_coords(lighting::with_min(coords[i], q.light)));
+        let colors = |tint: Option<u32>| -> [u32; 4] {
+            std::array::from_fn(|i| {
+                let g = gray[i] as u32;
+                let rgb = match tint {
+                    Some(t) => [16, 8, 0].map(|shift| g * (t >> shift & 255) / 255),
+                    None => [g; 3],
+                };
+                if self.separate_ao {
+                    let ao_byte =
+                        u32::from(crate::fast_round::round_f32_to_u8(ao_factor[i] * 255.0));
+                    ao_byte << 24 | (pack_rgb(rgb) & 0x00FF_FFFF)
+                } else if self.shader_pack {
+                    for_shaders_format(emitting(pack_rgb(rgb), tier), None)
+                } else {
+                    giving_off(emitting(pack_rgb(rgb), tier), state.emission)
+                }
+            })
         };
-        let vertices = |tint: Option<u32>, uv: [[f32; 2]; 4]| {
-            let fixed = uv.map(|uv| uv.map(|v| round_to_u16(v * UV_STEPS)));
-            std::array::from_fn::<_, 4, _>(|i| (vertex(tint, i, fixed[i]), uv[i]))
-        };
+        let face_colors = colors(tint);
+        let fixed = |uv: [[f32; 2]; 4]| uv.map(|uv| uv.map(|v| round_to_u16(v * UV_STEPS)));
         // Vanilla's pane models mirror some faces' textures; OptiFine's don't, so a tile's borders
         // land where the neighbours are: on a pane, tiles take the cube's own UVs.
         let standard = || q.positions.map(|p| standard_uv(q.facing, p));
         let tiled = !matches!(pick, Pick::Keep);
-        let corners = if let Some((_, rect)) = modded {
+        // The face's UVs in sprite units and in vertex fixed point.
+        let (uv, uv_fixed) = if let Some((_, rect)) = modded {
             // The face's own texture, squeezed into the rectangle of the picked sprite.
-            vertices(tint, q.uv.map(|uv| mod_sprites::squeeze(uv, rect)))
+            let uv = q.uv.map(|uv| mod_sprites::squeeze(uv, rect));
+            (uv, fixed(uv))
         } else if better_grass.is_some() || state.pane && tiled {
-            vertices(tint, standard())
+            let uv = standard();
+            (uv, fixed(uv))
         } else {
             // The face's own UVs, already packed: no per-vertex rounding.
-            std::array::from_fn(|i| (vertex(tint, i, face.uv_fixed[i]), q.uv[i]))
+            (q.uv, face.uv_fixed)
+        };
+        let vertices = |colors: [u32; 4], uv: [[u16; 2]; 4]| {
+            std::array::from_fn::<_, 4, _>(|i| {
+                TerrainVertex::packed_uv(position[i], uv[i], 0, colors[i], light[i])
+            })
+        };
+        let with_uv = |vertices: [TerrainVertex; 4], uv: [[f32; 2]; 4]| {
+            std::array::from_fn::<_, 4, _>(|i| (vertices[i], uv[i]))
         };
         // Opaque leaves (forceOpaque), leaves a leaf-culling mode proved internal and Opaque
         // Ice draw in the solid layer whatever their sprite.
@@ -4037,12 +4321,16 @@ impl Mesher<'_> {
         let own_translucent = self.translucent(own);
         let tile = |t: TileLayer| in_face_pass(t, own, own_translucent);
         match pick {
-            Pick::Keep => self.quad(out, force_solid, own, corners.map(|c| c.0), tint, look),
+            Pick::Keep => {
+                let v = vertices(face_colors, uv_fixed);
+                self.quad(out, force_solid, own, v, tint, look)
+            }
             Pick::Tile(t) => {
-                let v = corners.map(|c| c.0);
+                let v = vertices(face_colors, uv_fixed);
                 self.quad_as(out, force_solid, tile(t), v, false, tint, look);
             }
             Pick::Quarters(tiles) => {
+                let corners = with_uv(vertices(face_colors, uv_fixed), uv);
                 let cuts = cuts(&corners);
                 for s in cuts.windows(2) {
                     for t in cuts.windows(2) {
@@ -4071,7 +4359,7 @@ impl Mesher<'_> {
         // rotations).
         // Over a `ctm_compact` face, the same pieces: the same depths and sort centres.
         let cuts = match pick {
-            Pick::Quarters(_) => cuts(&corners),
+            Pick::Quarters(_) => cuts(&with_uv(vertices(face_colors, uv_fixed), uv)),
             _ => Cuts([0.0, 1.0, 1.0, 1.0], 2),
         };
         for overlay in overlays[..count].iter().flatten().copied() {
@@ -4087,7 +4375,8 @@ impl Mesher<'_> {
                 translucent: overlay.translucent || face_translucent,
                 opaque: false,
             };
-            let whole = vertices(tint, standard());
+            let uv = standard();
+            let whole = with_uv(vertices(colors(tint), fixed(uv)), uv);
             let overlay_look = look.tinted(tint.unwrap_or(packed::WHITE));
             for s in cuts.windows(2) {
                 for t in cuts.windows(2) {

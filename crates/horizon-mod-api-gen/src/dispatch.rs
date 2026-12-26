@@ -357,7 +357,7 @@ pub(super) fn emit<'a>(
             }
         };
         let event = fresh_name("event", &mut used);
-        let event_type = format!("{}Event", hook_id(name));
+        let event_type = crate::event_type(name);
         let hook_id = event_type.strip_suffix("Event").unwrap();
         if !is_render {
             hook_ids.push_str(&format!("{hook_id},\n"));
@@ -568,6 +568,15 @@ pub(super) fn emit<'a>(
             "#[derive(horizon_mod_api_macros::Wire)]"
         } else {
             "// no wire: borrowed event crosses as call arguments."
+        };
+        // An owned event keeps the layout a published SDK had under its other name.
+        let under_wire_name = |declaration: String| match &hook.wire {
+            Some(wire) => {
+                let name = crate::event_type(wire);
+                let named = format!("::Wire)]\n#[wire(name = {name:?})]\n");
+                declaration.replacen("::Wire)]\n", &named, 1)
+            }
+            None => declaration,
         };
         if is_render {
             render_dispatch.push_str(&format!(
@@ -863,9 +872,9 @@ pub(super) fn emit<'a>(
         let trait_name = scoped
             .as_ref()
             .map_or(trait_name, |(part_trait, _)| part_trait);
-        dispatch.push_str(&format!(
+        dispatch.push_str(&under_wire_name(format!(
             "/// What [`{trait_name}::{name}`] is told. Each field is that hook's argument of the same name, described in the hook's doc.\n#[allow(missing_docs)]\n{wire_form}\npub struct {event_type}{generics} {{\n{fields}}}\n"
-        ));
+        )));
         let build = format!(
             "{stack_snapshots}{}let {}{event} = {event_type} {{ {} }};",
             if answered && contract == Contract::Collect {
@@ -1033,6 +1042,13 @@ pub(super) fn emit<'a>(
                 format!(
                     "{{ {isolate_snapshot} let mut {entered} = super::runtime::ListenerScope::new(); for ({receives}, {mod_entry}) in super::listening(HookId::{hook_id}) {{ if super::runtime::poisoned(HookId::{hook_id}, {mod_entry}.id) || ({event}.cancelled && !{receives}) {{ continue; }} let {mod_item} = {entered}.enter({mod_entry}, \"{name}\"); match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {mod_item}.{name}({invoke}))) {{ Ok(Flow::Cancel) => {{ {event}.cancelled = true; }} Ok(_) => {{}} Err(_unwound) => {{ {isolate_restore} super::runtime::poison(HookId::{hook_id}, {mod_entry}.id); *{o} = {event}.cancelled; return; }} }} }} }} *{o} = {event}.cancelled;",
                     o = out.unwrap()
+                ),
+            ),
+            None if mod_cancel && name == "serverbound_packet_body" => (
+                String::new(),
+                format!(
+                    "{{ let mut {entered} = super::runtime::ListenerScope::new(); for ({receives}, {mod_entry}) in super::listening(HookId::{hook_id}) {{ if ({event}.cancelled && !{receives}) || !super::packet_filter_matches({mod_entry}, packet) {{ continue; }} let {mod_item} = {entered}.enter({mod_entry}, \"{name}\"); {cancel_step} }} }} *{o} = {event}.cancelled;",
+                    o = cancel_out.unwrap()
                 ),
             ),
             None if mod_cancel => (
@@ -1416,7 +1432,7 @@ mod level { pub trait LevelAccess { fn block_state(&self,pos:crate::BlockPos)->c
         let index = directory.join("index.rs");
         std::fs::write(
             &index,
-            include_str!("../../horizon-client/src/game/modding/api_values/block_state.rs"),
+            include_str!("../../horizon-gameplay/src/api_values/block_state.rs"),
         )
         .unwrap();
         for (name, methods, success) in [
@@ -1442,7 +1458,7 @@ mod level { pub trait LevelAccess { fn block_state(&self,pos:crate::BlockPos)->c
             let proof = include_str!("../tests/fixtures/level_read.rs")
                 .replace("/* READ_IMPLS */", &methods);
             let fixture = include_str!("../tests/fixtures/hook_index.rs")
-                .replace("INDEX_PATH", index.to_str().unwrap())
+                .replace("INDEX_PATH", &index.to_str().unwrap().replace('\\', "/"))
                 .replace(
                     "pub fn run() {",
                     &format!("{proof}\npub fn original_index_proof() {{"),
@@ -1495,7 +1511,7 @@ mod level { pub trait LevelAccess { fn block_state(&self,pos:crate::BlockPos)->c
         let directory = root.join("target/hook-index-proof");
         std::fs::create_dir_all(&directory).unwrap();
         let production = std::fs::read_to_string(
-            root.join("crates/horizon-client/src/game/modding/api_values/block_state.rs"),
+            root.join("crates/horizon-gameplay/src/api_values/block_state.rs"),
         )
         .unwrap();
         let fixture = include_str!("../tests/fixtures/hook_index.rs");
@@ -1517,7 +1533,7 @@ mod level { pub trait LevelAccess { fn block_state(&self,pos:crate::BlockPos)->c
             let source = directory.join(format!("{name}.rs"));
             std::fs::write(
                 &source,
-                fixture.replace("INDEX_PATH", index.to_str().unwrap()),
+                fixture.replace("INDEX_PATH", &index.to_str().unwrap().replace('\\', "/")),
             )
             .unwrap();
             let binary = directory.join(name);
@@ -1606,9 +1622,9 @@ mod level { pub trait LevelAccess { fn block_state(&self,pos:crate::BlockPos)->c
             &index,
             // Count actual scalar crossings as well as collection conversions. The
             // routing helper itself must not trigger this conversion observer.
-            include_str!("../../horizon-client/src/game/modding/api_values/block_state.rs").replace(
-                "pub(crate) fn to_api(&self, state: BlockStateId) -> Result<BlockState, BlockStateError> {",
-                "pub(crate) fn to_api(&self, state: BlockStateId) -> Result<BlockState, BlockStateError> { crate::CONVERSIONS.fetch_add(1, crate::Ordering::Relaxed);",
+            include_str!("../../horizon-gameplay/src/api_values/block_state.rs").replace(
+                "pub fn to_api(&self, state: BlockStateId) -> Result<BlockState, BlockStateError> {",
+                "pub fn to_api(&self, state: BlockStateId) -> Result<BlockState, BlockStateError> { crate::CONVERSIONS.fetch_add(1, crate::Ordering::Relaxed);",
             ),
         )
         .unwrap();
@@ -1622,7 +1638,7 @@ mod level { pub trait LevelAccess { fn block_state(&self,pos:crate::BlockPos)->c
             let source = directory.join(format!("{name}.rs"));
             let binary = directory.join(name);
             let mut fixture = include_str!("../tests/fixtures/block_routing.rs")
-                .replace("INDEX_PATH", index.to_str().unwrap())
+                .replace("INDEX_PATH", &index.to_str().unwrap().replace('\\', "/"))
                 .replace("FIRE_BODY", &body);
             if name == "global_listener" {
                 fixture = fixture.replace("fn main()", "fn routing_main()");
@@ -2263,7 +2279,7 @@ fn main() {{ generated::dispatch_setting_changed(&mut (), "a", "toggle"); assert
 mod mod_api {{
     #[derive(Clone, Copy, Debug, PartialEq)] pub enum SettingValue {{ Toggle(bool), Choice(usize), Range(f64), Color(u32) }}
     pub struct Spec;
-    impl Spec {{ pub fn store(&self, value: SettingValue) -> Option<String> {{ match value {{ SettingValue::Toggle(v) => Some(v.to_string()), _ => None }} }} pub fn read(&self, raw: Option<&str>) -> SettingValue {{ SettingValue::Toggle(raw == Some("true")) }} }}
+    impl Spec {{ pub fn store(&self, value: SettingValue) -> Option<String> {{ match value {{ SettingValue::Toggle(v) => Some(v.to_string()), _ => None }} }} pub fn read(&self, raw: Option<&str>) -> SettingValue {{ SettingValue::Toggle(raw == Some("true")) }} pub fn read_text(&self, _: Option<&str>) -> Option<String> {{ None }} pub fn read_text_list(&self, _: Option<&str>) -> Option<Vec<String>> {{ None }} pub fn store_texts(&self, _: &[String]) -> Option<String> {{ None }} }}
     pub mod content {{ pub mod crash {{ pub fn current_native_mod() -> Option<&'static str> {{ Some("a") }} }} }}
     pub mod __private {{ pub fn setting(owner: &str, key: &str) -> Option<super::Spec> {{ (owner == "a" && key == "toggle").then_some(super::Spec) }} }}
 }}
@@ -2279,7 +2295,7 @@ pub(super) fn typed(dir: &Path, key: &str) -> Option<mod_api::SettingValue> {{ r
 use std::{{fs, path::PathBuf, cell::RefCell, collections::BTreeMap}};
 struct Context;
 impl Context {{ fn setting(&self, _: &str, _: &str) -> Option<String> {{ Some("loaded".into()) }} }}
-enum NativeSettingValue {{ Toggle(bool), Choice {{ index: usize }}, Range {{ value: f64 }}, Color(u32) }}
+enum NativeSettingValue {{ Toggle(bool), Choice {{ index: usize }}, Range {{ value: f64 }}, Color(u32), Text {{ value: String }}, TextList {{ values: Vec<String> }} }}
 struct Setting {{ key: String, value: NativeSettingValue }}
 struct Page {{ settings: Vec<Setting> }}
 struct Row {{ id: String, native: Option<Page> }}

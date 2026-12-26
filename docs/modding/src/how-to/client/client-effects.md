@@ -117,6 +117,10 @@ A new call replaces the current muffle; `ticks` of 0 ends it immediately. The ef
 
 Play the accompanying sound through `ClientHost::play_local_sound` with a `SoundPlay`.
 
+For interface sounds, `SoundPlay::ui(id)` plays at the listener without distance attenuation, at volume and
+pitch `1.0`. To match an ordinary vanilla button click, use
+`SoundPlay::ui("minecraft:ui.button.click").with_volume(0.25)`.
+
 ## Per-sound filters and shared reverbs
 
 `SoundPlay::effects` (`SoundEffects`, defaulting to `SoundEffects::NONE`) lets a client mod shape an individual sound's gain, direct filtering, and sends to three shared reverb buses. Set it through `SoundPlay::with_effects` (for `play_local_sound`) or by editing `sound.effects` in `Hooks::play_sound`.
@@ -236,6 +240,60 @@ block destroyed, with `data` the block state id; 2002 splash and 2007 instant-ef
 events in single player (the integrated server sends them like any server) and on a remote server; global
 events (the end portal opening) and block events (a chest lid's open count) are not covered. NeoForge has no
 counterpart.
+
+## Fading or hiding the camera overlays
+
+`camera_overlay_pre` is asked before each overlay `Hud.extractCameraOverlays` draws: `Vignette`, `Equipment` (a worn
+item's `camera_overlay`, such as the carved pumpkin's blur), `PowderSnow`, `Portal` and `Spyglass`. `texture` says what
+it draws. Change `alpha` (0 to 1) to fade it, or cancel the hook to leave it out. To draw your own in its place, use a
+HUD layer registered below `minecraft:crosshair`. The block, water and fire overlays are
+`extract_block_screen_effect`'s, and the nausea swirl is `nausea_distortion_pre`'s.
+
+## Fading or cancelling Nausea's spin and swirl
+
+`nausea_distortion_pre` is asked about `NauseaDistortion::Spin` (the level turning and stretching) and
+`NauseaDistortion::Overlay` (the green swirl, at Distortion Effects below 100% and with no portal overlay showing).
+Lower `strength` (0 to 1) to fade a part, or cancel the hook to leave it out. The player's options and the status effect
+stay, and a nether portal still spins the view as strongly as the portal is.
+
+## Drawing a different block
+
+`ClientHost::client_set_block(pos, state)` draws `state` where the server has another block, for this
+client only (a ghost block), and `client_reset_block(pos)` draws the server's block again. Only the
+picture changes:
+
+| Shows the ghost | Keeps the server's block |
+| --- | --- |
+| The terrain, with its neighbours' culled faces, ambient occlusion and connected textures, in every renderer (shader packs, their shadows and ray tracing too) | Collision, movement, raycasts, the crosshair and the block outline |
+| The model a chest, sign, bed, banner or head draws, without data: closed, blank, plain | Block reads by mods, predicted places and breaks, block entities and what they draw beside their block (a campfire's food, a beacon's beam) |
+| What is hidden behind blocks: caves, entities and particles | The world's light, rain, maps, far terrain and the terrain kept on disk |
+| | Particles, sounds, breaking cracks, entity shadows and the view from inside a block |
+
+A ghost changes nothing about the world's light: a ghost torch lights no blocks, though a shader pack or
+ray tracing that finds its own light sources finds it. One that lets light through where the server's
+block does not (air over stone) is drawn with the light around the hole falling in, so the faces it
+uncovers are not black.
+
+The server has the last word: its next update at the position ends the ghost, even one that repeats the
+block or a piston it moves there, and so do the player's own place or break there, the column being sent again or unloaded, and a
+login, respawn or change of level. Set it again from `client_block_changed` or `client_chunk_load` to
+keep it. Both calls return `false` when nothing was done: `client_set_block` without a server
+connection, for a position that is not loaded or a state the client does not know, `client_reset_block`
+where there is no ghost.
+
+## Skipping or changing the totem animation
+
+`item_activation` is asked once before the item activation animation starts: the item that flies up to the screen
+when a totem of undying saves the player (`GameRenderer.displayItemActivation`). `event.stack` is the item the game
+would show; change it to show another one, or cancel the hook to skip the animation. The totem's particles, sound and
+rumble still happen. `ClientHost::show_item_activation(stack)` plays the animation with any item, as Java mods do with
+`GameRenderer.displayItemActivation`; that call is not asked through `item_activation`.
+
+```rust,ignore
+fn item_activation(&self, _: &dyn ClientHost, event: &mut ItemActivationEvent<'_>) -> Flow {
+    Flow::Cancel // no totem animation
+}
+```
 
 ## Pausing and stopping sounds by source
 

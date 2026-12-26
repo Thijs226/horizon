@@ -315,7 +315,7 @@ impl Menu {
             }
             return self.on_take(env, index, stack);
         }
-        let left = if self.slots[index].role == super::Role::CraftResult {
+        let left = if matches!(role, super::Role::CraftResult | super::Role::ModResult) {
             stack.count
         } else {
             0
@@ -426,6 +426,17 @@ impl Menu {
             return PostPlace::Nothing;
         };
         if placement.impossible() {
+            return PostPlace::Nothing;
+        }
+        // A recipe that does not fit the open grid (a 3x3 recipe in the
+        // inventory's 2x2) is refused outright, as the recipe book refuses
+        // to show it (`Entry::fits`). Otherwise it would fill only the slots
+        // it can and leave the grid wrong.
+        if placement.ingredients.len() > grid.inputs.len()
+            || placement
+                .shaped
+                .is_some_and(|(w, h)| w > grid.width || h > grid.height)
+        {
             return PostPlace::Nothing;
         }
         if !allow_drop && !self.test_clear_grid(env, &grid) {

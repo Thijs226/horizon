@@ -329,6 +329,9 @@ struct Store {
     /// Ignored when no other instances exist, so the launcher always has at least one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     default_hidden: bool,
+    /// Seconds played in instances that are gone, so the total doesn't go down ([`total_played`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    gone_secs: u64,
 }
 
 impl Store {
@@ -374,9 +377,25 @@ impl Store {
 
     fn forget_missing(&mut self, own: &[String]) -> bool {
         let before = self.instances.len();
-        self.instances
-            .retain(|id, _| id == DEFAULT || id.contains(':') || own.contains(id));
+        let mut gone = 0u64;
+        self.instances.retain(|id, meta| {
+            let kept = id == DEFAULT || id.contains(':') || own.contains(id);
+            if !kept {
+                gone = gone.saturating_add(meta.played_secs);
+            }
+            kept
+        });
+        self.gone_secs = self.gone_secs.saturating_add(gone);
         self.instances.len() != before
+    }
+
+    /// Drops the choices of an instance that is gone; its play time stays in the total.
+    fn forget(&mut self, id: &str) -> bool {
+        let Some(meta) = self.instances.remove(id) else {
+            return false;
+        };
+        self.gone_secs = self.gone_secs.saturating_add(meta.played_secs);
+        true
     }
 
     fn save(&self, data: &Path) -> Result<(), String> {
@@ -385,10 +404,13 @@ impl Store {
         let write = || -> std::io::Result<()> {
             let mut pending = tempfile::NamedTempFile::new_in(data)?;
             pending.write_all(&serde_json::to_vec_pretty(self).unwrap())?;
+            // On disk before what follows it, such as the mods of the build an instance moves to.
+            pending.as_file().sync_all()?;
             pending.persist(data.join(FILE))?;
             Ok(())
         };
-        write().map_err(|e| format!("{FILE}: {e}"))
+        write().map_err(|e| format!("{FILE}: {e}"))?;
+        crate::data_location::sync_dir(data).map_err(|e| format!("{FILE}: {e}"))
     }
 }
 
@@ -432,10 +454,9 @@ impl Instance {
     fn horizon(&self) -> Result<(), String> {
         match &self.java {
             None => Ok(()),
-            Some(java) => Err(format!(
-                "{} plays Minecraft {} (Java Edition), not Horizon: Play starts it, without a \
-                 Horizon version.",
-                self.name, java.minecraft
+            Some(java) => Err(crate::i18n::trf(
+                "Horizon options require a Horizon instance. {name} plays Minecraft {version} (Java Edition).",
+                &[("name", &self.name), ("version", &java.minecraft)],
             )),
         }
     }
@@ -492,7 +513,16 @@ impl Instance {
     pub fn resolve_version(&self, requested: Option<&str>) -> Result<String, String> {
         self.horizon()?;
         if let Some(tag) = requested {
-            return backend::resolve_version(Some(tag));
+            let tag = backend::resolve_version(Some(tag))?;
+            if crate::native_mods::checked_about(&tag)?.is_some()
+                && !crate::native_status::build_still_enabled(&self.home, &tag)
+            {
+                return Err(crate::i18n::trf(
+                    "Native build {version} contains a missing or disabled mod. Rebuild it before playing.",
+                    &[("version", &tag)],
+                ));
+            }
+            return Ok(tag);
         }
         let installed = backend::installed();
         if let Some(pinned) = self.missing_pin(&installed) {
@@ -505,16 +535,17 @@ impl Instance {
         let mut tag = self
             .installed_version(&installed, settings.selected.as_deref())
             .ok_or_else(backend::no_version_installed)?;
-        // No native mod turned on any more: the resolved native build still contains the
-        // mods deleted or turned off since it was made, and there is no build to make of
-        // nothing, so play the base it was built from instead.
-        while let Some(base) = crate::native_mods::about(&tag).map(|about| about.base) {
-            if !crate::native_status::enabled(&self.home).is_empty() {
+        // A missing or disabled project still has executable hooks in its old build.
+        while let Some(base) = crate::native_mods::checked_about(&tag)?.map(|about| about.base) {
+            if crate::native_status::build_still_enabled(&self.home, &tag) {
                 break;
             }
             let next = crate::native_status::unmodded_base(&tag, Some(&base), &installed);
             if next == tag {
-                break;
+                return Err(crate::i18n::trf(
+                    "{version} is not installed",
+                    &[("version", &base)],
+                ));
             }
             tag = next.to_owned();
         }
@@ -1403,7 +1434,7 @@ fn delete_in(
     }
     trash(&instance.work)
         .map_err(|e| format!("{} could not go to the Trash: {e}", instance.name))?;
-    let mut dirty = store.instances.remove(&instance.id).is_some();
+    let mut dirty = store.forget(&instance.id);
     if remaining_count == 0 && store.default_hidden {
         store.default_hidden = false;
         dirty = true;
@@ -1592,7 +1623,7 @@ fn use_version_in(
 }
 
 /// Instances' pins and resolved builds that must survive cleanup. A failed read must veto removal.
-fn used_versions(
+pub(crate) fn used_versions(
     installed: &[String],
     settings: &backend::Settings,
 ) -> Result<impl Iterator<Item = (String, String)>, String> {
@@ -2043,7 +2074,7 @@ pub fn edit(query: &str, change: impl FnOnce(&mut Meta)) -> Result<Instance, Str
 /// [`edit`] for the instance with exactly this id ([`find_id`]).
 pub fn edit_id(id: &str, change: impl FnOnce(&mut Meta)) -> Result<Instance, String> {
     let (game_home, data) = (backend::game_home(), backend::data_dir());
-    edit_checked_in(&game_home, &data, id, position_of_id, |meta| {
+    edit_checked_in(&game_home, &data, id, position_of_id, |_, meta| {
         change(meta);
         Ok(())
     })
@@ -2055,22 +2086,25 @@ fn edit_in(
     query: &str,
     change: impl FnOnce(&mut Meta),
 ) -> Result<Instance, String> {
-    edit_checked_in(game_home, data, query, position_in, |meta| {
+    edit_checked_in(game_home, data, query, position_in, |_, meta| {
         change(meta);
         Ok(())
     })
 }
 
-/// Sets a CLI instance pin, validating the requested install under the same lock as deletion.
+/// Sets a CLI instance pin, checking the instance's edition and the install under the store lock.
 pub fn pin_installed_version(query: &str, pin: Option<&str>) -> Result<Instance, String> {
     edit_checked_in(
         &backend::game_home(),
         &backend::data_dir(),
         query,
         position_in,
-        |meta| {
+        |instance, meta| {
             meta.version = pin
-                .map(|tag| backend::resolve_version(Some(tag)))
+                .map(|tag| {
+                    instance.horizon()?;
+                    backend::resolve_version(Some(tag))
+                })
                 .transpose()?;
             Ok(())
         },
@@ -2085,7 +2119,10 @@ pub(crate) fn hold_followers(tag: &str, keep: impl Fn(&Instance) -> bool) -> Res
     let settings = backend::Settings::load_checked()?;
     let installed = backend::installed_checked()?;
     let mut store = Store::load(&data)?;
+    // A removed default counts too: it would come back on the new build.
+    let hidden = std::mem::take(&mut store.default_hidden);
     let all = list_checked_with_store(&backend::game_home(), &mut store)?;
+    store.default_hidden = hidden;
     let selected = settings.selected.as_deref();
     let held: Vec<(String, String)> = all
         .iter()
@@ -2128,7 +2165,7 @@ pub fn edit_installation(
         &backend::data_dir(),
         id,
         position_of_id,
-        |meta| {
+        |_, meta| {
             let before = meta.version.clone();
             change(meta);
             if meta.version != before {
@@ -2156,7 +2193,7 @@ fn edit_checked_in(
     data: &Path,
     query: &str,
     position: impl Fn(&[Instance], &str) -> Result<usize, String>,
-    change: impl FnOnce(&mut Meta) -> Result<(), String>,
+    change: impl FnOnce(&Instance, &mut Meta) -> Result<(), String>,
 ) -> Result<Instance, String> {
     let _lock = lock_store(data)?;
     let mut store = Store::load(data)?;
@@ -2167,9 +2204,12 @@ fn edit_checked_in(
     let removed = removed_name(&store).map(String::from);
     let meta = store.instances.entry(instance.id.clone()).or_default();
     let before = (meta.version.clone(), meta.channel.unwrap_or_default());
-    change(meta)?;
-    // Choosing what it plays ends a hold on what it played.
-    if (&meta.version, meta.channel.unwrap_or_default()) != (&before.0, before.1) {
+    let held = meta.held.on.clone();
+    change(&instance, meta)?;
+    // Choosing what it plays ends a hold on what it played, unless the change sets its own.
+    if (&meta.version, meta.channel.unwrap_or_default()) != (&before.0, before.1)
+        && meta.held.on == held
+    {
         meta.held.on = None;
     }
     meta.name = meta.name.take().map(|n| n.trim().to_string());
@@ -2222,6 +2262,17 @@ fn record_play_in(
     meta.played_secs = meta.played_secs.saturating_add(played.as_secs());
     meta.last_played = ended.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs());
     store.save(data)
+}
+
+/// How long every instance was played together, with those removed since.
+pub fn total_played() -> Duration {
+    total_played_in(&backend::data_dir())
+}
+
+fn total_played_in(data: &Path) -> Duration {
+    let store = Store::load(data).unwrap_or_default();
+    let played = store.instances.values().map(|meta| meta.played_secs);
+    Duration::from_secs(played.fold(store.gone_secs, u64::saturating_add))
 }
 
 /// "12 min", "3 h 05 min", "140 h": the play time as players read it.

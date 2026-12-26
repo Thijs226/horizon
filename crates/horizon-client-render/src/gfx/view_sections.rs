@@ -43,6 +43,10 @@ impl Default for Sections {
 }
 
 impl Sections {
+    /// Whether a world view is asked for.
+    pub(super) fn any_view(&self) -> bool {
+        !self.views.views().is_empty()
+    }
     /// The views mods ask for (`native_render::world_views`) that a device whose textures are at
     /// most `max_side` pixels a side draws, the views seen in a view before it; none, and no
     /// call, while no mod listens.
@@ -113,7 +117,7 @@ impl Sections {
             for (i, v) in visible.iter().enumerate().rev() {
                 let s = resident.get(v.slot);
                 if s.translucent > 0 {
-                    let (page, first) = s.translucent_at;
+                    let (page, first) = (s.translucent_at.0, s.translucent_base());
                     let (index_page, index_start) = match s.sorted_indices {
                         Some((p, off)) => (p, off as u32),
                         None if s.translucent <= index_quads => {
@@ -122,7 +126,7 @@ impl Sections {
                         None => continue,
                     };
                     let i = instance + i as u32;
-                    draws.push([s.translucent * 6, 1, index_start, first as u32, i]);
+                    draws.push([s.translucent * 6, 1, index_start, first, i]);
                     pages.push((page, Some(index_page)));
                 }
             }

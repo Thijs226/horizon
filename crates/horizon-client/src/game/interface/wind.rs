@@ -2,6 +2,7 @@
 //! breezes shoot, and the burst they make (`ServerExplosion` with
 //! `TRIGGER_BLOCK`: no damage, only knockback and the blocks that react).
 use super::Game;
+use super::dragon::{CRYSTAL_IDS, Crystal};
 use super::entity::{Blast, Entity as _, finite_velocity_add, for_each_entity_mut};
 use horizon_client::advancements::EntityView;
 use horizon_client::chunk::LevelShape;
@@ -63,30 +64,50 @@ fn exposure_region(center: [f64; 3], radius: f32) -> impl Iterator<Item = [i32; 
 }
 
 /// The wind charges that met a boat or a minecart in a tick's projectile pass,
-/// as they were before it: one whose vehicle an earlier charge of the tick
-/// breaks ticks again without it (`Game::broken_vehicle_retick`).
+/// and the pearls that met an End crystal, as they were before it: one whose
+/// target an earlier hit of the tick breaks ticks again without it
+/// (`Game::broken_vehicle_retick`).
 pub(super) struct VehicleWinds {
     vehicles: Vec<u32>,
     before: Vec<Projectile>,
+    /// Each projectile that met a crystal, and that crystal's own id: the
+    /// hit names its slot, which moves when an earlier hit destroys one.
+    crystals: Vec<(u32, u32)>,
 }
 impl VehicleWinds {
     /// `p` before its tick, when it may come to need a second one.
-    pub(super) fn before(&self, p: &Projectile) -> Option<Projectile> {
+    pub(super) fn before(&self, p: &Projectile, crystals: &[Crystal]) -> Option<Projectile> {
         let wind = matches!(
             p.kind,
             ProjectileKind::WindCharge | ProjectileKind::BreezeWindCharge
         );
-        (wind && p.guest.is_none() && !self.vehicles.is_empty()).then(|| p.clone())
+        let pearl = matches!(p.kind, ProjectileKind::EnderPearl);
+        (wind && p.guest.is_none() && !self.vehicles.is_empty() || pearl && !crystals.is_empty())
+            .then(|| p.clone())
     }
-    /// Keeps `before` when the tick's `hit` is a boat or a minecart.
-    pub(super) fn met(&mut self, before: Option<Projectile>, hit: Hit) {
-        if let Hit::Entity {
+    /// Keeps `before` when the `hit` of `projectile`'s tick is a boat, a
+    /// minecart or a crystal.
+    pub(super) fn met(
+        &mut self,
+        projectile: u32,
+        before: Option<Projectile>,
+        hit: Hit,
+        crystals: &[Crystal],
+    ) {
+        let Hit::Entity {
             who: Who::Mob(id), ..
         } = hit
-            && self.vehicles.contains(&id)
-            && let Some(before) = before
-        {
-            self.before.push(before);
+        else {
+            return;
+        };
+        let crystal = id
+            .checked_sub(CRYSTAL_IDS)
+            .and_then(|slot| crystals.get(slot as usize));
+        if let Some(crystal) = crystal {
+            self.crystals.push((projectile, crystal.id));
+        }
+        if crystal.is_some() || self.vehicles.contains(&id) {
+            self.before.extend(before);
         }
     }
 }
@@ -248,24 +269,26 @@ pub(super) fn reverse(p: &mut Projectile) {
 pub(super) fn above_the_top(shape: LevelShape, y: f64) -> bool {
     y >= f64::from(shape.max_y() + 30)
 }
-/// Whether a block reacts to a wind charge's burst by being used.
-fn triggers(name: &str) -> bool {
-    let n = name.trim_start_matches("minecraft:");
-    // Doors and trapdoors open unless iron; gates, buttons, levers and bells react.
-    (n.ends_with("_door") || n.ends_with("_trapdoor")) && !n.starts_with("iron_")
-        || n.ends_with("_fence_gate")
-        || n.ends_with("_button")
-        || n == "lever"
-        || n == "bell"
+/// Whether a block reacts to a wind charge's burst by being used. The rule is
+/// the engine's (`horizon_world::level::flip`): the block's class and, for a
+/// door or trapdoor, its `BlockSetType` flags — never the id.
+fn triggers(data: &horizon_world::level::data::BlockData) -> bool {
+    horizon_world::level::flip::flips_by_wind_charge(data)
+}
+
+/// The blocks a player's hand flips, which a guest's client predicts: the same
+/// classes [`triggers`] walks, asking the hand's flag instead of the burst's.
+pub(in crate::game) fn hand_operated(data: &horizon_world::level::data::BlockData) -> bool {
+    horizon_world::level::flip::flips_by_hand(data)
 }
 impl Game<'_> {
     /// `Player.itemAttackInteraction` applies trigger-only held-item effects
     /// after an EnderDragonPart is successfully hit.
-    pub(super) fn post_attack_dragon_burst(&mut self) {
+    pub(super) fn post_attack_dragon_burst(&mut self, dragon_id: u32) {
         if let Some(held) = self.held().cloned() {
             let origin = self
                 .dragon
-                .as_ref()
+                .get(dragon_id)
                 .map(|d| [d.position.x, d.position.y, d.position.z]);
             self.post_attack_bursts(
                 &held,
@@ -281,6 +304,17 @@ impl Game<'_> {
     /// as Wind Burst. The dragon is not in the normal entity lists, but its
     /// body still receives the blast impulse (without taking damage).
     pub(super) fn wind_burst_knockback(
+        &mut self,
+        center: [f64; 3],
+        radius: f32,
+        multiplier: f32,
+        blocks: &[[i32; 3]],
+    ) {
+        self.each_dragon(None, |game, _| {
+            game.wind_burst_dragon(center, radius, multiplier, blocks)
+        });
+    }
+    fn wind_burst_dragon(
         &mut self,
         center: [f64; 3],
         radius: f32,
@@ -370,7 +404,10 @@ impl Game<'_> {
         };
         // The charge owner is the indirect source of the explosion.
         let owner = match p.owner {
-            Some(Who::Player) => Some(self.own_entity_id() as u32),
+            Some(Who::Player) => self.combat.enchantment_projectile_attacker.or_else(|| {
+                self.player_entity_id_by_connection(p.guest)
+                    .map(|id| id as u32)
+            }),
             Some(Who::Mob(id)) => self.mobs.iter().any(|m| m.id == id).then_some(id),
             None => None,
         };
@@ -403,6 +440,7 @@ impl Game<'_> {
                 .chain(self.carts.iter().map(|c| c.id))
                 .collect(),
             before: Vec::new(),
+            crystals: Vec::new(),
         }
     }
     /// The hit to resolve for `p`. Vanilla ticks its entities one after the
@@ -411,19 +449,30 @@ impl Game<'_> {
     /// it flies on to the next one in its way, or past. Here the tick's hits
     /// were all found first, so such a charge (`winds` holds it as it was
     /// before the tick) ticks again now, without the broken vehicle. None: it
-    /// met nothing this time and flies on.
+    /// met nothing this time and flies on. A pearl and an End crystal are the
+    /// same; any other projectile on a crystal that is gone hits nothing there.
     pub(super) fn broken_vehicle_retick(
         &mut self,
         p: Projectile,
-        hit: Hit,
+        mut hit: Hit,
         winds: &mut VehicleWinds,
     ) -> Option<(Projectile, Hit)> {
         let Hit::Entity {
-            who: Who::Mob(id), ..
+            who: Who::Mob(id),
+            at,
         } = hit
         else {
             return Some((p, hit));
         };
+        if let Some(&(_, crystal)) = winds.crystals.iter().find(|(met, _)| *met == p.id) {
+            let slot = self.crystals.iter().position(|c| c.id == crystal);
+            // A slot no crystal has: `hit_special` refuses it.
+            let who = Who::Mob(slot.map_or(u32::MAX, |slot| CRYSTAL_IDS + slot as u32));
+            hit = Hit::Entity { who, at };
+            if slot.is_some() {
+                return Some((p, hit));
+            }
+        }
         let Some(k) = winds.before.iter().position(|w| w.id == p.id) else {
             return Some((p, hit));
         };
@@ -449,7 +498,10 @@ impl Game<'_> {
         again.take_shoot_event();
         again.bubble_surfaces.clear();
         // AbstractWindCharge.tick: above the world's top it bursts.
-        if keep && above_the_top(self.world.shape, again.position.y) {
+        if keep
+            && !matches!(again.kind, ProjectileKind::EnderPearl)
+            && above_the_top(self.world.shape, again.position.y)
+        {
             keep = false;
             hit = Hit::Block {
                 pos: [0; 3],
@@ -476,16 +528,14 @@ impl Game<'_> {
             }
             // An ender dragon part takes the point of damage too; a crystal is
             // not hit (`AbstractWindCharge.canHitEntity`).
-            Who::Mob(id) if id >= super::dragon::SPECIAL => {
-                if id < super::dragon::SPECIAL + 8 {
-                    self.hit_special(
-                        id,
-                        1.0,
-                        p.owner == Some(Who::Player),
-                        horizon_client::mobs::DamageKind::WindCharge,
-                        Some(p),
-                    );
-                }
+            Who::Mob(id) if self.hit_dragon_part(id).is_some() => {
+                self.hit_special(
+                    id,
+                    1.0,
+                    p.owner == Some(Who::Player),
+                    horizon_client::mobs::DamageKind::WindCharge,
+                    Some(p),
+                );
             }
             // A boat or a minecart (`VehicleEntity.hurtServer`): the point of
             // damage shakes it, and the fifth one in a row breaks it.
@@ -873,7 +923,7 @@ impl Game<'_> {
         );
         let power = (1.0 - dist) * f64::from(exposure) * f64::from(multiplier) * (1.0 - resistance);
         let l = (eye[0] * eye[0] + eye[1] * eye[1] + eye[2] * eye[2]).sqrt();
-        let mut push = if l < 1.0e-5 {
+        let mut push = if flying || l < 1.0e-5 {
             [0.0; 3]
         } else {
             eye.map(|d| d / l * power)
@@ -1059,8 +1109,9 @@ impl Game<'_> {
     /// `BlockBehaviour.onExplosionHit` for `TRIGGER_BLOCK`: doors, gates,
     /// buttons, levers and bells react as if used; candles go out.
     fn wind_trigger_block(&mut self, pos: [i32; 3]) -> Result<()> {
+        use horizon_world::level::classes::Class;
         let state = self.world.block(pos[0], pos[1], pos[2]);
-        let name = self.res.facts().get(state).name.clone();
+        let data = self.res.behaviours().data(state);
         let prop = |game: &Self, key: &str| {
             game.pack
                 .assets
@@ -1068,7 +1119,7 @@ impl Game<'_> {
                 .state(state)
                 .and_then(|s| s.properties.get(key).cloned())
         };
-        if name.ends_with("candle") || name.ends_with("candle_cake") {
+        if data.is(Class::AbstractCandle) {
             // AbstractCandleBlock.onExplosionHit: extinguish(null, ...), the
             // candle's own sound and a block-change game event; on this
             // client's own turn the wick smoke is drawn too, as the candle
@@ -1082,13 +1133,13 @@ impl Game<'_> {
             self.process_level_events()?;
             return Ok(());
         }
-        if !triggers(&name) {
+        if !triggers(data) {
             return Ok(());
         }
         // BellBlock.onExplosionHit: attemptToRing with no direction, so the bell
         // rings toward its facing, not the face the burst came from,
         // powered or not.
-        if &*name == "minecraft:bell" {
+        if data.is(Class::Bell) {
             self.with_level(|b, level, ticks| {
                 b.bell_attempt_to_ring(level, ticks, BlockPos::new(pos[0], pos[1], pos[2]))
             });
@@ -1097,15 +1148,15 @@ impl Game<'_> {
         }
         // Doors react in their lower half only; powered ones and pressed
         // buttons stay as they are.
-        if name.ends_with("_door") && prop(self, "half").as_deref() != Some("lower") {
+        if data.is(Class::Door) && prop(self, "half").as_deref() != Some("lower") {
             return Ok(());
         }
-        if prop(self, "powered").as_deref() == Some("true") && &*name != "minecraft:lever" {
+        if prop(self, "powered").as_deref() == Some("true") && !data.is(Class::Lever) {
             return Ok(());
         }
         // FenceGateBlock.onExplosionHit toggles the gate without turning it
         // towards anyone, as a click would.
-        if name.ends_with("_fence_gate") {
+        if data.is(Class::FenceGate) {
             self.with_level(|b, level, ticks| {
                 b.fence_gate_exploded(level, ticks, BlockPos::new(pos[0], pos[1], pos[2]))
             });
@@ -1220,17 +1271,84 @@ mod wind_dragon_tests;
 mod tests {
     use super::*;
 
+    /// The prepared vanilla data, read once: the block classes and their set
+    /// types. Panics without it (this test is `#[ignore = "daily"]`).
+    fn prepared() -> (
+        &'static horizon_world::registry::BlockRegistry,
+        &'static horizon_world::level::Behaviours,
+    ) {
+        static DATA: std::sync::OnceLock<(
+            &'static horizon_world::registry::BlockRegistry,
+            &'static horizon_world::level::Behaviours,
+        )> = std::sync::OnceLock::new();
+        *DATA.get_or_init(|| {
+            let root = std::env::var_os("HORIZON_TEST_RESOURCES")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| {
+                    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../.local/horizon-client/26.4.1")
+                });
+            assert!(
+                root.join("block-behaviours.json").exists(),
+                "missing prepared resources at {}",
+                root.display()
+            );
+            let assets = horizon_client::assets::Assets::load(&root).expect("load assets");
+            let registry = assets.registry;
+            let behaviours =
+                horizon_world::level::Behaviours::load(registry, &root).expect("load behaviours");
+            (registry, Box::leak(Box::new(behaviours)))
+        })
+    }
+
+    /// A burst's block list is the block's class: a door or trapdoor asks its
+    /// `BlockSetType.canOpenByWindCharge` (iron's is false, wood's and copper's
+    /// true) and a fence gate, button, lever or bell always reacts. Vanilla
+    /// asks the class, so a content block of one of those templates counts and
+    /// a name that only ends in `_door` does not.
     #[test]
-    fn a_burst_opens_wooden_doors_but_not_iron_ones() {
+    #[ignore = "daily"]
+    fn a_burst_acts_on_classes_and_the_set_types_wind_charge_flag() {
+        let (registry, behaviours) = prepared();
+        let triggers = |name: &str| {
+            let state = registry
+                .default_state(name)
+                .unwrap_or_else(|| panic!("{name}"));
+            super::triggers(behaviours.data(state))
+        };
         assert!(triggers("minecraft:oak_door"));
         assert!(triggers("minecraft:copper_trapdoor"));
         assert!(!triggers("minecraft:iron_door"));
         assert!(!triggers("minecraft:iron_trapdoor"));
-        assert!(triggers("minecraft:lever"));
+        assert!(triggers("minecraft:oak_fence_gate"));
         assert!(triggers("minecraft:stone_button"));
+        assert!(triggers("minecraft:lever"));
         assert!(triggers("minecraft:bell"));
         assert!(!triggers("minecraft:stone"));
+        // The flag itself: the same list by hand asks `canOpenByHand`.
+        assert!(super::hand_operated(
+            behaviours.data(registry.default_state("minecraft:oak_door").unwrap())
+        ));
+        assert!(!super::hand_operated(
+            behaviours.data(registry.default_state("minecraft:iron_door").unwrap())
+        ));
+        for name in [
+            "minecraft:cauldron",
+            "minecraft:water_cauldron",
+            "minecraft:lava_cauldron",
+            "minecraft:powder_snow_cauldron",
+        ] {
+            assert!(super::hand_operated(
+                behaviours.data(registry.default_state(name).unwrap())
+            ));
+        }
+        // A cauldron is no burst target and a bell is no hand flip.
+        assert!(!triggers("minecraft:water_cauldron"));
+        assert!(!super::hand_operated(
+            behaviours.data(registry.default_state("minecraft:bell").unwrap())
+        ));
     }
+
     /// ServerLevel ticks entities in join order: an orb, falling block or TNT that
     /// joined before the charge has moved by the time the charge bursts, so the
     /// push belongs to its next tick; one that joined after has not.

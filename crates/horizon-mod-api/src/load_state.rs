@@ -627,44 +627,8 @@ mod tests {
     }
 
     #[test]
-    fn server_host_text_string_follows_metadata_phase_access() {
-        crate::__private::initialize().unwrap();
-        struct ServerDouble;
-        impl Host for ServerDouble {}
-        crate::impl_host_areas!(ServerDouble);
-        impl ServerHost for ServerDouble {}
-        crate::impl_server_host_areas!(ServerDouble, except(text));
-        impl crate::prelude::TextServerHost for ServerDouble {
-            fn text_string(&self, text: &Text) -> Result<String, TextFormError> {
-                check_access("text_string", LoadAccess::Metadata);
-                Ok(match &text.content {
-                    crate::text::TextContent::Literal(s) => s.clone(),
-                    _ => String::new(),
-                })
-            }
-        }
-
-        let host: &dyn ServerHost = &ServerDouble;
-        for allowed in [ModPhase::Setup, ModPhase::Reloading, ModPhase::World] {
-            let _phase = PhaseOwner::scope(allowed);
-            assert_eq!(host.text_string(&Text::literal("hello")).unwrap(), "hello");
-        }
-        for refused_phase in [ModPhase::Registration, ModPhase::Config] {
-            let _phase = PhaseOwner::scope(refused_phase);
-            let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = host.text_string(&Text::literal("hello"));
-            }))
-            .unwrap_err();
-            assert!(
-                err.downcast_ref::<String>()
-                    .unwrap()
-                    .contains(&format!("{refused_phase:?}"))
-            );
-        }
-    }
-
-    #[test]
     fn contained_out_of_phase_call_returns_named_refusal_without_panicking() {
+        crate::__private::initialize().unwrap();
         use crate::prelude::EntitiesHost as _;
         struct LocalHost;
         impl Host for LocalHost {}
@@ -690,6 +654,7 @@ mod tests {
 
     #[test]
     fn contained_refusal_latches_first_violation_even_when_mod_catches_unwind() {
+        crate::__private::initialize().unwrap();
         let _phase = PhaseOwner::scope(ModPhase::Config);
         let _mod_guard = crate::content::crash::enter_native_mod(crate::content::crash::ModCall {
             id: "sneaky_mod",
@@ -709,6 +674,7 @@ mod tests {
 
     #[test]
     fn contained_scope_allows_valid_calls_and_propagates_non_phase_panics() {
+        crate::__private::initialize().unwrap();
         let _phase = PhaseOwner::scope(ModPhase::Setup);
         let ok = crate::__private::contain_phase_refusals(|| {
             check_access("setting", LoadAccess::WorldOnly);

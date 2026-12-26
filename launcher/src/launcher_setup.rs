@@ -60,6 +60,8 @@ impl Launcher {
             }
         })
         .detach();
+        let consent_error =
+            horizon_launcher::native_status::migrate_native_consents_on_disk().err();
         let mut settings = Settings::load();
         startup::after_first_frame(window, startup::cleanup_updates);
         if migration_error.is_some() {
@@ -68,6 +70,11 @@ impl Launcher {
         i18n::set(settings.language());
         if settings.minecraft_dir.is_none() {
             settings.minecraft_dir = backend::default_minecraft_dir();
+        }
+        let settings_baseline = settings.clone();
+        if consent_error.is_some() {
+            // Settled now and saved with the next change, so mods turned on later still ask.
+            horizon_launcher::native_status::migrate_native_consents(&mut settings);
         }
         // Release builds on Linux put their entry back in the applications menu when there is
         // none or it starts a program that is gone (a moved or deleted binary), never over one
@@ -115,11 +122,6 @@ impl Launcher {
             })
             .collect();
         settings.keep_installed_selection(&installed);
-        // The one-time migration from the global native permission: mods turned on now are
-        // grandfathered per-mod, so only a new or changed native mod asks again.
-        if horizon_launcher::native_status::migrate_native_consents(&mut settings) {
-            let _ = settings.save();
-        }
         // Pin the window's chrome (macOS title bar) to the choice before the theme reads
         // `window.appearance()`, so both draw the same look.
         titlebar::apply_appearance(window, settings.appearance);
@@ -185,7 +187,9 @@ impl Launcher {
             storage_visit: 0,
             storage_revoke_error: None,
             native_consent_build: None,
+            native_along: None,
             disk_for: Vec::new(),
+            disk_total: 0,
             install_error: None,
             importing_build: false,
             import_error: None,
@@ -207,6 +211,7 @@ impl Launcher {
             native_done: None,
             native_error: None,
             native_failed_mods: Vec::new(),
+            native_unreadable: Vec::new(),
             native_worlds: None,
             pending_consent: None,
             consent_error: None,
@@ -268,8 +273,9 @@ impl Launcher {
                     .map(|err| tr(&err).to_string())
             }),
             cert_focus: cx.focus_handle(),
+            settings_baseline,
             settings,
-            settings_save_error: migration_error,
+            settings_save_error: migration_error.or(consent_error),
             links: backend::Links::default(),
             preparing: false,
             prepare_log: VecDeque::new(),
@@ -296,6 +302,7 @@ impl Launcher {
             profile_heads: profile_heads::Heads::default(),
             auth_checked: None,
             sign_in_target: None,
+            sign_in_restart_failed: None,
             auth_busy: HashMap::new(),
             auth_next: 0,
             pending_recheck: None,
@@ -333,6 +340,7 @@ impl Launcher {
             prepare_job: None,
             download_seen: None,
             home_tab: home_tabs::HomeTab::from_env(),
+            mods_back_home: false,
             home_menu: Default::default(),
             folder_hovered: false,
             list_hover: None,
@@ -464,12 +472,21 @@ impl Launcher {
                 self.settings_save_error = Some(error);
                 return false;
             }
-            self.settings.selection_from(&Settings::load());
+            self.use_saved_selection(&Settings::load());
             self.settings.instance_versions_migrated = true;
+            self.settings_baseline.instance_versions_migrated = true;
             self.reload_instances();
         }
-        self.settings_save_error = self.settings.save().err();
+        self.settings_save_error = self
+            .settings
+            .save_changes(&mut self.settings_baseline)
+            .err();
         self.settings_save_error.is_none()
+    }
+
+    pub(crate) fn use_saved_selection(&mut self, saved: &Settings) {
+        self.settings.selection_from(saved);
+        self.settings_baseline.selection_from(saved);
     }
 
     pub(crate) fn settings_save_notice(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -725,9 +742,23 @@ impl Launcher {
                 servers_page::keep_running_through_update();
                 shut_down(cx)
             }
-            Ok(false) => self.self_update = SelfUpdate::Failed(backend::restart_with(for_minimum)),
-            Err(e) => self.self_update = SelfUpdate::Failed(e),
+            Ok(false) => {
+                let tx = self.tx.clone();
+                let failed = move |why| {
+                    let _ = tx.send(Msg::LauncherRestartFailed(why));
+                };
+                internet::restart(for_minimum, failed, cx)
+            }
+            Err(e) => self.launcher_restart_failed(e),
         }
+    }
+
+    /// Why the launcher couldn't restart: under Update, and under a sign-in that waits for it.
+    pub(crate) fn launcher_restart_failed(&mut self, why: String) {
+        if self.sign_in_needs_restart() {
+            self.sign_in_restart_failed = Some(why.clone());
+        }
+        self.self_update = SelfUpdate::Failed(why);
     }
 
     /// A launcher older than links.json's `min_launcher` installs its downloaded update and restarts

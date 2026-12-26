@@ -160,6 +160,44 @@ pub fn shown_equipment() -> mod_api::EquipmentRender {
     SHOWN_EQUIPMENT.get()
 }
 
+thread_local! {
+    /// The tint a mod's `render_living_pre` gave the model of the entity being drawn on this
+    /// thread ([`ModelTintScope`]), as `body_color` packs colours; white outside one.
+    static MODEL_TINT: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
+}
+
+/// Multiplies the body colour ([`body_color`]) of the entity being drawn by a mod's tint until it
+/// is dropped: its own model, not its armour, held items or other layers.
+#[must_use]
+pub struct ModelTintScope(u32);
+impl ModelTintScope {
+    /// Tints the entity's own model by `argb` (`0xAARRGGBB`) until the scope is dropped. An alpha
+    /// below 255 draws the model translucent, as an invisible teammate's is.
+    pub fn enter(argb: u32) -> Self {
+        let (a, r, g, b) = (
+            argb >> 24,
+            (argb >> 16) & 255,
+            (argb >> 8) & 255,
+            argb & 255,
+        );
+        Self(MODEL_TINT.replace(a << 24 | b << 16 | g << 8 | r))
+    }
+}
+impl Drop for ModelTintScope {
+    fn drop(&mut self) {
+        MODEL_TINT.set(self.0);
+    }
+}
+
+/// `ARGB.multiply` of two colours packed alike: each channel `a * b / 255`.
+fn multiply_color(a: u32, b: u32) -> u32 {
+    (0..4).fold(0, |out, i| {
+        let shift = i * 8;
+        let channel = ((a >> shift) & 255) * ((b >> shift) & 255) / 255;
+        out | channel << shift
+    })
+}
+
 struct ModelPosedContext {
     context: std::sync::Arc<horizon_world::native_load_context::LoopContext>,
     entity_id_override: Option<u32>,
@@ -907,8 +945,27 @@ pub fn body<'a>(m: &'a Mob) -> (Cow<'static, str>, Cow<'a, str>) {
         _ => (m.kind.model_name().into(), m.kind.texture.as_str().into()),
     }
 }
-/// LivingEntityRenderer.getModelTint (tropical fish base colour).
+/// LivingEntityRenderer.getModelTint (tropical fish base colour), times the tint a mod gave the
+/// model ([`ModelTintScope`]).
 pub fn body_color(m: &Mob, alpha: f32) -> u32 {
+    let color = vanilla_body_color(m, alpha);
+    match MODEL_TINT.get() {
+        u32::MAX => color,
+        tint => multiply_color(color, tint),
+    }
+}
+
+/// `forceTransparent`'s body colour: [`body_color`] at `baseColor` 654311423 (alpha 38), times the
+/// tint a mod gave the model.
+pub fn translucent_body_color(m: &Mob, alpha: f32) -> u32 {
+    let color = (vanilla_body_color(m, alpha) & 0x00FF_FFFF) | 0x2600_0000;
+    match MODEL_TINT.get() {
+        u32::MAX => color,
+        tint => multiply_color(color, tint),
+    }
+}
+
+fn vanilla_body_color(m: &Mob, alpha: f32) -> u32 {
     match m.species() {
         Species::Wolf => super::tame::tint(m, alpha),
         Species::TropicalFish => abgr(dye(m.extra.variant2 as usize)),
@@ -1512,6 +1569,25 @@ fn enderman_render_offset(m: &Mob, alpha: f32) -> glam::DVec3 {
     let z = random.next_gaussian() * d;
     glam::DVec3::new(x, 0.0, z)
 }
+/// A content type with `baby: true` copying a species with no baby model of its
+/// own (`Baby::None`, such as a creeper or skeleton) draws its template's
+/// adult model at the species' baby scale (`getAgeScale`). Natural baby models
+/// already carry their baby geometry, and sulfur cubes use `Baby::None` for
+/// their box while their renderer selects the small baby model and size, so
+/// they keep their own transform.
+fn builtin_age_scale(m: &Mob) -> f32 {
+    if m.kind.always_baby
+        && m.species() != Species::SulfurCube
+        && matches!(
+            super::species::def(m.species()).baby,
+            super::species::Baby::None
+        )
+    {
+        m.kind.baby_scale as f32
+    } else {
+        1.0
+    }
+}
 /// `base_transform` from a pose of the entity's origin (`EntityRenderDispatcher.submit`
 /// under a pose stack, as `SpawnerRenderer` draws the mob inside a spawner).
 pub fn base_transform_at(m: &Mob, alpha: f32, origin: glam::Mat4) -> glam::Mat4 {
@@ -1571,9 +1647,10 @@ pub fn base_transform_at(m: &Mob, alpha: f32, origin: glam::Mat4) -> glam::Mat4 
     // every living entity, after the sleeping offset and before
     // setupRotations, so a pose translation scales with the model but the bed
     // it lies in does not.
+    let age_scale = builtin_age_scale(m);
     let mut base = origin
         * sleep_offset
-        * glam::Mat4::from_scale(glam::Vec3::splat(m.model_scale()))
+        * glam::Mat4::from_scale(glam::Vec3::splat(m.model_scale() * age_scale))
         * pufferfish_bob(m, alpha)
         * rotation;
     if m.death_time > 0 && !super::creaking::tearing_down(m) {
@@ -1590,7 +1667,7 @@ pub fn base_transform_at(m: &Mob, alpha: f32, origin: glam::Mat4) -> glam::Mat4 
         // `setupRotations`: translate `(boundingBoxHeight + 0.1F) / scale` (the stack is
         // already scaled and `height()` is scaled, so the world lift stays `height() + 0.1`),
         // then 180 around Z. Sleeping is checked first in vanilla, so sleepers never flip.
-        let lift = (m.height() + 0.1) / m.model_scale();
+        let lift = (m.height() + 0.1) / (m.model_scale() * age_scale);
         base *= glam::Mat4::from_translation(glam::Vec3::new(0.0, lift, 0.0))
             * glam::Mat4::from_rotation_z(PI);
     }
@@ -2180,7 +2257,7 @@ pub fn render_skinned(
 /// Camera-relative item transforms for this mob's two physical hands. Fresh for each mob;
 /// an absent transform asks the item layer to use the ordinary standalone path.
 #[derive(Default)]
-pub struct HeldTransforms([Option<glam::Mat4>; 2]);
+pub struct HeldTransforms(pub(super) [Option<glam::Mat4>; 2]);
 
 impl HeldTransforms {
     pub fn get(&self, left: bool) -> Option<glam::Mat4> {
@@ -2255,9 +2332,22 @@ pub fn cape(
     uv: [f32; 4],
     light: u32,
     data: &MobData,
+    uv_of: &dyn Fn(&str) -> Option<[f32; 4]>,
     out: &mut Vec<Vertex>,
 ) {
-    let Some(model) = m.kind.layer("player#cape") else {
+    // Read the upper-body bend before holding the CEM read guard (upper_body reads it too).
+    let upper = upper_body(m, data);
+    let cem = data
+        .cem
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let custom = (!cem.is_empty())
+        .then(|| cem.layer_of("player#cape", m))
+        .flatten();
+    let Some(model) = custom
+        .map(|c| &c.model)
+        .or_else(|| m.kind.layer("player#cape"))
+    else {
         return;
     };
     let s = anim::state(m, alpha);
@@ -2284,11 +2374,35 @@ pub fn cape(
     let (z, y, x) = (now * by).to_euler(glam::EulerRot::ZYX);
     (pose[3], pose[4], pose[5]) = (x, y, z);
     // It hangs from the shoulders: a body a mod bent (`set_player_pose`) carries it on its chest.
-    if let Some(upper) = upper_body(m, data) {
+    if let Some(upper) = upper {
         *pose = anim::carried(upper, *pose);
     }
-    // RenderTypes.entitySolid with OverlayTexture.NO_OVERLAY.
-    draw(model, base, &poses, uv, 0xFFFF_FFFF, light, 0, out);
+    if let Some(animation) = custom.and_then(|c| c.animation.as_ref()) {
+        animation.run(m, &s, &mut poses);
+    }
+    fire_living_model_posed(m, alpha, "player#cape", model, &mut poses);
+    // A `.jem`'s bones with a texture of their own draw in it, as other CEM layers do.
+    let textured = if custom.is_some_and(|c| !c.borrowed) {
+        part_textures(custom, &|t| uv_of(t).map(|uv| (uv, None)))
+    } else {
+        Vec::new()
+    };
+    if textured.is_empty() {
+        // RenderTypes.entitySolid with OverlayTexture.NO_OVERLAY.
+        draw(model, base, &poses, uv, 0xFFFF_FFFF, light, 0, out);
+        return;
+    }
+    let mut layer_painters = Vec::new();
+    painters(model, &textured, &mut layer_painters);
+    let mut main = Poses::pooled();
+    only_painted_by(model, &layer_painters, None, &poses, &mut main);
+    draw(model, base, &main, uv, 0xFFFF_FFFF, light, 0, out);
+    let mut painted = Poses::pooled();
+    for (j, bone) in textured.iter().enumerate() {
+        let Some(bone_uv) = bone.uv else { continue };
+        only_painted_by(model, &layer_painters, Some(j), &poses, &mut painted);
+        draw(model, base, &painted, bone_uv, 0xFFFF_FFFF, light, 0, out);
+    }
 }
 /// The matrix (in blocks) of the upper half of `m`'s body in the body's space when a mod bent it
 /// at the waist (`set_player_pose`), for what hangs from the shoulders: the elytra's wings.
@@ -2846,7 +2960,7 @@ fn pose_layer(
     poses: &mut Poses,
 ) {
     if let Some(skin_ref) = skin
-        && let Some((table_id, keys, vals)) = skin_ref.models.cached_default_poses(part)
+        && let Some((table_id, keys, vals)) = skin_ref.models().cached_default_poses(part)
     {
         poses.reset_from_table(table_id, keys, vals);
     } else {
@@ -2995,7 +3109,7 @@ fn posed_body(
 }
 /// The humanoid parts of a body drawn with `poses`, for the mods' post hooks and layers: read from the poses the
 /// draw already made, so nothing is posed twice; fixed-size, nothing allocated.
-fn posed_parts(poses: &Poses) -> Option<mod_api::PosedParts> {
+pub fn posed_parts(poses: &Poses) -> Option<mod_api::PosedParts> {
     mod_api::PosedParts::new(|part| {
         let name = part.model_name();
         Some((poses.pose_of(name)?, !poses.is_hidden_named(name)))
@@ -3011,7 +3125,7 @@ pub fn hides_cape(m: &Mob, hidden: &mod_api::HiddenParts) -> bool {
 // Validate names against this frame's model before mutating its body poses; the cape is a
 // part of the cape layer's model (`hides_cape`), which the body's poses don't hold.
 // Return the borrowed name so a repeated refusal never allocates an error string.
-fn hide_parts<'a>(
+pub fn hide_parts<'a>(
     poses: &mut Poses,
     hidden: &'a mod_api::HiddenParts,
     has_cape: bool,
@@ -3056,7 +3170,7 @@ impl HiddenPartReports {
     }
 }
 
-fn report_unknown_hidden_part(kind: &str, name: &str) {
+pub fn report_unknown_hidden_part(kind: &str, name: &str) {
     // Shared by every renderer, including mirror views and different render threads.
     static REPORTS: std::sync::Mutex<Option<HiddenPartReports>> = std::sync::Mutex::new(None);
     let mut reports = REPORTS
@@ -3265,13 +3379,13 @@ fn render_visible_with_packs(
                 && extra.is_empty()
                 && m.species() != Species::SulfurCube
                 && (!translucent_body(m)
-                    || (skin.models.tagged && paint.is_none_or(|t| t >> 24 == 0xFF)))
+                    || (skin.models().tagged && paint.is_none_or(|t| t >> 24 == 0xFF)))
                 && energy_swirl(m, s.age).is_none()
                 && skin.supports(model)
                 && all_layers.iter().all(|layer| {
                     // With improved transparency off, a translucent layer's tag
                     // is the only difference from a plain draw.
-                    (skin.models.tagged && (eyes_layer(m, layer) || !layer.full_bright)
+                    (skin.models().tagged && (eyes_layer(m, layer) || !layer.full_bright)
                         || !layer.full_bright && !translucent_layer(m, layer))
                         && (cem.is_empty() || cem.layer_of(&layer.model, m).is_none())
                         && ((body_in_layers && layer.model == model_key)
@@ -3795,7 +3909,8 @@ pub fn render_single(
     draw(&model, base, &poses, uv, 0xFFFF_FFFF, light, overlay, out);
 }
 
-/// The transform of a named part (ModelPart.translateAndRotate down the tree).
+/// The transform of a named part (ModelPart.translateAndRotate down the tree):
+/// the first part of that name, depth first.
 pub fn part_matrix(
     part: &Part,
     parent: glam::Mat4,
@@ -3803,30 +3918,49 @@ pub fn part_matrix(
     name: &str,
     x_offset: f32,
 ) -> Option<glam::Mat4> {
-    // No matching descendant is possible in a leaf. In particular, walking to an
-    // arm needn't compose matrices for each preceding leg, sleeve and hat.
-    if part.name != name && part.children.is_empty() {
-        return None;
+    /// A part and the parts above it.
+    struct Chain<'a> {
+        part: &'a Part,
+        above: Option<&'a Chain<'a>>,
     }
-    let mut p = poses.pose(part);
-    if part.name == name {
+    // Matrices are composed only once the part is found, and only down to it:
+    // an armed crowd asks for each arm every frame.
+    fn compose(chain: &Chain, parent: glam::Mat4, poses: &Poses, x_offset: f32) -> glam::Mat4 {
+        let parent = chain
+            .above
+            .map_or(parent, |above| compose(above, parent, poses, 0.0));
+        let mut p = poses.pose(chain.part);
         p[0] += x_offset;
+        parent
+            * glam::Mat4::from_translation(glam::Vec3::new(p[0], p[1], p[2]) / 16.0)
+            * glam::Mat4::from_quat(glam::Quat::from_euler(
+                glam::EulerRot::ZYX,
+                p[5],
+                p[4],
+                p[3],
+            ))
+            * glam::Mat4::from_scale(glam::Vec3::new(p[6], p[7], p[8]))
     }
-    let m = parent
-        * glam::Mat4::from_translation(glam::Vec3::new(p[0], p[1], p[2]) / 16.0)
-        * glam::Mat4::from_quat(glam::Quat::from_euler(
-            glam::EulerRot::ZYX,
-            p[5],
-            p[4],
-            p[3],
-        ))
-        * glam::Mat4::from_scale(glam::Vec3::new(p[6], p[7], p[8]));
-    if part.name == name {
-        return Some(m);
+    fn find(
+        chain: Chain,
+        parent: glam::Mat4,
+        poses: &Poses,
+        name: &str,
+        x_offset: f32,
+    ) -> Option<glam::Mat4> {
+        if chain.part.name == name {
+            return Some(compose(&chain, parent, poses, x_offset));
+        }
+        chain.part.children.iter().find_map(|part| {
+            let below = Chain {
+                part,
+                above: Some(&chain),
+            };
+            find(below, parent, poses, name, x_offset)
+        })
     }
-    part.children
-        .iter()
-        .find_map(|c| part_matrix(c, m, poses, name, x_offset))
+    let root = Chain { part, above: None };
+    find(root, parent, poses, name, x_offset)
 }
 /// The first part named `name`, depth first.
 pub(super) fn find_part<'a>(part: &'a Part, name: &str) -> Option<&'a Part> {
@@ -4240,6 +4374,28 @@ fn empty_mob_data() -> MobData {
 mod tests {
     use super::*;
 
+    /// A mod's tint multiplies a cow's white body while its scope lasts, the see-through body of
+    /// an invisible teammate too, and leaves with the scope.
+    #[test]
+    fn a_mods_tint_multiplies_the_body_colour_while_it_is_held() {
+        let cow = Mob::new(
+            1,
+            crate::mobs::sensor_scan_tests::kind(),
+            horizon_core::geometry::Vec3::ZERO,
+            0.0,
+        );
+        assert_eq!(body_color(&cow, 0.0), 0xFFFF_FFFF);
+        assert_eq!(translucent_body_color(&cow, 0.0), 0x26FF_FFFF);
+        {
+            // ARGB a 0x80, r 0xFF, g 0x40, b 0; packed ABGR as vertices carry it.
+            let _tint = ModelTintScope::enter(0x80FF_4000);
+            assert_eq!(body_color(&cow, 0.0), 0x8000_40FF);
+            // 0x26 * 0x80 / 255 = 0x13.
+            assert_eq!(translucent_body_color(&cow, 0.0), 0x1300_40FF);
+        }
+        assert_eq!(body_color(&cow, 0.0), 0xFFFF_FFFF);
+    }
+
     #[test]
     fn unknown_hidden_parts_report_once_per_kind_and_name() {
         let mut reports = HiddenPartReports::default();
@@ -4276,6 +4432,45 @@ mod tests {
             ),
             "example:entity/zombie_villager/profession/nested/engineer"
         );
+    }
+
+    #[test]
+    fn fallback_age_scale_keeps_sulfur_cubes_and_scales_always_baby_creepers() {
+        let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
+        kind.id = "minecraft:sulfur_cube".into();
+        kind.species = Species::SulfurCube;
+        kind.baby_scale = 0.5;
+        let mut natural = crate::mobs::Mob::new(
+            1,
+            std::sync::Arc::new(kind.clone()),
+            horizon_core::geometry::Vec3::ZERO,
+            0.0,
+        );
+        natural.extra.age = -1;
+        assert!(natural.is_baby());
+        assert_eq!(builtin_age_scale(&natural), 1.0);
+        kind.always_baby = true;
+        let always = crate::mobs::Mob::new(
+            2,
+            std::sync::Arc::new(kind),
+            horizon_core::geometry::Vec3::ZERO,
+            0.0,
+        );
+        assert!(always.is_baby());
+        assert_eq!(builtin_age_scale(&always), 1.0);
+
+        let mut creeper = (*crate::mobs::sensor_scan_tests::kind()).clone();
+        creeper.id = "minecraft:creeper".into();
+        creeper.species = Species::Creeper;
+        creeper.baby_scale = 0.5;
+        creeper.always_baby = true;
+        let creeper = crate::mobs::Mob::new(
+            3,
+            std::sync::Arc::new(creeper),
+            horizon_core::geometry::Vec3::ZERO,
+            0.0,
+        );
+        assert_eq!(builtin_age_scale(&creeper), 0.5);
     }
 
     /// A zombie whose model is a humanoid built here (head with its hat, body, arms, legs: one
@@ -4705,6 +4900,8 @@ mod tests {
             water_slowdown: 0.8,
             air_speed: 0.02,
             baby_scale: 0.5,
+            always_baby: false,
+            experience_multiplier: 1.0,
             head_rot_speed: 10.0,
             max_head_x_rot: 40.0,
             max_head_y_rot: 75.0,
@@ -6423,7 +6620,7 @@ mod random_texture_tests {
 #[cfg(test)]
 mod texture_table_tests {
     use super::{VILLAGER_TYPES, body, layers};
-    use crate::mobs::{Mob, Species};
+    use crate::mobs::{Mob, Part, Species};
     use std::sync::Arc;
 
     fn mob_of_species(species: Species) -> Mob {
@@ -7044,5 +7241,58 @@ mod texture_table_tests {
             [("nautilus_armor#main", "entity/equipment/nautilus_body/gold")]
         );
         assert!(super::layers(&nautilus, 0.0, &super::WornArmor::default()).is_empty());
+    }
+
+    #[test]
+    fn a_player_cape_uses_the_cem_model_and_animation() {
+        let root = std::env::temp_dir().join(format!("horizon-cape-cem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cem_dir = root.join("assets/minecraft/optifine/cem");
+        std::fs::create_dir_all(&cem_dir).unwrap();
+        std::fs::write(
+            cem_dir.join("player_cape.jem"),
+            r#"{"models": [{"part": "cape", "id": "cape", "translate": [0, 0, 0],
+                "boxes": [{"coordinates": [0, 0, 0, 1, 1, 1], "textureOffset": [0, 0]}],
+                "animations": [{"cape.tx": "16"}]}]}"#,
+        )
+        .unwrap();
+        let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
+        kind.id = "minecraft:player".into();
+        kind.species = Species::Mannequin;
+        kind.anim = crate::mobs::Anim::Humanoid { zombie_arms: false };
+        kind.model = Arc::new(Part::parse(
+            "root",
+            &serde_json::json!({"children": {"body": {}}}),
+        ));
+        let cape = serde_json::json!({"children": {"cape": {"pose": [0.0, 0.0, 0.0], "polygons": [
+            [[0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 1.0, 0.0],
+             [1.0, 0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0, 1.0]]]}}});
+        kind.layers
+            .insert("player#cape".into(), Arc::new(Part::parse("root", &cape)));
+        let kind = Arc::new(kind);
+        let m = Mob::new(1, kind.clone(), horizon_core::geometry::Vec3::ZERO, 0.0);
+        let source = horizon_assets::resource_source::ResourceSource::directory(root.clone());
+        let types = [(kind.id.clone(), kind)].into_iter().collect();
+        let cem = crate::mobs::cem::CemModels::load(&source, &types);
+        std::fs::remove_dir_all(&root).unwrap();
+        let data = super::empty_mob_data();
+        *data.cem.write().unwrap() = Arc::new(cem);
+        let mut out = Vec::new();
+        super::cape(
+            &m,
+            0.0,
+            glam::Mat4::IDENTITY,
+            [0.0, 0.0, 1.0, 1.0],
+            0xF0_00F0,
+            &data,
+            &|_| None,
+            &mut out,
+        );
+        assert_eq!(out.len(), 24, "the jem's box replaces the vanilla quad");
+        let max_x = out.iter().map(|v| v.pos[0]).fold(f32::MIN, f32::max);
+        assert!(
+            max_x > 0.9,
+            "the cape animation moved the box: max x {max_x}"
+        );
     }
 }

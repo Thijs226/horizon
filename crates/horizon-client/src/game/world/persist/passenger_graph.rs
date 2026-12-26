@@ -15,8 +15,13 @@ impl Game<'_> {
 }
 
 pub(super) fn take_passengers(tag: &mut Tag) -> Option<Tag> {
+    take_riders(tag, "Passengers")
+}
+
+/// What `tag` has under `key`, one of the [`entity_nbt::rider_keys`].
+pub(super) fn take_riders(tag: &mut Tag, key: &str) -> Option<Tag> {
     if let Tag::Compound(c) = tag {
-        c.remove(&"Passengers".into())
+        c.remove(&key.into())
     } else {
         None
     }
@@ -94,15 +99,15 @@ impl Game<'_> {
     /// `link_loaded_passenger` made, so a slot-linked boat, cart or primed
     /// TNT rides that vehicle even before residency publishes it.
     pub(in crate::game) fn slot_passenger_vehicle(&self, id: u32) -> Option<u32> {
-        self.persist
-            .passenger_slots
-            .iter()
-            .find_map(|(&vehicle, slots)| {
-                slots
-                    .iter()
-                    .any(|slot| matches!(slot, PassengerSlot::Live(rider) if *rider == id))
-                    .then_some(vehicle)
-            })
+        self.persist.passenger_slots.vehicle(id)
+    }
+
+    /// Whether a server's boat or cart rides something: such a vehicle rides through its slot only.
+    pub(in crate::game) fn vehicle_rides(&self, id: u32) -> bool {
+        self.remote.is_none()
+            && self
+                .slot_passenger_vehicle(id)
+                .is_some_and(|vehicle| self.passenger_object_present(vehicle))
     }
 
     /// Merge fresh riders by boarding order only on mixed vehicles. The
@@ -158,7 +163,13 @@ impl Game<'_> {
         }
         let mut seen = std::collections::HashSet::new();
         let mut slots = Vec::new();
-        for slot in self.persist.passenger_slots.get(&id).cloned().unwrap_or_default() {
+        for slot in self
+            .persist
+            .passenger_slots
+            .get(&id)
+            .cloned()
+            .unwrap_or_default()
+        {
             match slot {
                 PassengerSlot::Live(rider) => {
                     let aboard = self
@@ -265,8 +276,15 @@ impl Game<'_> {
                 }
                 continue;
             }
+            // Whoever rode one that is in the level already rides `vehicle` itself.
+            if let Some(rest) = self.rest_of_general_tree(&tag) {
+                log::warn!("loading the saved {kind} on a vehicle without those of it that are live");
+                self.load_passengers(vehicle, Tag::List(rest));
+                continue;
+            }
             let is_mob = self.res.mob_types().contains_key(&kind);
-            if !is_mob && entity_nbt::uuid(&tag).is_some_and(|u| self.target_with_uuid(u).is_some())
+            if !is_mob
+                && entity_nbt::uuid(&tag).is_some_and(|u| self.target_with_uuid(u).is_some())
             {
                 // Non-mob disk duplicates retain their saved slot, not a new resident.
                 self.persist
@@ -364,12 +382,16 @@ impl Game<'_> {
                 _ => None,
             })
             .collect();
+        if riders.is_empty() {
+            return;
+        }
         riders.sort_unstable();
         riders.dedup();
         // The same freeze as `position_riders`, for the saved tree: a mob
         // passenger of a lazy vehicle (or below one) keeps its place until
         // the vehicle ticks again.
         let lazy = self.lazy_vehicle_passengers(&self.creatures.ticked);
+        let entity_ticking = self.entity_ticking_area();
         let mut depths = std::collections::HashMap::new();
         riders.retain(|id| {
             if lazy.contains(id) {
@@ -384,7 +406,11 @@ impl Game<'_> {
                 // ServerLevel.tickPassenger: only a ticked vehicle's riders
                 // ride-tick, and a retained off-level root never ticks, so
                 // nothing below it is seated again.
-                if self.persist.off_level.contains_key(&parent) || lazy.contains(&parent) {
+                if self.persist.off_level.contains_key(&parent)
+                    || self
+                        .mob_object(parent)
+                        .is_some_and(|mob| self.mob_vehicle_is_lazy(mob, &lazy, &entity_ticking))
+                {
                     return false;
                 }
                 path.push(parent);
@@ -394,6 +420,7 @@ impl Game<'_> {
             true
         });
         riders.sort_by_key(|id| depths[id]);
+        let mut moved = std::collections::HashSet::new();
         let index: std::collections::HashMap<u32, usize> = self
             .mobs
             .iter()
@@ -406,9 +433,12 @@ impl Game<'_> {
                 continue;
             };
             if let Some(&i) = index.get(&id) {
-                // Parents have already moved, including non-mob vehicles of
-                // mobs. Reuse the real mob attachment and specialized seats.
-                self.position_saved_mob_rider(i, &index);
+                // Parents that this pass moved need the specialized seat update. A rider
+                // mounted during the live pass is already seated, so repeating it would
+                // apply boat rotation twice.
+                let parent_moved = moved.contains(&parent);
+                self.position_saved_mob_rider(i, &index, parent_moved);
+                moved.insert(id);
                 continue;
             }
             let Some(target) = self.level_entity(id as i32) else {
@@ -424,6 +454,7 @@ impl Game<'_> {
                     target,
                     horizon_core::geometry::Vec3::new(at.x, at.y, at.z),
                 );
+                moved.insert(id);
             }
         }
     }
@@ -441,7 +472,13 @@ impl Game<'_> {
             with_entity_mut!(self, handle, entity => {
                 if entity.id() == id {
                     entity.set_position(at);
-                    *entity.velocity_mut() = horizon_core::geometry::Vec3::ZERO;
+                    // These start their riding tick from rest and keep the motion it leaves.
+                    if !matches!(
+                        target,
+                        Target::Stand(_) | Target::Boat(_) | Target::Cart(_)
+                    ) {
+                        *entity.velocity_mut() = horizon_core::geometry::Vec3::ZERO;
+                    }
                 }
             });
         }
@@ -482,7 +519,7 @@ impl Game<'_> {
                 }
             }
             Target::Dragon(id) => {
-                if let Some(e) = self.dragon.as_mut().filter(|e| e.id == id) {
+                if let Some(e) = self.dragon.get_mut(id) {
                     e.position = at;
                 }
             }
@@ -551,8 +588,14 @@ impl Game<'_> {
         self.crystals.retain(|e| !gone.contains(&e.id));
         self.breath_clouds.retain(|e| !gone.contains(&e.id));
         self.ominous_spawners.retain(|e| !gone.contains(&e.id));
-        if self.dragon.as_ref().is_some_and(|e| gone.contains(&e.id)) {
-            self.dragon.discard();
+        let dragon_ids: Vec<_> = self
+            .dragon
+            .iter()
+            .filter(|dragon| gone.contains(&dragon.id))
+            .map(|dragon| dragon.id)
+            .collect();
+        for id in dragon_ids {
+            self.remove_resident_dragon(id);
         }
         for &id in gone {
             self.release_vehicle_container(id);

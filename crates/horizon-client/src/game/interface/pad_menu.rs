@@ -25,12 +25,12 @@ mod mod_screen_tests;
 mod mods_list_keyboard_tests;
 #[path = "pad_menu/pointer.rs"]
 mod pointer;
-#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
-#[path = "pad_menu/tab_drop_tests.rs"]
-mod tab_drop_tests;
 #[cfg(test)]
 #[path = "pad_menu/slot_target_tests.rs"]
 mod slot_target_tests;
+#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
+#[path = "pad_menu/tab_drop_tests.rs"]
+mod tab_drop_tests;
 
 use super::event_loop::EventLoopCtl;
 use super::{
@@ -196,7 +196,7 @@ pub(super) struct MenuCursor {
     /// The on-screen keyboard, open over a text field.
     pub(super) osk: Option<Keyboard>,
     /// The screen it opened over (`Game::key_screen`): it closes once another one is up.
-    osk_screen: u64,
+    pub(super) osk_screen: u64,
     /// The recipe being crafted straight into the inventory (`pad_craft`).
     pub(super) craft: Option<super::pad_craft::DirectCraft>,
     /// LT held over the crafting book: it changes the category as it comes up, unless A was
@@ -2162,6 +2162,7 @@ impl Game<'_> {
             return;
         }
         if let Some(window) = &self.window {
+            self.apply_native_cursor(window);
             window.set_cursor_visible(show && !self.captured);
         }
     }
@@ -2691,6 +2692,43 @@ mod tests {
         fn set_control_flow(&self, _: winit::event_loop::ControlFlow) {
             unreachable!("a press in a menu does not change the event loop");
         }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn inventory_handoff_survives_the_creative_keyboard_closing() {
+        use horizon_protocol::packets::play::{self, Clientbound};
+
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            game.title = None;
+            game.screen = Screen::Creative;
+            game.focused = true;
+            let search = game.creative_screen.search_tab().unwrap();
+            game.creative_screen.select(search);
+            game.pad_open_horizon_keyboard();
+            let tilt = |game: &mut Game<'_>, left| {
+                game.pad.feed = Some(gamepad::PadState {
+                    left,
+                    ..Default::default()
+                });
+                game.poll_pads(&NoEventLoop);
+                game.pad.state.left
+            };
+            let forward = [0.0, 1.0];
+            assert_eq!(tilt(game, forward), forward);
+            assert!(game.pad_keyboard_captures());
+
+            game.handle_packet(Clientbound::ContainerClose(play::ContainerClose {
+                container: 0,
+            }))
+            .unwrap();
+            assert_eq!(game.screen, Screen::Playing);
+            assert_eq!(tilt(game, forward), [0.0; 2]);
+            assert!(!game.pad_keyboard_captures());
+            // The next poll sees the keyboard gone. The old tilt still must not walk.
+            assert_eq!(tilt(game, forward), [0.0; 2]);
+            assert_eq!(tilt(game, [1.0, 0.0]), [1.0, 0.0]);
+        });
     }
 
     fn name_dialog() -> horizon_core::nbt::Tag {

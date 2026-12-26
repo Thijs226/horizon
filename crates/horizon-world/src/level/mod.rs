@@ -138,6 +138,7 @@ pub mod change_cause;
 mod creaking;
 mod falling;
 mod feature_world;
+pub mod flip;
 mod fluids;
 mod growth;
 mod hooks;
@@ -1261,6 +1262,10 @@ pub trait LevelAccess: BlockEntityNeighbors {
     ) -> bool {
         vanilla
     }
+    /// Whether [`Self::adjust_signal_source`] has a listener.
+    fn has_signal_source_hook(&self) -> bool {
+        false
+    }
     /// Whether redstone wire connection queries need the level hook.
     fn has_redstone_wire_connection_hook(&self) -> bool {
         false
@@ -1406,6 +1411,10 @@ pub trait LevelAccess: BlockEntityNeighbors {
     /// LevelChunk.setBlockState does. The actual state is supplied; an existing
     /// valid same-block instance must survive. Defaults to no additional factory.
     fn ensure_block_entity(&mut self, _pos: BlockPos, _state: BlockStateId) {}
+    /// The block entity of the second half `Block.setPlacedBy` puts beside a placed block (a door's
+    /// upper half), which `LevelChunk.setBlockState` makes as for any `EntityBlock`. The placed
+    /// position's own is made by the caller of the placement.
+    fn ensure_companion_block_entity(&mut self, _pos: BlockPos, _state: BlockStateId) {}
     /// EntityBlock class identity, independent of whether this particular
     /// state's factory creates an instance (e.g. an empty machine cage).
     fn has_native_block_entity(&self, _state: BlockStateId) -> bool {
@@ -1476,6 +1485,14 @@ pub trait LevelAccess: BlockEntityNeighbors {
     /// Biome identifier at `pos` (`minecraft:plains`), for features placed by
     /// block behaviour (bone meal flowers). None when unknown.
     fn biome_name(&self, _pos: BlockPos) -> Option<&str> {
+        None
+    }
+    /// The climate of the biome at `pos` from the level's own biomes. A client on a server has
+    /// no worldgen features to look it up in and answers rain and snow from this.
+    fn biome_temperature(
+        &self,
+        _pos: BlockPos,
+    ) -> Option<crate::worldgen::biome_temperature::BiomeTemperatureSettings> {
         None
     }
     /// World seed (`WorldGenLevel.getSeed`) for seed-derived feature noise.
@@ -1654,6 +1671,18 @@ impl Behaviours {
     pub fn data(&self, state: BlockStateId) -> &BlockData {
         self.block_data(self.table.block(state))
     }
+    /// Java's `instanceof AnvilBlock` (the falling block's impact and wear;
+    /// `BlockTags.ANVIL` holds exactly vanilla's three anvils).
+    pub fn is_anvil(&self, state: BlockStateId) -> bool {
+        self.data(state).is(classes::Class::Anvil)
+    }
+    /// Java's `state.is(BlockTags.ANVIL)`: the datapack tag, which a content
+    /// block joins only by adding itself to it. Vanilla reads the tag for a
+    /// falling block's saved `HurtEntities` default and for its wear chance.
+    pub fn is_anvil_tag(&self, state: BlockStateId) -> bool {
+        self.tag("minecraft:anvil")
+            .is_some_and(|anvils| anvils.contains(self.block(state)))
+    }
     pub fn block(&self, state: BlockStateId) -> BlockId {
         self.table.block(state)
     }
@@ -1682,6 +1711,12 @@ impl Behaviours {
     /// holds plant, if any.
     pub fn potted_block(&self, plant: BlockId) -> Option<BlockId> {
         self.potted_by_content.get(&plant).copied()
+    }
+    /// Java's `state.getBlock() instanceof ChestBlock`: the class, never the
+    /// name, so a content block of a chest's template answers true and a block
+    /// whose id only ends in a chest's name does not.
+    pub fn is_chest_block(&self, state: BlockStateId) -> bool {
+        self.data(state).is(classes::Class::Chest)
     }
     pub fn tag(&self, name: &str) -> Option<&data::BlockSet> {
         self.all_tags.get(name).map(|s| &**s)
@@ -1722,6 +1757,11 @@ impl Behaviours {
     }
     pub fn is_randomly_ticking(&self, state: BlockStateId) -> bool {
         self.has_flag(state, data::state_flags::RANDOM_TICKS)
+    }
+    /// Java's `instanceof ShulkerBoxBlock` (`ShulkerBoxBlockEntity`'s slots,
+    /// the dropped box's contents).
+    pub fn is_shulker_box(&self, state: BlockStateId) -> bool {
+        self.data(state).is(classes::Class::ShulkerBox)
     }
     /// Whether the exported vanilla support cache can answer for this state.
     pub fn has_cached_support(&self, state: BlockStateId) -> bool {
@@ -1867,6 +1907,15 @@ impl Behaviours {
     ) {
         self.sim(level, ticks)
             .ice_destroyed_by_player(pos, destroyed, prevents_melting);
+    }
+    /// `BrittleIceBlock.stepOn` for an entity that may crack the ice at `pos`.
+    pub fn brittle_ice_step<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        pos: BlockPos,
+    ) {
+        self.sim(level, ticks).brittle_ice_step(pos);
     }
     /// `TurtleEggBlock.playerDestroy` after the drops: a mined stack of eggs
     /// loses one egg and the rest stay. `destroyed` is the state that was broken.
@@ -2277,6 +2326,9 @@ pub(crate) struct Sim<'a, L: LevelAccess + ?Sized> {
     /// above the build limit during this placement, so vanilla would have
     /// told the placing server player (`sendBuildLimitMessage`).
     pub scaffolding_too_high: bool,
+    /// Where `set_placed_by` is writing the second half of a placed block, whose
+    /// block entity the write makes too (`LevelAccess::ensure_companion_block_entity`).
+    pub(crate) companion: Option<BlockPos>,
 }
 /// A read-only view of a level for the queries that change nothing: `SignalGetter`,
 /// and the block, shape and moving-piston reads its wire connections ask. `Sim`
@@ -2327,6 +2379,7 @@ impl Behaviours {
             signal_ticks: None,
             wire_signal_off: std::cell::Cell::new(false),
             scaffolding_too_high: false,
+            companion: None,
         }
     }
 }

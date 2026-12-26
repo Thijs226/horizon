@@ -18,7 +18,7 @@
 
 A nightly builds main plus the pull requests the trusted reviewers picked (the set: tools/ci/nightly_set.py), merged
 in their order and pushed as nightly/build-<date>-<n>; with no set, main alone. Main is its newest commit where
-this repository's checks passed (`checks` and `parity-main`), as for a release
+this repository's checks and the vanilla harnesses passed (tools/parity_gate.py), as for a release
 (release_train.green_main_head), or NIGHTLY_BASE when the caller gives that commit. It is published as the
 `nightly` pre-release; the previous one stays a week as nightly-<date>.
 On horizon-rust/horizon the Nightly is exactly main's commit (PR picks are refused), and the SDK built for that commit
@@ -442,15 +442,15 @@ def require_sdk(sha: str) -> None:
 
 def green_base(repo: str, issue: str, base: str = "") -> Ref:
     """The main commit a nightly builds on: `base` or NIGHTLY_BASE, else main's newest commit where checks and
-    parity-main passed (what releases ship), so a merge that breaks main never reaches a nightly: it builds on the
-    commit before.
+    the vanilla harnesses passed (what releases ship), so a merge that breaks main never reaches a nightly: it builds
+    on the commit before.
     Only a dry run with NIGHTLY_OFF_MAIN (the `off_main` input) builds a base off main, from a dry-run/* branch
     ([`off_main_base`]); the input set with a base on main stops too, so the run's name never says "off main"
     wrongly."""
     sha = base or os.environ.get("NIGHTLY_BASE", "").strip() or train.green_main_head(parity=True)
     if not sha:
-        stop(repo, issue, "the build stopped: no recent commit of main passed both checks and parity-main, so "
-                          "none is green to build on. The next build after they pass takes it.")
+        stop(repo, issue, "the build stopped: no recent commit of main passed both checks and the "
+                          "vanilla harnesses, so none is green to build on. The next build after they pass takes it.")
     off_main = os.environ.get("NIGHTLY_OFF_MAIN") == "true"
     if is_ancestor(sha, "refs/remotes/origin/main"):
         if off_main:

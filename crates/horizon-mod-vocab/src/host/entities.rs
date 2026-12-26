@@ -1362,7 +1362,8 @@ pub trait EntitiesBackendMut {
     ///
     /// Players and mobs can ride a mob, boat, minecart or generic seat entity
     /// (an armor stand, display, marker or interaction). General entities
-    /// can ride a mob, boat or minecart. Returns false for
+    /// can ride a mob, boat, minecart or another general entity, stacked at
+    /// most 16 riders deep (what a save can hold). Returns false for
     /// unsupported entity pairs, stale or held-out handles, a full stored
     /// vehicle, a cycle, or a canceled mount or dismount. Mob vehicle capacity
     /// follows its species; minecarts store one passenger and boats store one
@@ -1457,6 +1458,21 @@ pub trait EntitiesBackendMut {
     #[access(WorldOnly)]
     fn entity_extinguish_fire(&mut self, entity: EntityRef) -> bool;
     /// Side: server.
+    /// `Entity.thunderHit` for one entity, as if a harmless visual-only bolt
+    /// struck it alone: asks `entity_struck_by_lightning` first with `entity`
+    /// and a synthetic bolt handle (no LightningBolt is added to the level and
+    /// nothing flashes or sounds), then applies the target's lightning effect.
+    /// Mobs follow their override (`Pig`, `Villager`, `MushroomCow`, `Creeper`,
+    /// `Turtle`, `CopperGolem`), and the base hit adds 8 seconds of fire and 5
+    /// lightning damage. With `burn` false the entity's fire ticks are put back
+    /// as they were before the hit; true keeps the hit's fire ticks. Supports
+    /// players, guests, living mobs, dropped items, boats, minecarts,
+    /// experience orbs and cushions, and never hits another entity. `None` for
+    /// a stale or unsupported handle; `Some(false)` when the hook cancelled the
+    /// hit; `Some(true)` when the target's `thunderHit` ran.
+    #[access(WorldOnly)]
+    fn entity_thunder_hit(&mut self, entity: EntityRef, burn: bool) -> Option<bool>;
+    /// Side: server.
     /// Sets the entity's air (`Entity.setAirSupply`).
     #[access(WorldOnly)]
     fn entity_set_air_supply(&mut self, entity: EntityRef, air: i32) -> bool;
@@ -1537,7 +1553,7 @@ pub trait EntitiesBackendMut {
     /// centered horizontally on its feet, overriding its declared type dimensions. Non-finite or
     /// negative values are refused. Overrides are session-only: they are not saved and revert to
     /// the declared dimensions on reload. False for any other entity kind, a stale handle, or on
-    /// a client.
+    /// a client. Also false for a collidable type: clients build its box from the declared size.
     #[access(WorldOnly)]
     fn entity_set_dimensions(&mut self, entity: EntityRef, width: f64, height: f64) -> bool;
     /// Side: server.
@@ -1553,6 +1569,13 @@ pub trait EntitiesBackendMut {
         entity: EntityRef,
         bounds: Option<[[f64; 3]; 2]>,
     ) -> bool;
+    /// Side: server.
+    /// Sets whether a declared general entity is pickable by the player crosshair
+    /// (`Entity.isPickable`), overriding its declared type default. Overrides are session-only:
+    /// they are not saved and revert to the declared type default on reload. False for any other
+    /// entity kind, a stale handle, or on a client.
+    #[access(WorldOnly)]
+    fn entity_set_pickable(&mut self, entity: EntityRef, pickable: bool) -> bool;
     /// Side: server.
     /// Sets the entity's no-gravity flag (`Entity.setNoGravity`).
     /// Dropped items answer too, and mark themselves for syncing so clients

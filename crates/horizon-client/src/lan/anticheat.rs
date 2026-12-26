@@ -113,7 +113,7 @@ fn client_context(guest: &Guest) -> String {
     }
     let version = guest
         .sender
-        .older_client
+        .client_release()
         .unwrap_or(horizon_protocol::adapter::ServerVersion::Current);
     format!(
         "brand={} version={} build={}",
@@ -1065,6 +1065,11 @@ impl Hub {
                 .update(i, |g| g.anticheat.ground = Some((self.ticks, to[1])));
             return None;
         }
+        // What a mod holds the player up on is ground too, though nothing here can see it. Not
+        // kept as ground seen: that would excuse claims after the mod lets go.
+        if self.held_up(&self.guests[i]) {
+            return None;
+        }
         let g = &self.guests[i];
         if g.creative() || g.spectator() || g.fall_flying {
             return None;
@@ -1199,9 +1204,11 @@ impl Hub {
         };
         let down = Vec3::new(0.0, -0.1, 0.0);
         #[allow(clippy::disallowed_methods)]
-        let held = scene
-            .resolve(feet, down, 0.0, false)
-            .is_ok_and(|done| done.y > down.y);
+        let held = g.with_client_collisions(|| {
+            scene
+                .resolve(feet, down, 0.0, false)
+                .is_ok_and(|done| done.y > down.y)
+        });
         Some(held)
     }
 
@@ -1527,7 +1534,8 @@ impl Hub {
                         g.vertical_collision = last.vertical_collision;
                         g.vertical_collision_below = last.vertical_collision_below;
                         g.rests_on_ground = last.rests_on_ground;
-                        g.known_movement = last.delta();
+                        let moved = last.delta();
+                        g.set_known_movement(moved, false);
                     } else {
                         g.on_ground = at_start && g.moves_from_ground || stationary && g.on_ground;
                         g.horizontal_collision = at_start && g.moves_origin.horizontal_collision
@@ -1539,9 +1547,8 @@ impl Hub {
                             || stationary && g.vertical_collision_below;
                         g.rests_on_ground = at_start && g.moves_origin.rests_on_ground
                             || stationary && g.rests_on_ground;
-                        g.known_movement = [0.0; 3];
+                        g.set_known_movement([0.0; 3], false);
                     }
-                    g.movement_this_tick = false;
                     g.client_is_floating = false;
                 });
             }

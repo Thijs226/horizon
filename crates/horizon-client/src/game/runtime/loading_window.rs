@@ -51,8 +51,12 @@ pub(super) fn build_renderer(
     // over to the game.
     atlas.font.reset_cache();
     // Made here when the worker did not: the renderer's own fallback has no LabPBR maps.
-    let prepared = Some(prepared.unwrap_or_else(|| prepare_renderer_textures(pack)));
-    let atlas_pixels = atlas.pixels();
+    let prepared = prepared.unwrap_or_else(|| prepare_renderer_textures(pack));
+    let atlas_pixels = if prepared.has_atlas() {
+        std::borrow::Cow::Borrowed(&[][..])
+    } else {
+        atlas.pixels()
+    };
     let mut renderer = pollster::block_on(Renderer::new(
         window,
         offscreen,
@@ -71,7 +75,7 @@ pub(super) fn build_renderer(
         ),
         (&pack.forcefield.2, pack.forcefield.0),
         gui.panorama.clone(),
-        prepared,
+        Some(prepared),
         previous,
         api,
         translucent_batching,
@@ -101,6 +105,8 @@ pub(super) fn build_renderer(
         atlas.stars_shader.as_deref(),
         atlas.sunrise_shader.as_deref(),
     );
+    renderer.set_water_shader(atlas.water_shader.as_deref(), atlas);
+    renderer.set_weather_streaks(atlas);
     renderer.set_lightmap_shader(atlas.lightmap_shader.as_deref());
     renderer.set_light_palettes(assets.lightmaps.clone());
     renderer.set_custom_sky(&*pack.custom_sky);
@@ -136,7 +142,7 @@ pub(super) fn build_renderer(
 /// pack's GUI atlas is ready) over one opaque white block-sprite layer, an
 /// empty border texture and the title panorama once the menu bundle is ready.
 pub(super) fn loading_renderer(
-    window: Arc<Window>,
+    window: horizon_client::gfx::RendererWindow<'_>,
     offscreen: bool,
     atlas: Option<&horizon_client::hud::HudAtlas>,
     panorama: Option<&Arc<horizon_client::gfx::panorama::Faces>>,
@@ -416,6 +422,14 @@ pub(super) fn start_game<'a>(
     if game.options.execution_role == execution_role::ExecutionRole::DedicatedServer {
         let result = game.run_dedicated();
         game.native_game_shutting_down();
+        horizon_client::spans::startup::mark("stop.server_done");
+        // Everything is saved and only the exit is left: dropping the game still runs
+        // every destructor, but freeing its gigabytes first is wasted time. A failed
+        // stop keeps the ordinary teardown.
+        #[cfg(target_os = "linux")]
+        if result.is_ok() {
+            horizon_threads::heap_sample::stop_freeing();
+        }
         result?;
         return Ok(None);
     }

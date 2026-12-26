@@ -264,19 +264,21 @@ impl Game<'_> {
             menu.grindstone_placed(place, cancel);
         }
         if recomputed && kind == StationKind::Smithing {
-            let (uuid, name) = self
+            let (uuid, id, name) = self
                 .lan
                 .as_ref()
                 .map(|host| {
                     let guest = &host.hub.guests[gi];
-                    (guest.uuid, guest.name.clone())
+                    (guest.uuid, guest.entity_id, guest.name.clone())
                 })
-                .unwrap_or((0, String::new()));
+                .unwrap_or((0, 0, String::new()));
             let mut result = menu.slot(3).cloned();
             self.native_prepare_smithing(uuid, &name, pos, &mut result);
-            if mod_api::__private::listened(mod_api::HookId::PrepareSmithingResult) {
+            if mod_api::__private::listened(mod_api::HookId::PrepareSmithingResult)
+                && let Some(player) = self.player_handle_of(uuid, id as u32)
+            {
                 let inputs = [0, 1, 2].map(|slot| menu.slot(slot).cloned());
-                self.native_prepare_smithing_result(uuid, &name, pos, &inputs, &mut result);
+                self.native_prepare_smithing_result(player, &name, pos, &inputs, &mut result);
             }
             let env = self.menu_env();
             menu.set_slot(&env, 3, result);
@@ -1113,7 +1115,7 @@ impl Game<'_> {
         // judged by the input in the slot now: a swap it sent before this click is already in it,
         // whatever contents it was last sent.
         if let Some(host) = self.lan.as_mut() {
-            let older = host.hub.guest(conn).and_then(|g| g.sender.older_client);
+            let older = (host.hub.guest(conn)).and_then(|g| g.sender.client_release());
             let hub = &mut host.hub;
             let stand_in = host
                 .menus

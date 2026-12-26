@@ -63,7 +63,8 @@ fn block_states_round_trip_through_nbt() {
         assert_eq!(game.block_state_from_nbt(&modern), Some(stair));
         // A name without a namespace is `minecraft:`'s, as `Identifier.parse` reads it.
         let (unnamespaced, _) =
-            parse_snbt("{Name: \"oak_stairs\", Properties: {facing: \"east\"}}").unwrap();
+            parse_snbt("{Name: \"oak_stairs\", Properties: {facing: \"east\", half: \"top\"}}")
+                .unwrap();
         let Tag::Compound(unnamespaced) = unnamespaced else {
             panic!("expected a compound")
         };
@@ -87,7 +88,7 @@ fn block_states_round_trip_through_nbt() {
         );
         // No block name, or an unknown block: None.
         for text in [
-            "{Properties: {facing: \"east\"}}",
+            "{Properties: {facing: \"east\", half: \"top\"}}",
             "{Name: \"minecraft:not_a_block\"}",
         ] {
             let (tag, _) = parse_snbt(text).unwrap();
@@ -221,17 +222,17 @@ fn host_key_iteration_matches_the_26_3_registries_in_registry_order() {
     super::super::native_entity_refs::tests::with_game_at(root.clone(), |game| {
         let host: &dyn Host = game;
         let blocks = host.block_keys();
-        assert_eq!(blocks.len(), 1286);
+        assert_eq!(blocks.len(), 1311);
         assert_eq!(blocks[0].id(host), "minecraft:air");
         assert_eq!(blocks.last().unwrap().id(host), "minecraft:firefly_bush");
 
         let items = host.item_keys();
-        assert_eq!(items.len(), 1658);
+        assert_eq!(items.len(), 1686);
         assert_eq!(items[0].id(host), "minecraft:air");
         assert_eq!(items.last().unwrap().id(host), "minecraft:ominous_bottle");
 
         let entities = host.entity_type_keys();
-        assert_eq!(entities.len(), 161);
+        assert_eq!(entities.len(), 163);
         assert_eq!(entities[0].id(host), "minecraft:acacia_boat");
         assert_eq!(
             entities.last().unwrap().id(host),
@@ -239,7 +240,7 @@ fn host_key_iteration_matches_the_26_3_registries_in_registry_order() {
         );
 
         let menus = host.menu_keys();
-        assert_eq!(menus.len(), 25);
+        assert_eq!(menus.len(), 26);
         assert_eq!(menus[0].id(host), "minecraft:generic_9x1");
         assert_eq!(menus.last().unwrap().id(host), "minecraft:stonecutter");
 
@@ -352,9 +353,7 @@ fn fluid_type_properties_answer_each_fluid_family() {
             ..lava.clone()
         };
         assert_eq!(read("minecraft:water"), water);
-        assert_eq!(read("minecraft:flowing_water"), water);
         assert_eq!(read("minecraft:lava"), lava);
-        assert_eq!(read("minecraft:flowing_lava"), lava);
         assert_eq!(read("minecraft:empty"), inert("block.minecraft.air"));
         assert_eq!(
             read("horizon:definition_test"),
@@ -433,7 +432,6 @@ fn fluid_definitions_and_constraints_use_the_loaded_registry() {
     super::super::native_entity_refs::tests::with_game(|game| {
         let host: &dyn Host = game;
         let water = host.fluid_key("minecraft:water").unwrap();
-        let flowing = host.fluid_key("minecraft:flowing_water").unwrap();
         let service = host.fluid_states();
         for phase in [
             mod_api::__private::ModPhase::Setup,
@@ -452,12 +450,11 @@ fn fluid_definitions_and_constraints_use_the_loaded_registry() {
             service.validate(tank, &[]),
             Err(FluidStateError::NoWorldState)
         );
+        // `FlowingFluid.createFluidStateDefinition`: one fluid with `source` and `level`.
         for (id, amount, source, property_count) in [
             ("minecraft:empty", 0, false, 0),
-            ("minecraft:water", 8, true, 1),
-            ("minecraft:flowing_water", 1, false, 2),
-            ("minecraft:lava", 8, true, 1),
-            ("minecraft:flowing_lava", 1, false, 2),
+            ("minecraft:water", 8, true, 2),
+            ("minecraft:lava", 8, true, 2),
         ] {
             let key = host.fluid_key(id).unwrap();
             let FluidDefinition::World {
@@ -474,14 +471,14 @@ fn fluid_definitions_and_constraints_use_the_loaded_registry() {
                     default.source,
                     default.falling
                 ),
-                (key, amount, source, amount != 0)
+                (key, amount, source, false)
             );
             assert_eq!(properties.len(), property_count);
             assert_eq!(service.validate(key, &[]), Ok(()));
         }
         assert_eq!(
             service.validate(
-                flowing,
+                water,
                 &[
                     StateConstraint::new("unknown", "true"),
                     StateConstraint::new("level", "1"),
@@ -498,18 +495,18 @@ fn fluid_definitions_and_constraints_use_the_loaded_registry() {
             panic!("world fluid")
         };
         assert!(default.is_source());
-        assert!(properties.iter().any(|p| p.name == "falling"));
+        assert!(properties.iter().any(|p| p.name == "source"));
         assert_eq!(
-            service.validate(water, &[StateConstraint::new("level", "8")]),
+            service.validate(water, &[StateConstraint::new("falling", "true")]),
             Err(FluidStateError::UnknownProperty(0))
         );
         assert_eq!(
-            service.validate(flowing, &[StateConstraint::new("level", "9")]),
+            service.validate(water, &[StateConstraint::new("level", "9")]),
             Err(FluidStateError::InvalidValue(0))
         );
         assert_eq!(
             service.validate(
-                flowing,
+                water,
                 &[
                     StateConstraint::new("level", "8"),
                     StateConstraint::new("level", "8")
@@ -517,17 +514,10 @@ fn fluid_definitions_and_constraints_use_the_loaded_registry() {
             ),
             Err(FluidStateError::Duplicate(1))
         );
-        assert!(default.matches(&[StateConstraint::new("falling", "true")]));
+        assert!(default.matches(&[StateConstraint::new("source", "true")]));
         assert!(!default.matches(&[StateConstraint::new("unknown", "true")]));
-        let FluidDefinition::World {
-            default: flowing_default,
-            ..
-        } = service.definition(flowing).unwrap()
-        else {
-            panic!("flowing fluid")
-        };
-        assert!(flowing_default.matches(&[StateConstraint::new("level", "1")]));
-        assert!(!flowing_default.matches(&[StateConstraint::new("level", "8")]));
+        assert!(default.matches(&[StateConstraint::new("level", "8")]));
+        assert!(!default.matches(&[StateConstraint::new("level", "1")]));
     });
 }
 

@@ -18,10 +18,12 @@ pub struct RenderPipeline {
     pub fragment: Identifier,
     /// Optional GLSL core vertex shader (`mymod:glow` is `assets/mymod/shaders/core/glow.vsh`),
     /// set with [`Self::vertex_shader`]. `None` selects the single-stage WGSL fragment form.
+    #[wire(since = 3, absent = None)]
     pub vertex: Option<Identifier>,
     /// Preprocessor defines for a GLSL core-shader pipeline
     /// (`RenderPipeline.Builder::withShaderDefine`), each `(name, value)` where an empty value
     /// defines the macro with no replacement body.
+    #[wire(since = 3, absent = Vec::new())]
     pub defines: Vec<(String, String)>,
     /// What the pipeline's draws are made of.
     pub vertex_format: PipelineVertexFormat,
@@ -40,18 +42,23 @@ pub struct RenderPipeline {
     /// no texture.
     pub texture: Option<PipelineTexture>,
     /// Whether the shader reads the opaque scene's depth ([`Self::reads_scene_depth`]).
+    #[wire(since = 3, absent = false)]
     pub scene_depth: bool,
     /// The buffers of the mod's own data the shader reads, in the order registered
     /// ([`Self::reads_buffer`]).
+    #[wire(since = 3, absent = Vec::new())]
     pub buffers: Vec<PipelineBuffer>,
     /// Whether the draw writes the depth of the surface its shader returns
     /// ([`Self::writes_depth`]).
+    #[wire(since = 3, absent = false)]
     pub depth_write: bool,
     /// What kind of world geometry this pipeline draws, used to select default shader-pack
     /// program fallback chains and pass slots when a shader pack is active.
+    #[wire(since = 4, absent = Default::default())]
     pub geometry_class: PipelineGeometryClass,
     /// Optional declarative shader-pack integration metadata (program fallback chain,
     /// preprocessor defines, auxiliary depth target, per-frame uniforms, GLSL vertex inputs).
+    #[wire(since = 4, absent = None)]
     pub pack_binding: Option<PackBinding>,
 }
 impl RenderPipeline {
@@ -538,57 +545,50 @@ impl PackBinding {
 
     /// Validate all identifiers, defines, program names, and uniform declarations for GLSL
     /// syntax safety.
-    pub fn validate_syntax(&self) -> Result<(), String> {
+    pub fn validate_syntax(&self) -> Result<(), PackBindingError> {
+        use PackBindingError as E;
         for program in &self.programs {
             if !is_valid_program_name(program) {
-                return Err(format!("invalid pack program name `{program}`"));
+                return Err(E::ProgramName(program.clone()));
             }
         }
         let mut define_names = std::collections::HashSet::new();
         for (name, value) in &self.defines {
             if !is_valid_glsl_ident(name) {
-                return Err(format!("invalid pack define name `{name}`"));
+                return Err(E::DefineName(name.clone()));
             }
             if !define_names.insert(name.as_str()) {
-                return Err(format!("duplicate pack define `{name}`"));
+                return Err(E::DuplicateDefine(name.clone()));
             }
             if !is_valid_define_value(value) {
-                return Err(format!(
-                    "invalid pack define value for `{name}`: must be single-line without comments or directives"
-                ));
+                return Err(E::DefineValue(name.clone()));
             }
         }
         if let Some(target) = &self.depth_target {
             if target.id.is_empty() || target.id.chars().any(char::is_whitespace) {
-                return Err(format!("invalid pack depth target id `{}`", target.id));
+                return Err(E::DepthTargetId(target.id.clone()));
             }
             if !is_valid_glsl_ident(&target.sampler) {
-                return Err(format!(
-                    "invalid pack depth target sampler `{}`",
-                    target.sampler
-                ));
+                return Err(E::DepthTargetSampler(target.sampler.clone()));
             }
         }
         let mut uniform_names = std::collections::HashSet::new();
         for uniform in &self.frame_uniforms {
             if !is_valid_glsl_ident(&uniform.name) {
-                return Err(format!("invalid pack uniform name `{}`", uniform.name));
+                return Err(E::UniformName(uniform.name.clone()));
             }
             if !uniform_names.insert(uniform.name.as_str()) {
-                return Err(format!("duplicate pack uniform name `{}`", uniform.name));
+                return Err(E::DuplicateUniform(uniform.name.clone()));
             }
             if let Some(prev) = &uniform.previous_name {
                 if !is_valid_glsl_ident(prev) {
-                    return Err(format!("invalid pack previous uniform name `{prev}`"));
+                    return Err(E::PreviousName(prev.clone()));
                 }
                 if prev == &uniform.name {
-                    return Err(format!(
-                        "pack uniform `{}` cannot use the same name for previous_name",
-                        uniform.name
-                    ));
+                    return Err(E::PreviousSameName(prev.clone()));
                 }
                 if !uniform_names.insert(prev.as_str()) {
-                    return Err(format!("duplicate pack uniform name `{prev}`"));
+                    return Err(E::DuplicateUniform(prev.clone()));
                 }
             }
         }
@@ -598,16 +598,80 @@ impl PackBinding {
                 ("vertex_body", &glsl.vertex_body),
             ] {
                 if text.contains('\0') {
-                    return Err(format!("pack glsl_input.{label} contains NUL byte"));
+                    return Err(E::GlslNul(label));
                 }
                 if text.lines().any(|l| l.trim_start().starts_with("#version")) {
-                    return Err(format!("pack glsl_input.{label} must not contain #version"));
+                    return Err(E::GlslVersion(label));
                 }
             }
         }
         Ok(())
     }
 }
+
+/// Why a [`PackBinding`] is not safe to write into a pack's GLSL. Each carries the text at fault.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+// no wire: answered where the binding was checked; never crosses the boundary
+pub enum PackBindingError {
+    /// A program name that is no plain file name.
+    ProgramName(String),
+    /// A define's name that is no free GLSL identifier.
+    DefineName(String),
+    /// A define given twice, by its name.
+    DuplicateDefine(String),
+    /// The define of this name has a value with a line break, a comment or a directive.
+    DefineValue(String),
+    /// A depth target's id that is empty or has a space.
+    DepthTargetId(String),
+    /// A depth target's sampler that is no free GLSL identifier.
+    DepthTargetSampler(String),
+    /// A uniform's name that is no free GLSL identifier.
+    UniformName(String),
+    /// The name of a uniform's previous value that is no free GLSL identifier.
+    PreviousName(String),
+    /// A uniform name given twice, previous values' included.
+    DuplicateUniform(String),
+    /// A uniform whose previous value has the uniform's own name.
+    PreviousSameName(String),
+    /// This part of the GLSL input (`declarations` or `vertex_body`) has a NUL byte.
+    GlslNul(&'static str),
+    /// This part of the GLSL input (`declarations` or `vertex_body`) has a `#version` line.
+    GlslVersion(&'static str),
+}
+
+impl std::fmt::Display for PackBindingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ProgramName(name) => write!(f, "invalid pack program name `{name}`"),
+            Self::DefineName(name) => write!(f, "invalid pack define name `{name}`"),
+            Self::DuplicateDefine(name) => write!(f, "duplicate pack define `{name}`"),
+            Self::DefineValue(name) => write!(
+                f,
+                "invalid pack define value for `{name}`: must be single-line without comments or directives"
+            ),
+            Self::DepthTargetId(id) => write!(f, "invalid pack depth target id `{id}`"),
+            Self::DepthTargetSampler(name) => {
+                write!(f, "invalid pack depth target sampler `{name}`")
+            }
+            Self::UniformName(name) => write!(f, "invalid pack uniform name `{name}`"),
+            Self::PreviousName(name) => {
+                write!(f, "invalid pack previous uniform name `{name}`")
+            }
+            Self::DuplicateUniform(name) => write!(f, "duplicate pack uniform name `{name}`"),
+            Self::PreviousSameName(name) => write!(
+                f,
+                "pack uniform `{name}` cannot use the same name for previous_name"
+            ),
+            Self::GlslNul(part) => write!(f, "pack glsl_input.{part} contains NUL byte"),
+            Self::GlslVersion(part) => {
+                write!(f, "pack glsl_input.{part} must not contain #version")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PackBindingError {}
 
 /// How an active shader pack is currently handling a [`RenderPipelineRef`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -823,6 +887,7 @@ pub enum PipelineDrawError {
     CapacityExceeded,
     /// The pipeline has no buffer at that place, or the write reaches past its end, or its
     /// offset or length is not a multiple of 4.
+    #[wire(since = 3)]
     BufferRange,
 }
 
@@ -1088,47 +1153,59 @@ mod tests {
             ));
         assert!(valid.validate_syntax().is_ok());
 
-        assert!(
+        assert_eq!(
             PackBinding::new()
                 .programs(vec!["../escape".into()])
-                .validate_syntax()
-                .is_err()
+                .validate_syntax(),
+            Err(PackBindingError::ProgramName("../escape".into()))
         );
-        assert!(
+        assert_eq!(
             PackBinding::new()
                 .define("gl_Reserved", "1")
-                .validate_syntax()
-                .is_err()
+                .validate_syntax(),
+            Err(PackBindingError::DefineName("gl_Reserved".into()))
         );
-        assert!(
+        assert_eq!(
             PackBinding::new()
                 .define("OK", "1\n#define BAD")
-                .validate_syntax()
-                .is_err()
+                .validate_syntax(),
+            Err(PackBindingError::DefineValue("OK".into()))
         );
-        assert!(
+        assert_eq!(
             PackBinding::new()
                 .define("OK", "1 // comment")
-                .validate_syntax()
-                .is_err()
+                .validate_syntax(),
+            Err(PackBindingError::DefineValue("OK".into()))
         );
-        assert!(
+        assert_eq!(
             PackBinding::new()
                 .depth_target(PackDepthTarget::new("bad id", "okSampler", true))
-                .validate_syntax()
-                .is_err()
+                .validate_syntax(),
+            Err(PackBindingError::DepthTargetId("bad id".into()))
         );
-        assert!(
+        assert_eq!(
             PackBinding::new()
                 .uniform(PackUniformDecl::new("u", PackUniformType::Float).with_previous("u"))
-                .validate_syntax()
-                .is_err()
+                .validate_syntax(),
+            Err(PackBindingError::PreviousSameName("u".into()))
         );
-        assert!(
+        let bad_previous = PackBinding::new()
+            .uniform(PackUniformDecl::new("u", PackUniformType::Float).with_previous("bad-name"))
+            .validate_syntax()
+            .unwrap_err();
+        assert_eq!(
+            bad_previous,
+            PackBindingError::PreviousName("bad-name".into())
+        );
+        assert_eq!(
+            bad_previous.to_string(),
+            "invalid pack previous uniform name `bad-name`"
+        );
+        assert_eq!(
             PackBinding::new()
                 .glsl_input(PackGlslInput::new("#version 450\n", ""))
-                .validate_syntax()
-                .is_err()
+                .validate_syntax(),
+            Err(PackBindingError::GlslVersion("declarations"))
         );
         assert_eq!(
             PackUniformValue::Vec3([1.0, 2.0, 3.0]).ty(),

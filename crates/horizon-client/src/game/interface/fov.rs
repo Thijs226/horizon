@@ -113,7 +113,13 @@ impl Game<'_> {
         let fx = &self.screen_fx;
         let portal = fx.o_portal + partial * (fx.portal - fx.o_portal);
         let scale = self.screen_effect_scale();
-        let intensity = portal.max(self.nausea_blend(partial)) * (scale * scale);
+        let mut nausea = self.nausea_blend(partial);
+        if nausea > 0.0 && scale > 0.0 {
+            nausea = self
+                .ask_nausea_distortion(mod_api::NauseaDistortion::Spin, nausea)
+                .unwrap_or(0.0);
+        }
+        let intensity = portal.max(nausea) * (scale * scale);
         spinning_effect_matrix(intensity, fx.spinning_time + partial * fx.spinning_speed)
     }
     /// What `AbstractClientPlayer.getFieldOfViewModifier` reads.
@@ -301,18 +307,29 @@ impl Game<'_> {
         }
         horizon_client::lod::ZoomAim::new(
             self.yaw,
+            self.pitch,
             self.fov_degrees(1.0, camera),
             self.zoom_magnification(camera),
         )
     }
     /// `Camera.calculateHudFov`: the first-person hand's field of view.
     pub(super) fn hud_fov_degrees(&self, partial: f32, camera: [f64; 3]) -> f32 {
-        self.view.calculate_hud_fov(
+        let vanilla = self.view.calculate_hud_fov(
             partial,
             self.fov_effect_scale(),
             self.death_time(),
             self.camera_fluid(camera),
-        )
+        );
+        if self.player.is_none() {
+            return vanilla;
+        }
+        let mut degrees = vanilla;
+        self.native_compute_hand_fov(partial, &mut degrees);
+        if degrees.is_finite() && (1.0..=179.0).contains(&degrees) {
+            degrees
+        } else {
+            vanilla
+        }
     }
     /// The pose `GameRenderer.renderLevel` multiplies into the projection:
     /// `bobHurt`, then `bobView` with the View Bobbing option.
@@ -423,8 +440,20 @@ impl Game<'_> {
         if !self.advance_spyglass() {
             return;
         }
-        let draws =
-            hud_overlays::spyglass(batch.width as i32, batch.height as i32, self.scope_scale);
+        let Some(alpha) = hud_overlays::camera_overlay_alpha(
+            &mut |overlay, texture, alpha| self.ask_camera_overlay(overlay, texture, alpha),
+            mod_api::CameraOverlay::Spyglass,
+            "misc/spyglass_scope",
+            1.0,
+        ) else {
+            return;
+        };
+        let draws = hud_overlays::faded_spyglass(
+            batch.width as i32,
+            batch.height as i32,
+            self.scope_scale,
+            alpha,
+        );
         hud_layout::paint(batch, &self.gui.atlas, &draws);
     }
 }

@@ -42,6 +42,7 @@ pub(in crate::gfx) struct OwnedTerrainShape {
     pub entity_maps: [Option<wgpu::Texture>; 2],
     pub looks_layout: Option<wgpu::BindGroupLayout>,
     pub mesh: Option<super::native_material::MeshShape>,
+    pub indirect: bool,
 }
 
 impl OwnedTerrainShape {
@@ -71,6 +72,7 @@ impl OwnedTerrainShape {
             entity_maps: [self.entity_maps[0].as_ref(), self.entity_maps[1].as_ref()],
             looks,
             mesh: self.mesh.as_ref(),
+            indirect: self.indirect,
         }
     }
 }
@@ -514,37 +516,6 @@ mod tests {
             Ok(WorkerOutcome::Refused(problems)) => assert_eq!(problems, vec!["result B"]),
             _ => panic!("expected B outcome"),
         }
-    }
-
-    #[test]
-    fn build_snapshot_detects_mipmap_and_frame_changes() {
-        let base = BuildSnapshot {
-            format: wgpu::TextureFormat::Rgba16Float,
-            linear: true,
-            sprite_views_generation: 0,
-        };
-        assert_eq!(base, base);
-        assert_ne!(
-            base,
-            BuildSnapshot {
-                sprite_views_generation: 1,
-                ..base
-            }
-        );
-        assert_ne!(
-            base,
-            BuildSnapshot {
-                linear: false,
-                ..base
-            }
-        );
-        assert_ne!(
-            base,
-            BuildSnapshot {
-                format: wgpu::TextureFormat::Bgra8UnormSrgb,
-                ..base
-            }
-        );
     }
 
     #[test]

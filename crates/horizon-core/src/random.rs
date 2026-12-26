@@ -199,6 +199,8 @@ impl LegacyRandom {
     /// how many returned non-zero before it, or `None` when all `max` did. The same stream as
     /// those calls; only zero is told apart, so no quotient is formed. `bound` is not a power
     /// of two (those draw differently).
+    // hidden: the random tick loop's shortcut, not part of the mod surface.
+    #[doc(hidden)]
     #[inline]
     pub fn skip_nonzero_draws(&mut self, bound: u32, max: u64) -> Option<u64> {
         debug_assert!(!bound.is_power_of_two() && bound < 1 << 31);
@@ -571,7 +573,6 @@ mod tests {
                 1 << 30,
                 (1 << 30) + 1,
                 715_827_883,
-                1_073_741_825,
                 i32::MAX,
             ] {
                 let mut actual = LegacyRandom::new(seed);

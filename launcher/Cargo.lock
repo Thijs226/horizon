@@ -3121,6 +3121,7 @@ dependencies = [
  "serde",
  "serde_json",
  "unicode_names2",
+ "winapi-util",
 ]
 
 [[package]]
@@ -3130,6 +3131,7 @@ dependencies = [
  "base64 0.22.1",
  "glam",
  "horizon-addresses",
+ "horizon-platform",
  "png 0.18.1",
  "serde",
  "serde_json",
@@ -3207,6 +3209,7 @@ dependencies = [
  "horizon-mcp",
  "horizon-mod-api-gen",
  "horizon-mod-vocab",
+ "horizon-modrinth",
  "horizon-platform",
  "horizon-port-pack",
  "horizon-release-sign",
@@ -3230,6 +3233,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs 0.7.3",
  "rustls-pemfile",
+ "same-file",
  "security-framework 3.7.0",
  "semver",
  "serde",
@@ -3378,6 +3382,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "horizon-modrinth"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "horizon-perf-format"
 version = "0.1.0"
 dependencies = [
@@ -3412,6 +3423,7 @@ version = "0.1.0"
 dependencies = [
  "horizon-mod-api-gen",
  "horizon-mod-package",
+ "horizon-modrinth",
  "serde",
  "serde_json",
  "sha1",

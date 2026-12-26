@@ -20,7 +20,6 @@ use horizon_core::{
     random::{EntityRandom, LegacyRandom, LevelRandom, RandomSource},
 };
 use horizon_protocol::entity_data::{Value, serializer};
-use std::sync::Arc;
 
 #[path = "fishing/impact.rs"]
 mod impact;
@@ -893,43 +892,25 @@ impl Game<'_> {
             // or the level random if the table has no sequence.
             let luck = hook.luck as f32 + owner_luck;
             let table = catch_loot_table(&loot, hook.medium.as_ref());
-            let items = fishing_loot(
-                &loot,
-                table,
-                &mut self.rand_sequences,
-                &mut self.world.random,
-                self.level.seed,
-                luck,
-                biome.as_deref(),
-                hook.open_water,
-            );
-            let mut caught: Vec<ItemStack> = items
+            let at = hook.position;
+            let place = self.loot_place_at([at.x, at.y, at.z], None);
+            let items = horizon_world::loot::with_native_loot_place(place, || {
+                fishing_loot(
+                    &loot,
+                    table,
+                    &mut self.rand_sequences,
+                    &mut self.world.random,
+                    self.level.seed,
+                    luck,
+                    biome.as_deref(),
+                    hook.open_water,
+                )
+            });
+            // An empty stack is no item, whatever it was, but still gives its orb.
+            let (mut caught, emptied): (Vec<ItemStack>, Vec<ItemStack>) = items
                 .into_iter()
-                .map(|stack| {
-                    let mut item = ItemStack {
-                        stack_id: horizon_core::provenance::StackId::NONE,
-                        item: Arc::from(stack.item.as_str()),
-                        count: stack.count.max(1) as u32,
-                        damage: stack.damage.max(0) as u32,
-                        extra: None,
-                    };
-                    for (id, level) in &stack.enchantments {
-                        if &*item.item == "minecraft:enchanted_book" {
-                            horizon_client::item_data::set_level(
-                                &mut item.data_mut().stored_enchantments,
-                                id,
-                                (*level).max(0) as u32,
-                            );
-                        } else {
-                            item.enchant(id, (*level).max(0) as u32);
-                        }
-                    }
-                    if let Some(potion) = &stack.potion {
-                        item = item.with_potion(potion);
-                    }
-                    item
-                })
-                .collect();
+                .map(|stack| horizon_client::structure_blocks::loot_item_with_components(&stack))
+                .partition(|stack| stack.count > 0);
             // ItemFishedEvent may change the catch, rod damage, or cancel rewards.
             let mut rod_damage = if hook.on_ground { 2 } else { 1 };
             if let Some(player) = self.lan_acting_uuid
@@ -972,34 +953,31 @@ impl Game<'_> {
                     at,
                 );
             }
-            for item in caught.iter().cloned() {
-                let fish = self
-                    .res
-                    .items()
-                    .item_tags
-                    .get("minecraft:fishes")
-                    .is_some_and(|tags| tags.contains(&*item.item));
-                let (dx, dy, dz) = (
-                    owner.x - hook.position.x,
-                    owner.y - hook.position.y,
-                    owner.z - hook.position.z,
-                );
-                let v = [
-                    dx * 0.1,
-                    dy * 0.1 + (dx * dx + dy * dy + dz * dz).sqrt().sqrt() * 0.08,
-                    dz * 0.1,
-                ];
-                self.spawn_item(
-                    item,
-                    [hook.position.x, hook.position.y, hook.position.z],
-                    v,
-                    0,
-                );
+            for item in caught.iter().map(Some).chain(emptied.iter().map(|_| None)) {
+                if let Some(item) = item {
+                    let (dx, dy, dz) = (
+                        owner.x - hook.position.x,
+                        owner.y - hook.position.y,
+                        owner.z - hook.position.z,
+                    );
+                    let v = [
+                        dx * 0.1,
+                        dy * 0.1 + (dx * dx + dy * dy + dz * dz).sqrt().sqrt() * 0.08,
+                        dz * 0.1,
+                    ];
+                    self.spawn_item(
+                        item.clone(),
+                        [hook.position.x, hook.position.y, hook.position.z],
+                        v,
+                        0,
+                    );
+                }
                 let xp = hook.random.next_int_bound(6).unwrap_or(0) as u32 + 1;
                 // Vanilla constructs a single orb directly; ExperienceOrb.award
                 // would split it and draw a merge id from the level random.
                 self.add_orb([owner.x, owner.y + 0.5, owner.z + 0.5], xp);
-                if fish {
+                let fishes = self.res.items().item_tags.get("minecraft:fishes");
+                if item.is_some_and(|item| fishes.is_some_and(|tag| tag.contains(&*item.item))) {
                     self.award_custom_stat("fish_caught", 1);
                 }
             }
@@ -1711,6 +1689,24 @@ impl Game<'_> {
                 };
                 p
             };
+            if !self.mod_entity_pre(camera, out, || {
+                let (id, previous, position) = match hook {
+                    Some(h) => (h.id, h.previous, h.position),
+                    None => self.hook.as_ref().map_or((0, Vec3::ZERO, Vec3::ZERO), |h| {
+                        (h.id, h.previous, h.position)
+                    }),
+                };
+                super::native_thing_draw::Thing::new(
+                    id,
+                    "minecraft:fishing_bobber",
+                    alpha as f32,
+                    super::entity_culling::at(previous),
+                    super::entity_culling::at(position),
+                )
+                .in_run()
+            }) {
+                return;
+            }
             let uv = [[r.u0, r.v1], [r.u1, r.v1], [r.u1, r.v0], [r.u0, r.v0]];
             let light =
                 self.world
@@ -1742,6 +1738,11 @@ impl Game<'_> {
     pub(super) fn fishing_line(&self, alpha: f64, size: [u32; 2]) -> Vec<Line> {
         let own = self
             .hook_position(alpha)
+            .filter(|_| {
+                self.hook
+                    .as_ref()
+                    .is_some_and(|h| !self.render_canceled(h.id))
+            })
             .zip(self.rod_hand_position(alpha, size));
         let width = horizon_client::gfx::outline_width(size[0]);
         let mut lines = Vec::new();
@@ -2680,7 +2681,9 @@ impl Game<'_> {
                 a.z + (b.z - a.z) * alpha,
             )
         };
-        self.remote_hooks.iter().filter_map(move |h| {
+        let hooks = self.remote_hooks.iter();
+        let hooks = hooks.filter(|h| !self.render_canceled(h.id));
+        hooks.filter_map(move |h| {
             let owner = self.mobs.iter().find(|m| m.id == h.owner)?;
             let feet = lerp(owner.previous, owner.position);
             let body = mod_api::client::camera::lerp(

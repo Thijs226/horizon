@@ -235,6 +235,17 @@ fn in_use_in(source: &Path, root: &Path) -> bool {
 mod tests {
     use super::*;
 
+    /// Windows can hold the file of a program that has just ended a moment longer.
+    fn released(source: &Path, slots: &Path) -> bool {
+        (0..100).any(|_| {
+            let used = in_use_in(source, slots);
+            if used {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            !used
+        })
+    }
+
     #[test]
     fn the_staged_game_finds_every_unit_it_leases_registered() {
         use horizon_platform::mod_package::{
@@ -345,7 +356,7 @@ mod tests {
         let _ = child.kill();
         child.wait().unwrap();
         assert!(running && protected);
-        assert!(!in_use_in(&version, &slots));
+        assert!(released(&version, &slots));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -382,7 +393,7 @@ mod tests {
             replacement.err().unwrap().kind(),
             io::ErrorKind::ResourceBusy
         );
-        assert!(!in_use_in(&source, &root.join("run")));
+        assert!(released(&source, &root.join("run")));
         drop(prepare_in(&cmd, &root.join("run")).unwrap());
         fs::remove_dir_all(root).unwrap();
     }

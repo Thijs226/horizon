@@ -267,14 +267,16 @@ fn a_queued_stab_keeps_the_spear_after_a_hand_swap() {
                 g.stab_players = targets;
                 g.attack_ticks = 40;
                 *g.held_mut() = Some(enchanted_weapon("minecraft:iron_spear"));
-                let stab = g.queue_player_stab(
-                    0,
-                    4.0,
-                    true,
-                    false,
-                    false,
-                    horizon_client::first_person::Hand::Main,
-                ).unwrap();
+                let stab = g
+                    .queue_player_stab(
+                        0,
+                        4.0,
+                        true,
+                        false,
+                        false,
+                        horizon_client::first_person::Hand::Main,
+                    )
+                    .unwrap();
                 let kinetic = horizon_client::spear::Kinetic::of("minecraft:iron_spear").unwrap();
                 g.keep_player_stabs(kinetic, false, true, vec![stab]);
                 *g.held_mut() = Some(ItemStack::new("minecraft:stick", 1));
@@ -363,6 +365,7 @@ fn an_armed_mobs_hit_on_a_mob_tells_the_wielder() {
                 target: victim,
                 amount: 3.0,
                 source,
+                motion: None,
             }])
             .unwrap();
 
@@ -402,7 +405,7 @@ fn an_armed_mobs_hit_on_a_player_tells_the_wielder_and_the_player() {
                 .unwrap()
                 .extra
                 .set_main_hand_stack(Some(enchanted_weapon("minecraft:iron_sword")));
-            game.handle_mob_events(vec![MobEvent::AttackPlayer(3.0, at, zombie)])
+            game.handle_mob_events(vec![MobEvent::AttackPlayer(3.0, at, zombie, None)])
                 .unwrap();
 
             let heard = listener.0.lock().unwrap();
@@ -513,6 +516,7 @@ fn an_armed_mobs_spear_stab_on_a_mob_runs_custom_post_attack_once() {
                     target: victim,
                     amount: 3.0,
                     source,
+                    motion: None,
                 },
                 MobEvent::StabPostAttack {
                     attacker,
@@ -622,5 +626,38 @@ fn a_sweep_keeps_the_captured_weapon_when_hand_clears_mid_sweep() {
             assert_eq!(second_kinds, ["example:mark", "example:player_only"]);
             assert!(heard.iter().all(|r| r.weapon == "minecraft:iron_sword"));
         });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_spear_jab_tells_the_enchantment_which_crystal_broke() {
+    let listener = Listener::default();
+    with_listener(&listener, || {
+        with_game(|game| {
+            install_test_enchantments(game);
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            (game.yaw, game.pitch) = (0.0, 0.0);
+            game.attack_ticks = 100;
+            game.inventory[game.selected] = Some(enchanted_weapon("minecraft:iron_spear"));
+            game.apply_equipment();
+            game.crystals.push(super::dragon::Crystal::new(
+                41,
+                Vec3::new(0.5, 64.5, 4.0),
+                false,
+                0,
+            ));
+            game.jab();
+            assert!(game.crystals.is_empty());
+            let heard = listener.0.lock().unwrap();
+            let hits: Vec<_> = heard
+                .iter()
+                .filter(|e| e.kind == "example:mark")
+                .map(|e| (e.attacker, e.victim))
+                .collect();
+            assert_eq!(hits, [(77, 41)]);
+        })
     });
 }

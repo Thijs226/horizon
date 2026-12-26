@@ -126,9 +126,7 @@ impl Game<'_> {
             vehicle,
             rider,
             vehicle.rider.is_some() || self.riding == Some(v),
-            self.res
-                .mob_data()
-                .entity_has("minecraft:non_controlling_rider", &rider.kind.id),
+            self.entity_type_is("minecraft:non_controlling_rider", &rider.kind.id),
         );
         let takes_body = riders::takes_vehicle_body(vehicle, rider, controlling);
         let vehicle_width = vehicle.width();
@@ -157,8 +155,11 @@ impl Game<'_> {
         &mut self,
         i: usize,
         index: &HashMap<u32, usize>,
+        parent_moved: bool,
     ) {
-        if let Some(vehicle) = self.mobs[i].extra.mount {
+        if parent_moved
+            && let Some(vehicle) = self.mobs[i].extra.mount
+        {
             let aboard = self
                 .mobs
                 .iter()

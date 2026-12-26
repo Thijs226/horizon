@@ -174,7 +174,7 @@ enum Apart {
     Painting(usize),
     Frame(usize),
     Other(usize),
-    Dragon,
+    Dragon(usize),
 }
 
 /// One entity a mod is told of: in the walk, or apart from it.
@@ -410,8 +410,13 @@ impl Game<'_> {
         for (i, f) in self.item_frames.iter().enumerate() {
             offer(Slot::Apart(Apart::Frame(i)), f.id, f.join);
         }
-        if let Some(d) = self.dragon.as_ref() {
-            offer(Slot::Apart(Apart::Dragon), d.id, d.join);
+        for (i, o) in self.others.iter().enumerate() {
+            if is_joinable_other(&o.kind) {
+                offer(Slot::Apart(Apart::Other(i)), o.id, o.join);
+            }
+        }
+        for (index, d) in self.dragon.iter().enumerate() {
+            offer(Slot::Apart(Apart::Dragon(index)), d.id, d.join);
         }
         // A toss still being asked (`item_toss`) ends the flush: it and what joined after wait.
         Some(best.filter(|&(_, id, _)| !self.native_lifecycle.held_joins.contains(&id)))
@@ -473,8 +478,8 @@ impl Game<'_> {
                 offer(Slot::Apart(Apart::Other(i)), o.id, o.join);
             }
         }
-        if let Some(d) = self.dragon.as_ref() {
-            offer(Slot::Apart(Apart::Dragon), d.id, d.join);
+        for (index, d) in self.dragon.iter().enumerate() {
+            offer(Slot::Apart(Apart::Dragon(index)), d.id, d.join);
         }
         // A toss still being asked (`item_toss`) ends the flush: it and what joined after wait.
         best.filter(|&(_, id, _)| !self.native_lifecycle.held_joins.contains(&id))
@@ -521,9 +526,12 @@ impl Game<'_> {
                 let o = &self.others[i];
                 (o.kind.clone().into(), o.position)
             }
-            Slot::Apart(Apart::Dragon) => (
+            Slot::Apart(Apart::Dragon(index)) => (
                 "minecraft:ender_dragon".into(),
-                self.dragon.as_ref().map_or(Vec3::ZERO, |d| d.position),
+                self.dragon
+                    .iter()
+                    .nth(index)
+                    .map_or(Vec3::ZERO, |d| d.position),
             ),
         }
     }
@@ -536,7 +544,11 @@ impl Game<'_> {
             Slot::Apart(Apart::Painting(i)) => drop(self.paintings.remove(i)),
             Slot::Apart(Apart::Frame(i)) => drop(self.item_frames.remove(i)),
             Slot::Apart(Apart::Other(i)) => drop(self.others.remove(i)),
-            Slot::Apart(Apart::Dragon) => self.discard_resident_dragon(),
+            Slot::Apart(Apart::Dragon(index)) => {
+                if let Some(id) = self.dragon.iter().nth(index).map(|d| d.id) {
+                    self.remove_resident_dragon(id);
+                }
+            }
         }
     }
     /// Entities that were moved, not added (a portal's arrival keeps being
@@ -737,7 +749,7 @@ impl Game<'_> {
                 .item_frames
                 .locate(join)
                 .is_some_and(|i| self.item_frames[i].id == id),
-            Kind::Dragon => self.dragon.as_ref().is_some_and(|d| d.id == id),
+            Kind::Dragon => self.dragon.get(id).is_some(),
             kind => match kind {
                 Kind::Mob
                 | Kind::Item
@@ -784,9 +796,7 @@ impl Game<'_> {
         self.paintings.iter().for_each(|p| seen(p.id));
         self.item_frames.iter().for_each(|f| seen(f.id));
         self.others.iter().for_each(|o| seen(o.id));
-        if let Some(d) = self.dragon.as_ref() {
-            seen(d.id);
-        }
+        self.dragon.iter().for_each(|d| seen(d.id));
         while let Some(i) = self.persist.live.iter().position(|l| !l.2) {
             let (id, kind, _) = self.persist.live.remove(i);
             self.entity_section_forget(id);
@@ -1184,7 +1194,8 @@ mod tests {
                 dragon.id = base + 8;
                 dragon.join = horizon_client::join_seq::JoinSeq::next();
                 game.dragon.replace(dragon);
-                game.next_entity = base + 8;
+                // The dragon's eight parts hold the ids after its own.
+                game.next_entity = base + 16;
                 game.native_joins_flush(true, 0);
                 game.native_joins_flush(true, 0);
                 let seen = joins.lock().unwrap();
@@ -1225,10 +1236,10 @@ mod tests {
                 });
                 game.native_joins_flush(false, 0);
                 game.native_joins_flush(false, 0);
-                assert_eq!(game.tnts.last().unwrap().id, base + 9);
+                assert_eq!(game.tnts.last().unwrap().id, base + 17);
                 assert_eq!(
                     joins.lock().unwrap().last(),
-                    Some(&(base + 9, "minecraft:tnt".into(), false))
+                    Some(&(base + 17, "minecraft:tnt".into(), false))
                 );
                 assert_eq!(joins.lock().unwrap().len(), 9);
             });

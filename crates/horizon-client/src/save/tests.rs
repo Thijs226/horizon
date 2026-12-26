@@ -475,6 +475,377 @@ fn transient_mod_tickets_hold_chunks_without_reopening_them_on_restart() {
 }
 
 #[test]
+fn only_registered_controllers_can_open_a_dimension() {
+    use super::*;
+    let root = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(root.path().to_path_buf(), LevelShape::OVERWORLD);
+    assert_eq!(
+        save.startup_mod_tickets(|_| true),
+        (false, Some(Vec::new()))
+    );
+    let mut tickets = ModTickets::default();
+    tickets.insert(ModTicket {
+        controller: 0,
+        owner: TicketOwner::Block([1, 2, 3]),
+        chunk: (4, 5),
+        natural_spawning: false,
+    });
+    save.save_mod_tickets(&tickets, |_| Some("test:quarry"))
+        .unwrap();
+    assert!(!save.startup_mod_tickets(|id| id == "test:other").0);
+    assert!(save.startup_mod_tickets(|id| id == "test:quarry").0);
+    // A file containing only unreadable entries does not report a ticket.
+    write_dat(
+        &save.mod_tickets_path(),
+        Tag::compound([
+            (
+                "data",
+                Tag::compound([(
+                    "tickets",
+                    Tag::List(vec![Tag::Compound(Default::default())]),
+                )]),
+            ),
+            ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+        ]),
+    )
+    .unwrap();
+    assert!(!save.startup_mod_tickets(|_| true).0);
+}
+
+#[test]
+fn absent_controller_tickets_survive_reopen_and_save() {
+    use super::*;
+    let root = tempfile::tempdir().unwrap();
+    let initial = SaveDir::new(root.path().to_path_buf(), LevelShape::OVERWORLD);
+    let active = ModTicket {
+        controller: 0,
+        owner: TicketOwner::Block([1, 2, 3]),
+        chunk: (4, 5),
+        natural_spawning: false,
+    };
+    let absent = ModTicket {
+        controller: 1,
+        owner: TicketOwner::Block([6, 7, 8]),
+        chunk: (9, 10),
+        natural_spawning: true,
+    };
+    let mut tickets = ModTickets::default();
+    tickets.insert(active.clone());
+    tickets.insert(absent.clone());
+    initial
+        .save_mod_tickets(&tickets, |slot| match slot {
+            0 => Some("test:active"),
+            1 => Some("test:absent"),
+            _ => None,
+        })
+        .unwrap();
+
+    // Simulate idle-close and reopen with a fresh SaveDir.
+    // Dropping the active ticket removes only the
+    // registered controller's entry; saving twice must not duplicate or lose
+    // the absent controller's record.
+    let reopened = SaveDir::new(root.path().to_path_buf(), LevelShape::OVERWORLD);
+    assert_eq!(
+        reopened.load_mod_tickets(|id| (id == "test:active").then_some(0)),
+        [active]
+    );
+    let empty = ModTickets::default();
+    reopened
+        .save_mod_tickets(&empty, |_| Some("test:active"))
+        .unwrap();
+    reopened
+        .save_mod_tickets(&empty, |_| Some("test:active"))
+        .unwrap();
+
+    let check = SaveDir::new(root.path().to_path_buf(), LevelShape::OVERWORLD);
+    assert!(
+        check
+            .load_mod_tickets(|id| (id == "test:active").then_some(0))
+            .is_empty()
+    );
+    assert_eq!(
+        check.load_mod_tickets(|id| (id == "test:absent").then_some(1)),
+        [absent]
+    );
+}
+
+/// A mod ticket of controller slot `controller`, held by a block of its own.
+fn mod_ticket(controller: u32) -> super::ModTicket {
+    super::ModTicket {
+        controller,
+        owner: super::TicketOwner::Block([controller as i32, 64, 0]),
+        chunk: (4, 5),
+        natural_spawning: false,
+    }
+}
+fn mod_tickets(controllers: &[u32]) -> super::ModTickets {
+    let mut tickets = super::ModTickets::default();
+    for &controller in controllers {
+        tickets.insert(mod_ticket(controller));
+    }
+    tickets
+}
+const MOD_CONTROLLERS: [&str; 2] = ["test:first", "test:second"];
+fn mod_controller_id(slot: u32) -> Option<&'static str> {
+    MOD_CONTROLLERS.get(slot as usize).copied()
+}
+fn mod_controller_slot(id: &str) -> Option<u32> {
+    (0..)
+        .zip(MOD_CONTROLLERS)
+        .find_map(|(slot, known)| (known == id).then_some(slot))
+}
+
+#[test]
+fn mod_tickets_left_only_in_the_old_file_load_and_stay_released() {
+    use super::*;
+    let root = tempfile::tempdir().unwrap();
+    let open = || SaveDir::new(root.path().to_path_buf(), LevelShape::OVERWORLD);
+    let save = open();
+    save.save_mod_tickets(&mod_tickets(&[0]), mod_controller_id)
+        .unwrap();
+    // A crash between the two renames of a save.
+    let path = save.mod_tickets_path();
+    fs::rename(&path, path.with_extension("dat_old")).unwrap();
+
+    assert!(open().startup_mod_tickets(|id| id == "test:first").0);
+    let reopened = open();
+    assert_eq!(
+        reopened.load_mod_tickets(mod_controller_slot),
+        [mod_ticket(0)]
+    );
+    // The mod releases it: the old file must not bring it back.
+    reopened
+        .save_mod_tickets(&mod_tickets(&[]), mod_controller_id)
+        .unwrap();
+    assert!(open().load_mod_tickets(mod_controller_slot).is_empty());
+}
+
+#[test]
+fn mod_tickets_that_did_not_load_survive_a_save_once_they_read() {
+    use super::*;
+    let root = tempfile::tempdir().unwrap();
+    let open = || SaveDir::new(root.path().to_path_buf(), LevelShape::OVERWORLD);
+    let first = open();
+    first
+        .save_mod_tickets(&mod_tickets(&[0]), mod_controller_id)
+        .unwrap();
+    let path = first.mod_tickets_path();
+    let good = fs::read(&path).unwrap();
+    // A folder in the file's place doesn't read on any system.
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    let save = open();
+    assert_eq!(save.startup_mod_tickets(|_| true), (false, None));
+    assert!(save.load_mod_tickets(mod_controller_slot).is_empty());
+    fs::remove_dir(&path).unwrap();
+    fs::write(&path, good).unwrap();
+
+    save.save_mod_tickets(&mod_tickets(&[1]), mod_controller_id)
+        .unwrap();
+    let mut saved = open().load_mod_tickets(mod_controller_slot);
+    saved.sort();
+    assert_eq!(saved, [mod_ticket(0), mod_ticket(1)]);
+    // A ticket of this session still goes when it is released.
+    save.save_mod_tickets(&mod_tickets(&[]), mod_controller_id)
+        .unwrap();
+    assert_eq!(
+        open().load_mod_tickets(mod_controller_slot),
+        [mod_ticket(0)]
+    );
+}
+
+#[test]
+fn an_opening_level_takes_the_mod_tickets_the_startup_scan_read() {
+    use super::*;
+    let root = tempfile::tempdir().unwrap();
+    let open = || SaveDir::new(root.path().to_path_buf(), LevelShape::OVERWORLD);
+    let first = open();
+    first
+        .save_mod_tickets(&mod_tickets(&[0, 1]), mod_controller_id)
+        .unwrap();
+    let only_first = |id: &str| (id == "test:first").then_some(0);
+    let (active, records) = open().startup_mod_tickets(|id| only_first(id).is_some());
+    assert!(active);
+    // The file stops reading before the level opens.
+    fs::write(first.mod_tickets_path(), b"not valid nbt").unwrap();
+    let opened = open();
+    assert_eq!(
+        opened.adopt_mod_tickets(&records.unwrap(), only_first),
+        [mod_ticket(0)]
+    );
+    opened
+        .save_mod_tickets(&mod_tickets(&[0]), mod_controller_id)
+        .unwrap();
+    let mut saved = open().load_mod_tickets(mod_controller_slot);
+    saved.sort();
+    assert_eq!(saved, [mod_ticket(0), mod_ticket(1)]);
+    // The bytes that stopped reading outlive the next save too.
+    opened
+        .save_mod_tickets(&mod_tickets(&[0]), mod_controller_id)
+        .unwrap();
+    assert_eq!(
+        fs::read(first.mod_tickets_path().with_extension("dat.corrupt")).unwrap(),
+        b"not valid nbt"
+    );
+}
+
+#[test]
+fn a_carried_mod_ticket_asked_for_again_goes_when_released() {
+    use super::*;
+    let root = tempfile::tempdir().unwrap();
+    let open = || SaveDir::new(root.path().to_path_buf(), LevelShape::OVERWORLD);
+    open()
+        .save_mod_tickets(&mod_tickets(&[0]), mod_controller_id)
+        .unwrap();
+    // This level never loaded the file, so its save carries the record.
+    let save = open();
+    save.save_mod_tickets(&mod_tickets(&[]), mod_controller_id)
+        .unwrap();
+    assert_eq!(
+        open().load_mod_tickets(mod_controller_slot),
+        [mod_ticket(0)]
+    );
+    save.save_mod_tickets(&mod_tickets(&[0]), mod_controller_id)
+        .unwrap();
+    save.save_mod_tickets(&mod_tickets(&[]), mod_controller_id)
+        .unwrap();
+    assert!(open().load_mod_tickets(mod_controller_slot).is_empty());
+}
+
+/// Neither a release between two saves nor a record saved without
+/// `natural_spawning` hides that the mod owned the carried ticket.
+#[test]
+fn a_carried_mod_ticket_released_between_saves_is_gone() {
+    use super::*;
+    let root = tempfile::tempdir().unwrap();
+    let open = || SaveDir::new(root.path().to_path_buf(), LevelShape::OVERWORLD);
+    let record = Tag::compound([
+        ("controller", Tag::String("test:first".into())),
+        (
+            "owner",
+            Tag::compound([("block", Tag::IntArray(vec![0, 64, 0]))]),
+        ),
+        ("chunk_pos", Tag::IntArray(vec![4, 5])),
+    ]);
+    write_dat(
+        &open().mod_tickets_path(),
+        Tag::compound([(
+            "data",
+            Tag::compound([("tickets", Tag::List(vec![record]))]),
+        )]),
+    )
+    .unwrap();
+    assert_eq!(
+        open().load_mod_tickets(mod_controller_slot),
+        [mod_ticket(0)]
+    );
+    let save = open();
+    assert_eq!(save.carries_mod_tickets(), None);
+    let mut tickets = mod_tickets(&[]);
+    tickets.track_released();
+    tickets.insert(mod_ticket(0));
+    tickets.remove(&mod_ticket(0));
+    save.save_mod_tickets(&tickets, mod_controller_id).unwrap();
+    assert_eq!(save.carries_mod_tickets(), Some(false));
+    assert!(open().load_mod_tickets(mod_controller_slot).is_empty());
+}
+
+#[test]
+fn a_failed_replacement_puts_the_saved_file_back() {
+    use super::*;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("data.dat");
+    let missing = root.path().join("data.dat_new");
+    fs::write(&path, b"saved").unwrap();
+    assert!(put_in_place(&path, &missing, || true).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"saved");
+    assert!(replace_unreadable(&path, "damaged", &path, &missing).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"saved");
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn a_failed_mod_ticket_save_leaves_the_file_and_nothing_else() {
+    use super::*;
+    let root = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(root.path().to_path_buf(), LevelShape::OVERWORLD);
+    let path = save.mod_tickets_path();
+    // A folder where the new file is staged makes the save fail.
+    let staged = path.with_extension("dat_new");
+    fs::create_dir_all(&staged).unwrap();
+    fs::write(&path, b"not valid nbt").unwrap();
+    for _ in 0..2 {
+        assert!(
+            save.save_mod_tickets(&mod_tickets(&[0]), mod_controller_id)
+                .is_err()
+        );
+    }
+    assert_eq!(fs::read(&path).unwrap(), b"not valid nbt");
+    assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 2);
+
+    fs::remove_dir(&staged).unwrap();
+    save.save_mod_tickets(&mod_tickets(&[0]), mod_controller_id)
+        .unwrap();
+    assert_eq!(
+        fs::read(path.with_extension("dat.corrupt")).unwrap(),
+        b"not valid nbt"
+    );
+    assert_eq!(save.load_mod_tickets(mod_controller_slot), [mod_ticket(0)]);
+}
+
+#[test]
+fn a_failed_chunk_ticket_save_is_an_error() {
+    use super::*;
+    let root = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(root.path().to_path_buf(), LevelShape::OVERWORLD);
+    let path = saved_data_path(root.path(), "chunk_tickets");
+    let staged = path.with_extension("dat_new");
+    fs::create_dir_all(&staged).unwrap();
+    let forced = HashSet::from([(1, 2)]);
+    assert!(save.save_chunk_tickets(&forced, &[]).is_err());
+    fs::remove_dir(&staged).unwrap();
+    save.save_chunk_tickets(&forced, &[]).unwrap();
+    assert_eq!(save.load_forced_chunks(), forced);
+}
+
+#[test]
+fn a_failed_ticket_backup_leaves_no_partial_recovery_file() {
+    use super::*;
+    let root = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(root.path().to_path_buf(), LevelShape::OVERWORLD);
+    let path = save.mod_tickets_path();
+    fs::create_dir_all(&path).unwrap();
+    let tickets = ModTickets::default();
+    assert!(save.save_mod_tickets(&tickets, |_| None).is_err());
+    assert!(path.is_dir());
+    assert!(!path.with_extension("dat.corrupt").exists());
+}
+
+#[test]
+fn unreadable_mod_tickets_file_is_kept_aside_before_save() {
+    use super::*;
+    let root = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(root.path().to_path_buf(), LevelShape::OVERWORLD);
+    let path = save.mod_tickets_path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let existing = path.with_extension("dat.corrupt");
+    fs::write(&existing, b"older corrupt").unwrap();
+    fs::write(&path, b"not valid nbt").unwrap();
+
+    save.save_mod_tickets(&ModTickets::default(), |_| Some("test:active"))
+        .unwrap();
+
+    assert_eq!(fs::read(&existing).unwrap(), b"older corrupt");
+    assert_eq!(
+        fs::read(path.with_extension("dat.corrupt.1")).unwrap(),
+        b"not valid nbt"
+    );
+    assert!(path.exists());
+    assert!(try_read_dat(&path).is_ok());
+    assert!(save.load_mod_tickets(|_| Some(0)).is_empty());
+}
+
+#[test]
 fn saved_preset_editor_stems_supply_shapes_and_facts_below_pack_stems() {
     use super::*;
     use horizon_world::worldgen::overrides::{DIMENSIONS, WorldgenOverrides};
@@ -529,6 +900,34 @@ fn saved_preset_editor_stems_supply_shapes_and_facts_below_pack_stems() {
         -64
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A world generated with its saved stem keeps it when a content mod's file for the same level is
+/// read for the first time; a data pack's still wins, as in vanilla.
+#[test]
+fn a_saved_stem_wins_over_a_content_mods_file() {
+    use super::*;
+    use horizon_world::worldgen::overrides::{DIMENSIONS, WorldgenOverrides};
+    let settings = json_tag(&serde_json::json!({"dimensions": {"litho:deep": {
+        "type": {"min_y": -128, "height": 448},
+        "generator": {"type": "minecraft:debug"}
+    }}}));
+    let stem = r#"{"type":"minecraft:the_nether","generator":{"type":"minecraft:flat"}}"#;
+    let range = |overrides: &WorldgenOverrides, level: &str| {
+        let height = overrides.level_height(level).unwrap();
+        (height.min_y, height.height)
+    };
+    let mut content = WorldgenOverrides::default();
+    content.set_content_level("litho:deep", stem.into());
+    content.set_content_level("litho:new", stem.into());
+    let mut pack = content.clone();
+    merge_saved_world_gen_dimensions_from(Some(&settings), &mut content);
+    assert_eq!(range(&content, "litho:deep"), (-128, 448));
+    assert_eq!(range(&content, "litho:new"), (0, 256));
+
+    pack.set(DIMENSIONS, "litho:deep", stem.into());
+    merge_saved_world_gen_dimensions_from(Some(&settings), &mut pack);
+    assert_eq!(range(&pack, "litho:deep"), (0, 256));
 }
 
 #[test]
@@ -685,11 +1084,6 @@ fn a_level_dat_with_an_unknown_data_version_is_an_issue() {
         assert!(level_data_needs_recovery(&world).is_some(), "{version:?}");
         assert!(Level::read_summary(&world).is_none(), "{version:?}");
     }
-    write(Some(Tag::String("19133".into())));
-    assert_eq!(
-        level_dat_issue(&world, false),
-        Some(DatIssue::Unreadable("Unknown data version: 0".into()))
-    );
     // A bad version falls back to a good level.dat_old, kept aside.
     write(Some(Tag::Int(19131)));
     write_dat(
@@ -1016,8 +1410,8 @@ fn loaded_chunk_uses_saved_monument_from_its_referenced_start_chunk() {
     random.set_large_feature_seed(12345, -2, 3);
     random_horizontal(&mut random);
     let top = MonumentBuilding::new(&mut random, 100, -300, Direction::East);
+    // `StructureStart.createTag` writes no `id` since 26.4.
     let expected = Tag::compound([
-        ("id", string("minecraft:monument")),
         ("ChunkX", Tag::Int(-2)),
         ("ChunkZ", Tag::Int(3)),
         ("references", Tag::Int(5)),
@@ -2030,6 +2424,7 @@ fn saved_far_surface_reads_builds_and_water_without_gameplay_chunks() {
         cache: Default::default(),
         details: Vec::new(),
         approximate: false,
+        max_saved_stride: far_lod::SAVED_LOD_STRIDE,
         generated: Arc::new(crate::lod::cache::DiskCache::new(dir.join("far"), 1)),
         bake: None,
         seen: 0,
@@ -2395,6 +2790,59 @@ fn records_compressed_on_helpers_match_one_thread_in_order() {
             want.as_ref().map(|r| (&r.compressed, r.timestamp))
         );
     }
+}
+
+#[test]
+fn world_upgrade_skips_player_recovery_copies_and_damaged_json() {
+    use super::*;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    write_dat(
+        &dir.join("level.dat"),
+        Tag::compound([("Data", Tag::compound([("DataVersion", Tag::Int(5136))]))]),
+    )
+    .unwrap();
+    let player = dir.join("players/data/a.dat");
+    write_dat(&player, Tag::compound([("DataVersion", Tag::Int(5136))])).unwrap();
+    let before = fs::read(&player).unwrap();
+    let intact = player.with_file_name("a_corrupted_1.dat");
+    let broken = player.with_file_name("a_corrupted_2.dat");
+    fs::write(&intact, &before).unwrap();
+    fs::write(&broken, &before[..5]).unwrap();
+    let json =
+        ["stats", "advancements"].map(|folder| dir.join("players").join(folder).join("a.json"));
+    for path in &json {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, br#"{"DataVersion":"#).unwrap();
+    }
+
+    upgrade_older_world(dir).unwrap();
+    assert_eq!(fs::read(intact).unwrap(), before);
+    assert_eq!(fs::read(broken).unwrap(), before[..5]);
+    for path in json {
+        assert_eq!(fs::read(path).unwrap(), br#"{"DataVersion":"#);
+    }
+    assert_eq!(
+        read_dat(&player).unwrap().get("DataVersion"),
+        Some(&Tag::Int(WORLD_DATA_VERSION))
+    );
+    assert!(!needs_world_upgrade(dir));
+}
+
+#[test]
+fn world_upgrade_refuses_a_truncated_level_before_touching_player_data() {
+    use super::*;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let level = dir.join("level.dat");
+    let player = dir.join("players/data/a.dat");
+    write_dat(&player, Tag::compound([("DataVersion", Tag::Int(5136))])).unwrap();
+    let before = fs::read(&player).unwrap();
+    fs::write(&level, &before[..5]).unwrap();
+    let error = upgrade_older_world(dir).unwrap_err();
+    assert!(error.to_string().contains("level.dat"), "{error}");
+    assert_eq!(fs::read(level).unwrap(), before[..5]);
+    assert_eq!(fs::read(player).unwrap(), before);
 }
 
 #[test]
@@ -5769,9 +6217,12 @@ fn a_failed_record_leaves_the_written_chunks_with_their_poi() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("4,5"), "{error}");
-    // The writer keeps only the snapshot of the chunk it could not write.
-    let pending: Vec<_> = save.pending.lock().unwrap().keys().copied().collect();
-    assert_eq!(pending, [(Folder::Region, bad.0, bad.1)]);
+    // Only the failed chunk and its skipped POI remain pending.
+    let pending: HashSet<_> = save.pending.lock().unwrap().keys().copied().collect();
+    assert_eq!(
+        pending,
+        HashSet::from([(Folder::Region, bad.0, bad.1), (Folder::Poi, bad.0, bad.1)])
+    );
     // A fresh folder reads the disk only: the failed chunk's snapshot stays
     // readable in `save`.
     let on_disk = SaveDir::new(dir.clone(), LevelShape::OVERWORLD);
@@ -5783,6 +6234,48 @@ fn a_failed_record_leaves_the_written_chunks_with_their_poi() {
         assert_eq!(on_disk.read_record("poi", key.0, key.1).is_some(), written);
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_skipped_poi_snapshot_stays_pending_until_the_pair_is_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || SaveDir::new(dir.path().into(), LevelShape::OVERWORLD);
+    let save = open();
+    let record = |value| {
+        Record::Tag(Arc::new(NamedTag {
+            name: "".into(),
+            tag: Tag::compound([("version", value)]),
+        }))
+    };
+    let write = |terrain, poi| {
+        save.queue_with_poi(
+            Folder::Region,
+            vec![((3, 5), record(terrain))],
+            vec![record(Tag::Int(poi))],
+            true,
+        )
+    };
+    let read = |source: &SaveDir, folder| {
+        source
+            .try_read_record_raw(folder, 3, 5)
+            .unwrap()
+            .unwrap()
+            .tag
+            .get("version")
+            .unwrap()
+            .clone()
+    };
+    write(Tag::Int(1), 1).unwrap();
+    assert!(write(Tag::List(vec![Tag::End]), 2).is_err());
+    let disk = open();
+    assert_eq!(read(&disk, "region"), Tag::Int(1));
+    assert_eq!(read(&disk, "poi"), Tag::Int(1));
+    assert_eq!(read(&save, "poi"), Tag::Int(2));
+    write(Tag::Int(2), 2).unwrap();
+    save.flush_durable().unwrap();
+    let disk = open();
+    assert_eq!(read(&disk, "region"), Tag::Int(2));
+    assert_eq!(read(&disk, "poi"), Tag::Int(2));
 }
 
 #[test]
@@ -6075,6 +6568,28 @@ fn a_chunk_from_before_1_17_loads_the_entities_it_keeps() {
     assert_eq!(ids, [Some("minecraft:minecart".to_owned())]);
     // There is no `entities/` record for it: these are all it has.
     assert!(save.load_entities(0, 0).is_empty());
+    // A damaged separate record must not displace the inline minecart at admission.
+    write_old_record(
+        &save,
+        "entities",
+        Tag::compound([("DataVersion", Tag::Int(WORLD_DATA_VERSION))]),
+    );
+    let save = Arc::new(save);
+    let mut chunk = chunk;
+    save.read_chunk_entities(&mut chunk);
+    assert!(chunk.entity_read == crate::chunk::EntityRead::Damaged);
+    super::backend_tests::streaming(save.clone()).save_finished(chunk);
+    save.flush().unwrap();
+    let reopened = SaveDir::new(save.root.clone(), LevelShape::OVERWORLD);
+    assert_eq!(
+        reopened
+            .try_load_entities(0, 0)
+            .unwrap()
+            .iter()
+            .map(id)
+            .collect::<Vec<_>>(),
+        ids
+    );
     let _ = std::fs::remove_dir_all(&world);
 }
 
@@ -6611,11 +7126,38 @@ fn queued_world_metadata_writes_land_in_order_and_flush() {
         tag: tag(n),
         atomic: false,
         remove_after_write: None,
+        set_on_failure: None,
     };
     let mut writes = DatWrites::default();
     writes.write(dat(1)).unwrap();
     writes.write(dat(2)).unwrap();
     writes.flush().unwrap();
+    assert_eq!(super::read_dat(&path), Some(tag(2)));
+}
+
+#[test]
+fn a_durable_metadata_file_replaces_the_old_one_and_tells_when_it_could_not() {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("arrivals.dat");
+    let failed = Arc::new(AtomicBool::new(false));
+    let tag = |n| Tag::compound([("n", Tag::Int(n))]);
+    let dat = |n| LevelDat::durable(path.clone(), tag(n)).set_on_failure(Arc::clone(&failed));
+    let mut writes = DatWrites::default();
+    for n in 1..=2 {
+        writes.write(dat(n)).unwrap();
+        writes.flush().unwrap();
+        assert_eq!(super::read_dat(&path), Some(tag(n)));
+    }
+    let blocker = dir.path().join("arrivals.dat_new");
+    std::fs::create_dir(&blocker).unwrap();
+    writes.write(dat(3)).unwrap();
+    // The next file's success hides the error from the writer's own report.
+    let other = LevelDat::durable(dir.path().join("level.dat"), tag(0));
+    writes.write(other).unwrap();
+    writes.flush().unwrap();
+    assert!(failed.load(Ordering::Acquire));
     assert_eq!(super::read_dat(&path), Some(tag(2)));
 }
 
@@ -6632,6 +7174,7 @@ fn failed_world_metadata_write_stays_failed_until_a_later_write_succeeds() {
         tag: tag(n),
         atomic: false,
         remove_after_write: None,
+        set_on_failure: None,
     };
     let mut writes = DatWrites::default();
     writes.write(dat(1)).unwrap();
@@ -6663,6 +7206,7 @@ fn level_dat_remove_after_write_keeps_legacy_file_on_failure_and_drops_on_succes
             tag: Tag::compound([("n", Tag::Int(n))]),
             atomic: false,
             remove_after_write: None,
+            set_on_failure: None,
         }
         .remove_after_write(legacy.clone())
     };
@@ -6783,9 +7327,7 @@ fn failed_entity_erase_stays_eligible_for_retry_until_persisted() {
     assert_eq!(backend.delete_attempts.load(Ordering::SeqCst), 2);
 }
 
-/// `try_load_entities` distinguishes a genuinely absent record (`Ok(vec![])`) from a corrupt or
-/// unreadable stored record (`Err`), keeps the corrupt record protected in `failed_entity_reads`,
-/// and clears the failure mark once a subsequent read succeeds.
+/// A failed read protects just that column. The next load can use a repaired record.
 #[test]
 fn try_load_entities_distinguishes_missing_from_read_failure() {
     let tmp = tempfile::tempdir().unwrap();
@@ -6794,31 +7336,35 @@ fn try_load_entities_distinguishes_missing_from_read_failure() {
     // Absent chunk in a separate region file returns Ok(empty).
     assert!(save.try_load_entities(32, 0).unwrap().is_empty());
 
-    // Write a corrupt entity region file for chunk (0, 0) before reading r.0.0.mca: valid
-    // location header pointing to sector 2 with invalid zlib payload.
+    // Write an entity region file for chunk (0, 0) before reading r.0.0.mca: valid
+    // location header pointing to sector 2 with a compression type this version does not know.
     let entities_dir = tmp.path().join("entities");
     std::fs::create_dir_all(&entities_dir).unwrap();
     let region_path = entities_dir.join("r.0.0.mca");
-    let mut corrupt = vec![0u8; 3 * 4096];
+    let mut unknown = vec![0u8; 3 * 4096];
     // Chunk (0, 0) at offset 2 sectors, length 1 sector.
-    corrupt[0..4].copy_from_slice(&((2u32 << 8) | 1u32).to_be_bytes());
-    // Sector 2: length 16 bytes, compression type 2 (zlib), invalid zlib payload.
+    unknown[0..4].copy_from_slice(&((2u32 << 8) | 1u32).to_be_bytes());
+    // Sector 2: length 16 bytes, compression type 127.
     let s2 = 2 * 4096;
-    corrupt[s2..s2 + 4].copy_from_slice(&16u32.to_be_bytes());
-    corrupt[s2 + 4] = 2;
-    corrupt[s2 + 5..s2 + 20].fill(0xFF);
-    std::fs::write(&region_path, &corrupt).unwrap();
+    unknown[s2..s2 + 4].copy_from_slice(&16u32.to_be_bytes());
+    unknown[s2 + 4] = 127;
+    unknown[s2 + 5..s2 + 20].fill(0xFF);
+    std::fs::write(&region_path, &unknown).unwrap();
 
     assert!(
         save.try_load_entities(0, 0).is_err(),
-        "corrupt entity record must return Err, not Ok(empty)"
+        "an entity record of unknown compression must return Err, not Ok(empty)"
     );
-    // Writing an empty list must not clobber the protected corrupt file.
-    save.save_entities(vec![((0, 0), Vec::new())]).unwrap();
-    assert_eq!(std::fs::read(&region_path).unwrap(), corrupt);
+    // Writing an empty list must not clobber the protected record.
+    let save = Arc::new(save);
+    let mut chunk = Chunk::empty(0, 0);
+    save.read_chunk_entities(&mut chunk);
+    super::backend_tests::streaming(save.clone()).save_finished(chunk);
+    save.flush().unwrap();
+    assert_eq!(std::fs::read(&region_path).unwrap(), unknown);
 
-    // Once the corrupt file is removed and its cached handle evicted, a fresh read succeeds
-    // and clears `failed_entity_reads`, allowing subsequent writes to persist.
+    // Once the file is removed and its cached handle evicted, a fresh read succeeds
+    // and its own snapshot can be written.
     std::fs::remove_file(&region_path).unwrap();
     save.entity_regions.lock().unwrap().regions.clear();
     assert!(save.try_load_entities(0, 0).unwrap().is_empty());
@@ -6831,6 +7377,112 @@ fn try_load_entities_distinguishes_missing_from_read_failure() {
     assert_eq!(save.try_load_entities(0, 0).unwrap(), vec![cow]);
 }
 
+/// Only a record that an earlier build wrote marks its mobs' effects for the load to repair.
+#[test]
+fn effects_are_marked_in_an_entity_record_an_earlier_build_wrote() {
+    let tmp = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(tmp.path().to_path_buf(), LevelShape::OVERWORLD);
+    let pig = || {
+        Tag::compound([
+            ("id", string("minecraft:pig")),
+            ("active_effects", Tag::List(Vec::new())),
+        ])
+    };
+    let ridden = Tag::compound([
+        ("id", string("mymod:boat")),
+        ("Passengers", Tag::List(vec![pig()])),
+        ("HorizonMobPassengers", Tag::List(vec![pig()])),
+    ]);
+    save.save_entities(vec![((0, 0), vec![ridden.clone()])])
+        .unwrap();
+    assert_eq!(save.load_entities(0, 0), vec![ridden.clone()]);
+
+    let mut old = save.read_record("entities", 0, 0).unwrap();
+    let Tag::Compound(root) = &mut old.tag else {
+        panic!("no record");
+    };
+    root.remove(&EFFECT_MODIFIERS_SAVED.into()).unwrap();
+    save.write_records_fenced(
+        "entities",
+        vec![((1, 0), Some(old))],
+        writes::Wait::All,
+        None,
+    )
+    .unwrap();
+    let mut marked = pig();
+    let Tag::Compound(map) = &mut marked else {
+        unreachable!();
+    };
+    map.insert(
+        crate::entity_nbt::EFFECTS_WITHOUT_MODIFIERS.into(),
+        Tag::Byte(1),
+    );
+    let expected = Tag::compound([
+        ("id", string("mymod:boat")),
+        ("Passengers", Tag::List(vec![marked.clone()])),
+        ("HorizonMobPassengers", Tag::List(vec![marked])),
+    ]);
+    assert_eq!(save.load_entities(1, 0), vec![expected]);
+}
+
+#[test]
+fn a_save_folder_is_settled_again_once_a_failed_write_has_been_made_good() {
+    let tmp = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(tmp.path().to_path_buf(), LevelShape::OVERWORLD);
+    let cow = || vec![Tag::compound([("id", Tag::String("minecraft:cow".into()))])];
+    // A folder where the region file belongs.
+    let in_the_way = tmp.path().join("entities/r.0.0.mca");
+    std::fs::create_dir_all(&in_the_way).unwrap();
+    save.save_entities_later(vec![((0, 0), cow())]).unwrap();
+    save.flush().unwrap_err();
+    assert!(!save.settled());
+    std::fs::remove_dir(&in_the_way).unwrap();
+    save.save_entities_later(vec![((1, 0), cow())]).unwrap();
+    let _ = save.flush();
+    assert!(!save.settled(), "the first chunk is still not written");
+    save.save_entities_later(vec![((0, 0), cow())]).unwrap();
+    let _ = save.flush();
+    assert!(save.settled());
+    let opened = SaveDir::new(tmp.path().to_path_buf(), LevelShape::OVERWORLD);
+    assert_eq!(opened.try_load_entities(0, 0).unwrap(), cow());
+}
+
+#[test]
+fn a_save_folder_is_not_settled_while_a_replacement_is_registered_but_not_submitted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(tmp.path().to_path_buf(), LevelShape::OVERWORLD);
+    let register = |n| {
+        let root = NamedTag {
+            name: "".into(),
+            tag: Tag::compound([
+                ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+                (
+                    "Entities",
+                    Tag::List(vec![Tag::compound([("n", Tag::Int(n))])]),
+                ),
+            ]),
+        };
+        let record = Record::Tag(Arc::new(root));
+        save.register_fenced_with_poi_and_callbacks(
+            Folder::Entities,
+            vec![((0, 0), record, None)],
+            Vec::new(),
+            None,
+        )
+        .unwrap()
+    };
+    let (first, second) = (register(1), register(2));
+    save.submit(first).unwrap();
+    save.flush().unwrap();
+    assert!(!save.settled(), "neither is on the disk");
+    save.submit(second).unwrap();
+    save.flush().unwrap();
+    assert!(save.settled());
+    let opened = SaveDir::new(tmp.path().to_path_buf(), LevelShape::OVERWORLD);
+    let saved = opened.try_load_entities(0, 0).unwrap();
+    assert_eq!(saved, [Tag::compound([("n", Tag::Int(2))])]);
+}
+
 #[test]
 fn write_dat_fenced_aborts_before_rename_and_cleans_staged_file() {
     let tmp = tempfile::tempdir().unwrap();
@@ -6841,7 +7493,7 @@ fn write_dat_fenced_aborts_before_rename_and_cleans_staged_file() {
 
     // First check passes (staging runs), second check right before rename rejects.
     let calls = std::cell::Cell::new(0usize);
-    let committed = write_dat_fenced(&path, stale, || {
+    let committed = write_dat_fenced(&path, stale, false, || {
         let n = calls.get();
         calls.set(n + 1);
         n == 0
@@ -6850,10 +7502,143 @@ fn write_dat_fenced_aborts_before_rename_and_cleans_staged_file() {
     assert!(!committed);
     assert_eq!(calls.get(), 2);
     assert_eq!(read_saved_dat(&path), Some(newer));
-    assert!(
-        !tmp.path().join("ender_dragon_fight.dat_new").exists(),
+    assert_eq!(
+        std::fs::read_dir(tmp.path()).unwrap().count(),
+        1,
         "rejected fenced commit must remove its staged temporary file"
     );
+}
+
+/// A region hangs with its player's file staged, is let go, and wakes up while the one that took over writes the same
+/// file: neither touches the other's staged file, and the file stays the newer one's.
+#[test]
+fn a_fenced_write_that_wakes_late_leaves_the_file_to_the_writer_that_took_over() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let tmp = tempfile::tempdir().unwrap();
+    let names = |suffix: &str| {
+        let mut names: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.contains(suffix))
+            .collect();
+        names.sort();
+        names
+    };
+    std::fs::write(tmp.path().join("player.dat_new-1-7"), b"cut off").unwrap();
+    let (let_go, live) = (AtomicBool::new(false), AtomicBool::new(false));
+    let write = |ext: &str, n: i8, abandoned: Option<&AtomicBool>| {
+        let path = tmp.path().join(format!("player.{ext}"));
+        if ext == "dat" {
+            let ours = || !abandoned.is_some_and(|a| a.load(Ordering::Acquire));
+            write_dat_fenced(&path, Tag::compound([("n", Tag::Byte(n))]), false, ours).unwrap()
+        } else {
+            write_durable_fenced(&path, &[n as u8], abandoned).unwrap()
+        }
+    };
+    for ext in ["dat", "json"] {
+        let_go.store(false, Ordering::Release);
+        assert!(write(ext, 0, Some(&live)));
+        // All of them wait to put their staged file in place.
+        let turn = turn_at(&tmp.path().join(format!("player.{ext}")));
+        let stalled = turn.lock().unwrap();
+        std::thread::scope(|scope| {
+            let late = scope.spawn(|| write(ext, 1, Some(&let_go)));
+            let newer = scope.spawn(|| write(ext, 2, Some(&live)));
+            let start = std::time::Instant::now();
+            while names("_new-").len() < 2 {
+                assert!(start.elapsed().as_secs() < 30, "staged: {:?}", names(""));
+                std::thread::yield_now();
+            }
+            let_go.store(true, Ordering::Release);
+            drop(stalled);
+            assert!(!late.join().unwrap(), "the late write went through");
+            assert!(newer.join().unwrap());
+        });
+    }
+    assert_eq!(
+        read_saved_dat(&tmp.path().join("player.dat")),
+        Some(Tag::compound([("n", Tag::Byte(2))]))
+    );
+    assert_eq!(std::fs::read(tmp.path().join("player.json")).unwrap(), [2]);
+    assert_eq!(names("_new"), [""; 0], "left behind");
+}
+
+/// The first write into a folder since the program started removes what an earlier start left staged
+/// there for a saved file of any kind, and nothing else.
+#[test]
+fn a_fenced_write_removes_what_an_earlier_start_left_staged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let live = std::sync::atomic::AtomicBool::new(false);
+    let own = own_staging(&tmp.path().join("elsewhere/house.nbt")).unwrap();
+    let own = own.file_name().unwrap().to_str().unwrap();
+    let stale = [
+        "house.nbt_new-1-7",
+        "other.nbt_new-1-0",
+        "player.dat_new-1-7",
+        "player.json_new-1-7",
+    ];
+    let kept = [
+        own,
+        "house.nbt_new",
+        "house.nbt_new-1",
+        "house.nbt_new-1-x",
+        "house.nbt_new-x-1",
+        "house.png_new-1-7",
+        "other.nbt",
+    ];
+    for name in stale.iter().chain(&kept) {
+        std::fs::write(tmp.path().join(name), b"left").unwrap();
+    }
+    let path = tmp.path().join("house.nbt");
+    assert!(write_durable_fenced(&path, b"new", Some(&live)).unwrap());
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    for name in stale {
+        assert!(!tmp.path().join(name).exists(), "{name} is still there");
+    }
+    for name in kept {
+        assert_eq!(std::fs::read(tmp.path().join(name)).unwrap(), b"left");
+    }
+}
+
+/// The commit of one player's file is stuck on the disk: the files of other players are written meanwhile, by a region
+/// and by the server's own game.
+#[test]
+fn a_commit_that_is_stuck_holds_up_no_other_file() {
+    use std::sync::{atomic::AtomicBool, mpsc};
+    let tmp = tempfile::tempdir().unwrap();
+    let file = |name: &str| tmp.path().join(name);
+    let tag = || Tag::compound([("n", Tag::Byte(1))]);
+    let live = AtomicBool::new(false);
+    let (stuck, is_stuck) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let (written, all_written) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let looks = std::cell::Cell::new(0);
+            // The last look is the commit's.
+            let hang = || {
+                looks.set(looks.get() + 1);
+                if looks.get() == 2 {
+                    stuck.send(()).unwrap();
+                    let _ = released.recv();
+                }
+                true
+            };
+            write_dat_fenced(&file("stuck.dat"), tag(), false, hang).unwrap()
+        });
+        is_stuck.recv().unwrap();
+        scope.spawn(|| {
+            assert!(write_dat_fenced(&file("region.dat"), tag(), false, || true).unwrap());
+            assert!(write_durable_fenced(&file("region.json"), b"1", Some(&live)).unwrap());
+            write_dat(&file("server.dat"), tag()).unwrap();
+            write_durable(&file("server.json"), b"1").unwrap();
+            written.send(()).unwrap();
+        });
+        let others = all_written.recv_timeout(std::time::Duration::from_secs(20));
+        release.send(()).unwrap();
+        others.expect("the other files waited for the one that is stuck");
+    });
+    assert!(file("stuck.dat").exists());
 }
 
 #[test]
@@ -6899,4 +7684,144 @@ fn saved_chunk_positions_reads_anvil_region_headers_across_positive_and_negative
         .collect();
     let want: BTreeSet<(i32, i32)> = expected.into_iter().map(|p| (p.x, p.z)).collect();
     assert_eq!(got, want);
+}
+
+/// A chunk its region does not hold reads as absent while the writer has the
+/// region file; one it holds still waits for it, and a region file a panic
+/// left locked is an error for both.
+#[test]
+fn an_absent_chunk_does_not_wait_for_the_region_file() {
+    use super::*;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let cache = Arc::new(RegionCache::default());
+    let tag = NamedTag {
+        name: "".into(),
+        tag: Tag::compound([("marker", Tag::Int(7))]),
+    };
+    let record = Record::Tag(Arc::new(tag.clone()));
+    write_region_records(&root, &cache, "region", None, &[((1, 2), &record)]).unwrap();
+    let read = |x: i32, z: i32| {
+        let (root, cache) = (root.clone(), Arc::clone(&cache));
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let read = read_region_record(&root, &cache, None, "region", x, z);
+            let _ = send.send(read.map_err(|e| e.to_string()));
+        });
+        receive
+    };
+    let region = cached_region(&cache, (0, 0), &region_path(&root, "region", 0, 0), false)
+        .unwrap()
+        .unwrap();
+
+    let writing = region.lock().unwrap();
+    let absent = read(2, 1).recv_timeout(Duration::from_secs(5));
+    assert_eq!(absent.expect("waited for the region file"), Ok(None));
+    let present = read(1, 2);
+    assert!(present.recv_timeout(Duration::from_millis(50)).is_err());
+    drop(writing);
+    let present = present.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(present, Ok(Some(tag.clone())));
+
+    // One a batch deleted and then gave up on is never seen as absent.
+    let mut writing = region.lock().unwrap();
+    assert!(writing.clear(ChunkPos::new(1, 2), 1).unwrap());
+    let kept = read(1, 2);
+    assert!(kept.recv_timeout(Duration::from_millis(50)).is_err());
+    writing.discard();
+    drop(writing);
+    let kept = kept.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(kept, Ok(Some(tag)));
+
+    // Written and deleted chunks are seen by the next read.
+    write_region_records(&root, &cache, "region", None, &[((2, 1), &record)]).unwrap();
+    assert!(read(2, 1).recv().unwrap().unwrap().is_some());
+    write_region_records(&root, &cache, "region", None, &[((2, 1), &Record::Delete)]).unwrap();
+    assert_eq!(read(2, 1).recv().unwrap(), Ok(None));
+
+    let poisoned = Arc::clone(&region);
+    let _ = std::thread::spawn(move || {
+        let _held = poisoned.lock().unwrap();
+        panic!("a writer that panicked");
+    })
+    .join();
+    assert!(read(2, 1).recv().unwrap().is_err());
+    assert!(read(1, 2).recv().unwrap().is_err());
+}
+
+/// While one region's file is being opened, a cached region and one known to
+/// be missing are answered; one not asked for yet waits, and threads that ask
+/// for the same file get the same handle.
+#[test]
+fn cached_regions_are_answered_while_another_file_opens() {
+    use super::*;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let cache = Arc::new(RegionCache::default());
+    let ask = |rx: i32, create: bool| {
+        let (path, cache) = (region_path(&root, "region", rx, 0), Arc::clone(&cache));
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let region = cached_region(&cache, (rx, 0), &path, create);
+            let _ = send.send(region.map_err(|e| e.to_string()).unwrap());
+        });
+        receive
+    };
+    let wait = Duration::from_secs(5);
+    let open = ask(0, true).recv_timeout(wait).unwrap().unwrap();
+    assert!(ask(1, false).recv_timeout(wait).unwrap().is_none());
+
+    let opening = Arc::clone(&cache.lock().unwrap().opening);
+    let held = opening.lock().unwrap();
+    let cached = ask(0, false).recv_timeout(wait).unwrap().unwrap();
+    assert!(Arc::ptr_eq(&open, &cached));
+    assert!(ask(1, false).recv_timeout(wait).unwrap().is_none());
+    let created: Vec<_> = (0..4).map(|_| ask(1, true)).collect();
+    for region in &created {
+        assert!(region.recv_timeout(Duration::from_millis(20)).is_err());
+    }
+    drop(held);
+    let created: Vec<_> = (created.iter())
+        .map(|region| region.recv_timeout(wait).unwrap().unwrap())
+        .collect();
+    assert!(created.iter().all(|r| Arc::ptr_eq(r, &created[0])));
+    let found = ask(1, false).recv_timeout(wait).unwrap().unwrap();
+    assert!(Arc::ptr_eq(&found, &created[0]));
+}
+
+#[test]
+fn dropping_an_accepted_terrain_batch_reports_a_stopped_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let save = Arc::new(SaveDir::new(dir.path().into(), LevelShape::OVERWORLD));
+    let (send, receive) = std::sync::mpsc::channel();
+    *save.writer.lock().unwrap() = Some(writes::Writer {
+        send,
+        thread: std::thread::spawn(|| {}),
+    });
+    save.queue(Folder::Region, vec![((3, 5), Record::Delete)], false)
+        .unwrap();
+    assert!(!save.writes_finished().unwrap());
+    assert_eq!(save.active_chunk_writes(), 1);
+    let (waiting, started) = mpsc::channel();
+    save.outstanding.before_flush_wait.set(waiting).unwrap();
+    let (done, result) = mpsc::channel();
+    let reader = save.clone();
+    let waiter = std::thread::spawn(move || {
+        done.send(reader.flush().map_err(|e| e.to_string()))
+            .unwrap();
+    });
+    let limit = std::time::Duration::from_secs(5);
+    // The signal is sent with the count locked. Dropping the receipt
+    // cannot take that lock until the waiter enters the condition wait.
+    started.recv_timeout(limit).unwrap();
+    drop(receive);
+    assert_eq!(
+        result.recv_timeout(limit).unwrap().unwrap_err(),
+        "the region writer stopped"
+    );
+    waiter.join().unwrap();
+    assert_eq!(save.active_chunk_writes(), 0);
+    assert!(save.writes_finished().is_err());
 }

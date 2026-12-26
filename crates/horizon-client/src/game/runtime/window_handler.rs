@@ -508,6 +508,11 @@ impl Game<'_> {
             }
             return;
         }
+        #[cfg(target_os = "android")]
+        if self.window.is_none() && !self.options.headless {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
         if let Err(error) = horizon_client::spans::time("world_entry", || self.resume_world_entry())
         {
             self.error = Some(error.into());
@@ -612,6 +617,14 @@ impl Game<'_> {
             Instant::now(),
         ));
     }
+
+    #[cfg(target_os = "android")]
+    pub(super) fn reset_android_frame_timing(&mut self) {
+        self.previous = Instant::now();
+        self.frame_drawn = false;
+        self.last_presented
+            .on_skipped(Some(horizon_client::gfx::NotDrawn::Suspended));
+    }
 }
 
 impl ApplicationHandler for Game<'_> {
@@ -619,13 +632,34 @@ impl ApplicationHandler for Game<'_> {
         if self.window.is_some() {
             return;
         }
+        #[cfg(target_os = "android")]
+        if let Some(renderer) = &mut self.renderer {
+            match renderer.resume_android_surface() {
+                Ok(window) => {
+                    window.request_redraw();
+                    self.window = Some(window);
+                    self.reset_android_frame_timing();
+                    self.notify_window_resize();
+                }
+                Err(error) => {
+                    self.error = Some(error.into());
+                    self.exit_on_error(event_loop);
+                }
+            }
+            return;
+        }
         debug_keys::warm_debug_cpu();
+        self.hidden_cursor = Some(event_loop.create_custom_cursor(
+            winit::window::CustomCursor::from_rgba(vec![0, 0, 0, 0], 1, 1, 0, 0)
+                .expect("the transparent cursor is a valid one-pixel image"),
+        ));
         // The Window constructor: created fullscreen when options.txt or --fullscreen says so.
         let fullscreen = self.settings.fullscreen || self.options.fullscreen;
         let size = self.options.window_size.map(f64::from);
         self.fullscreen = horizon_client::window::FullscreenState::new(fullscreen);
-        let attributes =
-            horizon_client::window::with_icon(Window::default_attributes().with_title("Horizon"));
+        let attributes = horizon_client::window::with_icon(
+            Window::default_attributes().with_title(native_window_icon::window_title()),
+        );
         // Wayland names the window by its app id, which the horizon.desktop entry matches.
         #[cfg(target_os = "linux")]
         let attributes = winit::platform::wayland::WindowAttributesExtWayland::with_name(
@@ -678,6 +712,19 @@ impl ApplicationHandler for Game<'_> {
         self.apply_settings();
         self.previous = Instant::now();
     }
+
+    #[cfg(target_os = "android")]
+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            self.pause_for_android_suspend();
+            self.window = None;
+            if let Some(renderer) = &mut self.renderer {
+                renderer.suspend_android_surface();
+            }
+        }
+        event_loop.set_control_flow(ControlFlow::Wait);
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let key = if self.window.as_ref().is_some_and(|w| w.id() == id)
             && !self.scripted_run()
@@ -725,6 +772,10 @@ impl ApplicationHandler for Game<'_> {
         }
     }
     fn device_event(&mut self, event_loop: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
+        #[cfg(target_os = "android")]
+        if self.window.is_none() {
+            return;
+        }
         // A mod's own screen that grabbed the pointer reads its motion itself.
         if !self.scripted_run()
             && self.captured

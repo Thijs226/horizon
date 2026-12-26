@@ -73,16 +73,18 @@ fn installation_refusals(patched: &[(&str, &[&str], bool)]) -> Vec<String> {
 
 /// Code-runtime services supplied by the platform at startup.
 pub struct CodeRuntime {
-    pub initialize: fn(&[mod_api::PackageInfo]),
     pub refusal: fn(&str) -> Option<String>,
     pub startup_refused: fn(&str) -> bool,
 }
 static CODE_RUNTIME: std::sync::OnceLock<CodeRuntime> = std::sync::OnceLock::new();
-pub(crate) fn initialize_code(inventory: &[mod_api::PackageInfo]) {
-    let runtime = CODE_RUNTIME
-        .get()
-        .expect("code initialization requires entry::start");
-    (runtime.initialize)(inventory);
+/// The packages mods see in `mods()`, for the host to give wasm mods before it installs its dispatch list:
+/// what `mods::install_packages` records later. `order` holds the code mods' ids as they are dispatched.
+pub fn package_inventory(
+    native: &horizon_mod_package::runtime::Runtime,
+    content: &[horizon_mod_package::selection::SelectedPackage],
+    order: &[&str],
+) -> Vec<mod_api::PackageInfo> {
+    game::api_values::package_inventory(native.packages(), content, order)
 }
 pub(crate) fn code_startup_refused(id: &str) -> bool {
     CODE_RUNTIME
@@ -95,9 +97,9 @@ pub(crate) fn code_refusal(id: &str) -> Option<String> {
 
 /// Start the engine with dependency-ordered code supplied by the host.
 pub fn start<G>(
-    native: horizon_mod_package::runtime::Runtime,
+    mut native: horizon_mod_package::runtime::Runtime,
     load: impl FnOnce(
-        &horizon_mod_package::runtime::Runtime,
+        &mut horizon_mod_package::runtime::Runtime,
         &LaunchArguments,
     ) -> (horizon_mod_package::selection::StartupPackages, G),
     code: CodeRuntime,
@@ -180,7 +182,7 @@ pub fn start<G>(
     // Mods' startup bars and lines (`RegistrationContext::progress`), before they register.
     game::startup_progress::install(side == "server");
     // Mod loading emits refusals; both client and dedicated logs must exist first.
-    let (packages, _loaded_code) = load(&native, &launch);
+    let (packages, _loaded_code) = load(&mut native, &launch);
     if !is_convert {
         crash::install(home.clone(), side);
     }
@@ -276,6 +278,7 @@ pub fn start<G>(
     }
     horizon_hooks::engine::shutdown();
     logging::flush();
+    horizon_client::spans::startup::mark("stop.exit");
     // `/restart`: the world is saved; the supervisor reads this code as "start the game again".
     if game::exit_code::restart_requested() {
         std::process::exit(game::exit_code::RESTART);
@@ -490,6 +493,14 @@ pub(crate) fn install_client_hooks() {
             let reader = horizon_client_render::api_context::LoopReader(context);
             let context = reader.context();
             mod_api::dispatch_player_stays_on_ground_surface(&context, entity, staying);
+        },
+        powder_snow_walkable: |context, entity, pos, can_walk| {
+            if !mod_api::__private::listened(mod_api::HookId::PowderSnowWalkable) {
+                return;
+            }
+            let reader = horizon_client_render::api_context::LoopReader(context);
+            let context = reader.context();
+            mod_api::dispatch_powder_snow_walkable(&context, entity, pos, can_walk);
         },
         ender_entity_teleport: |context, entity, kind, from, target, cancel| {
             if !mod_api::__private::listened(mod_api::HookId::EnderEntityTeleport) {

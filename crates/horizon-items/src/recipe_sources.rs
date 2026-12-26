@@ -1,6 +1,6 @@
 //! Shared recipe resource merge, conditions and filters.
 use crate::Result;
-use horizon_world::loot::PackOverlay;
+use horizon_world::{conditions::LoadConditions, loot::PackOverlay};
 use serde_json::Value;
 use std::{
     cell::OnceCell,
@@ -47,6 +47,127 @@ impl horizon_world::conditions::ItemFacts for RootItems<'_> {
     }
 }
 
+/// What reading one recipe file of a load takes.
+struct Reader<'a> {
+    conditions: LoadConditions,
+    filters: crate::recipe_filters::RecipeFilters,
+    items: RootItems<'a>,
+}
+
+impl<'a> Reader<'a> {
+    fn new(root: &'a Path, overlay: &PackOverlay<'a>) -> Result<Self> {
+        // Load conditions: `mod_loaded` asks which mods' data is
+        // in this root (`minecraft`, always, and the content mods').
+        // `mod_loaded` asks which mods are loaded, not which namespaces
+        // they own: a mod that also owns a namespace doesn't make that
+        // namespace another mod.
+        let inventory = horizon_mod_package::enabled::EnabledMods::read(root)?;
+        Ok(Self {
+            conditions: overlay
+                .conditions
+                .with_mod_inventory(inventory.server_ids())
+                .with_diagnostics(),
+            filters: crate::recipe_filters::RecipeFilters::load(root, overlay),
+            items: RootItems {
+                root,
+                overlay: *overlay,
+                facts: OnceCell::new(),
+            },
+        })
+    }
+
+    /// The recipe `name` holds, `None` when its load conditions or a recipe
+    /// filter leave it out.
+    fn read(
+        &self,
+        conditions: &LoadConditions,
+        name: &str,
+        bytes: &[u8],
+    ) -> std::result::Result<Option<Value>, String> {
+        let mut v: Value = serde_json::from_slice(bytes)
+            .map_err(|e| format!("recipe {}: {e}", source_path(name)))?;
+        // A type without a namespace, or with an empty one, is vanilla's:
+        // `Identifier.parse` reads `crafting_shaped` and `:crafting_shaped` as
+        // `minecraft:crafting_shaped`.
+        if let Some(kind) = v["type"].as_str() {
+            let (namespace, path) = kind.split_once(':').unwrap_or(("", kind));
+            if namespace.is_empty() {
+                v["type"] = Value::String(format!("minecraft:{path}"));
+            }
+        }
+        // A file whose load conditions don't hold is silently absent. The
+        // data's recipe filters run over the final set.
+        let id = qualified(name);
+        let kept = conditions.allows_id_with_items(&v, "recipe", &id, Some(&self.items))
+            && self.filters.apply(&id, &mut v);
+        Ok(kept.then_some(v))
+    }
+}
+
+/// Results for the selected mod files of one initial load. A valid file can
+/// also be absent (a false condition or a filter). Invalid files never enter
+/// this map, so a lower layer exposed by skipping one is read normally.
+#[derive(Default)]
+pub struct CheckedRecipes(HashMap<String, (Vec<u8>, Option<Value>)>);
+
+/// The recipe files of `overlay` whose id `picked` names that can't be loaded,
+/// with the reason of each: unreadable, a load condition that fails, or
+/// refused by `check`. Nothing of them reaches the load's own diagnostics.
+pub fn invalid_files(
+    root: &Path,
+    overlay: &PackOverlay,
+    picked: impl Fn(&str) -> bool,
+    check: impl Fn(&str, &Value) -> std::result::Result<(), String>,
+) -> Result<Vec<(String, String)>> {
+    check_files(root, overlay, picked, check, None)
+}
+
+/// As [`invalid_files`], retaining checked recipes for discovery in this load.
+pub fn check_files(
+    root: &Path,
+    overlay: &PackOverlay,
+    picked: impl Fn(&str) -> bool,
+    check: impl Fn(&str, &Value) -> std::result::Result<(), String>,
+    mut checked: Option<&mut CheckedRecipes>,
+) -> Result<Vec<(String, String)>> {
+    let files: Vec<_> = overlay
+        .kind("recipe")
+        .filter(|(id, _)| horizon_core::level_id::valid_level_id(id) && picked(id))
+        .collect();
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let reader = Reader::new(root, overlay)?;
+    let mut conditions = reader.conditions.with_own_diagnostics();
+    let mut invalid = Vec::new();
+    for (id, versions) in files {
+        let mut result = reader
+            .read(&conditions, id, PackOverlay::top(versions))
+            .and_then(|file| {
+                if let Some(value) = &file {
+                    check(id, value)?;
+                }
+                Ok(file)
+            });
+        if let Err(error) = conditions.check_resource_errors("recipe") {
+            result = Err(error);
+            conditions = conditions.with_own_diagnostics();
+        }
+        match result {
+            Err(reason) => invalid.push((id.to_owned(), reason)),
+            Ok(file) => {
+                if let Some(checked) = checked.as_deref_mut() {
+                    let name = id.strip_prefix("minecraft:").unwrap_or(id);
+                    checked
+                        .0
+                        .insert(name.to_owned(), (PackOverlay::top(versions).to_vec(), file));
+                }
+            }
+        }
+    }
+    Ok(invalid)
+}
+
 /// A recipe's whole id from its name in the tables: vanilla's are kept bare
 /// (`oak_planks`), everyone else's whole (`mymod:crusher/iron`). The book,
 /// the network copy, the advancements' JSON and brewing know a recipe by
@@ -85,18 +206,19 @@ pub fn collect_sources(
     overlay: &PackOverlay,
     errors: &mut Vec<String>,
 ) -> Result<Vec<(String, Value)>> {
+    collect_checked(root, overlay, errors, CheckedRecipes::default())
+}
+
+/// Collect this load's sources after removing the invalid top layers.
+pub fn collect_checked(
+    root: &Path,
+    overlay: &PackOverlay,
+    errors: &mut Vec<String>,
+    mut checked: CheckedRecipes,
+) -> Result<Vec<(String, Value)>> {
     // Vanilla's recipes by bare name, then content mods' as `<ns>:<name>`.
     let mut sources = Vec::new();
-    // Load conditions: `mod_loaded` asks which mods' data is
-    // in this root (`minecraft`, always, and the content mods').
-    // `mod_loaded` asks which mods are loaded, not which namespaces
-    // they own: a mod that also owns a namespace doesn't make that
-    // namespace another mod.
-    let inventory = horizon_mod_package::enabled::EnabledMods::read(root)?;
-    let conditions = overlay
-        .conditions
-        .with_mod_inventory(inventory.server_ids())
-        .with_diagnostics();
+    let reader = Reader::new(root, overlay)?;
     // A pack's filter hides the root's own files (`FallbackResourceManager`).
     for file in &horizon_world::json_folder::read(&root.join("data/minecraft/recipe"))?.files {
         if horizon_core::level_id::valid_level_path(&file.name)
@@ -136,42 +258,22 @@ pub fn collect_sources(
             None => sources.push((name, bytes)),
         }
     }
-    let filters = crate::recipe_filters::RecipeFilters::load(root, overlay);
-    let items = RootItems {
-        root,
-        overlay: *overlay,
-        facts: OnceCell::new(),
-    };
     let mut parsed = Vec::with_capacity(sources.len());
     for (name, bytes) in sources {
-        let mut v: Value =
-            match bytes.and_then(|bytes| serde_json::from_slice(&bytes).map_err(Into::into)) {
-                Ok(v) => v,
-                Err(e) => {
-                    errors.push(format!("recipe {}: {e}", source_path(&name)));
-                    continue;
-                }
-            };
-        // A type without a namespace, or with an empty one, is vanilla's:
-        // `Identifier.parse` reads `crafting_shaped` and `:crafting_shaped` as
-        // `minecraft:crafting_shaped`.
-        if let Some(kind) = v["type"].as_str() {
-            let (namespace, path) = kind.split_once(':').unwrap_or(("", kind));
-            if namespace.is_empty() {
-                v["type"] = Value::String(format!("minecraft:{path}"));
-            }
+        let read = match bytes {
+            Ok(bytes) => match checked.0.remove(&name) {
+                Some((original, file)) if original == bytes => Ok(file),
+                _ => reader.read(&reader.conditions, &name, &bytes),
+            },
+            Err(e) => Err(format!("recipe {}: {e}", source_path(&name))),
+        };
+        match read {
+            Ok(Some(file)) => parsed.push((name, file)),
+            Ok(None) => {}
+            Err(error) => errors.push(error),
         }
-        // A file whose load conditions don't hold is silently absent.
-        if !conditions.allows_id_with_items(&v, "recipe", &qualified(&name), Some(&items)) {
-            continue;
-        }
-        // The data's recipe filters, over the final set.
-        if !filters.apply(&qualified(&name), &mut v) {
-            continue;
-        }
-        parsed.push((name, v));
     }
-    if let Err(error) = conditions.check_resource_errors("recipe") {
+    if let Err(error) = reader.conditions.check_resource_errors("recipe") {
         errors.push(error.to_string());
     }
     Ok(parsed)
