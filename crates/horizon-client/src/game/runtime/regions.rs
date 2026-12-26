@@ -3400,16 +3400,18 @@ impl Game<'_> {
             return Ok(());
         }
         let late_cut = self.ordered.late_stand_cut();
-        if late_cut < horizon_client::join_seq::JoinSeq::MAX {
-            self.ordered_before_late_stands()?;
+        let mut late_joins: Vec<_> = late_stands.iter().copied().collect();
+        late_joins.sort_unstable();
+        let born = self.ordered.born;
+        let mut moved_stands = Vec::new();
+        for join in late_joins {
+            let cut = join.min(self.ordered.general_min());
+            self.ordered_before_cut(cut)?;
+            let moved = self.tick_armor_stands_if(|a| a.join == join && a.join < born)?;
+            moved_stands.extend(moved);
         }
-        if !late_stands.is_empty() {
-            let born = self.ordered.born;
-            let moved =
-                self.tick_armor_stands_if(|a| late_stands.contains(&a.join) && a.join < born)?;
-            if !moved.is_empty() {
-                self.position_stand_riders(&moved);
-            }
+        if !moved_stands.is_empty() {
+            self.position_stand_riders(&moved_stands);
         }
         if late_cut < horizon_client::join_seq::JoinSeq::MAX {
             let late_projectile_min = self

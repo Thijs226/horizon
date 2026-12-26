@@ -5694,26 +5694,31 @@ impl Game<'_> {
             self.ordered_before(ordered_tick::Batch::Mobs)?;
             horizon_client::spans::time("tick_mobs", || self.tick_mobs())?;
             let late_cut = self.ordered.late_stand_cut();
-            if late_cut < horizon_client::join_seq::JoinSeq::MAX {
-                self.ordered_before_late_stands()?;
-            }
             // The stands an earlier shulker can reach travel now, behind its
             // lid push (delivered with the mobs' events above); stands that
             // joined during the tick wait for the next one, as in vanilla.
-            if !late_stands.is_empty() {
-                let born = self.ordered.born;
+            // Each stand ticks at its own join, with the ordered entities that
+            // joined before it drained first.
+            let mut late_joins: Vec<_> = late_stands.iter().copied().collect();
+            late_joins.sort_unstable();
+            let born = self.ordered.born;
+            let mut moved_stands = Vec::new();
+            for join in late_joins {
+                let cut = join.min(self.ordered.general_min());
+                self.ordered_before_cut(cut)?;
                 let moved = horizon_client::spans::time("tick_armor_stands_late", || {
-                    self.tick_armor_stands_if(|a| late_stands.contains(&a.join) && a.join < born)
+                    self.tick_armor_stands_if(|a| a.join == join && a.join < born)
                 })?;
-                if !moved.is_empty() {
-                    // `positionRider` for the late stands' passengers: the
-                    // mobs' seating ran before these stands travelled, so a
-                    // rider would sit where its stand stood last tick. Only
-                    // the moved stands' passengers are re-seated (their
-                    // chains included) — a second full seating pass would
-                    // re-run the boat seats, which are not idempotent.
-                    self.position_stand_riders(&moved);
-                }
+                moved_stands.extend(moved);
+            }
+            if !moved_stands.is_empty() {
+                // `positionRider` for the late stands' passengers: the
+                // mobs' seating ran before these stands travelled, so a
+                // rider would sit where its stand stood last tick. Only
+                // the moved stands' passengers are re-seated (their
+                // chains included) — a second full seating pass would
+                // re-run the boat seats, which are not idempotent.
+                self.position_stand_riders(&moved_stands);
             }
             if late_cut < horizon_client::join_seq::JoinSeq::MAX {
                 let late_projectile_min = self

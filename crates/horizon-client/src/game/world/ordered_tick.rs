@@ -596,16 +596,6 @@ impl Game<'_> {
         self.run_ordered_ticks(cut, false)
     }
 
-    /// Drains the ordered entities that joined before the waiting armor stands
-    /// (and before the earliest general row) ahead of those stands' late tick.
-    pub(in crate::game) fn ordered_before_late_stands(&mut self) -> Result<()> {
-        let cut = self.ordered.late_stand_cut.min(self.ordered.general_min());
-        if cut == JoinSeq::MAX {
-            return Ok(());
-        }
-        self.run_ordered_ticks(cut, false)
-    }
-
     /// Drains the ordered entities that joined before `cut` and have not
     /// ticked this tick.
     pub(in crate::game) fn ordered_before_cut(&mut self, cut: JoinSeq) -> Result<()> {

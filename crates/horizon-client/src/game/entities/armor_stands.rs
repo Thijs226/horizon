@@ -5798,14 +5798,17 @@ mod stand_shulker_join_order_tests {
             game.options.dedicated = Some(Vec::new());
             assert!(game.run_command("fill 0 199 0 15 199 15 stone"));
             assert!(game.run_command("setblock 8 203 8 stone"));
-            // Join order: shulker, waiting stand, TNT, arrow.
+            // Join order: shulker, waiting stand A, TNT, waiting stand B, arrow.
             assert!(
                 game.run_command("summon minecraft:shulker 8.5 202.0 8.5 {AttachFace:1b,NoAI:1b}")
             );
             assert!(game.run_command(
-                "summon minecraft:armor_stand 8.5 200.03 8.5 {Health:20f,Motion:[0.0d,-0.026d,0.0d]}"
+                "summon minecraft:armor_stand 8.25 200.03 8.5 {Health:20f,Motion:[0.0d,-0.026d,0.0d]}"
             ));
             assert!(game.run_command("summon minecraft:tnt 4.5 200.0 4.5 {fuse:80,NoGravity:1b}"));
+            assert!(game.run_command(
+                "summon minecraft:armor_stand 8.75 200.03 8.5 {Health:20f,Motion:[0.0d,-0.026d,0.0d]}"
+            ));
             assert!(game.run_command(
                 "summon minecraft:arrow 12.5 201.0 12.5 {NoGravity:1b,Motion:[0d,0d,0d]}"
             ));
@@ -5815,20 +5818,26 @@ mod stand_shulker_join_order_tests {
                 .find(|m| m.species() == horizon_client::mobs::Species::Shulker)
                 .expect("the shulker")
                 .join;
-            let stand_join = game.armor_stands[0].join;
+            let stand_a_join = game.armor_stands[0].join;
             let tnt_join = game.tnts[0].join;
+            let stand_b_join = game.armor_stands[1].join;
             let arrow_join = game.creatures.projectiles[0].join;
             assert!(
-                shulker_join < stand_join && stand_join < tnt_join && tnt_join < arrow_join,
-                "join order: shulker {shulker_join:?}, stand {stand_join:?}, tnt {tnt_join:?}, arrow {arrow_join:?}"
+                shulker_join < stand_a_join
+                    && stand_a_join < tnt_join
+                    && tnt_join < stand_b_join
+                    && stand_b_join < arrow_join,
+                "join order: shulker {shulker_join:?}, stand A {stand_a_join:?}, tnt {tnt_join:?}, stand B {stand_b_join:?}, arrow {arrow_join:?}"
             );
+            let late = game.late_armor_stand_joins();
             assert!(
-                game.late_armor_stand_joins().contains(&stand_join),
-                "the earlier shulker reaches the stand, so it waits for the mobs"
+                late.contains(&stand_a_join) && late.contains(&stand_b_join),
+                "the earlier shulker reaches both stands, so they wait for the mobs"
             );
-            let (stand_id, tnt_id, arrow_id) = (
+            let (stand_a_id, tnt_id, stand_b_id, arrow_id) = (
                 game.armor_stands[0].id,
                 game.tnts[0].id,
+                game.armor_stands[1].id,
                 game.creatures.projectiles[0].id,
             );
             // The first tick has announced nothing yet; mark the summoned
@@ -5838,25 +5847,33 @@ mod stand_shulker_join_order_tests {
                 .announce_through(horizon_client::join_seq::JoinSeq::MAX);
             game.tick_world(true).unwrap();
             let ticked = ticked.lock().unwrap();
-            let stand_at = ticked
+            let stand_a_at = ticked
                 .iter()
-                .position(|&id| id == stand_id)
-                .expect("the waiting stand ticked");
+                .position(|&id| id == stand_a_id)
+                .expect("the first waiting stand ticked");
             let tnt_at = ticked
                 .iter()
                 .position(|&id| id == tnt_id)
                 .expect("the TNT ticked");
+            let stand_b_at = ticked
+                .iter()
+                .position(|&id| id == stand_b_id)
+                .expect("the second waiting stand ticked");
             let arrow_at = ticked
                 .iter()
                 .position(|&id| id == arrow_id)
                 .expect("the later arrow ticked in the same tick");
             assert!(
-                stand_at < tnt_at,
-                "the waiting stand ticks before the TNT that joined after it: {ticked:?}"
+                stand_a_at < tnt_at,
+                "the first waiting stand ticks before the TNT that joined after it: {ticked:?}"
             );
             assert!(
-                tnt_at < arrow_at,
-                "the TNT ticks before the arrow that joined after it: {ticked:?}"
+                tnt_at < stand_b_at,
+                "the TNT ticks before the second waiting stand that joined after it: {ticked:?}"
+            );
+            assert!(
+                stand_b_at < arrow_at,
+                "the second waiting stand ticks before the arrow that joined after it: {ticked:?}"
             );
         });
     }
