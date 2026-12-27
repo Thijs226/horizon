@@ -160,6 +160,7 @@ impl Game<'_> {
             player: credited_player,
             luck: credited_luck,
             origin: Some(origin),
+            live: None,
         };
 
         let effective_seed = seed.filter(|&s| s != 0).unwrap_or(saved_seed);

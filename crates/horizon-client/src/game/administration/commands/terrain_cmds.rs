@@ -16,63 +16,6 @@ fn inline_loot_json(table: &str) -> R<serde_json::Value> {
     Ok(horizon_client::scoreboard::tag_to_json(&tag))
 }
 
-/// `LocationCheck.test` / `BlockPredicate`: the measured loaded block-state subset.
-/// None leaves the answer to the roll. That includes the origin of a roll with a
-/// captured `LootPlace`: it names the broken block, which may be gone by now.
-pub(in crate::game) fn loot_location_block(
-    condition: &serde_json::Value,
-    origin: [i32; 3],
-    chunks: &horizon_client::chunk_map::ChunkMap,
-    registry: &horizon_world::registry::BlockRegistry,
-    items: &horizon_client::items::Items,
-) -> Option<bool> {
-    let condition = condition.as_object()?;
-    if condition.keys().any(|k| {
-        !matches!(
-            k.as_str(),
-            "type" | "predicate" | "offsetX" | "offsetY" | "offsetZ"
-        )
-    }) {
-        return None;
-    }
-    let predicate = condition.get("predicate")?.as_object()?;
-    if predicate.len() != 1 || !predicate.contains_key("block") {
-        return None;
-    }
-    let block = predicate.get("block")?.as_object()?;
-    if block
-        .keys()
-        .any(|k| !matches!(k.as_str(), "blocks" | "state"))
-        || block.get("blocks")?.as_str().is_none()
-    {
-        return None;
-    }
-    if let Some(state) = block.get("state")
-        && state.as_object()?.values().any(|v| !v.is_string())
-    {
-        return None;
-    }
-    let mut at = origin;
-    for (axis, key) in ["offsetX", "offsetY", "offsetZ"].iter().enumerate() {
-        let offset = match condition.get(*key) {
-            None => 0,
-            Some(value) => i32::try_from(value.as_i64()?).ok()?,
-        };
-        // floor(integer block origin + .5 + integer offset), also for negatives.
-        at[axis] = origin[axis].checked_add(offset)?;
-    }
-    if at == origin && horizon_world::loot::current_native_loot_place().is_some() {
-        return None;
-    }
-    // Unloaded positions are unsupported: never load or invent a block here.
-    // `LocationPredicate.matches`: a block check fails where `Level.isLoaded` is false.
-    let Some(chunk) = chunks.get(&(at[0] >> 4, at[2] >> 4)) else {
-        return Some(false);
-    };
-    let state = registry.state(chunk.block(at[0] & 15, at[1], at[2] & 15))?;
-    Some(items.matches_block_state(&predicate["block"], &state.name, &state.properties))
-}
-
 fn num(n: impl std::fmt::Display) -> Text {
     Text::literal(n.to_string())
 }
@@ -395,53 +338,76 @@ impl Game<'_> {
                     } else {
                         None
                     };
+                    let mut sequences = std::mem::take(&mut self.rand_sequences);
+                    let seed = self.level.seed;
                     let drops = horizon_world::loot::with_native_loot_place(place, || {
+                        let live = crate::game::loot_location::live_location!(self);
                         match json["random_sequence"].as_str() {
                             Some(sequence) => {
-                                let random = self.rand_sequences.get(sequence, self.level.seed);
-                                world_items!(self).inline_loot_table_for_command(
+                                let random = sequences.get(sequence, seed);
+                                world_items!(self).inline_loot_table_for_command_with_live(
                                     &json,
                                     held.as_ref(),
                                     random,
                                     keep_empty,
+                                    Some(&live),
                                 )
                             }
-                            None => world_items!(self).inline_loot_table_for_command(
-                                &json,
-                                held.as_ref(),
-                                &mut self.world.random,
-                                keep_empty,
-                            ),
+                            None => {
+                                let mut random = self.world.random.clone();
+                                let drops = world_items!(self)
+                                    .inline_loot_table_for_command_with_live(
+                                        &json,
+                                        held.as_ref(),
+                                        &mut random,
+                                        keep_empty,
+                                        Some(&live),
+                                    );
+                                self.world.random = random;
+                                drops
+                            }
                         }
                     });
+                    self.rand_sequences = sequences;
                     (drops, None)
                 } else {
                     if !world_items!(self).has_loot_table(table) {
                         return Err(err("argument.resource_or_id.failed_to_parse", &[table]));
                     }
                     let held = if fishing { self.tool_stack(ctx)? } else { None };
-                    let items = world_items!(self);
+                    let mut sequences = std::mem::take(&mut self.rand_sequences);
+                    let seed = self.level.seed;
                     let drops = horizon_world::loot::with_native_loot_place(place, || {
+                        let live = crate::game::loot_location::live_location!(self);
+                        let items = world_items!(self);
                         match items.loot_sequence(table) {
                             Some(seq) => {
-                                let random = self.rand_sequences.get(&seq, self.level.seed);
-                                items.loot_table_for_command(
+                                let random = sequences.get(&seq, seed);
+                                items.loot_table_for_command_with_live(
                                     table,
                                     false,
                                     held.as_ref(),
                                     random,
                                     keep_empty,
+                                    Some(&live),
                                 )
                             }
-                            None => items.loot_table_for_command(
-                                table,
-                                false,
-                                held.as_ref(),
-                                &mut self.world.random,
-                                keep_empty,
-                            ),
+                            None => {
+                                let mut random = self.world.random.clone();
+                                let drops = items.loot_table_for_command_with_live(
+                                    table,
+                                    false,
+                                    held.as_ref(),
+                                    &mut random,
+                                    keep_empty,
+                                    Some(&live),
+                                );
+                                self.world.random = random;
+                                drops
+                            }
                         }
                     });
+                    self.rand_sequences = sequences;
                     (drops, None)
                 }
             }
@@ -865,9 +831,6 @@ mod loot_kill_target_tests;
 
 #[cfg(test)]
 mod loot_mine_location_tests;
-
-#[cfg(test)]
-mod loot_location_shape_tests;
 
 #[cfg(test)]
 #[path = "loot_slot_tests.rs"]

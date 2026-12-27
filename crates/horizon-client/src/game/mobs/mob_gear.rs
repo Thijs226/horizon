@@ -37,22 +37,28 @@ impl Game<'_> {
         if !loot.has_table(&name) {
             return;
         }
-        let params = EntityLootParams {
-            origin: Some([m.position.x, m.position.y, m.position.z]),
-            this: self.mob_loot_entity(m),
-            ..EntityLootParams::default()
-        };
         let seed = self.level.seed;
         let place = self.loot_place_at([m.position.x, m.position.y, m.position.z], None);
+        let mut sequences = std::mem::take(&mut self.rand_sequences);
+        let mut random = self.world.random.clone();
         let stacks = horizon_world::loot::with_native_loot_place(place, || {
+            let live = crate::game::loot_location::live_location!(self);
+            let params = EntityLootParams {
+                origin: Some([m.position.x, m.position.y, m.position.z]),
+                this: self.mob_loot_entity(m),
+                live: Some(&live),
+                ..EntityLootParams::default()
+            };
             match loot.random_sequence(&name) {
                 Some(sequence) => {
-                    let random = self.rand_sequences.get(sequence, seed);
+                    let random = sequences.get(sequence, seed);
                     loot.roll_entity(&name, random, &params)
                 }
-                None => loot.roll_entity(&name, &mut self.world.random, &params),
+                None => loot.roll_entity(&name, &mut random, &params),
             }
         });
+        self.world.random = random;
+        self.rand_sequences = sequences;
         let mut inserted: Vec<usize> = Vec::new();
         for stack in stacks.iter().filter(|s| !s.is_empty()) {
             // `resolveSlot`: an `equippable` item goes in its own slot, any

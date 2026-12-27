@@ -2219,23 +2219,40 @@ impl Game<'_> {
         origin: [f64; 3],
     ) -> Vec<ItemStack> {
         let place = self.loot_place_at(origin, None);
-        horizon_world::loot::with_native_loot_place(place, || {
-            self.sequence_loot_here(parent, table, held)
-        })
+        let mut sequences = std::mem::take(&mut self.rand_sequences);
+        let mut random = self.world.random.clone();
+        let drops = horizon_world::loot::with_native_loot_place(place, || {
+            let live = crate::game::loot_location::live_location!(self);
+            self.sequence_loot_here(
+                parent,
+                table,
+                held,
+                &mut sequences,
+                &mut random,
+                Some(&live),
+            )
+        });
+        self.world.random = random;
+        self.rand_sequences = sequences;
+        drops
     }
     /// `sequence_loot` in the place its caller set around it.
     fn sequence_loot_here(
-        &mut self,
+        &self,
         parent: &str,
         table: &str,
         held: Option<&ItemStack>,
+        sequences: &mut horizon_client::random_sequences::RandomSequences,
+        random: &mut horizon_core::random::LevelRandom,
+        live: Option<&dyn horizon_world::loot::LocationSource>,
     ) -> Vec<ItemStack> {
         match world_items!(self).loot_sequence(parent) {
             Some(sequence) => {
-                let random = self.rand_sequences.get(&sequence, self.level.seed);
-                world_items!(self).loot_table_from(table, false, held, random)
+                let random = sequences.get(&sequence, self.level.seed);
+                world_items!(self).loot_table_from_with_live(table, false, held, random, live)
             }
-            None => world_items!(self).loot_table(table, false, held, &mut self.world.random),
+            None => world_items!(self)
+                .loot_table_for_command_with_live(table, false, held, random, false, live),
         }
     }
     /// `sequence_loot` at a clicked block: `Block.dropFromBlockInteractLootTable`
@@ -2292,40 +2309,69 @@ impl Game<'_> {
         interacting: Option<&horizon_world::loot::LootEntity>,
     ) -> Vec<ItemStack> {
         let place = self.hit_place(None);
-        horizon_world::loot::with_native_loot_place(place, || {
-            self.entity_interact_loot_here(table, held, target, interacting)
-        })
+        let mut sequences = std::mem::take(&mut self.rand_sequences);
+        let mut random = self.world.random.clone();
+        let mut drops = horizon_world::loot::with_native_loot_place(place, || {
+            let live = crate::game::loot_location::live_location!(self);
+            self.entity_interact_loot_here(
+                table,
+                held,
+                target,
+                interacting,
+                &mut sequences,
+                &mut random,
+                Some(&live),
+            )
+        });
+        self.world.random = random;
+        self.rand_sequences = sequences;
+        self.search_drop_maps(&mut drops, None, false);
+        drops
     }
     fn entity_interact_loot_here(
-        &mut self,
+        &self,
         table: &str,
         held: Option<&ItemStack>,
         target: Option<&horizon_world::loot::LootEntity>,
         interacting: Option<&horizon_world::loot::LootEntity>,
+        sequences: &mut horizon_client::random_sequences::RandomSequences,
+        random: &mut horizon_core::random::LevelRandom,
+        live: Option<&dyn horizon_world::loot::LocationSource>,
     ) -> Vec<ItemStack> {
         let Some(data) = horizon_client::structure_blocks::loot_data(
             &self.options.resources,
             &self.pack_files(),
             self.res.item_defaults(),
         ) else {
-            return self.sequence_loot_here(table, table, held);
+            return self.sequence_loot_here(table, table, held, sequences, random, live);
         };
         let matcher = |predicate: &serde_json::Value, entity: &horizon_world::loot::LootEntity| {
             data.entity_matches(predicate, Some(entity))
         };
         let items = world_items!(self);
-        let mut drops = match items.loot_sequence(table) {
+        match items.loot_sequence(table) {
             Some(sequence) => {
-                let random = self.rand_sequences.get(&sequence, self.level.seed);
-                items.loot_table_entity_interact(table, held, target, interacting, &matcher, random)
+                let random = sequences.get(&sequence, self.level.seed);
+                items.loot_table_entity_interact_with_live(
+                    table,
+                    held,
+                    target,
+                    interacting,
+                    &matcher,
+                    random,
+                    live,
+                )
             }
-            None => {
-                let random = &mut self.world.random;
-                items.loot_table_entity_interact(table, held, target, interacting, &matcher, random)
-            }
-        };
-        self.search_drop_maps(&mut drops, None, false);
-        drops
+            None => items.loot_table_entity_interact_with_live(
+                table,
+                held,
+                target,
+                interacting,
+                &matcher,
+                random,
+                live,
+            ),
+        }
     }
     /// `Entity.spawnAtLocation(level, stack, offset)`: an item at the entity's
     /// feet plus the offset, moving as `new ItemEntity` makes it.

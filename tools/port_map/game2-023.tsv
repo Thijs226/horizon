@@ -79,7 +79,7 @@ LootPool.validate	skip:data	-	validation of references in datagen tables
 LootPool.Builder.addAll	skip:java	-	builder
 LootPool.Builder.build	skip:java	-	builder
 LootTable.validate	skip:data	-	validation of references in datagen tables
-LootTable.getAvailableSlots	inline	crates/horizon-client/src/game/world/container_loot.rs::unpack_slots	free slots are the None indices of the actual slots, shuffled and filled by place_container_loot; LootData::fill_with passes every index for its all-empty output, so the old shuffle-all gap is closed on the client path
+LootTable.getAvailableSlots	inline	crates/horizon-client/src/game/world/container_loot.rs::place_container	free slots are the None indices of the actual slots, shuffled and filled by place_container_loot; LootData::fill_with passes every index for its all-empty output, so the old shuffle-all gap is closed on the client path
 LootTable.Builder.build	skip:java	-	builder
 LootItem.lootTableItem	skip:java	-	builder factory for a loot entry
 LootPoolEntryContainer.commonFields	skip:java	-	codec field group

@@ -77,6 +77,7 @@ fn cave_air_above_a_water_source_is_open_water_and_catches_treasure() {
                     0.0,
                     None,
                     open_water,
+                    None,
                 )
             })
             .collect()

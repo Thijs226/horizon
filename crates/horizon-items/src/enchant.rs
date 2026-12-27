@@ -1657,9 +1657,13 @@ impl Enchantments {
                     }),
                 };
                 let items = ctx.items;
-                horizon_world::loot::evaluate_location_check(c, place, None, &|registry, value| {
-                    location_holder_set(items, registry, value)
-                })
+                horizon_world::loot::evaluate_location_check_with(
+                    c,
+                    place,
+                    None,
+                    &|registry, value| location_holder_set(items, registry, value),
+                    ctx.live,
+                )
             }
             // `EnchantmentActiveCheck.test`: absent (every context but
             // `Enchantment.locationContext`, whose per-effect flag this
@@ -1686,28 +1690,27 @@ fn asks_context(c: &Value) -> bool {
 
 /// A `location_check`'s HolderSet (the block, fluid, biome and structure
 /// sets a `LocationPredicate` names) against the item tables the context
-/// carries: block and fluid tags resolve there. A biome or structure tag
-/// has no table here and resolves to nothing, so the check fails on it, as
-/// an unknown tag does; a bare id or list still names its entries.
+/// carries: block, fluid, biome and structure tags resolve there, as
+/// `Items::holder_set` does for loot rolls. An unknown tag resolves to
+/// nothing, so the check fails on it; a bare id or list still names its
+/// entries.
 fn location_holder_set(items: Option<&Items>, registry: &str, value: &Value) -> Vec<String> {
+    let namespaced = horizon_world::datafix::dynamic::namespaced;
     let members = |tag: &str| -> Vec<String> {
+        let tag = horizon_core::identifier::full(tag);
         let tags = match registry {
             "block" => items.map(|i| &i.block_tag_order),
             "fluid" => items.map(|i| &i.fluid_tag_order),
+            "worldgen/biome" => items.map(|i| &i.biome_tag_order),
+            "worldgen/structure" => items.map(|i| &i.structure_tag_order),
             _ => None,
         };
-        tags.and_then(|t| t.get(tag.trim_start_matches('#')))
-            .cloned()
-            .unwrap_or_default()
+        tags.and_then(|t| t.get(&*tag)).cloned().unwrap_or_default()
     };
     match value {
-        Value::String(s) if s.starts_with('#') => members(s),
-        Value::String(s) => vec![s.clone()],
-        Value::Array(a) => a
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect(),
+        Value::String(s) if s.starts_with('#') => members(s.trim_start_matches('#')),
+        Value::String(s) => vec![namespaced(s)],
+        Value::Array(a) => a.iter().filter_map(Value::as_str).map(namespaced).collect(),
         _ => Vec::new(),
     }
 }
@@ -1744,6 +1747,10 @@ pub struct EffectContext<'a> {
     /// `location_check` tests the position alone, and a field it cannot
     /// answer fails, as a loot roll without a captured place does.
     pub place: Option<&'a horizon_world::loot::LootPlace>,
+    /// Live level facts for a `location_check` at `ORIGIN + offset` (and for
+    /// fields [`Self::place`] did not capture). At the origin the captured
+    /// place's facts win; elsewhere this answers.
+    pub live: Option<&'a dyn horizon_world::loot::LocationSource>,
     /// `LootContextParams.ENCHANTMENT_LEVEL`: the level of the enchantment
     /// whose effect is being evaluated, as the value-effect loops set it
     /// per effect. 0 outside one, where the level a caller passes to
@@ -3039,6 +3046,128 @@ pub mod tests {
             ..Default::default()
         };
         assert!(e.condition(&empty_fluid, 1, &in_place, &mut r));
+    }
+
+    /// `LocationCheck.test` with a live level: an offset block requirement
+    /// reads the block at `ORIGIN + offset`, `inverted` follows that answer,
+    /// and a captured origin block still wins at the origin.
+    #[test]
+    fn location_check_reads_the_live_level_at_an_offset() {
+        #[derive(Debug)]
+        struct Live {
+            block: &'static str,
+            biome: &'static str,
+        }
+        impl horizon_world::loot::LocationSource for Live {
+            fn biome(&self, _: [i32; 3]) -> Option<String> {
+                Some(self.biome.to_owned())
+            }
+            fn block(&self, _: [i32; 3]) -> Option<horizon_world::loot::LootBlockState> {
+                Some(horizon_world::loot::LootBlockState {
+                    name: self.block.to_owned(),
+                    properties: Default::default(),
+                })
+            }
+        }
+        let e = sample();
+        let mut r = LegacyRandom::new(1);
+        let stone = json!({"type":"minecraft:location_check","offsetY":-1,
+            "predicate":{"block":{"blocks":"minecraft:stone"}}});
+        let inverted = json!({"type":"minecraft:inverted","term":stone});
+        let live_stone = Live {
+            block: "minecraft:stone",
+            biome: "minecraft:plains",
+        };
+        let live_dirt = Live {
+            block: "minecraft:dirt",
+            biome: "minecraft:desert",
+        };
+        fn at(live: Option<&dyn horizon_world::loot::LocationSource>) -> EffectContext<'_> {
+            EffectContext {
+                origin: Some([0.5, 64.0, 0.5]),
+                live,
+                ..Default::default()
+            }
+        }
+        assert!(e.condition(&stone, 1, &at(Some(&live_stone)), &mut r));
+        assert!(!e.condition(&stone, 1, &at(Some(&live_dirt)), &mut r));
+        assert!(!e.condition(&inverted, 1, &at(Some(&live_stone)), &mut r));
+        assert!(e.condition(&inverted, 1, &at(Some(&live_dirt)), &mut r));
+        assert!(
+            !e.condition(&stone, 1, &at(None), &mut r),
+            "without a live level an offset check still fails"
+        );
+        let biome = json!({"type":"minecraft:location_check","offsetX":1,
+            "predicate":{"biomes":"minecraft:desert"}});
+        assert!(e.condition(&biome, 1, &at(Some(&live_dirt)), &mut r));
+        assert!(!e.condition(&biome, 1, &at(Some(&live_stone)), &mut r));
+        // A captured origin block wins over the live level at the origin.
+        let captured = horizon_world::loot::LootPlace {
+            origin: Some([0.5, 64.0, 0.5]),
+            block: Some(horizon_world::loot::LootBlockState {
+                name: "minecraft:stone".to_owned(),
+                properties: Default::default(),
+            }),
+            ..Default::default()
+        };
+        let origin_check = json!({"type":"minecraft:location_check",
+            "predicate":{"block":{"blocks":"minecraft:stone"}}});
+        let ctx = EffectContext {
+            origin: Some([0.5, 64.0, 0.5]),
+            place: Some(&captured),
+            live: Some(&live_dirt),
+            ..Default::default()
+        };
+        assert!(e.condition(&origin_check, 1, &ctx, &mut r));
+    }
+
+    /// `LocationCheck.test` with a live level resolves biome and structure
+    /// `#tag`s from the item tables, as a loot roll does.
+    #[test]
+    fn location_check_live_resolves_biome_and_structure_tags() {
+        #[derive(Debug)]
+        struct Live;
+        impl horizon_world::loot::LocationSource for Live {
+            fn biome(&self, _: [i32; 3]) -> Option<String> {
+                Some("minecraft:jungle".to_owned())
+            }
+            fn structures(&self, _: [i32; 3]) -> Option<Vec<horizon_world::loot::LootStructure>> {
+                Some(vec![horizon_world::loot::LootStructure {
+                    name: "minecraft:village_plains".to_owned(),
+                    piece: true,
+                }])
+            }
+        }
+        let mut items = Items::for_tests(HashMap::new());
+        items.biome_tag_order = [(
+            "minecraft:is_jungle".to_owned(),
+            vec!["minecraft:jungle".to_owned()],
+        )]
+        .into_iter()
+        .collect();
+        items.structure_tag_order = [(
+            "minecraft:villages".to_owned(),
+            vec!["minecraft:village_plains".to_owned()],
+        )]
+        .into_iter()
+        .collect();
+        let e = sample();
+        let mut r = LegacyRandom::new(1);
+        let ctx = EffectContext {
+            items: Some(&items),
+            origin: Some([0.5, 64.0, 0.5]),
+            live: Some(&Live),
+            ..Default::default()
+        };
+        let biome_tag = json!({"type":"minecraft:location_check","offsetX":1,
+            "predicate":{"biomes":"#minecraft:is_jungle"}});
+        let biome_other = json!({"type":"minecraft:location_check","offsetX":1,
+            "predicate":{"biomes":"#minecraft:is_taiga"}});
+        let structure_tag = json!({"type":"minecraft:location_check","offsetX":1,
+            "predicate":{"structures":"#minecraft:villages"}});
+        assert!(e.condition(&biome_tag, 1, &ctx, &mut r));
+        assert!(!e.condition(&biome_other, 1, &ctx, &mut r));
+        assert!(e.condition(&structure_tag, 1, &ctx, &mut r));
     }
 
     /// A `damage_protection` effect gated on `location_check` fires only

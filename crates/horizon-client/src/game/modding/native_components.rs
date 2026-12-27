@@ -596,6 +596,7 @@ impl Game<'_> {
         let direct_motion = direct.and_then(|(_, t)| self.enchantment_target_motion(t));
         let attacker_motion = causing.and_then(|(_, t)| self.enchantment_target_motion(t));
         let effective = self.item_combat_stack(stack);
+        let live = crate::game::loot_location::live_location!(self);
         let ctx = horizon_items::enchant::EffectContext {
             this: Some(&victim_kind),
             attacker: causing_kind.as_deref(),
@@ -608,6 +609,7 @@ impl Game<'_> {
             items: Some(world_items!(self)),
             origin,
             place: place.as_ref(),
+            live: Some(&live),
             ..Default::default()
         };
         let mut level_random = self.world.random.clone();

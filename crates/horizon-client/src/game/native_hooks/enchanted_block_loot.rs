@@ -1,5 +1,4 @@
 use super::*;
-use crate::game::commands::terrain_cmds::loot_location_block;
 use horizon_client::items::BlockLootRoll;
 
 impl GameLevel<'_> {
@@ -27,24 +26,32 @@ impl GameLevel<'_> {
         roll: BlockLootRoll<'_>,
     ) -> Vec<ItemStack> {
         let (items, registry, seed) = (self.items, self.registry, self.seed);
-        let chunks = &self.world.chunks;
-        let location = |condition: &serde_json::Value| {
-            loot_location_block(condition, [pos.x, pos.y, pos.z], chunks, registry, items)
-        };
-        let roll = BlockLootRoll {
-            location: Some(&location),
-            ..roll
-        };
         if !self.native_authoritative
             || !mod_api::__private::listened(mod_api::HookId::EnchantedBlockLoot)
         {
-            let sequences = Some((&mut *self.rand_sequences, seed));
-            return items.block_drops(registry, state, roll, &mut self.world.random, sequences);
+            let mut random = self.world.random.clone();
+            let mut sequences = std::mem::take(&mut *self.rand_sequences);
+            let live = crate::game::loot_location::LevelLocation { level: self };
+            let roll = BlockLootRoll {
+                live: Some(&live),
+                ..roll
+            };
+            let drops = items.block_drops(
+                registry,
+                state,
+                roll,
+                &mut random,
+                Some((&mut sequences, seed)),
+            );
+            self.world.random = random;
+            *self.rand_sequences = sequences;
+            return drops;
         }
         let mut random = self.world.random.clone();
         let mut sequences = std::mem::take(&mut *self.rand_sequences);
         let tool = roll.held;
         let level = &*self;
+        let live = crate::game::loot_location::LevelLocation { level };
         let levels = |enchantment: &str, mut read: u32| {
             if let Some(enchantment) = horizon_client::enchantment_levels::identifier(enchantment) {
                 level.native_enchanted_block_loot(super::fire::EnchantedBlockLootCall {
@@ -61,6 +68,7 @@ impl GameLevel<'_> {
         };
         let roll = BlockLootRoll {
             levels: Some(&levels),
+            live: Some(&live),
             ..roll
         };
         let drops = items.block_drops(

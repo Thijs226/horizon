@@ -288,22 +288,32 @@ impl Game<'_> {
         });
         let vehicle = self.vehicle_loot_entity(m.extra.mount);
         let kind = crate::game::native_hooks::mob_kind(m);
-        let death = drops::Death {
-            loot: &loot,
-            damage,
-            player: player_uuid.is_some().then(player),
-            player_killed,
-            luck: 0.0,
-            vehicle,
-            mob_drops: self
-                .ui
-                .rules
-                .bool_at(horizon_client::gamerules::vanilla::MOB_DROPS),
-            world_seed: self.level.seed,
-            raid_at: self.raid_at_mob(m),
-            custom_data: Some(self.mob_custom_data(m)),
-            scores: self.known_scores(crate::game::commands::Target::Mob(m.id)),
-        };
+        let mob_drops = self
+            .ui
+            .rules
+            .bool_at(horizon_client::gamerules::vanilla::MOB_DROPS);
+        let world_seed = self.level.seed;
+        let raid_at = self.raid_at_mob(m);
+        let custom_data = Some(self.mob_custom_data(m));
+        let scores = self.known_scores(crate::game::commands::Target::Mob(m.id));
+        macro_rules! death_with {
+            ($live:expr) => {
+                drops::Death {
+                    loot: &loot,
+                    damage: damage.clone(),
+                    player: player_uuid.is_some().then(|| player()),
+                    player_killed,
+                    luck: 0.0,
+                    vehicle: vehicle.clone(),
+                    mob_drops,
+                    world_seed,
+                    raid_at,
+                    custom_data: custom_data.clone(),
+                    scores: scores.clone(),
+                    live: $live,
+                }
+            };
+        }
         let raider = horizon_client::mobs::raider::is_raider(m.species());
         let to_stack = |stack: &horizon_world::loot::LootStack| {
             if raider && stack.item == horizon_client::mobs::raider::BANNER {
@@ -315,8 +325,7 @@ impl Game<'_> {
         // LootContextParams.ORIGIN of a death: the mob's position.
         let place = self.loot_place_at([m.position.x, m.position.y, m.position.z], None);
         // The enchantments that change an equipment drop's chance read the attacker's.
-        let attacker_place = death
-            .damage
+        let attacker_place = damage
             .as_ref()
             .and_then(|damage| damage.source.as_ref()?.position)
             .map(|at| self.loot_place_at(at, None))
@@ -332,20 +341,37 @@ impl Game<'_> {
             .as_ref()
             .filter(|_| mod_api::__private::listened(mod_api::HookId::EnchantedEntityLoot))
             .zip(self.effect_living_ref(Some(m.id as i32)));
-        let rolled = horizon_world::loot::with_native_loot_place(place, || match enchanted_loot {
-            Some((source, entity)) => {
+        let chance_hook =
+            hurt.is_some() && mod_api::__private::listened(mod_api::HookId::GetEquipmentDropChance);
+        let rolled = if let Some((source, entity)) = enchanted_loot {
+            let death = death_with!(None);
+            horizon_world::loot::with_native_loot_place(place, || {
                 let mut rolls = crate::game::loot_rolls::ListenedRolls::new(self, entity, source);
                 drops::roll_death(m, &death, &mut rolls)
-            }
-            None => {
+            })
+        } else {
+            let mut sequences = std::mem::take(&mut self.rand_sequences);
+            let mut random = self.world.random.clone();
+            let rolled = horizon_world::loot::with_native_loot_place(place, || {
+                let live = crate::game::loot_location::live_location!(self);
+                let death = death_with!(Some(&live));
                 let mut rolls = drops::PlainRolls {
-                    sequences: &mut self.rand_sequences,
-                    level_random: &mut self.world.random,
+                    sequences: &mut sequences,
+                    level_random: &mut random,
                 };
                 drops::roll_death(m, &death, &mut rolls)
-            }
-        });
+            });
+            self.world.random = random;
+            self.rand_sequences = sequences;
+            rolled
+        };
         let (items, skulls) = horizon_world::loot::with_native_loot_place(attacker_place, || {
+            if !chance_hook {
+                let live = crate::game::loot_location::live_location!(self);
+                let death = death_with!(Some(&live));
+                return drops::finish_death(m, &death, rolled, None);
+            }
+            let death = death_with!(None);
             let Some(hurt) = &hurt else {
                 return drops::finish_death(m, &death, rolled, None);
             };
@@ -407,7 +433,7 @@ impl Game<'_> {
                 other => rest.push(other),
             }
         }
-        let table = drops::death_loot_table(m, death.mob_drops).filter(|t| loot.has_table(t));
+        let table = drops::death_loot_table(m, mob_drops).filter(|t| loot.has_table(t));
         let context = LootDrops::from(mod_api::__private::built::LootDrops {
             damage_source: hurt,
             weapon: weapon.as_ref(),

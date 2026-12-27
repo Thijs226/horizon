@@ -102,12 +102,33 @@ impl Game<'_> {
                 let mut rolls = ListenedRolls::new(self, living, hurt);
                 roll_entity_table(&loot, world_seed, table, params, &mut rolls, seed)
             }
-            None => {
+            None if params.live.is_some() => {
                 let mut rolls = PlainRolls {
                     sequences: &mut self.rand_sequences,
                     level_random: &mut self.world.random,
                 };
                 roll_entity_table(&loot, world_seed, table, params, &mut rolls, seed)
+            }
+            None => {
+                // No listener holds the game, so the roll can read the live
+                // level for a `location_check` at `ORIGIN + offset` (a dying
+                // player's table included). The randoms are taken out so the
+                // field-borrowed live reader can coexist with them.
+                let mut sequences = std::mem::take(&mut self.rand_sequences);
+                let mut random = self.world.random.clone();
+                let live = crate::game::loot_location::live_location!(self);
+                let params = EntityLootParams {
+                    live: Some(&live),
+                    ..params.clone()
+                };
+                let mut rolls = PlainRolls {
+                    sequences: &mut sequences,
+                    level_random: &mut random,
+                };
+                let rolled = roll_entity_table(&loot, world_seed, table, &params, &mut rolls, seed);
+                self.world.random = random;
+                self.rand_sequences = sequences;
+                rolled
             }
         })
     }
@@ -223,40 +244,64 @@ impl Game<'_> {
             .zip(self.listened_kill_target(target));
         let sequence = world_items!(self).loot_sequence(table);
         let Some((items, entity)) = listened else {
+            let mut sequences = std::mem::take(&mut self.rand_sequences);
+            let seed = self.level.seed;
+            let live = crate::game::loot_location::live_location!(self);
             let items = world_items!(self);
-            return match sequence {
+            let drops = match sequence {
                 Some(id) => {
-                    let random = self.rand_sequences.get(&id, self.level.seed);
+                    let random = sequences.get(&id, seed);
                     if let Some(target) = live_target {
-                        items.entity_drops_with_target(
-                            table, by_player, held, target, &matcher, random, keep_empty,
-                        )
-                    } else {
-                        items.entity_drops_for_command(table, by_player, held, random, keep_empty)
-                    }
-                }
-                None => {
-                    if let Some(target) = live_target {
-                        items.entity_drops_with_target(
+                        items.entity_drops_with_target_live(
                             table,
                             by_player,
                             held,
                             target,
                             &matcher,
-                            &mut self.world.random,
+                            random,
                             keep_empty,
+                            Some(&live),
                         )
                     } else {
-                        items.entity_drops_for_command(
+                        items.entity_drops_for_command_with_live(
                             table,
                             by_player,
                             held,
-                            &mut self.world.random,
+                            random,
                             keep_empty,
+                            Some(&live),
                         )
                     }
                 }
+                None => {
+                    let mut random = self.world.random.clone();
+                    let drops = if let Some(target) = live_target {
+                        items.entity_drops_with_target_live(
+                            table,
+                            by_player,
+                            held,
+                            target,
+                            &matcher,
+                            &mut random,
+                            keep_empty,
+                            Some(&live),
+                        )
+                    } else {
+                        items.entity_drops_for_command_with_live(
+                            table,
+                            by_player,
+                            held,
+                            &mut random,
+                            keep_empty,
+                            Some(&live),
+                        )
+                    };
+                    self.world.random = random;
+                    drops
+                }
             };
+            self.rand_sequences = sequences;
+            return drops;
         };
         let epoch = entity.entity().epoch();
         let attacker = killer
