@@ -720,9 +720,7 @@ pub fn convert(dir: &Path, args: &[String]) -> Result<(), String> {
 
 /// The validated `convert` arguments: (world, into, keep_staging), or None for
 /// `--help` (usage already printed). Starts no process.
-fn parse_convert_args<'a>(
-    args: &'a [String],
-) -> Result<Option<(Option<PathBuf>, &'a str, bool)>, String> {
+fn parse_convert_args(args: &[String]) -> Result<Option<(Option<PathBuf>, &str, bool)>, String> {
     const USAGE: &str = "usage: horizon-server [--dir DIR] convert [--world PATH] --into native|anvil [--verify] [--keep-staging]";
     let mut world = None;
     let mut into = None;
