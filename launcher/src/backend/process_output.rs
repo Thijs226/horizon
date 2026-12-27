@@ -1069,6 +1069,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn capture_tail_follows_rotation_and_ignores_open_errors() {
         use std::io::Write;
