@@ -189,26 +189,72 @@ def sanitize(label):
     return re.sub(r"[^A-Za-z0-9._-]", "_", label)
 
 
+# Generated/cache outputs that can appear under tools/ or crates/ during a run
+# (the root .gitignore and the nested ones under crates/ and tools/shader_scenes/):
+# hashing them would churn the fingerprint on every run and defeat resume, and
+# their sources are hashed already. Everything else under those trees is an
+# input, whatever its extension: fixtures, corpora, shaders, data, assets.
+_FINGERPRINT_SKIP_DIRS = {"__pycache__", "target", ".horizon-cache", ".local", ".venv", ".git"}
+_FINGERPRINT_SKIP_SUFFIXES = {".pyc", ".pyo", ".pyd", ".class", ".jar", ".jfr", ".hprof"}
+_FINGERPRINT_SKIP_NAMES = {".DS_Store", "mod.wasm", "horizon-player.txt"}
+
+
+def _generated_dir(relative, name):
+    """Whether root/relative/name is a generated folder (see the skip sets above,
+    plus the folders only specific .gitignore files name)."""
+    if name in _FINGERPRINT_SKIP_DIRS:
+        return True
+    if relative == Path("tools") and name == "logs":
+        return True
+    return relative == Path("tools/shader_scenes") and (
+        name == "out" or name.endswith((".world", ".world.new", ".world.old")))
+
+
+def _fingerprint_tree(root, tree):
+    """Every file under tree, minus generated outputs. Symlinked files are hashed
+    through the link; symlinked directories are not descended (a link loop must
+    not hang the walk, and a link out of the tree must not pull .local/ in);
+    broken links and non-regular files (fifos, sockets) are skipped. An
+    unreadable folder raises, like an unreadable file in fingerprint(): failing
+    loud beats silently resuming stale coverage."""
+    found = []
+
+    def fail(error):
+        raise error
+
+    for folder, dirs, files in os.walk(tree, onerror=fail):
+        folder = Path(folder)
+        relative = folder.relative_to(root)
+        dirs[:] = [name for name in dirs
+                   if not _generated_dir(relative, name) and not (folder / name).is_symlink()]
+        for name in files:
+            if name in _FINGERPRINT_SKIP_NAMES or Path(name).suffix.lower() in _FINGERPRINT_SKIP_SUFFIXES:
+                continue
+            if relative.parts[:3] == ("tools", "shader_scenes", "reference") and name.lower().endswith(".png"):
+                continue  # generated reference renders; the scenes beside them are hashed
+            path = folder / name
+            if path.is_file():
+                found.append(path)
+    return found
+
+
 def fingerprint_paths(root=None):
     """Every in-tree input a coverage run executes: all of tools/ (harness scripts,
-    the corpus/helper modules they import, lab/parity and the host config), every
-    oracle Java source, every Rust source and Cargo input the probes and the game
-    are built from, and the lockfiles. Coarse on purpose: the whole set is hashed
-    globally, so drifting coverage data is never silently resumed after a Rust-only
-    or helper-only change."""
+    the corpus/helper modules and fixture data they read, lab/parity and the host
+    config), every oracle Java source, all of crates/ (the Rust sources, Cargo
+    inputs, shaders and data the probes and the game are built from), and the
+    lockfiles. Generated outputs under tools/ and crates/ are excluded (see
+    _FINGERPRINT_SKIP_*). Coarse on purpose: the whole set is hashed globally, so
+    drifting coverage data is never silently resumed after a Rust-only, helper-only
+    or fixture-only change."""
     root = Path(root) if root is not None else ROOT
     paths = set()
-    tools = root / "tools"
-    if tools.is_dir():
-        paths.update(tools.rglob("*.py"))
-        paths.update(tools.rglob("*.json"))
+    for tree in (root / "tools", root / "crates"):
+        if tree.is_dir():
+            paths.update(_fingerprint_tree(root, tree))
     oracle_tree = root / "mods" / "horizon" / "src" / "test" / "java"
     if oracle_tree.is_dir():
         paths.update(oracle_tree.rglob("*.java"))
-    crates = root / "crates"
-    if crates.is_dir():
-        paths.update(crates.rglob("*.rs"))
-        paths.update(crates.rglob("Cargo.toml"))
     for name in ("Cargo.toml", "Cargo.lock", "research-lock.json", "clippy.toml"):
         path = root / name
         if path.is_file():
@@ -239,17 +285,26 @@ def _tool_versions(java):
 
 def fingerprint(jars, java=None, root=None):
     """Content hash of everything a coverage run's meaning depends on: the tool's
-    own rules (wrapper, includes), every execution input from fingerprint_paths(),
-    the toolchain versions, and both game jars. Global (not per harness): a
-    change anywhere invalidates resumes everywhere, which is safe, if coarse."""
+    own rules (wrapper, includes), every execution input from fingerprint_paths()
+    (path, executable bits and content), the HORIZON_TEST_RESOURCES tree the
+    harnesses inherit (harness_environment's value, default included), the
+    toolchain versions, and both game jars. Global (not per harness): a change
+    anywhere invalidates resumes everywhere, which is safe, if coarse."""
     root = Path(root) if root is not None else ROOT
     digest = hashlib.sha256()
     digest.update(WRAPPER.encode())
     digest.update(INCLUDES.encode())
     digest.update(VERSION.encode())
     digest.update(_tool_versions(java).encode())
+    digest.update(b"\0HORIZON_TEST_RESOURCES\0")
+    digest.update(os.environ.get("HORIZON_TEST_RESOURCES", str(Path(lab.RESOURCES))).encode())
     for path in fingerprint_paths(root):
+        digest.update(b"\0")
         digest.update(str(path.relative_to(root)).encode())
+        # The executable bits git tracks: chmod +x on a helper script is a
+        # different input with the same bytes. Other mode bits vary by umask.
+        digest.update(oct(path.stat().st_mode & 0o111).encode())
+        digest.update(b"\0")
         digest.update(path.read_bytes())
     for jar in jars.values():
         digest.update(lab.digest(jar, "sha256").encode())
