@@ -965,7 +965,8 @@ mod tests {
         assert!(parse_convert_args(&[]).is_err());
         assert!(parse_convert_args(&words(&["--into", "bogus"])).is_err());
         assert!(parse_convert_args(&words(&["--unknown"])).is_err());
-        let parsed = parse_convert_args(&words(&["--into", "native", "--keep-staging"])).unwrap();
+        let valid = words(&["--into", "native", "--keep-staging"]);
+        let parsed = parse_convert_args(&valid).unwrap();
         assert_eq!(parsed, Some((None, "native", true)));
 
         std::fs::write(
