@@ -12101,7 +12101,8 @@ impl Game<'_> {
         // `Minecraft.handleKeybinds`, but `KeyMapping.set` for movement mappings does not
         // check `gui.overlay() == null`: in multiplayer the player can walk while it fades out.
         if self.reload_overlay_shown() {
-            self.reload_overlay_key(key, pressed, repeat);
+            let canceled = self.key_press_canceled(key, pressed, repeat);
+            self.reload_overlay_key(key, pressed, repeat, canceled);
             return Ok(false);
         }
         if self.key_press_canceled(key, pressed, repeat) {
