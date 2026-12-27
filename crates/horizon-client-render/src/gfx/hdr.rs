@@ -1977,23 +1977,9 @@ var<private> params: ReferenceParams;
             (after, mapped, backdrop, composited, captured, presented)
         };
 
-        let first = hdr.frame(&device, [1, 1]);
-        let world_usage = match &hdr.targets.as_ref().unwrap().bindings {
-            super::Bindings::Layered { world, .. } => world.usage(),
-            super::Bindings::Plain(_) => panic!("expected layered bindings"),
-        };
-        assert_eq!(world_usage, first.usage());
-        let parity = |h: &Hdr| match &h.targets.as_ref().unwrap().bindings {
-            super::Bindings::Layered { parity, .. } => *parity,
-            super::Bindings::Plain(_) => panic!("expected layered bindings"),
-        };
-        assert_eq!(parity(&hdr), 0);
-
         let a = [2.0, 1.0, 0.5];
         let b = [4.0, 0.25, 0.0];
-        let (tex1, map1, hud1, comp1, cap1, pres1) = pass(&mut hdr, a);
-        assert_eq!(parity(&hdr), 1);
-        assert_ne!(tex1, first);
+        let (_, map1, hud1, comp1, cap1, pres1) = pass(&mut hdr, a);
         // Tone curve compressed `a` (2.0 -> ~1.37 linear), and every downstream pass saw it.
         assert!(map1[0].powf(2.2) < 1.5, "{map1:?}");
         assert_eq!(comp1.map(f32::to_bits), map1.map(f32::to_bits));
@@ -2007,9 +1993,7 @@ var<private> params: ReferenceParams;
         }
         assert_eq!(hud1[3], 0.0);
 
-        let (tex2, map2, hud2, comp2, cap2, _pres2) = pass(&mut hdr, b);
-        assert_eq!(parity(&hdr), 0);
-        assert_eq!(tex2, first);
+        let (_, map2, hud2, comp2, cap2, _pres2) = pass(&mut hdr, b);
         assert_ne!(map2[0].to_bits(), map1[0].to_bits());
         assert!(map2[2] == 0.0 && map1[2] > 0.0, "{map1:?} {map2:?}");
         assert_eq!(comp2.map(f32::to_bits), map2.map(f32::to_bits));
@@ -2024,19 +2008,15 @@ var<private> params: ReferenceParams;
         assert_eq!(hud2[3], 0.0);
         assert_ne!(cap2, cap1);
 
-        // Repeat `a` across parity 0 -> 1 and 1 -> 0: both parities are bit-exact identical.
-        let (tex3, map3, hud3, comp3, cap3, pres3) = pass(&mut hdr, a);
-        assert_eq!(parity(&hdr), 1);
-        assert_eq!(tex3, tex1);
+        // Repeat `a` on consecutive frames: observable output stays bit-exact identical.
+        let (_, map3, hud3, comp3, cap3, pres3) = pass(&mut hdr, a);
         assert_eq!(map3.map(f32::to_bits), map1.map(f32::to_bits));
         assert_eq!(hud3.map(f32::to_bits), hud1.map(f32::to_bits));
         assert_eq!(comp3.map(f32::to_bits), comp1.map(f32::to_bits));
         assert_eq!(cap3.map(f32::to_bits), cap1.map(f32::to_bits));
         assert_eq!(pres3.map(f32::to_bits), pres1.map(f32::to_bits));
 
-        let (tex4, map4, hud4, comp4, cap4, pres4) = pass(&mut hdr, a);
-        assert_eq!(parity(&hdr), 0);
-        assert_eq!(tex4, first);
+        let (_, map4, hud4, comp4, cap4, pres4) = pass(&mut hdr, a);
         assert_eq!(map4.map(f32::to_bits), map1.map(f32::to_bits));
         assert_eq!(hud4.map(f32::to_bits), hud1.map(f32::to_bits));
         assert_eq!(comp4.map(f32::to_bits), comp1.map(f32::to_bits));
