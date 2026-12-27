@@ -57,8 +57,25 @@ class Finding:
         return f"{self.path}:{self.line}: {self.rule}: {self.detail}"
 
 
-def tokens(source: str) -> list[Token]:
-    """Drop comments/strings (including nested comments and raw strings)."""
+def _unescape(text: str) -> str:
+    """Decode the escapes that can appear in a #[path = "..."] literal."""
+    def replace(match):
+        escape = match[1]
+        if escape.startswith("u{"):
+            return chr(int(escape[2:-1].replace("_", ""), 16))
+        if escape.startswith("x"):
+            return chr(int(escape[1:], 16))
+        return {"n": "\n", "t": "\t", "r": "\r", "0": "\0"}.get(escape, escape)
+    return re.sub(r"\\(u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)", replace, text, flags=re.S)
+
+
+def tokens(source: str, strings: bool = False) -> list[Token]:
+    """Drop comments (including nested) and, unless strings, string literals.
+
+    With strings=True a string literal becomes one token whose value is a NUL
+    followed by its decoded contents, so #[path] discovery can read the path
+    without comments or unrelated strings producing phantom attributes.
+    """
     result = []
     i, line = 0, 1
     pattern = re.compile(r"[A-Za-z_][A-Za-z_0-9]*|::|->|[^\s]")
@@ -80,13 +97,20 @@ def tokens(source: str) -> list[Token]:
                     i += 1
         elif match := raw_string.match(source, i):
             end = source.find('"' + match[1], match.end())
+            if strings and end >= 0:
+                result.append(Token("\0" + source[match.end():end], line))
             i = len(source) if end < 0 else end + 1 + len(match[1])
-        elif source[i] == '"' or (source[i] == "'" and character.match(source, i)):
-            quote, i = source[i], i + 1
+        elif source[i] == '"' or source.startswith('b"', i) or (
+                source[i] == "'" and character.match(source, i)):
+            quote = '"' if source[i] in '"b' else "'"
+            i += 1 + (source[start] == "b")
+            content = i
             while i < len(source):
                 if source[i] == "\\":
                     i += 2
                 elif source[i] == quote:
+                    if strings and quote == '"':
+                        result.append(Token("\0" + _unescape(source[content:i]), line))
                     i += 1
                     break
                 else:
@@ -139,41 +163,99 @@ def use_paths(values, prefix=()):
             yield path, alias
 
 
-def source_findings(path: Path, source: str):
+def _is_test_cfg(attribute) -> bool:
+    """cfg(test) or cfg(all(test, ...)): compiled only for tests."""
+    if attribute == ["cfg", "(", "test", ")"]:
+        return True
+    if attribute[:4] != ["cfg", "(", "all", "("] or attribute[-2:] != [")", ")"]:
+        return False
+    args, start, depth = [], 4, 0
+    for i in range(4, len(attribute) - 2):
+        if attribute[i] in {"(", "["}:
+            depth += 1
+        elif attribute[i] in {")", "]"}:
+            depth -= 1
+        elif attribute[i] == "," and depth == 0:
+            args.append(attribute[start:i])
+            start = i + 1
+    args.append(attribute[start:-2])
+    return ["test"] in args
+
+
+def _imports(ts, ps, start, end):
+    # Imports are scope-wide, but imports in child/test scopes must not
+    # overwrite the meaning of a name in a public parent signature.
+    aliases = {}
+    i = start
+    while i < end:
+        if ts[i].value == "use":
+            stop = next(j for j in range(i + 1, end) if ts[j].value == ";")
+            for imported, alias in use_paths([t.value for t in ts[i + 1:stop]]):
+                aliases[alias] = imported
+            i = stop + 1
+        elif ts[i].value == "extern" and i + 2 < end and ts[i + 1].value == "crate":
+            # A private extern-crate alias names the same crate as a use
+            # alias; register it or `alias::Type` evades the audit. The
+            # pub form is still flagged by walk() as a public declaration.
+            # The target is an extern-prelude name, so mark it absolute:
+            # a local alias that happens to share the crate's name (say
+            # `use serde_json as horizon_core;`) must not redirect it.
+            # `extern crate self as name;` resolves to `self`, not an engine.
+            name = ts[i + 2].value
+            alias = ts[i + 4].value if i + 4 < end and ts[i + 3].value == "as" else name
+            aliases[alias] = ("self",) if name == "self" else ("::", name)
+            stop = next((j for j in range(i + 3, end) if ts[j].value == ";"), None)
+            i = end if stop is None else stop + 1
+        elif ts[i].value in {"{", "(", "["}:
+            i = ps[i] + 1
+        else:
+            i += 1
+    return aliases
+
+
+def _root_aliases(source: str):
+    ts = tokens(source)
+    return _imports(ts, pairs(ts), 0, len(ts))
+
+
+def source_findings(path: Path, source: str, root_aliases=None):
     ts = tokens(source)
     ps = pairs(ts)
-    def imports(start, end):
-        # Imports are scope-wide, but imports in child/test scopes must not
-        # overwrite the meaning of a name in a public parent signature.
-        aliases = {}
-        i = start
-        while i < end:
-            if ts[i].value == "use":
-                stop = next(j for j in range(i + 1, end) if ts[j].value == ";")
-                for imported, alias in use_paths([t.value for t in ts[i + 1:stop]]):
-                    aliases[alias] = imported
-                i = stop + 1
-            elif ts[i].value == "extern" and i + 2 < end and ts[i + 1].value == "crate":
-                # A private extern-crate alias names the same crate as a use
-                # alias; register it or `alias::Type` evades the audit. The
-                # pub form is still flagged by walk() as a public declaration.
-                # `extern crate self as name;` resolves to `self`, not an engine.
-                name = ts[i + 2].value
-                alias = ts[i + 4].value if i + 4 < end and ts[i + 3].value == "as" else name
-                aliases[alias] = (name,)
-                stop = next((j for j in range(i + 3, end) if ts[j].value == ";"), None)
-                i = end if stop is None else stop + 1
-            elif ts[i].value in {"{", "(", "["}:
-                i = ps[i] + 1
-            else:
-                i += 1
-        return aliases
+    if root_aliases is None:
+        # A standalone scan treats this file as the crate root; check()
+        # passes the real root's table so crate::alias resolves in modules.
+        root_aliases = _imports(ts, ps, 0, len(ts))
 
     def resolve(parts, aliases):
-        seen = set()
-        while parts and parts[0] in aliases and parts[0] not in seen:
-            seen.add(parts[0])
-            expanded = aliases[parts[0]]
+        parts, seen, rooted = tuple(parts), set(), False
+        while parts:
+            if parts[0] == "::":
+                return parts[1:]
+            if parts[0] in {"crate", "self"} and len(parts) > 1:
+                # crate::name names the crate root's alias table, never a
+                # nested alias that shadows it; self::name names this scope
+                # (or the root, once expansion is rooted there).
+                table = root_aliases if parts[0] == "crate" or rooted else aliases
+                if parts[1] not in table:
+                    return parts
+                expanded = table[parts[1]]
+                key = (parts[0], parts[1], rooted)
+                if expanded != ("self",) and key in seen:
+                    return parts
+                seen.add(key)
+                if expanded == ("self",):
+                    parts = (parts[0] if not rooted else "crate",) + parts[2:]
+                    rooted = rooted or parts[0] == "crate"
+                else:
+                    parts, rooted = expanded + parts[2:], True
+                continue
+            # Once rooted, the first segment resolves in the root scope
+            # only: a nested alias must not redirect the root target.
+            table = root_aliases if rooted else aliases
+            if parts[0] not in table or (parts[0], rooted) in seen:
+                break
+            seen.add((parts[0], rooted))
+            expanded = table[parts[0]]
             if expanded == (parts[0],):
                 break
             parts = expanded + parts[1:]
@@ -240,7 +322,7 @@ def source_findings(path: Path, source: str):
 
     def walk(start, end, trait=False, private=False, inherited=None, owner=""):
         aliases = dict(inherited or {})
-        aliases.update(imports(start, end))
+        aliases.update(_imports(ts, ps, start, end))
         i = start
         while i < end:
             begin = i
@@ -248,7 +330,7 @@ def source_findings(path: Path, source: str):
             test_only = False
             while i + 1 < end and ts[i].value == "#" and ts[i + 1].value == "[":
                 attribute = [t.value for t in ts[i + 2:ps[i + 1]]]
-                test_only |= attribute == ["cfg", "(", "test", ")"]
+                test_only |= _is_test_cfg(attribute)
                 i = ps[i + 1] + 1
             public = trait or (i < end and ts[i].value == "pub")
             if i < end and ts[i].value == "pub":
@@ -305,6 +387,88 @@ def _join_path(parts):
     return [v for i, part in enumerate(parts) for v in (("::", part) if i else (part,))]
 
 
+def _mod_attributes(ts, ps, mod_index):
+    """The #[path] value and cfg(test) gating on the mod at mod_index."""
+    opening = {closing: start for start, closing in ps.items()}
+    j = mod_index - 1
+    if j >= 0 and ts[j].value == ")":
+        j = opening.get(j, j) - 1  # pub(crate) and friends
+    if j >= 0 and ts[j].value == "pub":
+        j -= 1
+    path_value, test_only = None, False
+    while j >= 2 and ts[j].value == "]" and opening.get(j, 0) >= 1 \
+            and ts[opening[j] - 1].value == "#":
+        start = opening[j]
+        attribute = [t.value for t in ts[start + 1:j]]
+        test_only |= _is_test_cfg(attribute)
+        if (len(attribute) == 3 and attribute[:2] == ["path", "="]
+                and attribute[2].startswith("\0")):
+            path_value = attribute[2][1:]
+        j = start - 2
+    return path_value, test_only
+
+
+def _module_edges(source: str, base_dir: Path):
+    """Yield (target, test_only, child_base_dir) for each mod declaration.
+
+    base_dir is the directory this file's child modules resolve against:
+    the file's own directory for lib.rs/main.rs/mod.rs and for #[path]
+    targets, otherwise the directory named after the file. Inline modules
+    append their name (or their #[path]) to it, so a #[path] inside
+    `mod inline { ... }` resolves under inline/. Comments and strings
+    cannot declare modules: the lexer drops them, keeping only the string
+    literal of a real #[path = "..."] (plain or raw).
+    """
+    ts = tokens(source, strings=True)
+    ps = pairs(ts)
+    ident = re.compile(r"[A-Za-z_][A-Za-z_0-9]*\Z")
+    # Frames are [directory, test_only, pending_cfg_test] per brace level;
+    # a cfg(test) attribute on an item gates the block that item opens.
+    frames = [[base_dir, False, False]]
+    i = 0
+    while i < len(ts):
+        value = ts[i].value
+        if value == "#" and i + 1 < len(ts) and ts[i + 1].value == "[" and i + 1 in ps:
+            attribute = [t.value for t in ts[i + 2:ps[i + 1]]]
+            if (not i or ts[i - 1].value in {";", "{", "}", "]"}) and _is_test_cfg(attribute):
+                frames[-1][2] = True
+            i = ps[i + 1] + 1
+            continue
+        # mod name; / mod name {, including raw identifiers (mod r#async;).
+        name_at = i + 1
+        if ts[name_at:name_at + 2] and [t.value for t in ts[name_at:name_at + 2]] == ["r", "#"]:
+            name_at += 2
+        if (value == "mod" and name_at + 1 < len(ts)
+                and ident.match(ts[name_at].value)
+                and ts[name_at + 1].value in {";", "{"}):
+            name = ts[name_at].value
+            path_value, attr_test = _mod_attributes(ts, ps, i)
+            directory, frame_test, _ = frames[-1]
+            test_only = frame_test or attr_test
+            frames[-1][2] = False
+            if ts[name_at + 1].value == ";":
+                if path_value is not None:
+                    target = Path(os.path.normpath(directory / path_value))
+                    yield target, test_only, target.parent
+                else:
+                    yield directory / f"{name}.rs", test_only, directory / name
+                    yield directory / name / "mod.rs", test_only, directory / name
+            else:
+                child_dir = (Path(os.path.normpath(directory / path_value))
+                             if path_value is not None else directory / name)
+                frames.append([child_dir, test_only, False])
+            i = name_at + 2
+            continue
+        if value == "{":
+            frames.append([frames[-1][0], frames[-1][1] or frames[-1][2], False])
+            frames[-2][2] = False
+        elif value == "}" and len(frames) > 1:
+            frames.pop()
+        elif value == ";":
+            frames[-1][2] = False
+        i += 1
+
+
 def check(crate: Path):
     findings = []
     manifest_path = crate / "Cargo.toml"
@@ -322,30 +486,97 @@ def check(crate: Path):
                 dependencies(value)
 
     dependencies(manifest)
-    # Scan every src file, including *_tests.rs: a file name does not prove
-    # #[cfg(test)] gating, and a public module named *_tests is API surface.
-    # Follow #[path] targets, which may live outside src/; tokens() strips
-    # the string literal, so match the attribute in the raw source. A #[path]
-    # resolves against the declaring file's directory (or the directory named
-    # after the file), so try both. Resolved paths dedupe repeats and cycles.
-    pending = sorted((crate / "src").rglob("*.rs"))
-    seen = set()
+    # Build the module graph over lexical paths, then audit every file that
+    # is not reached only through #[cfg(test)] declarations. Lexical paths
+    # are the audit context: src/api.rs symlinked to src/__private.rs is
+    # public surface under its own name even though the target is exempt,
+    # so never dedupe by resolved path. Scan every src file, including
+    # *_tests.rs: a file name does not prove #[cfg(test)] gating, and a
+    # public module named *_tests is API surface. Follow ordinary and
+    # #[path] module declarations, which may live outside src/, and the
+    # child declarations of those targets.
+    src = crate / "src"
+    nodes = {}   # lexical absolute path -> display path
+    sources = {}
+
+    def node(path):
+        key = os.path.abspath(path)
+        nodes.setdefault(key, Path(os.path.normpath(path)))
+        return key
+
+    def base_dir(path):
+        if path.name in {"lib.rs", "main.rs", "mod.rs"}:
+            return path.parent
+        return path.parent / path.stem
+
+    edges, seen_edges = [], set()
+    queue, queued = [], set()
+
+    def enqueue(key, directory):
+        state = (key, os.path.abspath(directory))
+        if state not in queued:
+            queued.add(state)
+            queue.append((key, Path(os.path.normpath(directory))))
+
+    for path in sorted(src.rglob("*.rs")):
+        enqueue(node(path), base_dir(path))
     index = 0
-    while index < len(pending):
-        path = pending[index]
+    while index < len(queue):
+        key, directory = queue[index]
         index += 1
-        resolved = path.resolve()
-        if resolved in seen:
+        if key not in sources:
+            sources[key] = nodes[key].read_text()
+        for target, test_only, child_base in _module_edges(sources[key], directory):
+            if not target.is_file():
+                continue
+            child = node(target)
+            edge = (key, child, test_only)
+            if edge not in seen_edges:
+                seen_edges.add(edge)
+                edges.append(edge)
+            enqueue(child, child_base)
+
+    # Contexts propagate from roots: lib.rs/main.rs/binaries, and src files
+    # no declaration reaches (export fragments, orphans), which stay audited.
+    # A file reached only in test context is exempt; one also reached
+    # normally is not. Unreached src cycles get no context and are audited.
+    src_key = os.path.abspath(src) + os.sep
+    reached = {child for _, child, _ in edges}
+    contexts = {key: set() for key in nodes}
+    for key, path in nodes.items():
+        if key.startswith(src_key) and (
+                key not in reached or path.name in {"lib.rs", "main.rs"}
+                or path.parent.name == "bin"):
+            contexts[key].add("normal")
+
+    def propagate():
+        changed = True
+        while changed:
+            changed = False
+            for parent, child, test_only in edges:
+                for context in list(contexts[parent]):
+                    reached_as = "test" if test_only or context == "test" else "normal"
+                    if reached_as not in contexts[child]:
+                        contexts[child].add(reached_as)
+                        changed = True
+
+    propagate()
+    for key in nodes:
+        if key.startswith(src_key) and not contexts[key]:
+            contexts[key].add("normal")
+    propagate()
+
+    root_file = next((src / name for name in ("lib.rs", "main.rs")
+                      if (src / name).is_file()), None)
+    root_aliases = _root_aliases(root_file.read_text()) if root_file else None
+    for key in sorted(nodes, key=lambda k: str(nodes[k])):
+        if "normal" not in contexts[key]:
             continue
-        seen.add(resolved)
-        source = path.read_text()
-        findings.extend(source_findings(path, source))
-        for target in re.findall(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]', source):
-            for base in (path.parent, path.parent / path.stem):
-                candidate = Path(os.path.normpath(base / target))
-                if candidate.is_file():
-                    pending.append(candidate)
-                    break
+        path = nodes[key]
+        # Crate roots resolve crate:: against their own table.
+        own_root = path.name in {"lib.rs", "main.rs"} or path.parent.name == "bin"
+        findings.extend(source_findings(
+            path, sources[key], None if own_root else root_aliases))
     return findings
 
 

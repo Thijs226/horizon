@@ -15,6 +15,18 @@ class ApiBoundaryCheckTests(unittest.TestCase):
         found = self.findings(source, path)
         self.assertIn(rule, {f.rule for f in found}, found)
 
+    def check_crate(self, files):
+        with tempfile.TemporaryDirectory() as directory:
+            crate = Path(directory)
+            (crate / "src").mkdir()
+            (crate / "Cargo.toml").write_text(
+                '[dependencies]\nhorizon-core = "1"\nserde_json = "1"\n')
+            for name, text in files.items():
+                path = crate / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+            return boundary.check(crate)
+
     def test_negative_control(self):
         self.assertTrue(boundary.negative_control())
 
@@ -252,6 +264,120 @@ class ApiBoundaryCheckTests(unittest.TestCase):
             self.assertEqual(
                 sorted((f.rule, Path(f.path).name) for f in found),
                 [("engine-type", "api_tests.rs"), ("json-signature", "api.rs")])
+
+    def test_extern_crate_target_is_not_redirected_by_a_local_alias(self):
+        # core2 names the extern crate horizon_core, not the local alias
+        # that shadows that name; the allowed leaf stays clean.
+        self.assertEqual(self.findings(
+            "extern crate horizon_core as core2; use serde_json as horizon_core; "
+            "pub fn f() -> core2::position::BlockPos { todo!() }"), [])
+        self.assert_rule(
+            "extern crate horizon_core as core2; use serde_json as horizon_core; "
+            "pub fn f() -> core2::density::DensityFunction { todo!() }")
+
+    def test_crate_qualified_root_aliases_resolve_in_nested_modules(self):
+        root = "extern crate horizon_core as core2; "
+        self.assert_rule(root + "pub fn f() -> crate::core2::density::DensityFunction { todo!() }")
+        # A nested alias shadowing the target name must not redirect it,
+        # in either direction: the leak is caught, the leaf stays clean.
+        nested = root + "mod child { use serde_json as horizon_core; %s }"
+        self.assert_rule(nested % "pub fn f() -> crate::core2::density::DensityFunction { todo!() }")
+        self.assertEqual(self.findings(
+            nested % "pub fn f() -> crate::core2::position::BlockPos { todo!() }"), [])
+        self.assertEqual(self.findings(
+            "extern crate self as mod_api; pub fn f() -> crate::mod_api::Thing { todo!() }"), [])
+        self.assert_rule(
+            "extern crate self as mod_api; pub use crate::mod_api::__private::Thing;",
+            "private-export")
+
+    def test_check_resolves_crate_aliases_from_the_root_file(self):
+        found = self.check_crate({
+            "src/lib.rs": "extern crate horizon_core as core2;\npub mod api;\n",
+            "src/api.rs": "use serde_json as horizon_core;\n"
+                          "pub fn f() -> crate::core2::density::DensityFunction { todo!() }\n"
+                          "pub fn g() -> crate::core2::position::BlockPos { todo!() }\n",
+        })
+        self.assertEqual([(f.rule, Path(f.path).name) for f in found],
+                         [("engine-type", "api.rs")])
+
+    def test_check_symlink_keeps_lexical_audit_context(self):
+        with tempfile.TemporaryDirectory() as directory:
+            crate = Path(directory)
+            (crate / "src").mkdir()
+            (crate / "Cargo.toml").write_text('[dependencies]\nhorizon-core = "1"\n')
+            (crate / "src/lib.rs").write_text("pub mod api;\n")
+            (crate / "src/__private.rs").write_text(
+                "pub fn f() -> horizon_core::density::DensityFunction { todo!() }\n")
+            try:
+                (crate / "src/api.rs").symlink_to(crate / "src/__private.rs")
+            except OSError:
+                self.skipTest("symlinks unavailable")
+            found = boundary.check(crate)
+            self.assertEqual([(f.rule, Path(f.path).name) for f in found],
+                             [("engine-type", "api.rs")])
+
+    def test_check_ignores_path_attributes_in_comments_and_strings(self):
+        leak = "pub fn f() -> serde_json::Value { todo!() }\n"
+        self.assertEqual(self.check_crate({
+            "src/lib.rs": '// #[path = "../example.rs"] mod example;\n'
+                          '/// #[path = "../example.rs"]\n'
+                          'const TEXT: &str = r#"#[path = "../example.rs"]"#;\n',
+            "example.rs": leak,
+        }), [])
+        # Raw-string path attributes are real declarations and are followed.
+        for attribute in ('#[path = r"../api.rs"]', '#[path = r#"../api.rs"#]'):
+            with self.subTest(attribute=attribute):
+                found = self.check_crate({
+                    "src/lib.rs": f"{attribute} pub mod api;\n",
+                    "api.rs": leak,
+                })
+                self.assertEqual([(f.rule, Path(f.path).name) for f in found],
+                                 [("json-signature", "api.rs")])
+
+    def test_check_test_only_modules_are_exempt_across_files(self):
+        leak = "pub fn f() -> serde_json::Value { todo!() }\n"
+        # Reached only through cfg(test) declarations: the file itself, a
+        # #[path] target outside src/, and children of a test-only file.
+        self.assertEqual(self.check_crate({
+            "src/lib.rs": "#[cfg(test)] mod api_tests;\n"
+                          '#[cfg(all(test, unix))] #[path = "../api.rs"] mod api;\n',
+            "src/api_tests.rs": "mod helper;\n" + leak,
+            "src/api_tests/helper.rs": leak,
+            "api.rs": leak,
+        }), [])
+        # A non-test declaration reaching the same file retains its findings.
+        found = self.check_crate({
+            "src/lib.rs": "#[cfg(test)] mod api_tests;\n"
+                          'pub mod also { #[path = "../api_tests.rs"] pub mod t; }\n',
+            "src/api_tests.rs": leak,
+        })
+        self.assertEqual([(f.rule, Path(f.path).name) for f in found],
+                         [("json-signature", "api_tests.rs")])
+
+    def test_check_follows_path_target_children_and_inline_directories(self):
+        leak = "pub fn f() -> horizon_core::density::DensityFunction { todo!() }\n"
+        # Ordinary child of a #[path] target resolves beside that file.
+        found = self.check_crate({
+            "src/lib.rs": '#[path = "../external/api.rs"] pub mod api;\n',
+            "external/api.rs": "pub mod child;\n",
+            "external/child.rs": leak,
+        })
+        self.assertEqual([(f.rule, Path(f.path).name) for f in found],
+                         [("engine-type", "child.rs")])
+        # Enclosing inline modules contribute to #[path] resolution; the
+        # decoy at the un-nested location is not the loaded file.
+        files = {
+            "src/lib.rs": '#[path = "../external/mod.rs"] pub mod ext;\n',
+            "external/mod.rs": 'pub mod inline { #[path = "api.rs"] pub mod api; }\n',
+            "external/inline/api.rs": "pub fn clean() {}\n",
+            "external/api.rs": leak,
+        }
+        self.assertEqual(self.check_crate(files), [])
+        files["external/inline/api.rs"] = leak
+        files["external/api.rs"] = "pub fn clean() {}\n"
+        found = self.check_crate(files)
+        self.assertEqual([f.rule for f in found], ["engine-type"])
+        self.assertTrue(found[0].path.endswith("external/inline/api.rs"), found)
 
     def test_dependency_aliases_and_target_tables(self):
         with tempfile.TemporaryDirectory() as directory:
