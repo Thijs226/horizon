@@ -153,6 +153,16 @@ def source_findings(path: Path, source: str):
                 for imported, alias in use_paths([t.value for t in ts[i + 1:stop]]):
                     aliases[alias] = imported
                 i = stop + 1
+            elif ts[i].value == "extern" and i + 2 < end and ts[i + 1].value == "crate":
+                # A private extern-crate alias names the same crate as a use
+                # alias; register it or `alias::Type` evades the audit. The
+                # pub form is still flagged by walk() as a public declaration.
+                # `extern crate self as name;` resolves to `self`, not an engine.
+                name = ts[i + 2].value
+                alias = ts[i + 4].value if i + 4 < end and ts[i + 3].value == "as" else name
+                aliases[alias] = (name,)
+                stop = next((j for j in range(i + 3, end) if ts[j].value == ";"), None)
+                i = end if stop is None else stop + 1
             elif ts[i].value in {"{", "(", "["}:
                 i = ps[i] + 1
             else:
@@ -312,9 +322,30 @@ def check(crate: Path):
                 dependencies(value)
 
     dependencies(manifest)
-    for path in sorted((crate / "src").rglob("*.rs")):
-        if not path.name.endswith("_tests.rs"):
-            findings.extend(source_findings(path, path.read_text()))
+    # Scan every src file, including *_tests.rs: a file name does not prove
+    # #[cfg(test)] gating, and a public module named *_tests is API surface.
+    # Follow #[path] targets, which may live outside src/; tokens() strips
+    # the string literal, so match the attribute in the raw source. A #[path]
+    # resolves against the declaring file's directory (or the directory named
+    # after the file), so try both. Resolved paths dedupe repeats and cycles.
+    pending = sorted((crate / "src").rglob("*.rs"))
+    seen = set()
+    index = 0
+    while index < len(pending):
+        path = pending[index]
+        index += 1
+        resolved = path.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        source = path.read_text()
+        findings.extend(source_findings(path, source))
+        for target in re.findall(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]', source):
+            for base in (path.parent, path.parent / path.stem):
+                candidate = Path(os.path.normpath(base / target))
+                if candidate.is_file():
+                    pending.append(candidate)
+                    break
     return findings
 
 
@@ -348,6 +379,10 @@ pub use horizon_gameplay::combat::Damage;
 pub fn client_hook() -> horizon_client_gameplay::hud::State { todo!() }
 pub fn stack() -> Borrowed { todo!() }
 pub fn json() -> serde_json::Value { todo!() }
+extern crate horizon_core as core_alias;
+pub fn aliased_engine() -> core_alias::density::DensityFunction { todo!() }
+extern crate serde_json as json_alias;
+pub fn aliased_json() -> json_alias::Value { todo!() }
 pub mod __private { pub use horizon_world::fluid::FluidState; }
 pub use crate::__private::FluidState as Public;
 '''
@@ -367,12 +402,21 @@ def negative_control():
             'client_gameplay = { package = "horizon-client-gameplay", version = "1" }\n'
         )
         (crate / "src/exports/probe.rs").write_text(NEGATIVE)
+        # A public *_tests.rs module and a #[path] target outside src/ are
+        # API surface too; neither may be skipped by name or location.
+        (crate / "src/lib.rs").write_text(
+            '#[path = "../api.rs"] pub mod api;\npub mod api_tests;\n')
+        (crate / "src/api_tests.rs").write_text(
+            "pub fn tests_leak() -> horizon_world::fluid::FluidState { todo!() }\n")
+        (crate / "api.rs").write_text(
+            "pub fn path_leak() -> horizon_items::items::ItemStack { todo!() }\n")
         found = check(crate)
         required = {"engine-dependency", "engine-type", "json-signature", "private-export"}
         return (
             required <= {f.rule for f in found}
             and sum(f.rule == "engine-dependency" for f in found) == 3
-            and sum(f.rule == "engine-type" for f in found) == 5
+            and sum(f.rule == "engine-type" for f in found) == 8
+            and sum(f.rule == "json-signature" for f in found) == 2
         )
 
 

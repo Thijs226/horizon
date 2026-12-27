@@ -51,6 +51,20 @@ class ApiBoundaryCheckTests(unittest.TestCase):
     def test_module_alias_in_public_signature(self):
         self.assert_rule("use horizon_world as engine; pub fn f(x: engine::fluid::FluidState) {}")
 
+    def test_private_extern_crate_alias_in_public_signature(self):
+        self.assert_rule("extern crate horizon_core as core2; "
+                         "pub fn f() -> core2::chunk_alias::LevelAlias { todo!() }")
+        self.assert_rule("extern crate serde_json as json; "
+                         "pub fn f() -> json::Value { todo!() }", "json-signature")
+        self.assert_rule("mod child { extern crate horizon_world as engine; "
+                         "pub fn f() -> engine::fluid::FluidState { todo!() } }")
+        # Leaf vocabulary and the crate's own name stay clean through aliases.
+        self.assertEqual(self.findings(
+            "extern crate horizon_core as core2; "
+            "pub fn f() -> core2::position::BlockPos { todo!() }"), [])
+        self.assertEqual(self.findings(
+            "extern crate self as mod_api; pub fn f() -> mod_api::Thing { todo!() }"), [])
+
     def test_private_alias_chain(self):
         self.assert_rule("use horizon_world as engine; use engine::fluid::FluidState as X; pub fn f(x: X) {}")
 
@@ -218,6 +232,26 @@ class ApiBoundaryCheckTests(unittest.TestCase):
             missing = boundary.generated_findings(target)
             self.assertEqual([(f.rule, f.detail) for f in missing],
                              [("missing-generated", "mod_api_generated_host.rs")])
+
+    def test_check_scans_public_tests_files_and_path_targets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            crate = Path(directory)
+            (crate / "src").mkdir()
+            (crate / "Cargo.toml").write_text(
+                '[dependencies]\nhorizon-core = "1"\nserde_json = "1"\n')
+            (crate / "src/lib.rs").write_text(
+                '#[path = "../api.rs"] pub mod api;\npub mod api_tests;\n')
+            (crate / "src/api_tests.rs").write_text(
+                "pub fn g() -> horizon_core::chunk_alias::LevelAlias { todo!() }\n")
+            # The #[path] target points back at lib.rs: dedupe, do not loop,
+            # and do not double-report the files it reaches.
+            (crate / "api.rs").write_text(
+                '#[path = "src/lib.rs"] pub mod root;\n'
+                "pub fn h() -> serde_json::Value { todo!() }\n")
+            found = boundary.check(crate)
+            self.assertEqual(
+                sorted((f.rule, Path(f.path).name) for f in found),
+                [("engine-type", "api_tests.rs"), ("json-signature", "api.rs")])
 
     def test_dependency_aliases_and_target_tables(self):
         with tempfile.TemporaryDirectory() as directory:
