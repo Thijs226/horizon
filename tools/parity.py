@@ -411,6 +411,13 @@ def _split_use_tree(body):
 def _apply_use_segments(head, prefix, segments):
     """The (head, prefix) a use-tree entry's segments name, relative to (head, prefix)."""
     segments = [segment.removeprefix("r#") for segment in segments]
+    if head is None and not prefix and segments and segments[0] in ("crate", "self", "super"):
+        # A root group (`use {super::b::h}`) names its relative head in the entry itself.
+        ups = 0
+        while ups < len(segments) and segments[ups] == "super":
+            ups += 1
+        head = "::".join(["super"] * ups) if ups else segments[0]
+        segments = segments[ups or 1:]
     if segments and segments[0] == "self":
         return head, prefix + segments[1:]
     while segments and segments[0] == "super":
@@ -486,6 +493,57 @@ def rust_paths(text):
     return found
 
 
+PATH_LITERAL = re.compile(
+    r'\s*(?:r(?P<hashes>#*)"(?P<raw>.*?)"(?P=hashes)|"(?P<body>(?:\\.|[^"\\])*)")', re.DOTALL)
+
+
+def _path_literal_value(literal):
+    """The string a #[path] literal names, Rust escapes decoded, or None if it can't be read.
+
+    Raw literals keep their backslashes; a plain literal's \\u{62} is the file `b`, so leaving
+    escapes undecoded would let an outside declaration of a scoped file pass unnoticed."""
+    if literal.group("raw") is not None:
+        return literal.group("raw")
+    body, out, index = literal.group("body"), [], 0
+    escapes = {"n": "\n", "r": "\r", "t": "\t", "0": "\0", "\\": "\\", '"': '"', "'": "'"}
+    while index < len(body):
+        char = body[index]
+        if char != "\\":
+            out.append(char)
+            index += 1
+            continue
+        index += 1
+        if index >= len(body):
+            return None
+        escape = body[index]
+        if escape in escapes:
+            out.append(escapes[escape])
+            index += 1
+        elif escape == "x":
+            digits = body[index + 1:index + 3]
+            if len(digits) != 2 or not all(c in "0123456789abcdefABCDEF" for c in digits) \
+                    or int(digits, 16) > 0x7F:  # \x in a string is ASCII only
+                return None
+            out.append(chr(int(digits, 16)))
+            index += 3
+        elif escape == "u":
+            unicode_escape = re.match(r"\{([0-9a-fA-F_]{1,6})\}", body[index + 1:])
+            if not unicode_escape:
+                return None
+            try:
+                out.append(chr(int(unicode_escape.group(1).replace("_", ""), 16)))
+            except (ValueError, OverflowError):
+                return None
+            index += 1 + unicode_escape.end()
+        elif escape in "\r\n":  # a line continuation eats the newline and following whitespace
+            index += 1
+            while index < len(body) and body[index] in " \t\r\n":
+                index += 1
+        else:
+            return None
+    return "".join(out)
+
+
 def module_declarations(path, raw, text, nesting):
     """The `mod x;` declarations in a file: ([(name, child, offset)], problem).
 
@@ -497,9 +555,10 @@ def module_declarations(path, raw, text, nesting):
         return [], "has a #[cfg_attr(... path = ...)] module path"
     declarations, problems = {}, []
     for attribute in PATH_ATTRIBUTE.finditer(text):
-        literal = re.match(r'\s*(?:r#*)?"((?:\\.|[^"\\])*)"#*', raw[attribute.end():], re.DOTALL)
+        literal = PATH_LITERAL.match(raw[attribute.end():])
+        target = _path_literal_value(literal) if literal else None
         closing = text.find("]", attribute.end())
-        if not literal or closing < 0:
+        if target is None or closing < 0:
             problems.append("has a #[path] attribute that can't be read")
             continue
         rest = text[closing + 1:]
@@ -523,8 +582,13 @@ def module_declarations(path, raw, text, nesting):
             problems.append(f"has #[path] on inline module {declared.group(1)}")
             continue
         offset = len(text) - len(rest.lstrip()) + re.search(r"\bmod\b", declared.group(0)).start()
-        target = literal.group(1).replace("\\\\", "\\").replace('\\"', '"')
-        child = (ROOT / path).parent.joinpath(*nesting(offset), target)
+        nested = nesting(offset)
+        base = (ROOT / path).parent
+        if nested and Path(path).stem not in ("mod", "lib", "main"):
+            # Inside an inline module of a.rs, Rust resolves under a/; a direct #[path]
+            # in a.rs (no inline nesting) stays relative to a.rs's own directory.
+            base = base / Path(path).stem
+        child = base.joinpath(*nested, target)
         try:
             child = child.resolve().relative_to(ROOT.resolve()).as_posix()
         except (ValueError, OSError):
@@ -771,7 +835,27 @@ def narrow_rust_sources(sources, scope):
                 and not CFG_PATH_ATTRIBUTE.search(text):
             continue
         nesting = inline_modules(text) if re.search(r"\bmod\s+\w+\s*\{", text) else lambda offset: []
-        declarations, _ = module_declarations(path, raw, text, nesting)
+        declarations, problem = module_declarations(path, raw, text, nesting)
+        if problem and CFG_PATH_ATTRIBUTE.search(text):
+            # module_declarations gives up on a cfg_attr path, but narrowing drops this file,
+            # so reject only if one of its cfg_attr targets is in the scope (or unreadable):
+            # a blanket rejection would disable narrowing whenever such a file exists outside.
+            for attribute in re.finditer(r"#\s*\[\s*cfg_attr\s*\([^]]*?\bpath\s*=", text):
+                literal = PATH_LITERAL.match(raw[attribute.end():])
+                target = _path_literal_value(literal) if literal else None
+                if target is None:
+                    return sources, f"{path} {problem}"
+                nested = nesting(attribute.start())
+                base = (ROOT / path).parent
+                if nested and Path(path).stem not in ("mod", "lib", "main"):
+                    base = base / Path(path).stem
+                try:
+                    child = base.joinpath(*nested, target).resolve() \
+                        .relative_to(ROOT.resolve()).as_posix()
+                except (ValueError, OSError):
+                    continue  # outside the repository, so not in the scope
+                if scoped(child):
+                    return sources, f"{path} declares a module in the scope by cfg_attr ({child})"
         for name, child, offset in declarations:
             if child is None:
                 parts = module_path(path) + nesting(offset) + [name]
@@ -786,7 +870,9 @@ def narrow_rust_sources(sources, scope):
             continue
         raw = (ROOT / path).read_text(encoding="utf-8", errors="replace")
         text = rust_code(raw)
-        declarations, _ = module_declarations(path, raw, text, inline_modules(text))
+        declarations, problem = module_declarations(path, raw, text, inline_modules(text))
+        if problem:  # the narrowed root drops such a declaration from its hash unseen
+            return sources, f"{path} {problem}"
         crate_name = PurePosixPath(path).parts[1].replace("-", "_")
         kept = kept_modules.setdefault(crate_name, set())
         for name, child, _ in declarations:
