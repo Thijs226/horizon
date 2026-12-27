@@ -426,6 +426,7 @@ horizon-client game::creatures::enchanted_block_loot_breaker_tests::the_entity_d
 horizon-client game::creatures::enchanted_entity_loot_tests::a_death_with_no_attacker_is_asked_at_level_0 lib daily resources
 horizon-client game::creatures::enchanted_entity_loot_tests::a_draw_made_during_loot_kill_stays_in_the_level_random lib daily resources
 horizon-client game::creatures::enchanted_entity_loot_tests::a_kills_loot_uses_the_level_a_mod_answers lib daily resources
+horizon-client game::creatures::enchanted_entity_loot_tests::a_no_op_listener_keeps_the_offset_location_check lib daily resources
 horizon-client game::creatures::enchanted_entity_loot_tests::an_answer_of_the_same_level_leaves_the_drops_alone lib daily resources
 horizon-client game::creatures::enchanted_entity_loot_tests::loot_kill_asks_with_a_non_living_source_and_with_none lib daily resources
 horizon-client game::creatures::enchanted_entity_loot_tests::loot_kill_asks_with_the_commands_source_as_the_attacker lib daily resources

@@ -6,7 +6,7 @@ use super::creatures::{death_hurt_source, from_loot};
 use horizon_client::items::{ItemStack, Items};
 use horizon_client::mobs::drops::{DeathRolls, PlainRolls, roll_asked, roll_entity_table};
 use horizon_client::random_sequences::RandomSequences;
-use horizon_core::random::LegacyRandom;
+use horizon_core::random::{LegacyRandom, LevelRandom};
 use horizon_world::loot::{
     EntityLootParams, LocationSource, LootBlockState, LootDamage, LootEntity, LootFluid, LootStack,
     LootStructure,
@@ -27,7 +27,7 @@ pub(in crate::game) struct ListenedRolls<'g, 'a, 'h> {
     game: Rc<RefCell<&'g mut Game<'a>>>,
     /// `None` only while the listener runs, when they are in the game.
     sequences: Option<RandomSequences>,
-    level_random: Option<LegacyRandom>,
+    level_random: Option<LevelRandom>,
     entity: LivingRef,
     source: &'h HurtSource<'h>,
     /// `LootContextParams.ATTACKING_ENTITY`.
@@ -93,7 +93,8 @@ impl DeathRolls for ListenedRolls<'_, '_, '_> {
             .expect("the sequences are out of the game while the roll runs")
     }
     fn level_random(&mut self) -> &mut LegacyRandom {
-        self.level_random
+        &mut **self
+            .level_random
             .as_mut()
             .expect("the level random is out of the game while the roll runs")
     }
