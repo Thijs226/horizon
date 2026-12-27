@@ -1,4 +1,6 @@
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from tools import parity
@@ -69,6 +71,51 @@ class ParityRetryTests(unittest.TestCase):
         self.assertEqual(two.get('retried'), 'reused oracle results')
         self.assertEqual(two.get('retry_status'), 'pass')
 
+
+
+class NarrowRustSourcesTests(unittest.TestCase):
+    """A scope is closed only if grouped imports and #[path] modules stay inside it (#29877)."""
+
+    def narrow(self, a_rs, scope):
+        files = {
+            'crates/demo/Cargo.toml': '[package]\nname = "demo"\n',
+            'crates/demo/src/lib.rs': 'pub mod a;\npub mod b;\n',
+            'crates/demo/src/a.rs': a_rs,
+            'crates/demo/src/b.rs': 'pub fn h() {}\n',
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for relative, text in files.items():
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+            sources = sorted(relative for relative in files if relative.endswith('.rs'))
+            with mock.patch.object(parity, 'ROOT', root):
+                return parity.narrow_rust_sources(sources, scope)
+
+    def test_grouped_import_of_outside_module_rejects_scope(self):
+        kept, reason = self.narrow('use crate::{b::h};\npub fn f() { h(); }\n',
+                                   ['crates/demo/src/a.rs'])
+        self.assertIn('crate::b::h', reason)
+        self.assertIn('crates/demo/src/b.rs', kept)  # nothing dropped: the scope isn't closed
+
+    def test_grouped_import_inside_scope_narrows(self):
+        kept, reason = self.narrow('use crate::{b::h};\npub fn f() { h(); }\n',
+                                   ['crates/demo/src/a.rs', 'crates/demo/src/b.rs'])
+        self.assertIsNone(reason)
+        self.assertIn('crates/demo/src/b.rs', kept)
+
+    def test_path_module_outside_scope_rejects_scope(self):
+        kept, reason = self.narrow('#[path = "b.rs"]\nmod b;\npub fn f() { b::h(); }\n',
+                                   ['crates/demo/src/a.rs'])
+        self.assertIn('declares module b outside the scope', reason)
+        self.assertIn('crates/demo/src/b.rs', kept)
+
+    def test_path_module_inside_scope_narrows(self):
+        kept, reason = self.narrow('#[path = "b.rs"]\nmod b;\npub fn f() { b::h(); }\n',
+                                   ['crates/demo/src/a.rs', 'crates/demo/src/b.rs'])
+        self.assertIsNone(reason)
+        self.assertIn('crates/demo/src/b.rs', kept)
 
 
 if __name__ == '__main__':
