@@ -184,14 +184,24 @@ def _is_test_cfg(attribute) -> bool:
 
 def _imports(ts, ps, start, end):
     # Imports are scope-wide, but imports in child/test scopes must not
-    # overwrite the meaning of a name in a public parent signature.
+    # overwrite the meaning of a name in a public parent signature. A
+    # cfg(test) import is not in the production table at all: it must
+    # neither create nor replace a production alias (a test-only
+    # `extern crate self as data;` must not mask a production
+    # `use serde_json as data;`).
     aliases = {}
     i = start
+    test_only = False
     while i < end:
-        if ts[i].value == "use":
+        if ts[i].value == "#" and i + 1 < end and ts[i + 1].value == "[" and i + 1 in ps:
+            test_only |= _is_test_cfg([t.value for t in ts[i + 2:ps[i + 1]]])
+            i = ps[i + 1] + 1
+        elif ts[i].value == "use":
             stop = next(j for j in range(i + 1, end) if ts[j].value == ";")
-            for imported, alias in use_paths([t.value for t in ts[i + 1:stop]]):
-                aliases[alias] = imported
+            if not test_only:
+                for imported, alias in use_paths([t.value for t in ts[i + 1:stop]]):
+                    aliases[alias] = imported
+            test_only = False
             i = stop + 1
         elif ts[i].value == "extern" and i + 2 < end and ts[i + 1].value == "crate":
             # A private extern-crate alias names the same crate as a use
@@ -203,11 +213,22 @@ def _imports(ts, ps, start, end):
             # `extern crate self as name;` resolves to `self`, not an engine.
             name = ts[i + 2].value
             alias = ts[i + 4].value if i + 4 < end and ts[i + 3].value == "as" else name
-            aliases[alias] = ("self",) if name == "self" else ("::", name)
+            if not test_only:
+                aliases[alias] = ("self",) if name == "self" else ("::", name)
+            test_only = False
             stop = next((j for j in range(i + 3, end) if ts[j].value == ";"), None)
             i = end if stop is None else stop + 1
-        elif ts[i].value in {"{", "(", "["}:
+        elif ts[i].value == "{":
+            # The attributed item's body: its cfg(test) gating ends here,
+            # so it cannot leak onto the next import. Parentheses and
+            # brackets (pub(crate), array types) do not end the item.
             i = ps[i] + 1
+            test_only = False
+        elif ts[i].value in {"(", "["}:
+            i = ps[i] + 1
+        elif ts[i].value == ";":
+            test_only = False
+            i += 1
         else:
             i += 1
     return aliases
@@ -408,30 +429,40 @@ def _mod_attributes(ts, ps, mod_index):
     return path_value, test_only
 
 
-def _module_edges(source: str, base_dir: Path):
-    """Yield (target, test_only, child_base_dir) for each mod declaration.
+def _module_edges(source: str, base_dir: Path, file_dir: Path):
+    """Yield (target, test_only, child_base_dir, child_file_dir) per mod.
 
-    base_dir is the directory this file's child modules resolve against:
-    the file's own directory for lib.rs/main.rs/mod.rs and for #[path]
-    targets, otherwise the directory named after the file. Inline modules
-    append their name (or their #[path]) to it, so a #[path] inside
-    `mod inline { ... }` resolves under inline/. Comments and strings
-    cannot declare modules: the lexer drops them, keeping only the string
-    literal of a real #[path = "..."] (plain or raw).
+    base_dir is the directory this file's ordinary child modules resolve
+    against: the file's own directory for lib.rs/main.rs/mod.rs and for
+    #[path] targets, otherwise the directory named after the file.
+    file_dir is the directory containing this file. The two differ for a
+    non-mod.rs file (src/api.rs: base src/api/, file_dir src/), and Rust
+    resolves a direct #[path] against file_dir, not base_dir: in
+    src/api.rs, `#[path = "../extra.rs"]` loads <crate>/extra.rs, while
+    an ordinary `mod child;` loads src/api/child.rs. Inside an inline
+    module both bases are that module's directory (its name appended to
+    base_dir, or its own #[path] resolved against the enclosing #[path]
+    base), so a #[path] inside `mod inline { ... }` resolves under
+    inline/. Comments and strings cannot declare modules: the lexer drops
+    them, keeping only the string literal of a real #[path = "..."]
+    (plain or raw).
     """
     ts = tokens(source, strings=True)
     ps = pairs(ts)
     ident = re.compile(r"[A-Za-z_][A-Za-z_0-9]*\Z")
-    # Frames are [directory, test_only, pending_cfg_test] per brace level;
-    # a cfg(test) attribute on an item gates the block that item opens.
-    frames = [[base_dir, False, False]]
+    # Frames are [directory, path_dir, test_only, pending_cfg_test] per
+    # brace level; a cfg(test) attribute on an item gates the block that
+    # item opens. path_dir is where a #[path] in this frame resolves:
+    # file_dir at the top of the file, the inline module's directory
+    # inside one, inherited unchanged through non-module blocks.
+    frames = [[base_dir, file_dir, False, False]]
     i = 0
     while i < len(ts):
         value = ts[i].value
         if value == "#" and i + 1 < len(ts) and ts[i + 1].value == "[" and i + 1 in ps:
             attribute = [t.value for t in ts[i + 2:ps[i + 1]]]
             if (not i or ts[i - 1].value in {";", "{", "}", "]"}) and _is_test_cfg(attribute):
-                frames[-1][2] = True
+                frames[-1][3] = True
             i = ps[i + 1] + 1
             continue
         # mod name; / mod name {, including raw identifiers (mod r#async;).
@@ -443,29 +474,31 @@ def _module_edges(source: str, base_dir: Path):
                 and ts[name_at + 1].value in {";", "{"}):
             name = ts[name_at].value
             path_value, attr_test = _mod_attributes(ts, ps, i)
-            directory, frame_test, _ = frames[-1]
+            directory, path_dir, frame_test, _ = frames[-1]
             test_only = frame_test or attr_test
-            frames[-1][2] = False
+            frames[-1][3] = False
             if ts[name_at + 1].value == ";":
                 if path_value is not None:
-                    target = Path(os.path.normpath(directory / path_value))
-                    yield target, test_only, target.parent
+                    target = Path(os.path.normpath(path_dir / path_value))
+                    yield target, test_only, target.parent, target.parent
                 else:
-                    yield directory / f"{name}.rs", test_only, directory / name
-                    yield directory / name / "mod.rs", test_only, directory / name
+                    yield directory / f"{name}.rs", test_only, directory / name, directory
+                    yield (directory / name / "mod.rs", test_only,
+                           directory / name, directory / name)
             else:
-                child_dir = (Path(os.path.normpath(directory / path_value))
+                child_dir = (Path(os.path.normpath(path_dir / path_value))
                              if path_value is not None else directory / name)
-                frames.append([child_dir, test_only, False])
+                frames.append([child_dir, child_dir, test_only, False])
             i = name_at + 2
             continue
         if value == "{":
-            frames.append([frames[-1][0], frames[-1][1] or frames[-1][2], False])
-            frames[-2][2] = False
+            frames.append([frames[-1][0], frames[-1][1],
+                           frames[-1][2] or frames[-1][3], False])
+            frames[-2][3] = False
         elif value == "}" and len(frames) > 1:
             frames.pop()
         elif value == ";":
-            frames[-1][2] = False
+            frames[-1][3] = False
         i += 1
 
 
@@ -512,21 +545,23 @@ def check(crate: Path):
     edges, seen_edges = [], set()
     queue, queued = [], set()
 
-    def enqueue(key, directory):
-        state = (key, os.path.abspath(directory))
+    def enqueue(key, directory, file_dir):
+        state = (key, os.path.abspath(directory), os.path.abspath(file_dir))
         if state not in queued:
             queued.add(state)
-            queue.append((key, Path(os.path.normpath(directory))))
+            queue.append((key, Path(os.path.normpath(directory)),
+                          Path(os.path.normpath(file_dir))))
 
     for path in sorted(src.rglob("*.rs")):
-        enqueue(node(path), base_dir(path))
+        enqueue(node(path), base_dir(path), path.parent)
     index = 0
     while index < len(queue):
-        key, directory = queue[index]
+        key, directory, file_dir = queue[index]
         index += 1
         if key not in sources:
             sources[key] = nodes[key].read_text()
-        for target, test_only, child_base in _module_edges(sources[key], directory):
+        for target, test_only, child_base, child_file_dir in _module_edges(
+                sources[key], directory, file_dir):
             if not target.is_file():
                 continue
             child = node(target)
@@ -534,7 +569,7 @@ def check(crate: Path):
             if edge not in seen_edges:
                 seen_edges.add(edge)
                 edges.append(edge)
-            enqueue(child, child_base)
+            enqueue(child, child_base, child_file_dir)
 
     # Contexts propagate from roots: lib.rs/main.rs/binaries, and src files
     # no declaration reaches (export fragments, orphans), which stay audited.

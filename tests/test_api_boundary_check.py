@@ -80,6 +80,38 @@ class ApiBoundaryCheckTests(unittest.TestCase):
     def test_private_alias_chain(self):
         self.assert_rule("use horizon_world as engine; use engine::fluid::FluidState as X; pub fn f(x: X) {}")
 
+    def test_test_only_alias_cannot_replace_a_production_alias(self):
+        # The production alias keeps its meaning in a non-test signature,
+        # whichever test-only form tries to shadow it afterwards.
+        for shadow in ("#[cfg(test)] extern crate self as data;",
+                       "#[cfg(test)] use std as data;",
+                       "#[cfg(all(test, unix))] extern crate self as data;"):
+            with self.subTest(shadow=shadow):
+                self.assert_rule(
+                    "#[cfg(not(test))] use serde_json as data;\n" + shadow +
+                    "\npub fn f() -> data::Value { todo!() }", "json-signature")
+        # And a test-only alias creates no production finding either.
+        self.assertEqual(self.findings(
+            "#[cfg(not(test))] use std as data;\n"
+            "#[cfg(test)] extern crate serde_json as data;\n"
+            "pub fn f() -> data::Value { todo!() }"), [])
+        self.assertEqual(self.findings(
+            "#[cfg(test)] pub(crate) use serde_json as data;\n"
+            "use std as data;\npub fn f() -> data::Value { todo!() }"), [])
+        # cfg(test) on another item does not leak onto the next import.
+        self.assert_rule(
+            "#[cfg(test)] fn helper() {}\nuse serde_json as data;\n"
+            "pub fn f() -> data::Value { todo!() }", "json-signature")
+        # The crate-root table follows the same rule for crate:: aliases.
+        found = self.check_crate({
+            "src/lib.rs": "#[cfg(not(test))] use serde_json as data;\n"
+                          "#[cfg(test)] extern crate self as data;\n"
+                          "pub mod api;\n",
+            "src/api.rs": "pub fn f() -> crate::data::Value { todo!() }\n",
+        })
+        self.assertEqual([(f.rule, Path(f.path).name) for f in found],
+                         [("json-signature", "api.rs")])
+
     def test_child_scope_cannot_mask_an_engine_import(self):
         self.assert_rule('''use horizon_core::density::DensityFunction as X;
             #[cfg(test)] mod tests { use crate::X; }
@@ -378,6 +410,44 @@ class ApiBoundaryCheckTests(unittest.TestCase):
         found = self.check_crate(files)
         self.assertEqual([f.rule for f in found], ["engine-type"])
         self.assertTrue(found[0].path.endswith("external/inline/api.rs"), found)
+
+    def test_check_direct_path_attribute_resolves_from_the_declaring_file(self):
+        leak = "pub fn f() -> serde_json::Value { todo!() }\n"
+        clean = "pub fn clean() {}\n"
+        # In src/api.rs a direct #[path] is relative to src/ (the declaring
+        # file's directory), so ../extra.rs is <crate>/extra.rs; the clean
+        # src/extra.rs decoy is not the loaded file.
+        found = self.check_crate({
+            "src/lib.rs": "pub mod api;\n",
+            "src/api.rs": '#[path = "../extra.rs"] pub mod extra;\n',
+            "extra.rs": leak,
+            "src/extra.rs": clean,
+        })
+        self.assertEqual([f.rule for f in found], ["json-signature"])
+        self.assertTrue(found[0].path.endswith("/extra.rs"), found)
+        self.assertNotIn("/src/extra.rs", found[0].path)
+        # An inline module's own #[path] is likewise relative to the
+        # declaring file's directory, and modules inside it resolve under
+        # that directory; the clean decoy under src/ is not loaded.
+        found = self.check_crate({
+            "src/lib.rs": "pub mod api;\n",
+            "src/api.rs": '#[path = "../thread_files"] pub mod thread {\n'
+                          '    #[path = "tls.rs"] pub mod local;\n}\n',
+            "thread_files/tls.rs": leak,
+            "src/thread_files/tls.rs": clean,
+        })
+        self.assertEqual([f.rule for f in found], ["json-signature"])
+        self.assertTrue(found[0].path.endswith("/thread_files/tls.rs"), found)
+        self.assertNotIn("/src/thread_files/tls.rs", found[0].path)
+        # Ordinary children of src/api.rs still resolve under src/api/.
+        found = self.check_crate({
+            "src/lib.rs": "pub mod api;\n",
+            "src/api.rs": "pub mod child;\n",
+            "src/api/child.rs": leak,
+            "src/child.rs": clean,
+        })
+        self.assertEqual([f.rule for f in found], ["json-signature"])
+        self.assertTrue(found[0].path.endswith("src/api/child.rs"), found)
 
     def test_dependency_aliases_and_target_tables(self):
         with tempfile.TemporaryDirectory() as directory:
