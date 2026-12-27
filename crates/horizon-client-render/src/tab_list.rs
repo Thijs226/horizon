@@ -1048,8 +1048,10 @@ mod tests {
             {"text": "l", "color": "#00ff00"}
         ]));
         let players = [player];
-        let mut list = TabList::default();
-        list.header = Some(Text::literal("Header"));
+        let mut list = TabList {
+            header: Some(Text::literal("Header")),
+            ..Default::default()
+        };
         let inputs = TabInputs {
             replaced: None,
             players: &players,
