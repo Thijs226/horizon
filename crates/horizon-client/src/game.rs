@@ -10600,6 +10600,7 @@ impl Game<'_> {
         // The pack reload's progress overlay takes no input
         // (`LoadingOverlay`): `spawn_pack_reload` released what was held.
         // A mod that hid it in `reload_overlay` keeps input live instead.
+        // Movement mappings still reach `KeyMapping.set` while it is up.
         if self.reload_overlay_shown()
             && !matches!(
                 &event,
@@ -10609,6 +10610,9 @@ impl Game<'_> {
                     | WindowEvent::RedrawRequested
             )
         {
+            if let WindowEvent::KeyboardInput { event, .. } = &event {
+                let _ = self.dispatch_window_key(event.physical_key, event.state, event.repeat);
+            }
             return;
         }
         if self.pending_save.is_some() {
@@ -12093,6 +12097,13 @@ impl Game<'_> {
         let PhysicalKey::Code(key) = physical_key else {
             return Ok(false);
         };
+        // The resource reload's `LoadingOverlay` gates clicks, scroll, IME and
+        // `Minecraft.handleKeybinds`, but `KeyMapping.set` for movement mappings does not
+        // check `gui.overlay() == null`: in multiplayer the player can walk while it fades out.
+        if self.reload_overlay_shown() {
+            self.reload_overlay_key(key, pressed, repeat);
+            return Ok(false);
+        }
         if self.key_press_canceled(key, pressed, repeat) {
             return Ok(false);
         }
