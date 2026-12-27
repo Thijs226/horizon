@@ -7,14 +7,27 @@ use horizon_client::items::{ItemStack, Items};
 use horizon_client::mobs::drops::{DeathRolls, PlainRolls, roll_asked, roll_entity_table};
 use horizon_client::random_sequences::RandomSequences;
 use horizon_core::random::LegacyRandom;
-use horizon_world::loot::{EntityLootParams, LootDamage, LootEntity, LootStack};
+use horizon_world::loot::{
+    EntityLootParams, LocationSource, LootBlockState, LootDamage, LootEntity, LootFluid, LootStack,
+    LootStructure,
+};
 use mod_api::entity::health::HurtSource;
 use mod_api::{EntityRef, LivingRef};
+use std::cell::RefCell;
+use std::rc::Rc;
 
-/// A table's rolls with a mod listening to `enchanted_entity_loot`: the
-/// randoms stay in the game, where the listener's host reaches them.
+/// A table's rolls with a mod listening to `enchanted_entity_loot`. The game
+/// is shared with the roll's live location reader ([`ListenedLocation`]):
+/// the listener is asked through it, and a `location_check` at an offset
+/// reads the level through it, as it does with no listener. The two never
+/// hold it at once. The randoms are taken out of the game for the roll and
+/// put back while the listener runs (its host reaches them there) and when
+/// the rolls end.
 pub(in crate::game) struct ListenedRolls<'g, 'a, 'h> {
-    game: &'g mut Game<'a>,
+    game: Rc<RefCell<&'g mut Game<'a>>>,
+    /// `None` only while the listener runs, when they are in the game.
+    sequences: Option<RandomSequences>,
+    level_random: Option<LegacyRandom>,
     entity: LivingRef,
     source: &'h HurtSource<'h>,
     /// `LootContextParams.ATTACKING_ENTITY`.
@@ -32,21 +45,57 @@ impl<'g, 'a, 'h> ListenedRolls<'g, 'a, 'h> {
             .ok()
             .filter(|id| *id != 0)
             .map(|id| EntityRef::new(entity.entity().epoch(), id));
+        Self::with_attacker(game, entity, source, attacker)
+    }
+    pub(in crate::game) fn with_attacker(
+        game: &'g mut Game<'a>,
+        entity: LivingRef,
+        source: &'h HurtSource<'h>,
+        attacker: Option<EntityRef>,
+    ) -> Self {
         Self {
-            game,
+            sequences: Some(std::mem::take(&mut game.rand_sequences)),
+            level_random: Some(game.world.random.clone()),
+            game: Rc::new(RefCell::new(game)),
             entity,
             source,
             attacker,
+        }
+    }
+    /// The live level for this roll's `location_check`s.
+    pub(in crate::game) fn location(&self) -> ListenedLocation<'g, 'a> {
+        ListenedLocation {
+            game: Rc::clone(&self.game),
+        }
+    }
+}
+
+impl Drop for ListenedRolls<'_, '_, '_> {
+    fn drop(&mut self) {
+        // The randoms go home even when the roll or the listener panics;
+        // `None` means they are already in the game (the listener was
+        // running), so what it left there stands.
+        if let Ok(mut game) = self.game.try_borrow_mut() {
+            if let Some(sequences) = self.sequences.take() {
+                game.rand_sequences = sequences;
+            }
+            if let Some(random) = self.level_random.take() {
+                game.world.random = random;
+            }
         }
     }
 }
 
 impl DeathRolls for ListenedRolls<'_, '_, '_> {
     fn sequences(&mut self) -> &mut RandomSequences {
-        &mut self.game.rand_sequences
+        self.sequences
+            .as_mut()
+            .expect("the sequences are out of the game while the roll runs")
     }
     fn level_random(&mut self) -> &mut LegacyRandom {
-        &mut self.game.world.random
+        self.level_random
+            .as_mut()
+            .expect("the level random is out of the game while the roll runs")
     }
     fn asks_enchanted_level(&self) -> bool {
         true
@@ -56,14 +105,69 @@ impl DeathRolls for ListenedRolls<'_, '_, '_> {
             return level;
         };
         let mut asked = level.max(0) as u32;
-        self.game.native_enchanted_entity_loot(
-            self.entity,
-            self.source,
-            self.attacker,
-            &id,
-            &mut asked,
-        );
+        let mut game = self.game.borrow_mut();
+        game.rand_sequences = self.sequences.take().unwrap_or_default();
+        if let Some(random) = self.level_random.take() {
+            game.world.random = random;
+        }
+        game.native_enchanted_entity_loot(self.entity, self.source, self.attacker, &id, &mut asked);
+        self.sequences = Some(std::mem::take(&mut game.rand_sequences));
+        self.level_random = Some(game.world.random.clone());
         i32::try_from(asked).unwrap_or(i32::MAX)
+    }
+}
+
+/// The live level behind a listened roll: each read borrows the game the
+/// listener is asked through and reads it as it then stands, so a listener
+/// that changes nothing changes no `location_check` either.
+pub(in crate::game) struct ListenedLocation<'g, 'a> {
+    game: Rc<RefCell<&'g mut Game<'a>>>,
+}
+impl std::fmt::Debug for ListenedLocation<'_, '_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ListenedLocation").finish_non_exhaustive()
+    }
+}
+impl ListenedLocation<'_, '_> {
+    fn read<T>(
+        &self,
+        read: impl FnOnce(&crate::game::loot_location::LiveLocation<'_, '_>) -> T,
+    ) -> T {
+        let game = self.game.borrow();
+        let game = &**game;
+        read(&crate::game::loot_location::live_location!(game))
+    }
+}
+impl LocationSource for ListenedLocation<'_, '_> {
+    fn dimension(&self) -> Option<&str> {
+        Some(self.game.borrow().dim.id())
+    }
+    fn biome(&self, pos: [i32; 3]) -> Option<String> {
+        self.read(|live| live.biome(pos))
+    }
+    fn block(&self, pos: [i32; 3]) -> Option<LootBlockState> {
+        self.read(|live| live.block(pos))
+    }
+    fn block_entity(&self, pos: [i32; 3]) -> Option<horizon_core::nbt::Tag> {
+        self.read(|live| live.block_entity(pos))
+    }
+    fn block_entity_components(&self, pos: [i32; 3]) -> Option<horizon_core::nbt::Tag> {
+        self.read(|live| live.block_entity_components(pos))
+    }
+    fn light(&self, pos: [i32; 3]) -> Option<i32> {
+        self.read(|live| live.light(pos))
+    }
+    fn can_see_sky(&self, pos: [i32; 3]) -> Option<bool> {
+        self.read(|live| live.can_see_sky(pos))
+    }
+    fn fluid(&self, pos: [i32; 3]) -> Option<LootFluid> {
+        self.read(|live| live.fluid(pos))
+    }
+    fn structures(&self, pos: [i32; 3]) -> Option<Vec<LootStructure>> {
+        self.read(|live| live.structures(pos))
+    }
+    fn smokey(&self, pos: [i32; 3]) -> Option<bool> {
+        self.read(|live| live.smokey(pos))
     }
 }
 
@@ -99,8 +203,20 @@ impl Game<'_> {
         let listened = mod_api::__private::listened(mod_api::HookId::EnchantedEntityLoot);
         horizon_world::loot::with_native_loot_place(place, || match living.filter(|_| listened) {
             Some(living) => {
+                // The listener is asked through the game, and the roll
+                // still reads the live level for a `location_check` at
+                // `ORIGIN + offset`, as it does with no listener.
                 let mut rolls = ListenedRolls::new(self, living, hurt);
-                roll_entity_table(&loot, world_seed, table, params, &mut rolls, seed)
+                let live = rolls.location();
+                let params = if params.live.is_some() {
+                    params.clone()
+                } else {
+                    EntityLootParams {
+                        live: Some(&live),
+                        ..params.clone()
+                    }
+                };
+                roll_entity_table(&loot, world_seed, table, &params, &mut rolls, seed)
             }
             None if params.live.is_some() => {
                 let mut rolls = PlainRolls {
@@ -171,7 +287,7 @@ impl Game<'_> {
             }),
             luck: killer.map_or(0.0, |guest| self.player_luck_for(guest)),
             player: killer.map(|guest| self.killer_loot_entity(guest)),
-            // `roll_death_table` reads the live level itself when no mod listens.
+            // `roll_death_table` reads the live level itself.
             live: None,
         };
         let living = self.effect_living_ref(Some(entity));
@@ -311,12 +427,10 @@ impl Game<'_> {
             .map(|id| EntityRef::new(epoch, id as u32));
         let seed = self.level.seed;
         let source = death_hurt_source("minecraft:magic", 0);
-        let mut rolls = ListenedRolls {
-            game: self,
-            entity,
-            source: &source,
-            attacker,
-        };
+        let mut rolls = ListenedRolls::with_attacker(self, entity, &source, attacker);
+        // As with no listener, a `location_check` at an offset reads the
+        // live level.
+        let live = rolls.location();
         let items: &Items = &items;
         match sequence {
             Some(id) => roll_asked(
@@ -324,11 +438,27 @@ impl Game<'_> {
                 |r| r.sequences().get(&id, seed),
                 |random, ask| {
                     if let Some(target) = live_target {
-                        items.entity_drops_asked_with_target(
-                            table, by_player, held, target, &matcher, random, ask, keep_empty,
+                        items.entity_drops_asked_with_target_live(
+                            table,
+                            by_player,
+                            held,
+                            target,
+                            &matcher,
+                            random,
+                            ask,
+                            keep_empty,
+                            Some(&live),
                         )
                     } else {
-                        items.entity_drops_asked(table, by_player, held, random, ask, keep_empty)
+                        items.entity_drops_asked_with_live(
+                            table,
+                            by_player,
+                            held,
+                            random,
+                            ask,
+                            keep_empty,
+                            Some(&live),
+                        )
                     }
                 },
             ),
@@ -337,11 +467,27 @@ impl Game<'_> {
                 |r| r.level_random(),
                 |random, ask| {
                     if let Some(target) = live_target {
-                        items.entity_drops_asked_with_target(
-                            table, by_player, held, target, &matcher, random, ask, keep_empty,
+                        items.entity_drops_asked_with_target_live(
+                            table,
+                            by_player,
+                            held,
+                            target,
+                            &matcher,
+                            random,
+                            ask,
+                            keep_empty,
+                            Some(&live),
                         )
                     } else {
-                        items.entity_drops_asked(table, by_player, held, random, ask, keep_empty)
+                        items.entity_drops_asked_with_live(
+                            table,
+                            by_player,
+                            held,
+                            random,
+                            ask,
+                            keep_empty,
+                            Some(&live),
+                        )
                     }
                 },
             ),

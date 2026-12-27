@@ -417,3 +417,78 @@ fn an_answer_of_the_same_level_leaves_the_drops_alone() {
     assert_eq!(deaths(listening), deaths(Vec::new().into()));
     assert_eq!(seen.lock().unwrap().len(), 8);
 }
+
+/// A listener that answers the level it was given changes nothing else: a
+/// `location_check` at `ORIGIN + offset` reads the live level with and
+/// without one, in a direct table roll and in the death itself. The table
+/// gives a diamond only where the block one east of the zombie is an oak
+/// log, and reads Looting on the way, so the listener is asked.
+#[test]
+#[ignore = "daily"]
+fn a_no_op_listener_keeps_the_offset_location_check() {
+    const TABLE: &str = r#"{"type":"minecraft:entity","pools":[{"rolls":1,
+        "condition":{"type":"minecraft:location_check","offsetX":1,
+            "predicate":{"block":{"blocks":"minecraft:oak_log"}}},
+        "entries":[{"type":"minecraft:item","name":"minecraft:diamond",
+            "modifier":[{"type":"minecraft:enchanted_count_increase",
+                "enchantment":"minecraft:looting","count":1.0}]}]}]}"#;
+    let roll = |mods: mod_api::Mods| {
+        let mut diamonds = (0, 0);
+        mod_platform::testing::with_mods(mods, || {
+            with_game(|game| {
+                game.world
+                    .chunks
+                    .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+                let log = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:oak_log")
+                    .unwrap();
+                game.world.set(1, 64, 0, log).unwrap();
+                let files = [(
+                    "loot_table/minecraft:entities/zombie".to_owned(),
+                    vec![TABLE.as_bytes().to_vec()],
+                )];
+                let loot = horizon_world::loot::LootData::load(
+                    &game.options.resources,
+                    &horizon_world::loot::PackOverlay {
+                        files: &files,
+                        ..horizon_world::loot::PackOverlay::NONE
+                    },
+                    game.res.item_defaults(),
+                )
+                .unwrap();
+                game.server_loot.set(Some(Arc::new(loot)));
+                game.next_entity = 1000;
+                let victim = zombie(game, Damage::fall());
+                let living = game.effect_living_ref(Some(victim.id as i32));
+                let hurt = mod_api::entity::health::HurtSource {
+                    damage_type: "minecraft:fall",
+                    causing: 0,
+                    direct: 0,
+                    position: None,
+                };
+                let params = horizon_world::loot::EntityLootParams {
+                    this: horizon_world::loot::LootEntity::new("minecraft:zombie"),
+                    origin: Some([0.5, 64.0, 0.5]),
+                    ..Default::default()
+                };
+                let direct =
+                    game.roll_death_table(living, &hurt, "minecraft:entities/zombie", &params, 0);
+                diamonds.0 = direct
+                    .iter()
+                    .filter(|stack| stack.item == "minecraft:diamond")
+                    .map(|stack| stack.count)
+                    .sum();
+                game.mob_died(&victim);
+                diamonds.1 = dropped(game, "minecraft:diamond");
+            });
+        });
+        diamonds
+    };
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    assert_eq!(roll(listening(&seen, 0)), (1, 1));
+    assert_eq!(seen.lock().unwrap().len(), 2, "asked in both rolls");
+    assert_eq!(roll(Vec::new().into()), (1, 1));
+}

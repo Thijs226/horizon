@@ -344,9 +344,13 @@ impl Game<'_> {
         let chance_hook =
             hurt.is_some() && mod_api::__private::listened(mod_api::HookId::GetEquipmentDropChance);
         let rolled = if let Some((source, entity)) = enchanted_loot {
-            let death = death_with!(None);
+            // The listener is asked through the game, and the roll still
+            // reads the live level for a `location_check` at an offset, as
+            // it does with no listener.
+            let mut rolls = crate::game::loot_rolls::ListenedRolls::new(self, entity, source);
+            let live = rolls.location();
+            let death = death_with!(Some(&live));
             horizon_world::loot::with_native_loot_place(place, || {
-                let mut rolls = crate::game::loot_rolls::ListenedRolls::new(self, entity, source);
                 drops::roll_death(m, &death, &mut rolls)
             })
         } else {
