@@ -304,6 +304,34 @@ class ScanSymbols(unittest.TestCase):
         self.assertTrue(any(p.endswith("b.java") for p in skipped))
 
 
+    def test_follows_a_symlinked_source_dir(self):
+        # A monorepo/shared-source layout: src is a symlink. Scanning must
+        # find the symbols behind it, not report a clean empty tree.
+        with TemporaryDirectory() as tmp:
+            real = Path(tmp) / "real"
+            real.mkdir()
+            (real / "E.java").write_text(
+                "class E { NoSuchEvent e; }", encoding="utf-8")
+            root = Path(tmp) / "mod"
+            root.mkdir()
+            (root / "src").symlink_to(real, target_is_directory=True)
+            symbols, skipped = scan_symbols(root)
+        self.assertIn("NoSuchEvent", symbols)
+        self.assertEqual(skipped, [])
+
+    def test_a_symlink_cycle_terminates_and_a_broken_link_is_reported(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a.java").write_text(
+                "class A { AnimalTameEvent e; }", encoding="utf-8")
+            (root / "loop").symlink_to(root, target_is_directory=True)
+            (root / "gone").symlink_to(root / "missing",
+                                        target_is_directory=True)
+            symbols, skipped = scan_symbols(root)
+        self.assertIn("AnimalTameEvent", symbols)
+        self.assertTrue(any(p.endswith("gone") for p in skipped))
+
+
 class StripProse(unittest.TestCase):
     def test_excludes_hook_names_from_comments_and_strings(self):
         source = (
