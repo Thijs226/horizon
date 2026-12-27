@@ -67,8 +67,11 @@ def cfg_requires_test(values):
 
 def code_tokens(source):
     """Remove examples and test-only modules/functions, retaining attributes."""
+    # A lone "'" is a lifetime's apostrophe, not a char literal: keep it so
+    # consumers still see e.g. &'a self as a receiver. Only complete char /
+    # byte-char literals (longer tokens starting with "'" or "b'") are dropped.
     ts = [(v, p) for v, p in tokens(source)
-          if not v.startswith(('//', '"', 'r"', 'r#', "'", "b'"))]
+          if v == "'" or not v.startswith(('//', '"', 'r"', 'r#', "'", "b'"))]
     out, i = [], 0
     while i < len(ts):
         end = i + 2
