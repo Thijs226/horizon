@@ -69,7 +69,11 @@ What the project does not check, the import does:
   language, in either download fails the run before anything is written, and so does an export that is not a flat
   map of key to text, repeats a key, is larger than 4 MiB (no more is read) or holds a string longer than 4,096
   characters; the message names the language and the file. An empty file or `[]` is a language with nothing
-  exported.
+  exported. A download folder that does not exist, holds anything but one `<locale>.json` per language, or (for
+  the approved download) names a language the translations download does not fails the run the same way, so a
+  partial download never reads as proofreads withdrawn; a lang file that exists but does not parse is refused
+  rather than overwritten, and every write is staged beside its target and renamed into place only once all of
+  them are ready.
 - **Untranslated strings.** Crowdin writes the English sentence into a string nobody translated unless the export
   skips them; both downloads ask it to skip (`skip_untranslated_strings`), and the import drops a value that is the
   English text unless the lang file already holds exactly that. A language whose word really is the English one

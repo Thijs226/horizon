@@ -52,6 +52,18 @@ class TableTests(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn("xx_yy", problems[0])
 
+    def test_check_reports_a_missing_or_corrupt_english_source(self):
+        for body in (None, '{\n  "horizon.a": "Apple",\n}\n'):
+            with self.subTest(body), tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                for code in crowdin_import.LOCALES | crowdin_import.NOT_IN_CROWDIN:
+                    write(folder, f"{code}.json", {})
+                if body is not None:
+                    (folder / "en_us.json").write_text(body, encoding="utf-8")
+                problems = crowdin_import.check(folder)
+                self.assertEqual(len(problems), 1)
+                self.assertIn("en_us.json", problems[0])
+
     def test_english_variants_are_not_portuguese_and_traditional_chinese_is_not_simplified(self):
         for locales in (crowdin_import.LOCALES, crowdin_import.LAUNCHER_LOCALES):
             table = crowdin_import.index(locales)
@@ -113,6 +125,9 @@ class SyncTests(unittest.TestCase):
         write(lang, "en_us.json", ENGLISH)
         write(lang, "es_es.json", {"horizon.a": "Manzana", "horizon.b": "Plátano %s",
                                    "horizon.c": "Cereza"})
+        # Both export folders exist, as a download leaves them; an absent one is an error, and
+        # an empty approved folder is a language nothing is proofread in.
+        (root / "approved").mkdir()
         return root, lang, review, root / "export"
 
     def test_an_approval_is_recorded_with_the_text_the_file_has(self):
@@ -135,7 +150,7 @@ class SyncTests(unittest.TestCase):
             root, lang, review, export = self.fixture(tmp)
             write(review, "es_es.json", {"horizon.c": "Picota"})
             write(export, "es-ES.json", {"horizon.c": "Guinda"})
-            (root / "approved").mkdir()
+            (root / "approved").mkdir(exist_ok=True)
             run("--translations", export, "--approved", root / "approved", "--lang", lang,
                 "--review", review)
             rows = lang_coverage.game_rows(lang, set(), review)[1]
@@ -197,7 +212,7 @@ class SyncTests(unittest.TestCase):
                 root, lang, review, export = self.fixture(tmp)
                 write(export, "de-DE.json", {"horizon.a": "Apfel"})  # read first, never written
                 (export / "es-ES.json").write_bytes(body)
-                (root / "approved").mkdir()
+                (root / "approved").mkdir(exist_ok=True)
                 if approved is not None:
                     (root / "approved/es-ES.json").write_bytes(approved)
                 before = {path.name: path.read_bytes() for path in lang.iterdir()}
@@ -214,7 +229,7 @@ class SyncTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root, lang, review, export = self.fixture(tmp)
             write(export, "de-DE.json", {"horizon.a": "Apfel"})
-            (root / "approved").mkdir()
+            (root / "approved").mkdir(exist_ok=True)
             (root / "approved/es-ES.json").write_bytes(b'{"horizon.a": ')
             code, _, err = run("--translations", export, "--approved", root / "approved",
                                "--lang", lang, "--review", review)
@@ -321,7 +336,7 @@ class SyncTests(unittest.TestCase):
                 root, lang, review, export = self.fixture(tmp)
                 export.mkdir()
                 (export / "es-ES.json").write_bytes(body)
-                (root / "approved").mkdir()
+                (root / "approved").mkdir(exist_ok=True)
                 (root / "approved/es-ES.json").write_bytes(body)
                 before = (lang / "es_es.json").read_text(encoding="utf-8")
                 code, out, err = run("--translations", export, "--approved", root / "approved",
@@ -466,6 +481,128 @@ class SyncTests(unittest.TestCase):
             record = json.loads((review / "es_es.json").read_text(encoding="utf-8"))
             self.assertEqual(record, {"horizon.a": "Manzana"})
 
+    def test_a_corrupt_lang_file_fails_the_sync_and_is_left_as_it_was(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, lang, review, export = self.fixture(tmp)
+            corrupt = '{\n  "horizon.a": "Manzana",\n  "horizon.b": "Plátano %s",\n}\n'
+            (lang / "es_es.json").write_text(corrupt, encoding="utf-8")  # a trailing comma
+            write(export, "de-DE.json", {"horizon.a": "Apfel"})  # planned first, never written
+            write(export, "es-ES.json", {"horizon.a": "Pera"})
+            code, _, err = run("--translations", export, "--approved", root / "approved",
+                               "--lang", lang, "--review", review)
+            self.assertEqual(code, 1)
+            self.assertIn("es_es.json", err)
+            self.assertIn("refusing to overwrite", err)
+            # Read as empty, the sync would have rewritten the file to the export alone and
+            # lost every hand-kept key; instead nothing at all was written.
+            self.assertEqual((lang / "es_es.json").read_text(encoding="utf-8"), corrupt)
+            self.assertFalse((lang / "de_de.json").exists())
+            self.assertFalse(review.exists())
+
+    def test_a_lang_file_that_does_not_exist_yet_is_created(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, lang, review, export = self.fixture(tmp)
+            write(export, "de-DE.json", {"horizon.a": "Apfel"})
+            code, _, err = run("--translations", export, "--approved", root / "approved",
+                               "--lang", lang, "--review", review)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads((lang / "de_de.json").read_text(encoding="utf-8")),
+                             {"horizon.a": "Apfel"})
+
+    def test_a_missing_export_folder_fails_and_withdraws_nothing(self):
+        for missing in ("translations", "approved"):
+            with self.subTest(missing), tempfile.TemporaryDirectory() as tmp:
+                root, lang, review, export = self.fixture(tmp)
+                write(export, "es-ES.json", {"horizon.a": "Manzana"})
+                write(root / "approved", "es-ES.json", {"horizon.a": "Manzana"})
+                write(review, "es_es.json", {"horizon.a": "Manzana"})
+                state = root / "crowdin"
+                state.mkdir()
+                (state / "es_es.json").write_text('["horizon.a"]\n', encoding="utf-8")
+                gone = export if missing == "translations" else root / "approved"
+                for path in gone.iterdir():
+                    path.unlink()
+                gone.rmdir()
+                before = (lang / "es_es.json").read_bytes()
+                code, _, err = run("--translations", export, "--approved", root / "approved",
+                                   "--lang", lang, "--review", review)
+                self.assertEqual(code, 1)
+                self.assertIn("export folder does not exist", err)
+                self.assertEqual((lang / "es_es.json").read_bytes(), before)
+                # A missing approved folder read as an empty one would take the mark back.
+                self.assertEqual(json.loads((review / "es_es.json").read_text(encoding="utf-8")),
+                                 {"horizon.a": "Manzana"})
+                self.assertTrue((state / "es_es.json").exists())
+
+    def test_a_proofread_language_the_translations_export_lacks_fails_the_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, lang, review, export = self.fixture(tmp)
+            write(export, "es-ES.json", {"horizon.a": "Pera"})
+            write(root / "approved", "fr-FR.json", {"horizon.a": "Pomme"})
+            before = (lang / "es_es.json").read_bytes()
+            code, _, err = run("--translations", export, "--approved", root / "approved",
+                               "--lang", lang, "--review", review)
+            self.assertEqual(code, 1)
+            self.assertIn("fr_fr", err)
+            self.assertEqual((lang / "es_es.json").read_bytes(), before)
+            self.assertFalse(review.exists())
+            # An excluded project-only locale in approved alone is not a mismatch.
+            (root / "approved/fr-FR.json").unlink()
+            write(root / "approved", "en-PT.json", {"horizon.a": "Arrr"})
+            code, _, err = run("--translations", export, "--approved", root / "approved",
+                               "--lang", lang, "--review", review)
+            self.assertEqual(code, 0, err)
+
+    def test_an_unexpected_file_in_an_export_folder_fails_the_run(self):
+        cases = {"fr_FR.JSON": "export", "es-ES.json.bak": "approved"}
+        for stray, folder in cases.items():
+            with self.subTest(stray), tempfile.TemporaryDirectory() as tmp:
+                root, lang, review, export = self.fixture(tmp)
+                write(export, "es-ES.json", {"horizon.a": "Pera"})
+                write(root / folder, stray, {"horizon.a": "Pomme"})
+                before = (lang / "es_es.json").read_bytes()
+                code, _, err = run("--translations", export, "--approved", root / "approved",
+                                   "--lang", lang, "--review", review)
+                self.assertEqual(code, 1)
+                self.assertIn(stray, err)
+                self.assertEqual((lang / "es_es.json").read_bytes(), before)
+                self.assertFalse(review.exists())
+
+    def test_a_write_that_cannot_be_staged_leaves_every_file_as_it_was(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, lang, review, export = self.fixture(tmp)
+            write(export, "de-DE.json", {"horizon.a": "Apfel"})
+            write(export, "es-ES.json", {"horizon.a": "Pera"})
+            write(root / "approved", "de-DE.json", {"horizon.a": "Apfel"})
+            write(root / "approved", "es-ES.json", {"horizon.a": "Pera"})
+            review.write_text("not a folder\n", encoding="utf-8")  # staging the record fails
+            before = (lang / "es_es.json").read_bytes()
+            with self.assertRaises(OSError):
+                run("--translations", export, "--approved", root / "approved",
+                    "--lang", lang, "--review", review)
+            self.assertEqual((lang / "es_es.json").read_bytes(), before)
+            self.assertFalse((lang / "de_de.json").exists())
+            self.assertEqual([path.name for path in lang.iterdir() if path.name.endswith(".tmp")],
+                             [])
+
+    def test_staging_a_corrupt_lang_file_fails_and_stages_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, lang, review, export = self.fixture(tmp)
+            (lang / "es_es.json").write_text('{\n  "horizon.a": "Manzana",\n}\n',
+                                            encoding="utf-8")
+            with self.assertRaises(crowdin_import.InventoryError):
+                crowdin_import.stage(lang, root / "stage")
+            self.assertFalse((root / "stage").exists())
+
+    def test_staging_a_lang_file_no_one_has_placed_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, lang, review, export = self.fixture(tmp)
+            write(lang, "xx_yy.json", {"horizon.a": "Manzana"})
+            with self.assertRaises(crowdin_import.InventoryError) as raised:
+                crowdin_import.stage(lang, root / "stage")
+            self.assertIn("xx_yy", str(raised.exception))
+            self.assertFalse((root / "stage").exists())
+
     def test_staging_writes_the_names_crowdin_reads_and_leaves_the_hand_kept_languages(self):
         with tempfile.TemporaryDirectory() as tmp:
             root, lang, review, export = self.fixture(tmp)
@@ -497,6 +634,7 @@ class LauncherTests(unittest.TestCase):
                                 "Plain": "Simple", "Stale key": "Périmé"})
         write(lang, "lmo.json", {"Settings": "Impostazioni"})
         review.mkdir(parents=True, exist_ok=True)
+        approved.mkdir(parents=True)  # as in SyncTests.fixture: both export folders exist
         return root, lang, review, export, approved
 
     def sync_launcher(self, lang: Path, review: Path, export: Path, approved: Path):
