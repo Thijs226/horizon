@@ -93,9 +93,8 @@ impl DeathRolls for ListenedRolls<'_, '_, '_> {
             .expect("the sequences are out of the game while the roll runs")
     }
     fn level_random(&mut self) -> &mut LegacyRandom {
-        &mut **self
-            .level_random
-            .as_mut()
+        self.level_random
+            .as_deref_mut()
             .expect("the level random is out of the game while the roll runs")
     }
     fn asks_enchanted_level(&self) -> bool {
