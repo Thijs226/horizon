@@ -37,7 +37,7 @@ def split_report_name(name):
     """The (scenario, side) of `scenario.side.rN.json`, keeping dots inside the side label."""
     stem = name.removesuffix('.json')
     prefix, suffix = stem.rsplit('.', 1)
-    if suffix.startswith('r') and suffix[1:].isdigit():
+    if suffix.startswith('r') and suffix[1:].isdigit() and '.' in prefix:
         stem = prefix
     return tuple(stem.split('.', 1))
 

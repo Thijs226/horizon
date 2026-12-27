@@ -155,3 +155,10 @@ class ChunkCacheSummaryTests(unittest.TestCase):
         self.assertEqual(rows['cache.2'][3], '40.0')
         self.assertEqual(rows['base'][2], '1')
         self.assertEqual(rows['base'][3], '5.0')
+
+    def test_round_like_side_labels_keep_their_side(self):
+        from tools.chunk_cache_summary import split_report_name
+
+        self.assertEqual(split_report_name('solo.r1.json'), ('solo', 'r1'))
+        self.assertEqual(split_report_name('solo.r1.r2.json'), ('solo', 'r1'))
+        self.assertEqual(split_report_name('solo.cache.1.r2.json'), ('solo', 'cache.1'))
