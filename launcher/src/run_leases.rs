@@ -336,6 +336,17 @@ pub(crate) fn spawn(
     piped: bool,
     stop: Option<&AtomicBool>,
 ) -> std::io::Result<std::process::Child> {
+    spawn_captured(command, piped, stop).map(|(child, _)| child)
+}
+
+/// Like [`spawn`], also returning the holder's `run-records/<nonce>` capture directory when the
+/// child runs behind a Unix holder with piped stdio (whose `Capture::install` redirects fds 1/2
+/// into `{stdout,stderr}.log` inside that directory).
+pub(crate) fn spawn_captured(
+    command: &mut Command,
+    piped: bool,
+    stop: Option<&AtomicBool>,
+) -> std::io::Result<(std::process::Child, Option<std::path::PathBuf>)> {
     spawn_inner(command, piped, stop).map_err(|error| {
         if error.kind() == std::io::ErrorKind::Interrupted && stopped(stop) {
             return error;
@@ -471,7 +482,7 @@ fn spawn_inner(
     command: &mut Command,
     piped: bool,
     stop: Option<&AtomicBool>,
-) -> std::io::Result<std::process::Child> {
+) -> std::io::Result<(std::process::Child, Option<std::path::PathBuf>)> {
     #[cfg(not(unix))]
     let _ = (piped, stop);
     #[cfg(unix)]
@@ -525,6 +536,7 @@ fn spawn_inner(
                 };
                 let prepared =
                     holder::Prepared::new(data.clone(), trees, program, &selection.context)?;
+                let capture_dir = piped.then(|| prepared.record_dir().to_owned());
                 let marker = horizon_platform::mod_package::local_control::Marker::runtime()?;
                 let mut holder_command = Command::new(executable);
                 // Private bootstrap ignores arguments; retaining the final command's arguments
@@ -553,7 +565,7 @@ fn spawn_inner(
                         false => Ok(()),
                     },
                 )? {
-                    holder::Started::Holder { child } => Ok(child),
+                    holder::Started::Holder { child } => Ok((child, capture_dir)),
                     holder::Started::Legacy(mut legacy) => {
                         if piped {
                             legacy
@@ -563,14 +575,14 @@ fn spawn_inner(
                             use std::os::unix::process::CommandExt;
                             legacy.process_group(0);
                         }
-                        spawn_program(&mut legacy)
+                        spawn_program(&mut legacy).map(|child| (child, None))
                     }
                 };
             }
         }
     }
     command.env_remove(GAME);
-    spawn_program(command)
+    spawn_program(command).map(|child| (child, None))
 }
 
 fn spawn_program(command: &mut Command) -> std::io::Result<std::process::Child> {
