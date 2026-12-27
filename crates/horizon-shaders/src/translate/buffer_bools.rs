@@ -205,6 +205,9 @@ pub(super) fn rewrite(pp: &Preprocessed) -> (Option<Preprocessed>, Vec<Error>) {
     let mut blocks: Vec<Block> = Vec::new();
     // Structs a buffer holds, whose `bool` members are rewritten in their definition.
     let mut held: Vec<usize> = Vec::new();
+    // Every buffer member name but a refused `bvec`'s: a `.name` use could mean one
+    // of these instead of a nested `bool`.
+    let mut buffer_declared: Vec<&str> = Vec::new();
     for (i, &t) in tokens.iter().enumerate() {
         if t != "buffer" {
             continue;
@@ -222,6 +225,9 @@ pub(super) fn rewrite(pp: &Preprocessed) -> (Option<Preprocessed>, Vec<Error>) {
         let mut members = Vec::new();
         for (ty, names, precision) in statements(open, close) {
             let vector = matches!(tokens[ty], "bvec2" | "bvec3" | "bvec4");
+            if !vector {
+                buffer_declared.extend(names.iter().map(|&j| tokens[j]));
+            }
             if tokens[ty] == "bool" || vector {
                 for &j in &names {
                     if vector {
@@ -346,17 +352,16 @@ pub(super) fn rewrite(pp: &Preprocessed) -> (Option<Preprocessed>, Vec<Error>) {
         }
     }
     // A `.name` use cannot be told from another struct's member of the same name, or from
-    // an instance member of a buffer, by tokens alone.
+    // a buffer member of any type, by tokens alone. In a held struct a `bool` of the name
+    // is rewritten the same way, so that alone does not collide.
     for member in &nested {
         let elsewhere = structs.iter().enumerate().any(|(d, def)| {
-            !held.contains(&d)
-                && def
-                    .statements
-                    .iter()
-                    .any(|(_, names, _)| names.iter().any(|&j| tokens[j] == member.name))
-        }) || blocks
-            .iter()
-            .any(|b| b.members.iter().any(|m| m.name == member.name));
+            def.statements.iter().any(|&(ty, ref names, _)| {
+                let rewritten =
+                    held.contains(&d) && matches!(tokens[ty], "bool" | "bvec2" | "bvec3" | "bvec4");
+                !rewritten && names.iter().any(|&j| tokens[j] == member.name)
+            })
+        }) || buffer_declared.contains(&member.name);
         if elsewhere {
             fail(
                 member.type_at,
@@ -403,24 +408,51 @@ pub(super) fn rewrite(pp: &Preprocessed) -> (Option<Preprocessed>, Vec<Error>) {
         loop {
             let p = prev(cur)?;
             match tokens[p] {
-                "]" => cur = matching_rev(p, "[", "]")?,
-                ")" => cur = matching_rev(p, "(", ")")?,
+                "]" | ")" => {
+                    let (open, shut) = if tokens[p] == "]" {
+                        ("[", "]")
+                    } else {
+                        ("(", ")")
+                    };
+                    let start = matching_rev(p, open, shut)?;
+                    match prev(start) {
+                        Some(d) if tokens[d] == "." => cur = d,
+                        // The indexed or called value's name, unless the group is a
+                        // parenthesized value after a statement keyword (`return (x).flag`).
+                        Some(o)
+                            if is_ident(tokens[o])
+                                && !matches!(
+                                    tokens[o],
+                                    "return"
+                                        | "if"
+                                        | "else"
+                                        | "while"
+                                        | "for"
+                                        | "do"
+                                        | "switch"
+                                        | "case"
+                                        | "discard"
+                                        | "break"
+                                        | "continue"
+                                ) =>
+                        {
+                            match prev(o).filter(|&d| tokens[d] == ".") {
+                                Some(d) => cur = d,
+                                None => return Some(o),
+                            }
+                        }
+                        // Another index or call group before this one:
+                        // `inners[0][1].flag`, `f()[0].flag`.
+                        Some(q) if matches!(tokens[q], "]" | ")") => cur = start,
+                        // A parenthesized value: `(inner).flag`.
+                        _ => return Some(start),
+                    }
+                }
                 t if is_ident(t) => match prev(p).filter(|&d| tokens[d] == ".") {
                     Some(d) => cur = d,
                     None => return Some(p),
                 },
                 _ => return Some(p),
-            }
-            // A bracket group belongs to the value before it, if there is one.
-            if let Some(d) = prev(cur).filter(|&d| tokens[d] == ".") {
-                cur = d;
-            } else if let Some(o) = prev(cur).filter(|&o| is_ident(tokens[o])) {
-                match prev(o).filter(|&d| tokens[d] == ".") {
-                    Some(d) => cur = d,
-                    None => return Some(o),
-                }
-            } else {
-                return Some(cur);
             }
         }
     };
@@ -434,7 +466,15 @@ pub(super) fn rewrite(pp: &Preprocessed) -> (Option<Preprocessed>, Vec<Error>) {
                 .filter(|m| !m.nested)
                 .map(move |m| (m, Some(b)))
         })
-        .chain(nested.iter().map(|m| (m, None)))
+        // Every declaration is retyped, but a `.name` use is rewritten once per name:
+        // two held structs may both declare a `bool` of it.
+        .chain(
+            nested
+                .iter()
+                .enumerate()
+                .filter(|(i, m)| !nested[..*i].iter().any(|other| other.name == m.name))
+                .map(|(_, m)| (m, None)),
+        )
         .collect();
     for (member, block) in work {
         {
@@ -610,6 +650,14 @@ mod tests {
         rewritten.map(|p| p.code)
     }
 
+    /// The refusal messages for a fragment stage.
+    fn errors(source: &str) -> Vec<String> {
+        let pack =
+            Pack::from_zip_bytes("P.zip", zip(&[("shaders/composite.fsh", source)])).unwrap();
+        let stage = preprocess(&pack, "composite.fsh", &Macros::standard());
+        rewrite(&stage).1.into_iter().map(|e| e.message).collect()
+    }
+
     #[test]
     fn reads_become_comparisons_and_plain_assignments_convert_back() {
         const SOURCE: &str = "#version 430\nlayout(std430, binding = 4) buffer State { mat4 matrix; bool flag; };\n\
@@ -677,5 +725,58 @@ layout(std430, binding = 4) buffer B { bool flag; };
         assert!(out.contains("struct Light { bool flag; };"), "{out}");
         assert!(out.contains("buffer B { uint flag; };"), "{out}");
         assert!(out.contains("bool a = light.flag;"), "{out}");
+    }
+
+    #[test]
+    fn a_non_bool_buffer_member_of_the_same_name_as_a_nested_bool_is_refused() {
+        // `state.flag` is the `uint`, `state.inner.flag` the rewritten `bool`: a `.flag`
+        // use cannot be told apart by name alone, so this is refused, not rewritten.
+        let messages = errors(
+            "#version 430\nstruct Inner { bool flag; };\n\
+             layout(std430, binding = 4) buffer State { Inner inner; uint flag; } state;\n\
+             void main() { float a = float(state.flag); bool b = state.inner.flag; }\n",
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("`flag` is also declared")),
+            "{messages:?}"
+        );
+    }
+
+    #[test]
+    fn two_held_structs_with_a_bool_of_the_same_name_rewrite_each_use_once() {
+        let out = code(
+            "#version 430\nstruct A { bool flag; };\nstruct B { bool flag; };\n\
+             layout(std430, binding = 4) buffer State { A a; B b; } state;\n\
+             void main() { bool x = state.a.flag; bool y = state.b.flag; }\n",
+        )
+        .unwrap();
+        assert_eq!(out.matches("uint flag;").count(), 2, "{out}");
+        assert!(out.contains("(state.a.flag != 0u)"), "{out}");
+        assert!(out.contains("(state.b.flag != 0u)"), "{out}");
+        assert!(!out.contains("!= 0u) != 0u"), "{out}");
+    }
+
+    #[test]
+    fn a_multidimensional_struct_array_member_is_rewritten_whole() {
+        let out = code(
+            "#version 430\nstruct Inner { bool flag; };\n\
+             layout(std430, binding = 4) buffer State { Inner inners[2][2]; };\n\
+             void main() { bool b = inners[0][1].flag; }\n",
+        )
+        .unwrap();
+        assert!(out.contains("(inners[0][1].flag != 0u)"), "{out}");
+    }
+
+    #[test]
+    fn a_parenthesized_owner_after_return_is_not_a_call() {
+        let out = code(
+            "#version 430\nstruct Inner { bool flag; };\n\
+             layout(std430, binding = 4) buffer State { Inner inner; };\n\
+             bool f() { return (inner).flag; }\n",
+        )
+        .unwrap();
+        assert!(out.contains("return ((inner).flag != 0u);"), "{out}");
     }
 }
