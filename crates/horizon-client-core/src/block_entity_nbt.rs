@@ -57,7 +57,10 @@ fn flag(tag: Option<&Tag>) -> Option<bool> {
 /// `Codec.BOOL` through `NbtOps.getBooleanValue`: a number is true when it
 /// is not 0 as a whole (`doubleValue() != 0`), unlike `getBooleanOr`.
 fn codec_flag(tag: Option<&Tag>) -> Option<bool> {
-    Some(float(tag)? != 0.0)
+    Some(match tag? {
+        Tag::Double(bits) => f64::from_bits(*bits) != 0.0,
+        other => float(Some(other))? != 0.0,
+    })
 }
 fn boolean(v: bool) -> Tag {
     Tag::Byte(i8::from(v))
@@ -1119,6 +1122,7 @@ mod tests {
                 .cloned()
         };
         assert_eq!(glow("0.5d"), Some(Tag::Byte(1)));
+        assert_eq!(glow("1e-50d"), Some(Tag::Byte(1)));
         assert_eq!(glow("0.0d"), Some(Tag::Byte(0)));
 
         // `BaseSpawner` shorts use `NumericTag.shortValue`: floats floor and

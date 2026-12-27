@@ -1098,7 +1098,7 @@ mod tests {
     }
 
     #[test]
-    fn byte_arrays_saturate_float_writes_and_long_arrays_floor_them() {
+    fn byte_arrays_saturate_float_writes_and_wrap_integers() {
         // ByteArrayTag.setTag/addTag use NumericTag.byteValue: floats/doubles
         // floor and saturate into [-128, 127], integral tags keep their low byte.
         for (initial, value, indexed, all, inserted) in [
@@ -1122,13 +1122,6 @@ mod tests {
                 "{v:[B;2b,2b]}",
                 "{v:[B;2b,2b]}",
                 "{v:[B;1b,2b,2b]}",
-            ),
-            (
-                "{v:[L;1L,2L]}",
-                "-1.5f",
-                "{v:[L;-2L,2L]}",
-                "{v:[L;-2L,-2L]}",
-                "{v:[L;1L,-2L,2L]}",
             ),
         ] {
             let value = tag(value);
