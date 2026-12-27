@@ -686,33 +686,11 @@ pub fn restore(dir: &Path, name: &str, dimension: Option<&str>, yes: bool) -> Re
 /// delegate offline world conversion to the configured game binary so it runs with the
 /// server's own registries, mods and datapacks.
 pub fn convert(dir: &Path, args: &[String]) -> Result<(), String> {
-    const USAGE: &str = "usage: horizon-server [--dir DIR] convert [--world PATH] --into native|anvil [--verify] [--keep-staging]";
-    let mut world = None;
-    let mut into = None;
-    let mut keep_staging = false;
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--help" | "-h" => {
-                println!("{USAGE}");
-                return Ok(());
-            }
-            "--world" if world.is_none() => {
-                world = Some(PathBuf::from(iter.next().ok_or(USAGE)?));
-            }
-            "--into" if into.is_none() => {
-                let value = iter.next().ok_or(USAGE)?;
-                match value.as_str() {
-                    "native" | "anvil" => into = Some(value.as_str()),
-                    _ => return Err(format!("--into expects 'native' or 'anvil'\n{USAGE}")),
-                }
-            }
-            "--verify" => {}
-            "--keep-staging" if !keep_staging => keep_staging = true,
-            other => return Err(format!("convert: unknown option {other}\n{USAGE}")),
-        }
-    }
-    let into = into.ok_or(USAGE)?;
+    // Validation is split from execution so its unit test need not call a
+    // process-starting function (and so stay in the unit tier, not daily).
+    let Some((world, into, keep_staging)) = parse_convert_args(args)? else {
+        return Ok(()); // --help, already printed
+    };
     if Client::open(dir)?.is_some() {
         return Err(format!(
             "cannot convert while the server in {} is running; stop it first (`horizon-server stop`)",
@@ -738,6 +716,40 @@ pub fn convert(dir: &Path, args: &[String]) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// The validated `convert` arguments: (world, into, keep_staging), or None for
+/// `--help` (usage already printed). Starts no process.
+fn parse_convert_args<'a>(
+    args: &'a [String],
+) -> Result<Option<(Option<PathBuf>, &'a str, bool)>, String> {
+    const USAGE: &str = "usage: horizon-server [--dir DIR] convert [--world PATH] --into native|anvil [--verify] [--keep-staging]";
+    let mut world = None;
+    let mut into = None;
+    let mut keep_staging = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return Ok(None);
+            }
+            "--world" if world.is_none() => {
+                world = Some(PathBuf::from(iter.next().ok_or(USAGE)?));
+            }
+            "--into" if into.is_none() => {
+                let value = iter.next().ok_or(USAGE)?;
+                match value.as_str() {
+                    "native" | "anvil" => into = Some(value.as_str()),
+                    _ => return Err(format!("--into expects 'native' or 'anvil'\n{USAGE}")),
+                }
+            }
+            "--verify" => {}
+            "--keep-staging" if !keep_staging => keep_staging = true,
+            other => return Err(format!("convert: unknown option {other}\n{USAGE}")),
+        }
+    }
+    Ok(Some((world, into.ok_or(USAGE)?, keep_staging)))
 }
 
 fn convert_command(
@@ -942,17 +954,19 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
     fn convert_validates_arguments_and_backup_refuses_conversion_journal() {
         let dir = std::env::temp_dir().join(format!("hz-cli-convert-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let world = dir.join("world");
         std::fs::create_dir_all(&world).unwrap();
 
-        assert!(convert(&dir, &words(&["--help"])).is_ok());
-        assert!(convert(&dir, &[]).is_err());
-        assert!(convert(&dir, &words(&["--into", "bogus"])).is_err());
-        assert!(convert(&dir, &words(&["--unknown"])).is_err());
+        // Validation only: none of these starts the conversion process.
+        assert_eq!(parse_convert_args(&words(&["--help"])).unwrap(), None);
+        assert!(parse_convert_args(&[]).is_err());
+        assert!(parse_convert_args(&words(&["--into", "bogus"])).is_err());
+        assert!(parse_convert_args(&words(&["--unknown"])).is_err());
+        let parsed = parse_convert_args(&words(&["--into", "native", "--keep-staging"])).unwrap();
+        assert_eq!(parsed, Some((None, "native", true)));
 
         std::fs::write(
             world.join(horizon_platform::world::world_storage::CONVERT_JOURNAL),
