@@ -56,12 +56,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import sys
 import zipfile
 from collections import defaultdict
 from dataclasses import dataclass, field
+from os import walk
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -449,7 +449,7 @@ def scan_symbols(root: Path) -> tuple[set[str], list[str]]:
     def _onerror(error: OSError) -> None:
         skipped.append(str(error.filename or root))
 
-    for dirpath, dirnames, filenames in os.walk(
+    for dirpath, dirnames, filenames in walk(
             root, followlinks=True, onerror=_onerror):
         dirnames.sort()
         kept = []
@@ -469,7 +469,11 @@ def scan_symbols(root: Path) -> tuple[set[str], list[str]]:
             entry = Path(dirpath) / name
             if entry.is_symlink() and not entry.exists():
                 skipped.append(str(entry))
-            else:
+            elif entry.is_file():
+                # Only regular files are queued: os.walk also lists FIFOs,
+                # sockets and devices (and symlinks to them), and opening
+                # one to read would block. is_file() follows symlinks, so a
+                # link to a regular source file still scans.
                 paths.append(entry)
     for path in paths:
         if path.suffix not in {".java", ".kt", ".rs", ".toml"}:

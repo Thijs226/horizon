@@ -1,6 +1,7 @@
 """The mod port readiness tool: parse the hook/host/Parts catalogs and match."""
 import contextlib
 import io
+import os
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -329,7 +330,29 @@ class ScanSymbols(unittest.TestCase):
                                         target_is_directory=True)
             symbols, skipped = scan_symbols(root)
         self.assertIn("AnimalTameEvent", symbols)
-        self.assertTrue(any(p.endswith("gone") for p in skipped))
+        self.assertEqual(skipped, [str(root / "gone")])
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs os.mkfifo")
+    def test_a_fifo_is_not_read_but_a_symlinked_file_is(self):
+        # os.walk lists FIFOs (and symlinks to them) as filenames; opening
+        # one would block the scan forever, so only regular files may be
+        # queued. A symlink to a regular file must still be scanned.
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / "mod"
+            root.mkdir()
+            (root / "a.java").write_text(
+                "class A { AnimalTameEvent e; }", encoding="utf-8")
+            shared = Path(tmp) / "Shared.java"
+            shared.write_text(
+                "class S { LivingDropsEvent e; }", encoding="utf-8")
+            (root / "Shared.java").symlink_to(shared)
+            os.mkfifo(root / "Pipe.java")
+            os.mkfifo(root / "pipe")
+            (root / "Link.java").symlink_to(root / "pipe")
+            symbols, skipped = scan_symbols(root)
+        self.assertIn("AnimalTameEvent", symbols)
+        self.assertIn("LivingDropsEvent", symbols)
+        self.assertEqual(skipped, [])
 
 
 class StripProse(unittest.TestCase):
