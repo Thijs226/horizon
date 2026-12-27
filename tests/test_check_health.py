@@ -80,9 +80,18 @@ class AllowParsingTests(unittest.TestCase):
                 "#[cfg_attr(test, allow(conditional))]\n"
                 "#[cfg_attr(all(test), allow(also_conditional))]\n"
                 "#[cfg_attr(any(), allow(never))]\n"
+                "#[cfg_attr( true , allow(bool_true))]\n"
+                "#[cfg_attr(not(false), allow(not_false))]\n"
+                "#[cfg_attr(all(true, not(false)), allow(nested_bool))]\n"
+                "#[cfg_attr(any(false, true), allow(any_bool))]\n"
+                "#[cfg_attr(false, allow(bool_false_never))]\n"
+                "#[cfg_attr(not(true), allow(not_true_never))]\n"
+                "#[cfg_attr(all(true, test), allow(bool_conditional))]\n"
+                "#[cfg_attr(any(false, test), allow(bool_also_conditional))]\n"
                 '// #[cfg_attr(all(), allow(in_comment))]\n')
         self.assertEqual(check_health.allow_lints(text),
-                         {"clippy::all": 1, "dead_code": 1, "inner": 1,
+                         {"any_bool": 1, "bool_true": 1, "clippy::all": 1, "dead_code": 1,
+                          "inner": 1, "nested_bool": 1, "not_false": 1,
                           "unused_variables": 1, "with_reason": 1})
 
     def test_hex_escape_char_and_byte_literals_are_masked(self):
@@ -118,8 +127,13 @@ class PaintAndIgnoreParsingTests(unittest.TestCase):
                 '#[cfg_attr(all(), ignore = "daily")]\n'
                 '#[cfg_attr(all(), ignore = "flaky")]\n'
                 "#[cfg_attr(test, ignore)]\n"
+                "#[cfg_attr(true, ignore)]\n"
+                '#[cfg_attr(not(false), ignore = "daily")]\n'
+                "#[cfg_attr(false, ignore)]\n"
+                "#[cfg_attr(not(true), ignore)]\n"
+                "#[cfg_attr(all(true, test), ignore)]\n"
                 "#[cfg_attr(all(), ignore_something_else)]\n")
-        self.assertEqual(check_health.count_ignored(text), (2, 1))
+        self.assertEqual(check_health.count_ignored(text), (3, 2))
 
     def test_daily_ignore_spelling_variants_are_daily(self):
         variants = [

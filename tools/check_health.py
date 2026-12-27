@@ -204,9 +204,12 @@ def _cfg_truth(condition):
 
     `all()` is unconditionally true and `any()` unconditionally false, so
     `#[cfg_attr(all(), allow(...))]` is just `#[allow(...)]` to rustc and must count
-    the same here; a real condition (`test`, `feature = "..."`, `all(test)`) is None.
+    the same here; likewise the boolean literals `true`/`false` (also nested, e.g.
+    `not(false)`). A real condition (`test`, `feature = "..."`, `all(test)`) is None.
     """
     condition = condition.strip()
+    if condition in ("true", "false"):
+        return condition == "true"
     match = re.match(r"(all|any|not)\s*\(", condition)
     if not match:
         return None
