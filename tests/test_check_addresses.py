@@ -70,6 +70,17 @@ class HostsTests(unittest.TestCase):
                      "https://map.example.net", "http://192.0.2.7:8100", "vertex.xyz * 2.0"]:
             self.assertEqual(check_addresses.hosts(text), [], text)
 
+    def test_example_as_a_middle_label_is_not_a_placeholder(self):
+        # Only example.com/net/org (and their subdomains) are placeholders; a real
+        # host that merely contains an "example" label still counts.
+        for text, expected in [("https://x.example.evil.com/", ["x.example.evil.com"]),
+                               ("https://x.example.com.evil.com/", ["x.example.com.evil.com"]),
+                               ("https://example.evil.com/", ["example.evil.com"]),
+                               ("https://sub.example.com/", []),
+                               ("https://deep.sub.example.net/", []),
+                               ("https://example.org/", [])]:
+            self.assertEqual(check_addresses.hosts(text), expected, text)
+
     def test_public_ip_in_a_url_counts(self):
         self.assertEqual(check_addresses.hosts("http://8.8.8.8/"), ["8.8.8.8"])
 
