@@ -758,9 +758,12 @@ impl Game<'_> {
                     .as_ref()
                     .map(|i| self.stack_hover_name(i))
                     .unwrap_or_default();
+                // The preview is the server's answer shown early: read the
+                // authoritative item tags, not the owner's prepared table.
+                let preview_items = self.anvil_preview_items();
                 s.anvil = stations::anvil_result(
                     &enchantments,
-                    items,
+                    &preview_items,
                     s.inputs[0].as_ref(),
                     s.inputs[1].as_ref(),
                     Some(&name),
