@@ -942,6 +942,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn convert_validates_arguments_and_backup_refuses_conversion_journal() {
         let dir = std::env::temp_dir().join(format!("hz-cli-convert-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

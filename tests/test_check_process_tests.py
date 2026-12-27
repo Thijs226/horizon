@@ -139,6 +139,86 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(names(source, ["isolated_test", "fixture::cached_answer"]),
                          [("by_alias", "isolated"), ("by_path", "fixture::cached_answer")])
 
+    def test_a_prefix_alias_of_a_listed_helper_starts_a_process(self):
+        source = """\
+            use crate::Hardware as Hw;
+            use crate::fixture as f;
+            use crate::{Report as Rep, other};
+            use crate::engine as eng;
+            use crate::NotHardware as Nope;
+            #[test] fn by_type_alias() { Hw::detect(); }
+            #[test] fn by_module_alias() { f::cached_answer(); }
+            #[test] fn by_grouped_alias() { Rep::new(); }
+            #[test] fn by_engine_alias() { eng::spawn(); }
+            #[test] fn unrelated_alias() { Nope::detect(); }
+            #[test] fn alias_of_another_function() { Hw::other(); }
+            """
+        self.assertEqual(names(source, ["Hardware::detect", "fixture::cached_answer", "Report::new",
+                                        "engine::spawn"]),
+                         [("by_type_alias", "Hw::detect"), ("by_module_alias", "f::cached_answer"),
+                          ("by_grouped_alias", "Rep::new"), ("by_engine_alias", "eng::spawn")])
+        # Only a `use` declaration aliases: a cast, a comment or a string mentioning one does not.
+        self.assertEqual(names("#[test] fn t() { let _ = Hardware as Hw; Hw::detect(); }", ["Hardware::detect"]), [])
+        self.assertEqual(names("// use crate::Hardware as Hw\n#[test] fn t() { Hw::detect(); }",
+                               ["Hardware::detect"]), [])
+        self.assertEqual(names('use crate::Hardware::{self as Hw};\n#[test] fn t() { Hw::detect(); }',
+                               ["Hardware::detect"]), [("t", "Hw::detect")])
+
+    def test_a_let_bound_command_builder_launches(self):
+        source = """\
+            use std::process::Command;
+            fn make() -> Command { Command::new("x") }
+            #[test] fn let_bound() { let mut c = make(); c.output().unwrap(); }
+            #[test] fn let_bound_status() { let mut c = make(); c.status().unwrap(); }
+            #[test] fn moved() { let mut c = make(); let mut d = c; d.output().unwrap(); }
+            #[test] fn assigned() { let mut c; c = make(); c.output().unwrap(); }
+            #[test] fn annotated() { let mut c: Command = other(); c.output().unwrap(); }
+            #[test] fn builds_only() { let mut c = make(); }
+            #[test] fn unrelated_local() { let mut c = effect(); c.output(); }
+            #[test] fn module_builder() { let mut c = other::make(); c.output(); }
+            """
+        self.assertEqual(names(source), [("let_bound", "runs a Command"), ("let_bound_status", "runs a Command"),
+                                         ("moved", "runs a Command"), ("assigned", "runs a Command"),
+                                         ("annotated", "runs a Command")])
+
+    def test_a_ufcs_command_finish_launches(self):
+        source = """\
+            use std::process::Command;
+            fn make() -> Command { Command::new("x") }
+            fn finish(c: &mut Command) { Command::output(c).unwrap(); }
+            #[test] fn ufcs_output() { let mut c = Command::new("x"); Command::output(&mut c).unwrap(); }
+            #[test] fn ufcs_status() { let mut c = make(); std::process::Command::status(&mut c).unwrap(); }
+            #[test] fn ufcs_spawn() { let mut c = make(); Command::spawn(&mut c).unwrap(); }
+            #[test] fn ufcs_parameter() { finish(&mut make()); }
+            #[test] fn other_modules_command() { other::Command::output(&mut c).unwrap(); }
+            """
+        self.assertEqual(names(source), [("ufcs_output", "runs a Command"), ("ufcs_status", "runs a Command"),
+                                         ("ufcs_spawn", "runs a Command"),
+                                         ("ufcs_parameter", "finish -> runs a Command")])
+
+    def test_shadowing_a_tracked_local_is_not_a_process(self):
+        source = """\
+            use std::process::Command;
+            fn make() -> Command { Command::new("x") }
+            fn finish(mut command: Command) { let command = effect(); command.output(); }
+            #[test] fn shadowed() { let mut c = make(); let c = effect(); c.output(); }
+            #[test] fn shadowed_in_a_block() {
+                let mut c = make(); { let c = effect(); c.output(); } c.output().unwrap();
+            }
+            #[test] fn closure_parameter() { let mut c = make(); let f = |c: Effect| c.output(); }
+            #[test] fn for_binding() { let mut c = make(); for c in effects { c.output(); } }
+            #[test] fn match_binding() { let mut c = make(); match effect() { c => c.output(), _ => {} } }
+            #[test] fn nested_fn_parameter() { let mut c = make(); fn inner(c: Effect) { c.output(); } }
+            #[test] fn parameter_shadowed() { finish(make()); }
+            #[test] fn builder_shadowed() { let make = effect(); make().output(); }
+            #[test] fn shadowed_by_a_builder() { let c = effect(); let mut c = make(); c.output().unwrap(); }
+            #[test] fn reassigned() { let mut c = make(); c = other(); c.output().unwrap(); }
+            """
+        # A reassignment cannot change the local's type, so `reassigned` still runs its Command.
+        self.assertEqual(names(source), [("shadowed_in_a_block", "runs a Command"),
+                                         ("shadowed_by_a_builder", "runs a Command"),
+                                         ("reassigned", "runs a Command")])
+
     def test_the_committed_tree_has_no_process_starting_unit_test(self):
         result = subprocess.run([sys.executable, str(ROOT / "tools/ci/check_process_tests.py")],
                                 capture_output=True, text=True)

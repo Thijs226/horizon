@@ -6,6 +6,7 @@ horizon-server api::tests::a_token_and_a_port_from_server_toml lib daily network
 horizon-server api::tests::auth_and_command_replies_match_api_v1_goldens lib daily network
 horizon-server api::tests::backup_replies_match_api_v1_goldens lib daily network
 horizon-server api::tests::the_api_wants_its_token lib daily network
+horizon-server cli::tests::convert_validates_arguments_and_backup_refuses_conversion_journal lib daily child-process
 horizon-server engine::tests::a_relative_folder_reaches_the_game_whole lib daily child-process
 horizon-server engine::tests::a_request_with_a_line_break_is_refused_unsent lib daily network
 horizon-server engine::tests::the_check_runs_the_program lib daily child-process
