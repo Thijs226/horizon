@@ -171,6 +171,8 @@ impl Game<'_> {
             }),
             luck: killer.map_or(0.0, |guest| self.player_luck_for(guest)),
             player: killer.map(|guest| self.killer_loot_entity(guest)),
+            // `roll_death_table` reads the live level itself when no mod listens.
+            live: None,
         };
         let living = self.effect_living_ref(Some(entity));
         self.roll_death_table(living, hurt, TABLE, &params, 0)
