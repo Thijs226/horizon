@@ -2,6 +2,7 @@
 where the system has them (Linux CI), a temporary folder."""
 
 import ast
+import io
 import os
 from pathlib import Path
 import select
@@ -781,6 +782,73 @@ class CompileLockTests(unittest.TestCase):
                                  "-c", "raise SystemExit(5)"], env=environ, capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 5)
         self.assertEqual(result.stdout, "  compile lock: not the self-hosted Mac: no turn taken\n")
+
+    def test_the_wrapper_refuses_an_unknown_role(self):
+        # A mistyped role runs nothing and exits 2, rather than compiling unlocked and reporting success.
+        marker = Path(self.temp.name, "ran")
+        with mock.patch.object(compile_lock.signal, "signal"), mock.patch("sys.stderr", new=io.StringIO()) as err:
+            status = compile_lock.main(["biuld", "--", sys.executable, "-c", f"open({str(marker)!r}, 'w')"])
+        self.assertEqual(status, 2)
+        self.assertIn("unknown role biuld", err.getvalue())
+        self.assertFalse(marker.exists())
+
+    @unittest.skipUnless(os.name == "posix", "process groups and signals")
+    def test_a_signal_killed_command_reports_128_plus_the_signal(self):
+        with mock.patch.object(compile_lock.signal, "signal"):
+            for number in (signal.SIGTERM, signal.SIGKILL):
+                command = f"import os; os.kill(os.getpid(), {int(number)})"
+                self.assertEqual(compile_lock.main(["off", "--", sys.executable, "-c", command]), 128 + number)
+
+    def leader_with_child(self, ending):
+        """A command that starts a child in its own process group, waits until the child has written its pid, then
+        ends as `ending` says. Returns the command and the child's pid file."""
+        pid_file = Path(self.temp.name, "group-child.pid")
+        child = f"import os, time; open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(60)"
+        leader = "\n".join(["import os, signal, subprocess, sys, time",
+                            f"subprocess.Popen([sys.executable, '-c', {child!r}])",
+                            f"pid_file = {str(pid_file)!r}",
+                            "while not (os.path.exists(pid_file) and open(pid_file).read()):",
+                            "    time.sleep(0.01)",
+                            ending])
+        return leader, pid_file
+
+    def spare_child(self, pid_file):
+        pid = int(pid_file.read_text())
+        self.addCleanup(lambda: process_gone(pid, 0.1) or os.kill(pid, signal.SIGKILL))
+        return pid
+
+    @needs_flock
+    def test_a_command_that_ends_badly_leaves_no_group_behind(self):
+        # The leader is killed with its child still running, as a crashed cargo leaves a rustc: the wrapper ends
+        # the group (the child takes SIGTERM, far inside the grace) before the turn is free again.
+        leader, pid_file = self.leader_with_child("os.kill(os.getpid(), signal.SIGKILL)")
+        started = time.monotonic()
+        wrapper = subprocess.run([sys.executable, str(ROOT / "tools/compile_lock.py"), "build", "--",
+                                  sys.executable, "-c", leader],
+                                 env=dict(os.environ, HORIZON_COMPILE_LOCK_DIR=self.folder),
+                                 capture_output=True, text=True, timeout=60)
+        pid = self.spare_child(pid_file)
+        self.assertEqual(wrapper.returncode, 128 + signal.SIGKILL, wrapper.stdout + wrapper.stderr)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assert_gone(pid)
+        self.assertTrue(self.turn("pr").acquire(), "the turn is free only once the group is gone")
+
+    @unittest.skipUnless(os.name == "posix", "process groups and signals")
+    def test_stopping_a_group_whose_leader_was_already_reaped(self):
+        leader, pid_file = self.leader_with_child("raise SystemExit(3)")
+        process = subprocess.Popen([sys.executable, "-c", leader], start_new_session=True)
+        self.assertEqual(process.wait(timeout=60), 3)  # reaped, its child orphaned in the group
+        pid = self.spare_child(pid_file)
+        compile_lock.stop_group(process)
+        self.assert_gone(pid)
+
+    @unittest.skipUnless(os.name == "posix", "process groups and signals")
+    def test_a_command_that_ends_well_may_leave_its_group_behind(self):
+        leader, pid_file = self.leader_with_child("raise SystemExit(0)")
+        with mock.patch.object(compile_lock.signal, "signal"):
+            self.assertEqual(compile_lock.main(["off", "--", sys.executable, "-c", leader]), 0)
+        pid = self.spare_child(pid_file)
+        self.assertFalse(process_gone(pid, 0.5), "a background child of a successful command is left alone")
 
     def cancelled_wrapper(self, signals):
         """A wrapper whose command's child ignores SIGTERM and has closed stderr; `signals` are sent to the wrapper
