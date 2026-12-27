@@ -720,6 +720,16 @@ impl Game<'_> {
         }
         s.result = result;
     }
+    /// The server's tags changed under an open anvil (`/reload`): its preview
+    /// follows the received tags at once, not on the next input change. The
+    /// cached `AnvilUpdateEvent` answer was computed under the old tags, so
+    /// forget it or unchanged inputs would restore the stale result.
+    pub(super) fn refresh_open_anvil(&mut self) {
+        if let Some(s) = self.station.as_mut().filter(|s| s.kind == Kind::Anvil) {
+            s.anvil_answer = None;
+            self.station_changed();
+        }
+    }
     /// `slotsChanged` / `createResult` for the open station.
     pub(super) fn station_changed(&mut self) {
         let Some(mut s) = self.station.take() else {

@@ -108,6 +108,16 @@ fn integrated_owner_anvil_preview_reads_the_received_item_tags() {
             .unwrap()
             .id("minecraft:stick")
             .unwrap();
+        // An anvil left open across the tag update: the sword previews under
+        // the prepared table, then the packet alone must refresh it away.
+        let mut book = ItemStack::new("minecraft:enchanted_book", 1);
+        book.set_crafting_enchantments(vec![("minecraft:sharpness".into(), 1)]);
+        let mut station = Station::new(Kind::Anvil, [0, 64, 0]);
+        station.inputs[0] = Some(ItemStack::new("minecraft:diamond_sword", 1));
+        station.inputs[1] = Some(book);
+        game.station = Some(station);
+        game.station_changed();
+        assert!(game.station.as_ref().unwrap().result.is_some());
         game.handle_packet(C::UpdateTags(UpdateTags {
             registries: vec![RegistryTags {
                 registry: "minecraft:item".into(),
@@ -118,6 +128,8 @@ fn integrated_owner_anvil_preview_reads_the_received_item_tags() {
             }],
         }))
         .unwrap();
+        // No explicit station_changed: installing the tags refreshed it.
+        assert!(game.station.as_ref().unwrap().result.is_none());
 
         let preview = |game: &mut Game<'_>, item: &str| {
             let mut book = ItemStack::new("minecraft:enchanted_book", 1);

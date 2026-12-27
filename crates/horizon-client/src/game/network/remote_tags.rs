@@ -99,6 +99,7 @@ impl Game<'_> {
         self.invalidate_tagged_shader_ids();
         self.refresh_infiniburn();
         self.install_remote_tags();
+        self.refresh_open_anvil();
     }
 
     /// Make the server's tags what native mods read, then tell them. Snapshot client
