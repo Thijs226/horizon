@@ -201,9 +201,10 @@ class FillFunctionsTests(unittest.TestCase):
 
     def test_a_failed_fetch_aborts_instead_of_clearing(self):
         p = self.candidate()
+        failed = subprocess.CompletedProcess([], 128, "", "fatal: no such ref")
         with mock.patch.object(ov, "present", return_value=set()), \
-                mock.patch.object(ov, "git", side_effect=RuntimeError("git fetch: no such ref")):
-            with self.assertRaises(RuntimeError):
+                mock.patch.object(ov.subprocess, "run", return_value=failed):
+            with self.assertRaisesRegex(RuntimeError, "^git fetch: "):
                 ov.fill_functions([p])
         self.assertEqual(p.funcs, {("x.py", "before")})
 
@@ -217,9 +218,10 @@ class FillFunctionsTests(unittest.TestCase):
 
     def test_a_failed_diff_aborts_instead_of_clearing(self):
         p = self.candidate()
+        failed = subprocess.CompletedProcess([], 128, "", "fatal: bad base")
         with mock.patch.object(ov, "present", return_value={p.head}), \
-                mock.patch.object(ov, "git", side_effect=RuntimeError("git diff: bad base")):
-            with self.assertRaises(RuntimeError):
+                mock.patch.object(ov.subprocess, "run", return_value=failed):
+            with self.assertRaisesRegex(RuntimeError, "^git diff: "):
                 ov.fill_functions([p], base="no-such-base")
         self.assertEqual(p.funcs, {("x.py", "before")})
 
