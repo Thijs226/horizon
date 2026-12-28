@@ -888,6 +888,13 @@ def merge_results(directory, base, revision, steps):
             print(f"pr_ready: {path} is no part's result: {error!r}", file=sys.stderr)
     for step in steps:
         found, part = results.get(step.name), part_of(step)
+        if part in duplicates and step.status in {None, "list", "pass"}:
+            # Before the planned-status guard below: a listed or already-passing Parity plan is only a
+            # placeholder for the part's verdict, so duplicate verdicts fail it; a skipped step stays skipped.
+            step.status = "fail"
+            step.machine = {"gpu_tests_skipped": False, "prepared_data": True}  # ran nowhere: the failure says it all
+            step.detail = f"duplicate results from the {part} part; neither counts"
+            continue
         if found and found["status"] not in {"pass", "fail"}:
             found = None  # no verdict: the part didn't run it
         # Parity is only listed where the vanilla data is missing, but a part may have had it. A part that left
@@ -906,8 +913,7 @@ def merge_results(directory, base, revision, steps):
         else:
             step.status = "fail"
             step.machine = {"gpu_tests_skipped": False, "prepared_data": True}  # ran nowhere: the failure says it all
-            step.detail = (f"duplicate results from the {part} part; neither counts" if part in duplicates else
-                           f"the checkout changed while the {part} part ran" if part in changed else
+            step.detail = (f"the checkout changed while the {part} part ran" if part in changed else
                            f"no result from the {part} part for this commit, base and selection")
     return max(seconds.values(), default=0)
 
