@@ -5,6 +5,7 @@ byte-recording socket stand-in exercise the actual Bot methods.
 """
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import hashlib
 import importlib
 import io
 import json
@@ -344,6 +345,102 @@ class SourcePublication(unittest.TestCase):
             self.assertEqual(jar.read_bytes(), b'old')
             datafix_worlds.download(jar, entry)
             self.assertEqual(jar.read_bytes(), b'abc')
+
+
+class Downloads(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(datafix_worlds, 'LOCAL', self.root))
+        self.calls = []
+
+    def urlopen(self, *bodies):
+        queue = list(bodies)
+
+        def fake(url, **kwargs):
+            self.calls.append((url, kwargs))
+            return queue.pop(0)
+        return mock.patch.object(datafix_worlds.urllib.request, 'urlopen', fake)
+
+    def runtime(self, files, *bodies):
+        data = json.dumps({'files': files}).encode()
+        pin = {'manifest_url': 'https://invalid.test/manifest.json',
+               'manifest_sha1': hashlib.sha1(data).hexdigest()}
+        home = self.root / 'java/runtime.partial'
+        with self.urlopen(io.BytesIO(data), *bodies):
+            datafix_worlds.install_runtime(pin, home)
+        return home
+
+    @staticmethod
+    def file_entry(body, **extra):
+        return {'type': 'file', 'downloads': {'raw': {
+            'url': 'https://invalid.test/file', 'size': len(body),
+            'sha1': hashlib.sha1(body).hexdigest()}}, **extra}
+
+    def test_oversize_download_is_refused_during_the_read_with_a_timeout(self):
+        class Tracking(io.BytesIO):
+            read_bytes = 0
+
+            def read(self, size=-1):
+                chunk = super().read(size)
+                self.read_bytes += len(chunk)
+                return chunk
+
+        jar = self.root / 'servers/1.14.4/server.jar'
+        jar.parent.mkdir(parents=True)
+        jar.write_bytes(b'old')
+        body = Tracking(b'x' * (1 << 20))
+        entry = {'url': 'https://invalid.test/jar', 'size': 3,
+                 'sha1': hashlib.sha1(b'abc').hexdigest()}
+        with self.urlopen(body), self.assertRaisesRegex(ValueError, 'exceeds 3 bytes'):
+            datafix_worlds.download(jar, entry)
+        self.assertEqual(self.calls, [('https://invalid.test/jar', {'timeout': datafix_worlds.DOWNLOAD_TIMEOUT})])
+        self.assertLess(body.read_bytes, 1 << 20)  # aborted mid-stream, not after a full read
+        self.assertEqual(jar.read_bytes(), b'old')
+        self.assertFalse(jar.with_name('server.jar.partial').exists())
+        # A stated size past the hard ceiling is refused before any fetch.
+        with self.assertRaisesRegex(ValueError, 'invalid download size'):
+            datafix_worlds.download(jar, {**entry, 'size': datafix_worlds.FILE_LIMIT + 1})
+        self.assertEqual(len(self.calls), 1)
+
+    def test_manifest_download_is_capped(self):
+        datafix_worlds.manifest.cache_clear()
+        self.addCleanup(datafix_worlds.manifest.cache_clear)
+        with mock.patch.object(datafix_worlds, 'MANIFEST_LIMIT', 8), \
+                self.urlopen(io.BytesIO(b'{"versions": []}')), \
+                self.assertRaisesRegex(ValueError, 'exceeds 8 bytes'):
+            datafix_worlds.manifest()
+        self.assertEqual(self.calls[0][1], {'timeout': datafix_worlds.DOWNLOAD_TIMEOUT})
+
+    def test_runtime_manifest_paths_and_links_are_confined(self):
+        escapes = [
+            {'../escape.txt': self.file_entry(b'hi')},
+            {'/tmp/escape.txt': self.file_entry(b'hi')},
+            {'a/../../escape.txt': self.file_entry(b'hi')},
+            {'evil': {'type': 'link', 'target': '/etc'}},
+            {'bin/evil': {'type': 'link', 'target': '../../etc'}},
+            # A good file sorting first must not be fetched before validation.
+            {'aaa.txt': self.file_entry(b'hi'), '../escape.txt': self.file_entry(b'hi')},
+        ]
+        for files in escapes:
+            with self.subTest(files=sorted(files)):
+                self.calls.clear()
+                with self.assertRaisesRegex(ValueError, 'escapes'):
+                    self.runtime(files, io.BytesIO(b'hi'))
+                self.assertEqual(len(self.calls), 1)  # the manifest only
+                self.assertFalse((self.root / 'java/escape.txt').exists())
+                self.assertFalse((self.root / 'escape.txt').exists())
+
+    def test_runtime_installs_files_and_inside_links(self):
+        home = self.runtime({
+            'bin': {'type': 'directory'},
+            'lib/java': self.file_entry(b'bin', executable=True),
+            'bin/java': {'type': 'link', 'target': '../lib/java'},
+        }, io.BytesIO(b'bin'))
+        self.assertEqual((home / 'lib/java').read_bytes(), b'bin')
+        self.assertTrue((home / 'lib/java').stat().st_mode & 0o111)
+        self.assertEqual((home / 'bin/java').resolve(), (home / 'lib/java').resolve())
+        self.assertTrue(all(kwargs == {'timeout': datafix_worlds.DOWNLOAD_TIMEOUT}
+                            for _, kwargs in self.calls))
 
 
 class Shards(unittest.TestCase):

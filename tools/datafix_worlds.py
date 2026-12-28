@@ -119,9 +119,57 @@ def publish(path, data):
     partial.replace(path)
 
 
+# Downloads come from URLs in Mojang's unpinned manifests, so every fetch is
+# streamed with a timeout and a size cap enforced while reading, never after
+# the whole body is in RAM. The timeout matches tools/lab.py's download.
+DOWNLOAD_TIMEOUT = 120
+# Version and runtime manifests are well under a megabyte; 16 MiB is headroom,
+# not a target.
+MANIFEST_LIMIT = 16 << 20
+# Hard ceiling for a single file (server jar, runtime file) when the manifest
+# gives no size, and the most a stated size may claim: the largest real file
+# (a server jar or rt.jar) is under 100 MiB.
+FILE_LIMIT = 512 << 20
+
+
+def _limit(entry):
+    """The byte cap for a manifest file entry: its stated size, bounded."""
+    size = entry.get('size')
+    if size is None:
+        return FILE_LIMIT
+    if isinstance(size, bool) or not isinstance(size, int) or not 0 <= size <= FILE_LIMIT:
+        raise ValueError(f'invalid download size: {size!r}')
+    return size
+
+
+def _fetch(url, limit, sink):
+    """Stream url to sink(chunk) in bounded chunks; return the body's sha1.
+
+    Raises ValueError as soon as more than limit bytes arrive, so an oversize
+    or endless body is refused during the read, not after it.
+    """
+    digest = hashlib.sha1()
+    total = 0
+    with urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT) as response:
+        while chunk := response.read(1 << 16):
+            total += len(chunk)
+            if total > limit:
+                raise ValueError(f'{url}: download exceeds {limit} bytes')
+            digest.update(chunk)
+            sink(chunk)
+    return digest.hexdigest()
+
+
+def _fetch_bytes(url, limit):
+    body = bytearray()
+    digest = _fetch(url, limit, body.extend)
+    return bytes(body), digest
+
+
 @cache
 def manifest():
-    return {entry['id']: entry for entry in json.load(urllib.request.urlopen(MANIFEST))['versions']}
+    data, _ = _fetch_bytes(MANIFEST, MANIFEST_LIMIT)
+    return {entry['id']: entry for entry in json.loads(data)['versions']}
 
 
 def download(path, entry):
@@ -129,10 +177,15 @@ def download(path, entry):
         if path.is_file() and lab.digest(path, 'sha1') == entry['sha1']:
             return
         path.parent.mkdir(parents=True, exist_ok=True)
-        data = urllib.request.urlopen(entry['url']).read()
-        if hashlib.sha1(data).hexdigest() != entry['sha1']:
-            sys.exit(f'{path}: checksum mismatch')
-        publish(path, data)
+        partial = path.with_name(path.name + '.partial')
+        try:
+            with partial.open('wb') as out:
+                digest = _fetch(entry['url'], _limit(entry), out.write)
+            if digest != entry['sha1']:
+                sys.exit(f'{path}: checksum mismatch')
+            partial.replace(path)
+        finally:
+            partial.unlink(missing_ok=True)
 
 
 def version_meta(version):
@@ -191,30 +244,63 @@ def java(version):
     return str(exe)
 
 
+def _confined(home, name):
+    """home/name, refusing absolute names and .. or symlink escapes from home."""
+    if not name:
+        raise ValueError(f'{name!r}: empty path in runtime manifest')
+    root = home.resolve()
+    target = (root / name).resolve()
+    if target != root and root not in target.parents:
+        raise ValueError(f'{name}: escapes the runtime directory {home}')
+    return target
+
+
 def install_runtime(pin, home):
-    data = urllib.request.urlopen(pin['manifest_url']).read()
-    if hashlib.sha1(data).hexdigest() != pin['manifest_sha1']:
+    data, digest = _fetch_bytes(pin['manifest_url'], MANIFEST_LIMIT)
+    if digest != pin['manifest_sha1']:
         sys.exit(f'{pin["manifest_url"]}: checksum mismatch')
     if home.exists():
         shutil.rmtree(home)
-    links, files = [], []
+    # Validate every name and link target before writing or downloading
+    # anything, so a hostile manifest cannot leave a half-installed escape.
+    # Links are created last and each target is checked against its own
+    # parent, so a chain of links cannot walk out of home either.
+    dirs, links, files = [], [], []
     for name, entry in sorted(json.loads(data)['files'].items()):
-        target = home / name
+        target = _confined(home, name)
         if entry['type'] == 'directory':
-            target.mkdir(parents=True, exist_ok=True)
+            dirs.append(target)
         elif entry['type'] == 'link':
+            if target == home.resolve():
+                raise ValueError(f'{name}: link over the runtime directory itself')
+            # A link target is read relative to the link's own directory.
+            dest = Path(entry['target'])
+            if not dest.is_absolute():
+                dest = target.parent / dest
+            root, dest = home.resolve(), dest.resolve()
+            if dest != root and root not in dest.parents:
+                raise ValueError(f'{name}: link target {entry["target"]!r} escapes the runtime directory {home}')
             links.append((target, entry['target']))
         else:
+            if target == home.resolve():
+                raise ValueError(f'{name}: file over the runtime directory itself')
             files.append((name, target, entry))
+    for target in dirs:
+        target.mkdir(parents=True, exist_ok=True)
 
     def fetch(file):
         name, target, entry = file
         raw = entry['downloads']['raw']
-        body = urllib.request.urlopen(raw['url']).read()
-        if hashlib.sha1(body).hexdigest() != raw['sha1']:
-            raise SystemExit(f'{name}: checksum mismatch')
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(body)
+        partial = target.with_name(target.name + '.partial')
+        try:
+            with partial.open('wb') as out:
+                digest = _fetch(raw['url'], _limit(raw), out.write)
+            if digest != raw['sha1']:
+                raise SystemExit(f'{name}: checksum mismatch')
+            partial.replace(target)
+        finally:
+            partial.unlink(missing_ok=True)
         if entry.get('executable'):
             target.chmod(0o755)
     with ThreadPoolExecutor(max_workers=16) as pool:  # hundreds of small files: minutes one after the other
