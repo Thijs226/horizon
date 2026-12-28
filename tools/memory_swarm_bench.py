@@ -183,8 +183,12 @@ def load_runs(results: Path):
         for key, values in hash_samples.items():
             distinct = sorted(set(values))
             hashes[key] = distinct[0] if len(distinct) == 1 else "|".join(distinct)
-        metrics["__maxrss_kib"] = float(rec.get("maxrss_kib", 0) or 0)
-        metrics["__wall_s"] = float(rec.get("wall_s", 0) or 0)
+        for field in ("maxrss_kib", "wall_s"):
+            value = rec.get(field)
+            if (type(value) not in (int, float)
+                    or not 0 <= value <= sys.float_info.max):
+                raise ValueError(f"{rec_path}: missing or invalid {field}")
+            metrics[f"__{field}"] = float(value)
         runs.append({**rec, "metrics": metrics, "hashes": hashes})
     runs.sort(key=lambda r: r["seq"])
     return runs
@@ -194,7 +198,11 @@ def compare(results: Path, higher_better=()):
     """Return (exit_code, any_win). Invalid/failed inputs return (2, False)
     -- the documented status -- rather than raising SystemExit(string),
     which would exit 1 and bypass callers' --require-win handling."""
-    runs = load_runs(results)
+    try:
+        runs = load_runs(results)
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 2, False
     if not runs:
         print(f"no run records under {results}", file=sys.stderr)
         return 2, False
