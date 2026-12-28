@@ -627,12 +627,10 @@ mod tests {
         std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
         write_private_preserving(&path, b"secret").unwrap();
         assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "untouched");
-        assert!(
-            !std::fs::symlink_metadata(&path)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
+        assert!(!std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "secret");
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
