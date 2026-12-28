@@ -24,12 +24,19 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           CLOSED_AT: ${{ github.event.pull_request.closed_at }}
         run: |
+          # Fail loudly if the lookup fails: without pipefail a failed `gh api` feeds empty input to jq,
+          # which succeeds, and the job would report success with this pull request's runs uncancelled.
+          set -euo pipefail
           # Cancel only runs belonging to this closed pull request and created at or before its close, so a
           # replacement pull request opened from the same fork branch after the close is never touched (the same
           # filter stale-prs.yml applies to the pull requests it closes). Its branch in its own repository names
           # its runs (another fork can have a branch of the same name).
           # The filter runs in real jq (installed on the runners, tools/ci/checks-runners.sh), not `gh --jq`:
           # gh's --jq takes only the program, so the --arg bindings stale-prs.yml passes it do not parse.
+          # Collect the ids in a file first, not a `done | sort | while` pipeline, so an api/jq failure in
+          # the loop cannot be masked by the later pipeline stages.
+          run_ids="$(mktemp)"
+          trap 'rm -f "$run_ids"' EXIT
           for status in queued in_progress waiting pending requested; do
             gh api --paginate -X GET "repos/$REPO/actions/runs" -f branch="$BRANCH" -f event=pull_request -f status="$status" \
               -f per_page=100 \
@@ -45,7 +52,9 @@ jobs:
                     end
                   )
                 | .id
-              '
-          done | sort -u | while read -r id; do
-            gh run cancel -R "$REPO" "$id" || true
+              ' >> "$run_ids"
           done
+          sort -u -o "$run_ids" "$run_ids"
+          while read -r id; do
+            gh run cancel -R "$REPO" "$id" || true
+          done < "$run_ids"
