@@ -280,6 +280,267 @@ class Reruns(unittest.TestCase):
                 self.assertEqual(len(reexec.missing(lines)), found)
                 self.assertEqual(reexec.missing(reexec.fix(list(lines))), [])
 
+    def test_a_binding_inside_an_argument_does_not_rebind_the_command(self):
+        for case, source, found in (
+            ("argument-local let after the selection", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", "n"]).env("X", { let c = "value"; c });
+                c.status();""", 1),
+            ("argument-local let before the selection in the chain", """
+                let mut c = Command::new(current_exe());
+                c.env("X", { let c = "value"; c }).args(["--exact", "n"]);
+                c.status();""", 1),
+            ("a flag added to an argument-local shadow does not count", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                c.env("X", { let c = make(); c.arg("--include-ignored"); "v" });
+                c.status();""", 1),
+            ("a closure parameter in an argument does not rebind it", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", "n"]).env("X", (|c| c)("value"));
+                c.status();""", 1),
+            ("selecting rerun with an argument-local let is left alone", """
+                let mut c = Command::new(current_exe());
+                c.args(["--include-ignored", "--exact", "n"]).env("X", { let c = "value"; c });
+                c.status();""", 0),
+        ):
+            with self.subTest(case=case):
+                lines = textwrap.dedent(source).split("\n")
+                self.assertEqual(len(reexec.missing(lines)), found)
+                self.assertEqual(reexec.missing(reexec.fix(list(lines))), [])
+
+    def test_a_ref_binding_borrows_the_command(self):
+        for case, source, found in (
+            ("ref mut, selection through the borrow, flag on the original", """
+                let mut c = Command::new(current_exe());
+                let ref mut child = c;
+                child.args(["--exact", "n"]);
+                c.arg("--include-ignored");
+                c.status();""", 0),
+            ("ref, selection through the borrow, flag on the original", """
+                let mut c = Command::new(current_exe());
+                let ref child = c;
+                child.args(["--exact", "n"]);
+                c.arg("--include-ignored");
+                c.status();""", 0),
+            ("ref mut, flag through the borrow, selection on the original", """
+                let mut c = Command::new(current_exe());
+                let ref mut child = c;
+                c.args(["--exact", n]);
+                child.arg("--include-ignored");
+                c.status();""", 0),
+            ("ref mut without the flag is still reported", """
+                let mut c = Command::new(current_exe());
+                let ref mut child = c;
+                child.args(["--exact", "n"]);
+                child.status();""", 1),
+        ):
+            with self.subTest(case=case):
+                lines = textwrap.dedent(source).split("\n")
+                self.assertEqual(len(reexec.missing(lines)), found)
+                self.assertEqual(reexec.missing(reexec.fix(list(lines))), [])
+
+    def test_a_conditional_move_or_reassignment_leaves_the_other_path(self):
+        for case, source, found in (
+            ("conditionally reassigned, then selected", """
+                let mut c = Command::new(current_exe());
+                if replace {
+                    c = make();
+                }
+                c.args(["--exact", "n"]);
+                c.status();""", 1),
+            ("conditionally reassigned, then selected with the flag", """
+                let mut c = Command::new(current_exe());
+                if replace { c = make(); }
+                c.args(["--include-ignored", "--exact", n]);
+                c.status();""", 0),
+            ("a flag only on the replacement in its branch does not count", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                if replace { c = make(); c.arg("--include-ignored"); }
+                c.status();""", 1),
+            ("moved in one branch, selected in the other", """
+                let mut c = Command::new(current_exe());
+                if consume_it {
+                    let child = c;
+                    consume(child);
+                } else {
+                    c.args(["--exact", "n"]);
+                    c.status();
+                }""", 1),
+            ("moved and run in one branch, flagged only in the other", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                if consume_it {
+                    let child = c;
+                    child.status();
+                } else {
+                    c.arg("--include-ignored");
+                    c.status();
+                }""", 1),
+            ("reassigned in a while body, then selected", """
+                let mut c = Command::new(current_exe());
+                while replace { c = make(); break; }
+                c.args(["--exact", n]);
+                c.status();""", 1),
+            ("reassigned in a match arm block, then selected", """
+                let mut c = Command::new(current_exe());
+                match x { Some(_) => { c = make(); } None => {} }
+                c.args(["--exact", n]);
+                c.status();""", 1),
+            ("reassigned in one match arm, selected in another", """
+                let mut c = Command::new(current_exe());
+                match x { Some(_) => c = make(), None => c.args(["--exact", n]) }
+                c.status();""", 1),
+            ("reassigned in an else branch, then selected", """
+                let mut c = Command::new(current_exe());
+                if replace { } else { c = make(); }
+                c.args(["--exact", n]);
+                c.status();""", 1),
+        ):
+            with self.subTest(case=case):
+                lines = textwrap.dedent(source).split("\n")
+                self.assertEqual(len(reexec.missing(lines)), found)
+                self.assertEqual(reexec.missing(reexec.fix(list(lines))), [])
+
+    def test_a_borrowed_pattern_binding_still_names_the_command(self):
+        for case, source, found in (
+            ("if let over a wrapped borrow, selected through the binding", """
+                let mut c = Command::new(current_exe());
+                if let Some(c) = Some(&mut c) {
+                    c.args(["--exact", "n"]);
+                    c.status();
+                }""", 1),
+            ("if let over a wrapped borrow, selected with the flag", """
+                let mut c = Command::new(current_exe());
+                if let Some(c) = Some(&mut c) {
+                    c.args(["--include-ignored", "--exact", n]);
+                    c.status();
+                }""", 0),
+            ("while let over a wrapped borrow", """
+                let mut c = Command::new(current_exe());
+                while let Some(c) = Some(&mut c) { c.args(["--exact", n]); c.status(); break; }""", 1),
+            ("if let over a wrapped move, selected through the new name", """
+                let mut c = Command::new(current_exe());
+                if let Some(child) = Some(c) { child.args(["--exact", n]); child.status(); }""", 1),
+            ("let-else over a wrapped borrow, flag on the original", """
+                let mut c = Command::new(current_exe());
+                let Some(child) = Some(&mut c) else { return };
+                child.args(["--exact", n]);
+                c.arg("--include-ignored");
+                child.status();""", 0),
+        ):
+            with self.subTest(case=case):
+                lines = textwrap.dedent(source).split("\n")
+                self.assertEqual(len(reexec.missing(lines)), found)
+                self.assertEqual(reexec.missing(reexec.fix(list(lines))), [])
+
+    def test_a_field_assignment_aliases_no_local(self):
+        for case, source, found in (
+            ("moved into a field, a flag on the local of that name does not count", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                holder.child = c;
+                child.arg("--include-ignored");
+                holder.child.status();""", 1),
+            ("moved into a field, a selection on the local of that name is not its", """
+                let mut c = Command::new(current_exe());
+                holder.child = c;
+                child.args(["--exact", n]);
+                child.status();""", 0),
+            ("read from a field, a flag on the local does not count", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                child = holder.c;
+                child.arg("--include-ignored");
+                c.status();""", 1),
+        ):
+            with self.subTest(case=case):
+                lines = textwrap.dedent(source).split("\n")
+                self.assertEqual(len(reexec.missing(lines)), found)
+                self.assertEqual(reexec.missing(reexec.fix(list(lines))), [])
+
+    def test_nested_shadowing_restores_the_outer_binding(self):
+        for case, source, found in (
+            ("a flag in the outer shadow after an inner shadow ends does not count", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                { let mut c = make(); { let mut c = other(); } c.arg("--include-ignored"); }
+                c.status();""", 1),
+            ("a block-local alias shadowed inside its block expires with the block", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                { let child = &mut c; { let child = make(); } }
+                child.arg("--include-ignored");
+                c.status();""", 1),
+            ("the alias counts again after the inner shadow ends", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                { let child = &mut c; { let child = make(); } child.arg("--include-ignored"); }
+                c.status();""", 0),
+            ("re-aliased inside a shadow, then shadowed again", """
+                let mut c = Command::new(current_exe());
+                let child = &mut c;
+                c.args(["--exact", n]);
+                { let c = make(); let c = child; { let c = other(); } c.arg("--include-ignored"); }
+                c.status();""", 0),
+        ):
+            with self.subTest(case=case):
+                lines = textwrap.dedent(source).split("\n")
+                self.assertEqual(len(reexec.missing(lines)), found)
+                self.assertEqual(reexec.missing(reexec.fix(list(lines))), [])
+
+    def test_a_match_arm_or_closure_parameter_shadows_the_command(self):
+        for case, source, found in (
+            ("a flag on a match-arm parameter does not count", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                match x { Some(c) => c.arg("--include-ignored"), None => {} }
+                c.status();""", 1),
+            ("a flag on a match-arm parameter in a block does not count", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                match x { Some(c) => { c.arg("--include-ignored"); } None => {} }
+                c.status();""", 1),
+            ("a flag on the command in an arm binding another name counts", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                match x { Some(d) => c.arg("--include-ignored"), None => {} }
+                c.status();""", 0),
+            ("a flag through an arm binding over a borrowed scrutinee counts", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                match &mut c { c => c.arg("--include-ignored"), _ => {} }
+                c.status();""", 0),
+            ("a selection through an arm binding over a moved scrutinee counts", """
+                let mut c = Command::new(current_exe());
+                match c { mut c => { c.args(["--exact", n]); c.status(); } }""", 1),
+            ("a flag on a closure parameter does not count", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                let f = |c: &mut Command| c.arg("--include-ignored");
+                c.status();""", 1),
+            ("a flag on a closure parameter in a block does not count", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                let f = |c| { c.arg("--include-ignored"); };
+                c.status();""", 1),
+            ("a flag on a closure parameter in either branch does not count", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                let f = |c| if x { c.arg("--include-ignored"); } else { c.arg("--include-ignored"); };
+                c.status();""", 1),
+            ("a flag on the command in a closure binding another name counts", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                let f = |d| c.arg("--include-ignored");
+                c.status();""", 0),
+        ):
+            with self.subTest(case=case):
+                lines = textwrap.dedent(source).split("\n")
+                self.assertEqual(len(reexec.missing(lines)), found)
+                self.assertEqual(reexec.missing(reexec.fix(list(lines))), [])
+
     def test_a_command_made_inside_an_argument_is_not_the_outer_one(self):
         nested = 'String::from_utf8(Command::new("pwd").arg({}).output().unwrap().stdout)'
         for flags, found in ((('"--include-ignored"', '"-P"'), 0), (('"-q"', '"--include-ignored"'), 1)):
