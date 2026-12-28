@@ -114,6 +114,12 @@ TABLE = "select 1 from sqlite_master where type = 'table' and name = 'hashes'"
 # rewrite that puts mtime back still moves ctime, which utime can't restore, on Linux and macOS, the systems the
 # shim runs on). Rows written before these columns existed hold none of them, so they never match: a miss.
 IDENTITY_COLUMNS = ("dev", "ino", "ctime")
+# Device and inode are unsigned, and on overlayfs an inode can pass 2**63 - 1, past SQLite's signed integers:
+# binding one raises OverflowError, which would fail the harness over an optional memo. They are stored offset by
+# 2**63, which maps every unsigned 64-bit value into the signed range losslessly (a text value in an integer
+# column would come back as a lossy real instead). Rows stored unoffset by an earlier shim then simply miss and
+# are replaced, as rows from before the columns do.
+IDENTITY_OFFSET = 1 << 63
 
 
 class Uncached(Exception):
@@ -220,31 +226,36 @@ class Hashes:
 
     def file(self, path):
         def identity(stat):
-            return (stat.st_size, stat.st_mtime_ns, stat.st_dev, stat.st_ino, stat.st_ctime_ns)
+            """The identity a hash is stored and matched under, or None when a value won't fit SQLite's signed
+            integers even offset (then the file is hashed uncached: a miss, never a failure)."""
+            values = (stat.st_size, stat.st_mtime_ns, stat.st_dev - IDENTITY_OFFSET,
+                      stat.st_ino - IDENTITY_OFFSET, stat.st_ctime_ns)
+            return values if all(-IDENTITY_OFFSET <= value < IDENTITY_OFFSET for value in values) else None
 
-        stat = os.stat(path)
-        if self.db is not None:
+        looked_up = identity(os.stat(path))
+        if self.db is not None and looked_up is not None:
             try:
                 row = self.db.execute("select size, mtime, dev, ino, ctime, sha from hashes where path = ?",
                                       (path,)).fetchone()
-                if row and row[:5] == identity(stat):
+                if row and row[:5] == looked_up:
                     return row[5]
             except sqlite3.Error:
                 self.close()
         with open(path, "rb") as stream:
+            # The identity recorded is the opened descriptor's, not a second stat of the path: the path may be
+            # relinked while hashing (and back), and the descriptor is bound to the bytes actually read.
+            opened = identity(os.fstat(stream.fileno()))
             sha = hashlib.file_digest(stream, "sha256").hexdigest()
-        # Recorded only if the file held still while it was hashed: a change meanwhile would leave this hash
-        # under an identity the bytes read never had. The hash itself is still returned, as the file's when read.
-        try:
-            held_still = identity(os.stat(path)) == identity(stat)
-        except OSError:
-            held_still = False
+            # Recorded only if the opened file held still while it was hashed: a change meanwhile would leave
+            # this hash under an identity the bytes read never had. The hash itself is still returned, as the
+            # file's when read.
+            held_still = opened is not None and identity(os.fstat(stream.fileno())) == opened
         if self.db is not None and held_still:
             try:
                 self.db.execute("insert or replace into hashes (path, size, mtime, dev, ino, ctime, sha) "
-                                "values (?, ?, ?, ?, ?, ?, ?)", (path, *identity(stat), sha))
+                                "values (?, ?, ?, ?, ?, ?, ?)", (path, *opened, sha))
                 self.db.commit()
-            except sqlite3.Error:
+            except (sqlite3.Error, OverflowError):
                 self.close()
         return sha
 
