@@ -1446,8 +1446,7 @@ mod tests {
         // Only the offered depths parse; anything else keeps the default.
         for bad in ["0", "0.75", "3", "-1", "deep", "NaN"] {
             assert_eq!(
-                Extras::parse(&format!("threeDSkinLayersDepth:{bad}\n"))
-                    .three_d_skin_layers_depth,
+                Extras::parse(&format!("threeDSkinLayersDepth:{bad}\n")).three_d_skin_layers_depth,
                 1.0,
                 "{bad}"
             );

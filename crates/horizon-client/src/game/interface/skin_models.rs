@@ -70,11 +70,27 @@ mod tests {
             models.insert((format!("skin{i}"), false, 1.0f32.to_bits()), part());
         }
         // Touch the first one so the second becomes the oldest.
-        assert!(models.get(&("skin0".to_owned(), false, 1.0f32.to_bits())).is_some());
+        assert!(
+            models
+                .get(&("skin0".to_owned(), false, 1.0f32.to_bits()))
+                .is_some()
+        );
         models.insert(("new".to_owned(), false, 1.0f32.to_bits()), part());
         assert_eq!(models.len(), SkinModels::CAP);
-        assert!(models.get(&("skin1".to_owned(), false, 1.0f32.to_bits())).is_none());
-        assert!(models.get(&("skin0".to_owned(), false, 1.0f32.to_bits())).is_some());
-        assert!(models.get(&("new".to_owned(), false, 1.0f32.to_bits())).is_some());
+        assert!(
+            models
+                .get(&("skin1".to_owned(), false, 1.0f32.to_bits()))
+                .is_none()
+        );
+        assert!(
+            models
+                .get(&("skin0".to_owned(), false, 1.0f32.to_bits()))
+                .is_some()
+        );
+        assert!(
+            models
+                .get(&("new".to_owned(), false, 1.0f32.to_bits()))
+                .is_some()
+        );
     }
 }
