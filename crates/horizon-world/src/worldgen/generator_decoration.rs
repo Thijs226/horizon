@@ -180,9 +180,9 @@ impl Decoration {
             return Ok(None);
         };
         let registry = data.registry();
-        let feature_tags = resources.placed_tag_definitions()?;
+        let placed_tags = resources.placed_tag_definitions()?;
         let catalog =
-            FeatureCatalog::from_resources(&resources.features, &resources.placed, &feature_tags)?;
+            FeatureCatalog::from_resources(&resources.features, &resources.placed, &placed_tags)?;
         let biomes = Arc::new(BiomePredicateBindings::new(
             &data
                 .biome_names()
@@ -220,9 +220,9 @@ impl Decoration {
                     )?,
                 )?;
         }
-        let tags = feature_tags
+        let tags = placed_tags
             .build(|name, _| resources.placed.contains_key(name).then(|| name.to_owned()))
-            .map_err(|e| resource(format!("feature tags: {e:?}")))?
+            .map_err(|e| resource(format!("placed feature tags: {e:?}")))?
             .tags;
         let mut ids = BTreeMap::<String, FeatureIdentity>::new();
         let mut names = Vec::new();

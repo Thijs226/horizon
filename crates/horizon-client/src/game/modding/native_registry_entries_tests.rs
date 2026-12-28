@@ -478,7 +478,7 @@ fn generic_worldgen_entries_use_published_decoded_owner_without_terrain_locator(
             "registry_entry_test:rejected",
             r#"{"type":"registry_entry_test:unknown","config":{}}"#.into(),
         );
-        // FeatureCatalog also uses this tag bundle for placed-holder expansion.
+        // Each feature registry has its own tag bundle.
         overrides.set(
             "placed_features",
             "registry_entry_test:accepted",
@@ -501,6 +501,11 @@ fn generic_worldgen_entries_use_published_decoded_owner_without_terrain_locator(
         );
         overrides.set(
             "feature_tags",
+            "registry_entry_test:accepted",
+            r#"{"values":["registry_entry_test:accepted"]}"#.into(),
+        );
+        overrides.set(
+            "placed_feature_tags",
             "registry_entry_test:accepted",
             r#"{"values":["registry_entry_test:accepted"]}"#.into(),
         );

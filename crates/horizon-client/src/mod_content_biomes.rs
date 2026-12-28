@@ -500,14 +500,14 @@ impl<'a> Registries<'a> {
         biome_ids: &'a BTreeSet<String>,
         biome_tags: &'a BTreeMap<String, String>,
         placed: &'a BTreeSet<String>,
-        feature_tags: &'a BTreeMap<String, String>,
+        placed_feature_tags: &'a BTreeMap<String, String>,
         entities: (&'a BTreeSet<String>, &'a BTreeMap<String, String>),
         carvers: (&'a BTreeSet<String>, &'a BTreeMap<String, String>),
     ) -> Self {
         let registry = |what, ids, tags| Registry { what, ids, tags };
         Self {
             biome: registry("biome", biome_ids, biome_tags),
-            feature: registry("placed feature", placed, feature_tags),
+            feature: registry("placed feature", placed, placed_feature_tags),
             entity: registry("entity type", entities.0, entities.1),
             carver: registry("carver", carvers.0, carvers.1),
         }
@@ -1391,6 +1391,7 @@ pub(super) fn saved_bytes(
         && packs.tags("biome_tags").next().is_none()
         && packs.entries("carvers").next().is_none()
         && packs.tags("carver_tags").next().is_none()
+        && packs.tags("placed_feature_tags").next().is_none()
     {
         return None;
     }

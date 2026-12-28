@@ -909,3 +909,46 @@ fn biome_selector_add_spawns_applies_once() {
     );
     fs::remove_dir_all(&scratch).unwrap();
 }
+
+/// A modifier may name a placed feature tag the mod itself gives: it resolves to the mod's
+/// placed features, and the tag joins the worldgen loader's placed feature tag bundle.
+#[test]
+fn biome_modifier_features_may_name_a_mods_placed_feature_tag() {
+    let base = biome_base("biome-modifier-placed-tag");
+    let scratch = base.parent().unwrap().to_owned();
+    let files = [
+        ("horizon-mod.toml", manifest("zinc", "")),
+        (
+            "data/zinc/worldgen/feature/ore_zinc.json",
+            r#"{"type":"minecraft:ore","config":{}}"#.to_owned(),
+        ),
+        (
+            "data/zinc/worldgen/placed_feature/ore_zinc.json",
+            r#"{"feature":"zinc:ore_zinc","placement":[]}"#.to_owned(),
+        ),
+        (
+            "data/zinc/tags/worldgen/placed_feature/ores.json",
+            r#"{"values":["zinc:ore_zinc"]}"#.to_owned(),
+        ),
+        (
+            "data/zinc/neoforge/biome_modifier/ores.json",
+            r##"{"type":"neoforge:add_features","biomes":"minecraft:plains",
+                "features":"#zinc:ores","step":"underground_ores"}"##
+                .to_owned(),
+        ),
+    ];
+    let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (*a, b.as_str())).collect();
+    let m = folder_mod(&scratch.join("zinc"), &files);
+    let out = scratch.join("out");
+    build_fixture(&base, Path::new(""), &[m], &out).unwrap();
+    assert_eq!(
+        biome_features(&out)["minecraft:plains"][6],
+        serde_json::json!(["minecraft:ore_coal", "zinc:ore_zinc"])
+    );
+    let tags: BTreeMap<String, String> =
+        serde_json::from_slice(&fs::read(out.join("worldgen/placed_feature_tags.json")).unwrap())
+            .unwrap();
+    let ores: serde_json::Value = serde_json::from_str(&tags["zinc:ores"]).unwrap();
+    assert_eq!(ores["values"], serde_json::json!(["zinc:ore_zinc"]));
+    fs::remove_dir_all(&scratch).unwrap();
+}

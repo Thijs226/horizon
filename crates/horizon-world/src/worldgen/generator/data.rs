@@ -9,6 +9,10 @@ pub(in crate::worldgen) struct FeatureResources {
     /// Data pack tag files (`tags/worldgen/feature`) layered over `feature_tags` in pack order.
     /// They tag configured features only: placed features have a registry, and tags, of their own.
     pub(in crate::worldgen) feature_tag_layers: Vec<(String, String, String)>,
+    pub(in crate::worldgen) placed_feature_tags: BTreeMap<String, String>,
+    /// Data pack tag files (`tags/worldgen/placed_feature`) layered over `placed_feature_tags`
+    /// in pack order. Biome generation steps name these tags.
+    pub(in crate::worldgen) placed_feature_tag_layers: Vec<(String, String, String)>,
     pub(in crate::worldgen) fluid_tags: BTreeMap<String, Vec<String>>,
     pub(in crate::worldgen) state_providers: BTreeMap<String, String>,
     /// Block properties, support, collision and survival for placement checks.
@@ -16,29 +20,36 @@ pub(in crate::worldgen) struct FeatureResources {
 }
 
 impl FeatureResources {
-    /// The tags placed features are looked up in: the prepared `feature_tags`, without the data
-    /// packs' configured feature tags.
+    /// The prepared tags of one registry with its data pack tag files layered over them in
+    /// pack order.
+    fn tag_definitions(
+        prepared: &BTreeMap<String, String>,
+        layers: &[(String, String, String)],
+    ) -> Result<TagDefinitions, DecodeError> {
+        let mut definitions = TagDefinitions::default();
+        for (name, json) in prepared {
+            definitions.apply_json(name, "vanilla", json)?;
+        }
+        for (name, pack, json) in layers {
+            // A file that does not decode still leaves its tag there, empty, for the tags naming
+            // it, as in `build_tags`; the load has already warned about it.
+            let _ = definitions.apply_json(name, pack, json);
+        }
+        Ok(definitions)
+    }
+    /// The placed feature tags biome steps name: the prepared `placed_feature_tags` with data
+    /// pack `tags/worldgen/placed_feature` layers applied in pack order.
     pub(in crate::worldgen) fn placed_tag_definitions(
         &self,
     ) -> Result<TagDefinitions, DecodeError> {
-        let mut definitions = TagDefinitions::default();
-        for (name, json) in &self.feature_tags {
-            definitions.apply_json(name, "vanilla", json)?;
-        }
-        Ok(definitions)
+        Self::tag_definitions(&self.placed_feature_tags, &self.placed_feature_tag_layers)
     }
     /// The configured feature tags: the prepared `feature_tags` with data pack
     /// `tags/worldgen/feature` layers applied in pack order.
     pub(in crate::worldgen) fn feature_tag_definitions(
         &self,
     ) -> Result<TagDefinitions, DecodeError> {
-        let mut definitions = self.placed_tag_definitions()?;
-        for (name, pack, json) in &self.feature_tag_layers {
-            // A file that does not decode still leaves its tag there, empty, for the tags naming
-            // it, as in `build_tags`; the load has already warned about it.
-            let _ = definitions.apply_json(name, pack, json);
-        }
-        Ok(definitions)
+        Self::tag_definitions(&self.feature_tags, &self.feature_tag_layers)
     }
 }
 
@@ -211,6 +222,32 @@ fn read_optional_bundle(
         Ok(None)
     }
 }
+/// A prepared tag bundle, empty where the prepared resources have none (an older preparation,
+/// or a registry vanilla gives no tags): the packs' entries and hiding still apply.
+fn read_tag_bundle(
+    dir: &Path,
+    overrides: &WorldgenOverrides,
+    name: &str,
+) -> Result<Bundle, GeneratorError> {
+    Ok(read_optional_bundle(dir, overrides, name)?
+        .unwrap_or_else(|| overrides.apply(name, BTreeMap::new())))
+}
+/// The data packs' tag files for the tag bundle `name`, in pack order, warning about each
+/// that does not decode.
+fn tag_layers(
+    overrides: &WorldgenOverrides,
+    name: &str,
+    warnings: &mut Vec<String>,
+) -> Vec<(String, String, String)> {
+    let mut layers = Vec::new();
+    for (id, pack, json) in overrides.tags(name) {
+        if let Err(e) = TagDefinitions::default().apply_json(id, pack, json) {
+            warnings.push(format!("{name}: pack {pack} tag {id} skipped: {e}"));
+        }
+        layers.push((id.to_owned(), pack.to_owned(), json.to_owned()));
+    }
+    layers
+}
 /// The biome JSON's `carvers` field as a slice of the original text, so
 /// decoding a biome's carvers need not build a value tree for the rest of
 /// the biome (its climate fields are already read separately). A missing
@@ -293,7 +330,7 @@ impl GeneratorData {
     /// per registry state. Multi-noise tables come from `presets.json`
     /// (quantized) or `biome_parameters/<name>.json` data-generator reports.
     /// Optional decoration inputs: `features`, `placed_features`,
-    /// `feature_tags`, `fluid_tags`, `state_providers` and the Java-exported
+    /// `feature_tags`, `placed_feature_tags`, `fluid_tags`, `state_providers` and the Java-exported
     /// block behavior files in `blocks/` (see `generator_blocks`). Integer block properties are derived from
     /// the registry: properties whose every value is a decimal integer.
     pub fn load(dir: &Path, registry: &'static BlockRegistry) -> Result<Arc<Self>, GeneratorError> {
@@ -484,26 +521,22 @@ impl GeneratorData {
             read_optional_bundle(dir, ov, "features")?,
             read_optional_bundle(dir, ov, "placed_features")?,
         ) {
-            (Some(features), Some(placed)) => {
-                let mut feature_tag_layers = Vec::new();
-                for (id, pack, json) in ov.tags("feature_tags") {
-                    if let Err(e) = TagDefinitions::default().apply_json(id, pack, json) {
-                        warnings.push(format!("feature_tags: pack {pack} tag {id} skipped: {e}"));
-                    }
-                    feature_tag_layers.push((id.to_owned(), pack.to_owned(), json.to_owned()));
-                }
-                Some(FeatureResources {
-                    features,
-                    placed,
-                    feature_tags: read_optional_bundle(dir, ov, "feature_tags")?
-                        .unwrap_or_default(),
-                    feature_tag_layers,
-                    blocks: joined(blocks)?,
-                    fluid_tags,
-                    state_providers: read_optional_bundle(dir, ov, "state_providers")?
-                        .unwrap_or_default(),
-                })
-            }
+            (Some(features), Some(placed)) => Some(FeatureResources {
+                features,
+                placed,
+                feature_tags: read_tag_bundle(dir, ov, overrides::FEATURE_TAGS)?,
+                feature_tag_layers: tag_layers(ov, overrides::FEATURE_TAGS, &mut warnings),
+                placed_feature_tags: read_tag_bundle(dir, ov, overrides::PLACED_FEATURE_TAGS)?,
+                placed_feature_tag_layers: tag_layers(
+                    ov,
+                    overrides::PLACED_FEATURE_TAGS,
+                    &mut warnings,
+                ),
+                blocks: joined(blocks)?,
+                fluid_tags,
+                state_providers: read_optional_bundle(dir, ov, "state_providers")?
+                    .unwrap_or_default(),
+            }),
             _ => None,
         };
         let structures = joined(structures)?;
@@ -795,10 +828,13 @@ impl GeneratorData {
             .map(|(name, _)| name.as_str())
             .collect();
         let freezes = |name: &str| id(name).is_some_and(|name| placed.contains(name.as_str()));
-        // An unreadable tag stops the decoration with its own error.
+        // An unreadable tag stops the decoration with its own error; here it is just left out.
         let mut tags = TagDefinitions::default();
-        for (name, json) in &resources.feature_tags {
+        for (name, json) in &resources.placed_feature_tags {
             let _ = tags.apply_json(name, "vanilla", json);
+        }
+        for (name, pack, json) in &resources.placed_feature_tag_layers {
+            let _ = tags.apply_json(name, pack, json);
         }
         let tags = tags
             .build(|name, _| resources.placed.contains_key(name).then(|| name.to_owned()))

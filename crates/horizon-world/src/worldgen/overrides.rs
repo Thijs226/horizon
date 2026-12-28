@@ -45,9 +45,12 @@ pub const MOD_TERRAIN: [&str; 5] = [
     "block_tags",
 ];
 
-/// The prepared bundle of `tags/worldgen/feature`. A pack's filter hides the game's own tags in it
-/// too, as `FallbackResourceManager.listResourceStacks` leaves out the filtered lower layers.
+/// The prepared bundles of `tags/worldgen/feature` and `tags/worldgen/placed_feature`: the
+/// configured and placed feature registries' tags, which are separate. A pack's filter hides
+/// the game's own tags in them too, as `FallbackResourceManager.listResourceStacks` leaves out
+/// the filtered lower layers.
 pub const FEATURE_TAGS: &str = "feature_tags";
+pub const PLACED_FEATURE_TAGS: &str = "placed_feature_tags";
 
 /// The content root's file for what the content mods give `bundle`, one of
 /// those no prepared bundle holds (`DIMENSIONS`, `DIMENSION_TYPES`,
@@ -87,12 +90,13 @@ const KINDS: [(&str, &str); 19] = [
     (WORLD_PRESET_FOLDER, WORLD_PRESETS),
 ];
 /// Tag folders the chunk generator reads, and the tag bundle each joins.
-const TAG_KINDS: [(&str, &str); 7] = [
+const TAG_KINDS: [(&str, &str); 8] = [
     ("tags/block", "block_tags"),
     ("tags/fluid", "fluid_tags"),
     ("tags/worldgen/biome", "biome_tags"),
     ("tags/worldgen/carver", "carver_tags"),
     ("tags/worldgen/feature", FEATURE_TAGS),
+    ("tags/worldgen/placed_feature", PLACED_FEATURE_TAGS),
     ("tags/worldgen/world_preset", WORLD_PRESET_TAGS),
     (
         "tags/worldgen/flat_level_generator_preset",
@@ -363,7 +367,7 @@ impl WorldgenOverrides {
     }
     /// Hides what `filter` blocks of the terrain content mods added to the
     /// prepared `bundle` (one of `MOD_TERRAIN`), whose entries are `ids`. Of
-    /// `FEATURE_TAGS` it hides the game's own entries too.
+    /// the feature tag bundles it hides the game's own entries too.
     pub fn hide_mod_terrain<'a>(
         &mut self,
         filter: &crate::pack_filter::PackFilter,
@@ -376,7 +380,8 @@ impl WorldgenOverrides {
         };
         let hidden: Vec<String> = ids
             .filter(|id| {
-                (bundle == FEATURE_TAGS || !id.starts_with("minecraft:"))
+                (matches!(bundle, FEATURE_TAGS | PLACED_FEATURE_TAGS)
+                    || !id.starts_with("minecraft:"))
                     && filter.hides_resource(kind, id, ".json")
             })
             .cloned()
@@ -1445,6 +1450,44 @@ mod level_facts_tests {
                 r#"{"replace":false,"values":["demo:wildflower"]}"#,
             )]
         );
+    }
+
+    #[test]
+    fn placed_feature_tags_are_loaded_and_filtered_from_data_packs() {
+        let mut o = WorldgenOverrides::default();
+        assert_eq!(
+            o.add_file(
+                "file/a",
+                "data/pack/tags/worldgen/placed_feature/frosts.json",
+                || Some(r#"{"values":["pack:frost"]}"#.into()),
+            ),
+            PackFile::Read
+        );
+        assert_eq!(
+            o.add_file(
+                "file/a",
+                "data/demo/tags/worldgen/placed_feature/hidden.json",
+                || Some(r#"{"values":["demo:frost"]}"#.into()),
+            ),
+            PackFile::Read
+        );
+        let filter = crate::pack_filter::PackFilter::from_meta(
+            "file/b",
+            &serde_json::json!({
+                "filter": {
+                    "block": [
+                        {"namespace": "^demo$", "path": "^tags/worldgen/placed_feature/hidden\\.json$"}
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+        o.hide_lower(&filter);
+        assert_eq!(
+            o.tags(PLACED_FEATURE_TAGS).collect::<Vec<_>>(),
+            [("pack:frosts", "file/a", r#"{"values":["pack:frost"]}"#)]
+        );
+        assert_eq!(o.tags(FEATURE_TAGS).count(), 0);
     }
 }
 

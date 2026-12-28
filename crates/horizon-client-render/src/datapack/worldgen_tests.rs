@@ -332,9 +332,10 @@ fn a_world_pack_filter_hides_a_shared_block_tag_from_the_generator() {
     );
 }
 
-/// A pack's filter hides the game's own feature tag, and the pack's own file for it stays.
+/// A pack's filter hides the game's own feature tags, configured and placed, and the pack's
+/// own files for them stay.
 #[test]
-fn a_world_pack_filter_hides_a_prepared_feature_tag() {
+fn a_world_pack_filter_hides_prepared_feature_tags() {
     let scratch = tempfile::tempdir().unwrap();
     let root = scratch.path().join("root");
     write(
@@ -342,16 +343,26 @@ fn a_world_pack_filter_hides_a_prepared_feature_tag() {
         "worldgen/feature_tags.json",
         r#"{"minecraft:can_spawn_from_bone_meal":"{}","minecraft:kept":"{}"}"#,
     );
+    write(
+        &root,
+        "worldgen/placed_feature_tags.json",
+        r#"{"minecraft:cold":"{}","minecraft:kept":"{}"}"#,
+    );
     let pack = scratch.path().join("pack");
     write(
         &pack,
         "pack.mcmeta",
-        r#"{"pack":{"description":"","min_format":107,"max_format":107},"filter":{"block":[{"namespace":"minecraft","path":"tags/worldgen/feature/can_spawn_from_bone_meal\\.json"}]}}"#,
+        r#"{"pack":{"description":"","min_format":107,"max_format":107},"filter":{"block":[{"namespace":"minecraft","path":"tags/worldgen/feature/can_spawn_from_bone_meal\\.json"},{"namespace":"minecraft","path":"tags/worldgen/placed_feature/cold\\.json"}]}}"#,
     );
     write(
         &pack,
         "data/minecraft/tags/worldgen/feature/can_spawn_from_bone_meal.json",
         r#"{"values":["pack:flower"]}"#,
+    );
+    write(
+        &pack,
+        "data/minecraft/tags/worldgen/placed_feature/cold.json",
+        r#"{"values":["pack:frost"]}"#,
     );
     let pack = DataPack::from_source("file/pack".into(), ResourceSource::directory(pack));
     let (o, _) = worldgen_overrides_in(&root, &[&pack], |_| true);
@@ -367,6 +378,20 @@ fn a_world_pack_filter_hides_a_prepared_feature_tag() {
             "minecraft:can_spawn_from_bone_meal",
             "file/pack",
             r#"{"values":["pack:flower"]}"#
+        )]
+    );
+    let bundle = std::fs::read(root.join("worldgen/placed_feature_tags.json")).unwrap();
+    let left = o.apply(
+        overrides::PLACED_FEATURE_TAGS,
+        serde_json::from_slice(&bundle).unwrap(),
+    );
+    assert_eq!(left.keys().collect::<Vec<_>>(), ["minecraft:kept"]);
+    assert_eq!(
+        o.tags(overrides::PLACED_FEATURE_TAGS).collect::<Vec<_>>(),
+        [(
+            "minecraft:cold",
+            "file/pack",
+            r#"{"values":["pack:frost"]}"#
         )]
     );
 }

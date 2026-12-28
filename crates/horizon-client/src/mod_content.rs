@@ -3541,7 +3541,7 @@ fn apply_additions(doc: &mut J, additions: &mut [Addition]) -> Result<()> {
 
 /// The worldgen loader's bundles of biomes and of placed feature tags.
 const BIOMES: &str = "worldgen/biomes.json";
-const FEATURE_TAGS: &str = "worldgen/feature_tags.json";
+const PLACED_FEATURE_TAGS: &str = "worldgen/placed_feature_tags.json";
 const PLACED_FEATURES: &str = "worldgen/placed_features.json";
 const CARVERS: &str = "worldgen/carvers.json";
 
@@ -3584,7 +3584,15 @@ fn place_in_biomes(
     };
     let biome_tags = bundle(biome_tags, BIOME_TAGS)?;
     let placed: BTreeSet<String> = bundle(placed, PLACED_FEATURES)?.into_keys().collect();
-    let feature_tags = bundle(None, FEATURE_TAGS)?;
+    // The placed feature tags a modifier's feature selector names: the prepared bundle with
+    // the mods' own tag files over it (their merged files already carry vanilla's entries).
+    let mut placed_feature_tags = bundle(None, PLACED_FEATURE_TAGS)?;
+    placed_feature_tags.extend(modifier_tags(
+        base,
+        overlay,
+        tags,
+        "worldgen/placed_feature",
+    )?);
     let (entity_categories, entity_tags) = modifier_entities(base, overlay, tags)?;
     // The carvers bundle with the mods' own carvers, written before this
     // (`WORLDGEN_BUNDLES`), so a modifier may add one of them.
@@ -3599,7 +3607,7 @@ fn place_in_biomes(
         enabled_mods,
         modifiers: modifiers.iter().map(|m| m.source.clone()).collect(),
         unmodified: BTreeMap::new(),
-        feature_tags,
+        placed_feature_tags,
         entity_categories,
         entity_tags,
     };
@@ -3696,7 +3704,12 @@ struct SavedModifiers {
     modifiers: Vec<[String; 3]>,
     /// The biomes the modifiers changed, as they were before.
     unmodified: BTreeMap<String, String>,
-    feature_tags: BTreeMap<String, String>,
+    /// The placed feature tags, as the root's mods left them. Roots saved before the placed
+    /// and configured tags were told apart saved the configured bundle as `feature_tags`
+    /// instead; that is not this, so it is left unread and such a root starts with none
+    /// until it is rebuilt.
+    #[serde(default)]
+    placed_feature_tags: BTreeMap<String, String>,
     entity_categories: BTreeMap<String, String>,
     entity_tags: BTreeMap<String, String>,
     #[serde(default)]
@@ -3723,7 +3736,7 @@ impl SavedModifiers {
             &biome_ids,
             biome_tags,
             placed,
-            &self.feature_tags,
+            &self.placed_feature_tags,
             (&entity_ids, &self.entity_tags),
             (&self.carver_ids, &self.carver_tags),
         );
@@ -3815,6 +3828,35 @@ pub fn biome_modifiers_over_packs(
         .apply("placed_features", read(PLACED_FEATURES)?)
         .into_keys()
         .collect();
+    // Pack placed feature tag files after the root's, as the worldgen loader merges them, so a
+    // modifier naming one resolves what the packs made of it.
+    for (id, pack, json) in packs.tags("placed_feature_tags") {
+        let tag: J = match serde_json::from_str(json) {
+            Ok(tag) => tag,
+            Err(e) => {
+                warnings.push(format!("{pack}: tag {id}: {e}"));
+                continue;
+            }
+        };
+        let (values, remove) = (tag_list(&tag, "values"), tag_list(&tag, "remove"));
+        let replaced = matches!(tag.get("replace"), Some(J::Bool(true)));
+        let old = if replaced {
+            None
+        } else {
+            saved.placed_feature_tags.get(id).map(String::as_str)
+        };
+        let layers = [load_conditions::TagLayers { values, remove }];
+        let merged = merge_tag(
+            old,
+            &layers,
+            replaced,
+            id,
+            &horizon_world::conditions::LoadConditions::new(
+                saved.enabled_mods.iter().map(String::as_str),
+            ),
+        )?;
+        saved.placed_feature_tags.insert(id.to_owned(), merged);
+    }
     carver_registry::refresh(&mut saved, packs)?;
     saved.apply(&mut doc, &modifiers, &biome_tags, &placed, &mut warnings)?;
     for warning in warnings {

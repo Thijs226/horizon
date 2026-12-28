@@ -522,6 +522,39 @@ pub fn build_with_conditions(
         overlay.write(BIOME_TAGS, &serde_json::to_vec(&doc)?)?;
         biome_tag_doc = Some(doc);
     }
+    // Placed feature tags likewise; vanilla may give the registry none, so the bundle may
+    // not be in the base yet.
+    let placed_feature_tags: Vec<(String, &TagMerge)> = tags
+        .iter()
+        .filter_map(|(file, merge)| {
+            let (ns, path) = file
+                .strip_prefix("data/")?
+                .split_once("/tags/worldgen/placed_feature/")?;
+            Some((format!("{ns}:{}", path.strip_suffix(".json")?), merge))
+        })
+        .collect();
+    if !placed_feature_tags.is_empty() {
+        let mut doc = if base.join(PLACED_FEATURE_TAGS).exists() {
+            read_json(&base.join(PLACED_FEATURE_TAGS))?
+        } else {
+            J::Obj(Vec::new())
+        };
+        for (id, merge) in placed_feature_tags {
+            let text = match doc.get(&id) {
+                Some(J::Str(t)) if !merge.replaced => Some(t.clone()),
+                _ => None,
+            };
+            let merged = merge_tag(
+                text.as_deref(),
+                &merge.layers(),
+                merge.replaced,
+                PLACED_FEATURE_TAGS,
+                conditions,
+            )?;
+            doc.set(&id, J::Str(merged));
+        }
+        overlay.write(PLACED_FEATURE_TAGS, &serde_json::to_vec(&doc)?)?;
+    }
     // Structures and the pools, sets, processors and features they use, then
     // what mods add to sets, pools and lists, by priority, then in mod and
     // file order.

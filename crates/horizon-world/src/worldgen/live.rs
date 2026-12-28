@@ -176,7 +176,7 @@ impl LiveFeatures {
             .collect();
         let placed_tags = placed_tags
             .build(|name, _| resources.placed.contains_key(name).then(|| name.to_owned()))
-            .map_err(|e| resource(format!("feature tags: {e:?}")))?
+            .map_err(|e| resource(format!("placed feature tags: {e:?}")))?
             .tags;
         let mut bone_meal = Vec::with_capacity(data.biome_names().len());
         for i in 0..data.biome_names().len() {

@@ -8021,7 +8021,7 @@ mod tests {
                 r#"{"feature": {"type": "freeze_top_layer"}, "placement": []}"#.into(),
             );
             resources
-                .feature_tags
+                .placed_feature_tags
                 .insert("pack:cold".into(), r#"{"values": ["pack:frost"]}"#.into());
             let generator = fixture.overworld().unwrap();
             let mut worker = generator.worker();
@@ -8100,6 +8100,60 @@ mod tests {
                 .contains("unknown feature tag #pack:frosts"),
             "{error}"
         );
+    }
+
+    /// A pack's `tags/worldgen/placed_feature` file tags placed features: a biome step naming
+    /// it decorates, freezes and bone-meals through it, and the configured feature of the same
+    /// id is not in the tag.
+    #[test]
+    fn a_packs_placed_feature_tag_satisfies_a_biome_step() {
+        let mut fixture = build_synthetic_reuse_data();
+        let (plains, resources) =
+            fixture.set_features("minecraft:plains", serde_json::json!(["#pack:frosts"]));
+        resources.features.insert(
+            "pack:frost".into(),
+            r#"{"type":"minecraft:freeze_top_layer"}"#.into(),
+        );
+        resources.placed.insert(
+            "pack:frost".into(),
+            r#"{"feature":"pack:frost","placement":[]}"#.into(),
+        );
+        resources.placed_feature_tag_layers.push((
+            "pack:frosts".into(),
+            "file/pack".into(),
+            r#"{"values":["pack:frost"]}"#.into(),
+        ));
+        resources.feature_tag_layers.push((
+            "minecraft:can_spawn_from_bone_meal".into(),
+            "file/pack".into(),
+            r#"{"values":["pack:frost"]}"#.into(),
+        ));
+
+        let live = fixture.live_features();
+        let (feature, placed) = (
+            "minecraft:worldgen/feature",
+            "minecraft:worldgen/placed_feature",
+        );
+        for (registry, tagged) in [(feature, false), (placed, true)] {
+            assert_eq!(live.registry_contains(registry, "pack:frost"), Some(true));
+            assert_eq!(
+                live.registry_tag_contains(registry, "pack:frost", "pack:frosts"),
+                Some(tagged),
+                "{registry}"
+            );
+        }
+        assert_eq!(
+            live.registry_tag_members(placed, "pack:frosts"),
+            Some(&["pack:frost".to_owned()][..])
+        );
+        assert_eq!(live.registry_tag_members(feature, "pack:frosts"), None);
+        assert_eq!(live.bone_meal_features(plains), &["pack:frost"]);
+        drop(live);
+
+        assert!(fixture.data.freezes_top(plains));
+        fixture
+            .overworld()
+            .expect("the biome step names the pack's placed feature tag");
     }
 
     #[test]

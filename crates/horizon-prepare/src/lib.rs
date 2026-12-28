@@ -1470,7 +1470,7 @@ fn json_files(directory: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
-const WORLDGEN_BUNDLES: [(&str, &str); 19] = [
+const WORLDGEN_BUNDLES: [(&str, &str); 20] = [
     ("noises", "worldgen/noise"),
     ("densities", "worldgen/density_function"),
     ("rules", "worldgen/material_rule"),
@@ -1484,6 +1484,7 @@ const WORLDGEN_BUNDLES: [(&str, &str); 19] = [
     ("state_providers", "worldgen/block_state_provider"),
     ("biome_tags", "tags/worldgen/biome"),
     ("feature_tags", "tags/worldgen/feature"),
+    ("placed_feature_tags", "tags/worldgen/placed_feature"),
     ("block_tags", "tags/block"),
     ("fluid_tags", "tags/fluid"),
     ("processor_lists", "worldgen/processor_list"),
@@ -1540,7 +1541,10 @@ pub(crate) fn write_worldgen_bundles(
     pool::map(&WORLDGEN_BUNDLES, |(name, path)| {
         let prefix = format!("data/minecraft/{path}/");
         let resources = json_resources(&mut server.clone(), &prefix)?;
-        if resources.as_object().is_none_or(<[_]>::is_empty)
+        // Vanilla may give the placed feature registry no tags of its own; the bundle is
+        // still written, empty, for the packs' and mods' to join.
+        let empty_ok = *name == "placed_feature_tags";
+        if (resources.as_object().is_none_or(<[_]>::is_empty) && !empty_ok)
             || resources != json_resources(&mut client.clone(), &prefix)?
         {
             return Err(format!("Reference worldgen resources disagree: {path}"));

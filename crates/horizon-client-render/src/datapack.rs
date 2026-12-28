@@ -1934,7 +1934,7 @@ pub fn worldgen_overrides_in(
     if !filters.is_empty() {
         for bundle in overrides::MOD_TERRAIN
             .into_iter()
-            .chain([overrides::FEATURE_TAGS])
+            .chain([overrides::FEATURE_TAGS, overrides::PLACED_FEATURE_TAGS])
         {
             // The generator reports a bundle it can't read.
             let entries: BTreeMap<String, String> =
