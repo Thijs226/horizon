@@ -981,7 +981,9 @@ fn zinc_placed_tag_mod(dir: &Path) -> ContentMod {
     )
 }
 
-/// The features of `biome` after the modifiers replay over `packs`.
+/// The features of `biome` after the modifiers replay over `packs`. The
+/// replay only carries biomes it changed from the prepared root's, so a
+/// biome with no entry stands as the root prepared it.
 fn replayed_features(
     root: &Path,
     packs: &horizon_world::worldgen::overrides::WorldgenOverrides,
@@ -990,11 +992,9 @@ fn replayed_features(
     let after = biome_modifiers_over_packs(root, packs, &[])
         .unwrap()
         .expect("the packs change the modifiers' outcome");
-    let text = after
-        .entries("biomes")
-        .find(|(id, _)| *id == biome)
-        .unwrap_or_else(|| panic!("{biome} unchanged"))
-        .1;
+    let Some((_, text)) = after.entries("biomes").find(|(id, _)| *id == biome) else {
+        return biome_features(root)[biome].clone();
+    };
     let doc: serde_json::Value = serde_json::from_str(text).unwrap();
     doc["features"].clone()
 }
@@ -1007,10 +1007,12 @@ fn a_mod_tag_the_codec_rejects_is_left_out() {
     let base = biome_base("biome-modifier-bad-tag");
     let scratch = base.parent().unwrap().to_owned();
     let zinc = zinc_placed_tag_mod(&scratch.join("zinc"));
+    // `bad` declares the `zinc` namespace, so its tag file for zinc's tag is
+    // a loadable mod file and the tag codec's rejection is what leaves it out.
     let bad = folder_mod(
         &scratch.join("bad"),
         &[
-            ("horizon-mod.toml", &manifest("bad", "")),
+            ("horizon-mod.toml", &manifest("bad", "\"zinc\"")),
             (
                 "data/zinc/tags/worldgen/placed_feature/ores.json",
                 r#"{"replace":true,"values":[42]}"#,
