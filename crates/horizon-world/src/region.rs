@@ -42,17 +42,20 @@ thread_local! {
         RefCell::new(vec![0u8; READ_CHUNK_BYTES]);
 }
 
-/// Whether `sync_data()` calls are skipped in `RegionFile::sync()`.
-/// Set once at server startup from `ServerProperties.sync_chunk_writes`.
-/// When false, `sync_data()` is skipped: writes occur in order but without
-/// durability guarantees (crash may lose recent chunks without header
-/// corruption). When true or unset, keep current two-sync behaviour.
+/// Whether a world's chunk writes are each synced ([`RegionFile::sync_shared`]).
+/// Set from `ServerProperties.sync_chunk_writes` as a dedicated server starts, and from the
+/// player's `syncChunkWrites` option as a single-player world opens. When false, they reach the
+/// disk when the system writes them or at the next flush of the world, as in vanilla: a power
+/// cut before that may lose or damage them.
 static SYNC_CHUNK_WRITES: AtomicBool = AtomicBool::new(true);
 
-/// Set the `sync_chunk_writes` value from server properties.
-/// Must be called once before any `RegionFile::sync()` calls.
+/// Set whether chunk writes are synced; before the world's first write.
 pub fn set_sync_chunk_writes(writes: bool) {
     SYNC_CHUNK_WRITES.store(writes, Ordering::SeqCst);
+}
+
+pub fn sync_chunk_writes() -> bool {
+    SYNC_CHUNK_WRITES.load(Ordering::SeqCst)
 }
 
 /// The most decode buffer a region-reading worker retains between chunks: a
@@ -88,13 +91,44 @@ impl ChunkRecord {
     /// `RegionFileStorage.read`: the root read straight off the decompressing
     /// stream, so bytes after it, and a damaged stream past it, are never read.
     pub fn nbt(&self, limits: Limits) -> io::Result<NamedTag> {
+        self.decoded(limits, |bytes| {
+            nbt::read_named(bytes, limits).map(|(root, _)| root)
+        })
+    }
+    /// [`nbt`](Self::nbt) with only the root's entries named in `keys`; the others are read past
+    /// with the same checks, not built. It reads and refuses the same records.
+    pub fn nbt_entries(&self, limits: Limits, keys: &[&str]) -> io::Result<NamedTag> {
+        self.decoded(limits, |bytes| {
+            let Some(mut file) = nbt::Cursor::file(bytes, limits)? else {
+                return nbt::read_named(bytes, limits).map(|(root, _)| root);
+            };
+            let mut root = nbt::Compound::new();
+            while let Some((key, id)) = file.next_key()? {
+                match keys.iter().find(|name| key.is(name)) {
+                    Some(&name) => {
+                        root.insert(name.into(), file.tag(id, 1)?);
+                    }
+                    None => file.skip(id, 1)?,
+                }
+            }
+            Ok(NamedTag {
+                name: Default::default(),
+                tag: nbt::Tag::Compound(root),
+            })
+        })
+    }
+    fn decoded(
+        &self,
+        limits: Limits,
+        read: impl FnOnce(&[u8]) -> Result<NamedTag, nbt::Error>,
+    ) -> io::Result<NamedTag> {
         NBT_DECODE_BUFFER.with_borrow_mut(|bytes| {
             bytes.clear();
             let decoded = self
                 .compression
                 .decode_into(&self.compressed, limits.max_bytes, bytes);
-            let result = match nbt::read_named(bytes, limits) {
-                Ok((root, _)) => Ok(root),
+            let result = match read(bytes) {
+                Ok(root) => Ok(root),
                 Err(e) => Err(decoded.err().unwrap_or_else(|| invalid(e.to_string()))),
             };
             // The decoded bytes are no longer needed; do not retain a large
@@ -1033,10 +1067,6 @@ impl RegionFile {
     /// chunks. Sectors that could not be synced drop the batch
     /// ([`discard_staged`](Self::discard_staged)) rather than being synced
     /// again.
-    ///
-    /// When `sync_chunk_writes` is false, `sync_data()` calls are skipped
-    /// so writes go through the page cache: order is kept but a crash can
-    /// lose recent chunks without corrupting the header's view.
     pub fn sync(&mut self) -> io::Result<()> {
         Self::commit(self, |region| {
             let synced = region.file.sync_data();
@@ -1058,9 +1088,15 @@ impl RegionFile {
     /// first (`SaveDir`'s pending records). For the region's one writer only:
     /// a write, clear or sync by anyone else fails until this returns
     /// (`syncing`).
-    pub fn sync_shared(region: &Mutex<Self>) -> io::Result<()> {
+    ///
+    /// Without `durable` the steps are the same, but nothing waits for the
+    /// disk: the caller syncs the file later.
+    pub fn sync_shared(region: &Mutex<Self>, durable: bool) -> io::Result<()> {
         let lock = || region.lock().unwrap_or_else(PoisonError::into_inner);
         Self::commit(lock(), |mut held| {
+            if !durable {
+                return (held, Ok(()));
+            }
             held.syncing = true;
             let file = held.file.share();
             drop(held);
@@ -1078,14 +1114,6 @@ impl RegionFile {
         sync_data: impl Fn(R) -> (R, io::Result<()>),
     ) -> io::Result<()> {
         region.check_not_syncing()?;
-        let writes = SYNC_CHUNK_WRITES.load(Ordering::SeqCst);
-        let sync_data = |region: R| {
-            if writes {
-                sync_data(region)
-            } else {
-                (region, Ok(()))
-            }
-        };
         let mut synced;
         if !region.header_staged {
             (region, synced) = sync_data(region);

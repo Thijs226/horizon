@@ -229,6 +229,7 @@ struct Crash {
     /// The game refused its prepared resources: the version to prepare again, and the instance
     /// to start once that is done ("Prepare again").
     prepare: Option<(String, Option<String>)>,
+    recovery: Option<native_mods::Recovery>,
 }
 
 /// What the Prepare error's notice offers to do about it.
@@ -378,9 +379,6 @@ struct Launcher {
     storage_visit: u64,
     /// Why Turn off didn't finish, shown at the Native mods row.
     storage_revoke_error: Option<String>,
-    /// The build asked for (its base and back-up choice) while the permission question is open:
-    /// Allow resumes it, not a plain build.
-    native_consent_build: Option<(Option<String>, native_mods::BackUp)>,
     /// The native update whose mods change with it: builds of its instance on its base use them.
     native_along: Option<native_build::Along>,
     disk_for: Vec<String>,
@@ -490,6 +488,8 @@ struct Launcher {
     menu_closed_at: Option<Point<Pixels>>,
     /// The Wardrobe page's account and outfit (`wardrobe_page.rs`).
     wardrobe: Option<wardrobe_page::Wardrobe>,
+    /// The Wardrobes of players who were selected before, kept for their late replies.
+    wardrobes_aside: Vec<wardrobe_page::Wardrobe>,
     /// Name tag styles' marks; they outlive the account's `wardrobe`.
     wardrobe_marks: wardrobe_page::Marks,
     /// Ask the service again on the next draw of the Wardrobe (set by each visit).
@@ -1181,13 +1181,14 @@ mod tests {
             launch: Default::default(),
             java: None,
         };
-        let instances = [
+        let mut instances = [
             make("inst-1", "Horizon", Kind::Default),
             make("inst-2", "Latest", Kind::Own),
             make("blank", "   ", Kind::Own),
             make("port:cool-pack", "Cool Pack", Kind::Port),
             make("pack:reg-pack", "Registry Pack", Kind::Pack),
         ];
+        instances[4].work = PathBuf::from("registry/reg-pack");
 
         assert_eq!(
             other_game_info(&instances, Some("inst-1")),
@@ -1209,9 +1210,32 @@ mod tests {
         );
         assert_eq!(
             other_game_info(&instances, Some("pack:reg-pack")),
-            (Some("Registry Pack"), false)
+            (Some("Registry Pack"), true)
         );
         assert_eq!(other_game_info(&instances, Some("deleted")), (None, false));
+
+        let registry = instances[4].clone();
+        let mut duplicate = registry.clone();
+        duplicate.work = PathBuf::from("untouched/copy");
+        let open = super::instances_page::registry_pack_on_home;
+        assert_eq!(
+            open(std::slice::from_ref(&registry), &registry.work),
+            Some(&registry)
+        );
+        assert!(open(std::slice::from_ref(&registry), &duplicate.work).is_none());
+        assert!(open(std::slice::from_ref(&duplicate), &duplicate.work).is_none());
+        let play = super::glass_palette::play_target;
+        let id = registry.id.as_str();
+        assert_eq!(play(&instances, id, &registry.work), Some(&registry));
+        assert!(play(&instances, id, &duplicate.work).is_none());
+        let copies = [registry, duplicate];
+        assert!(play(&copies, &copies[0].id, &copies[0].work).is_none());
+        assert!(play(&copies[1..], &copies[0].id, &copies[0].work).is_none());
+        assert!(open(&copies, &PathBuf::from("registry/reg-pack")).is_none());
+        assert_eq!(
+            other_game_info(&copies, Some("pack:reg-pack")),
+            (Some("Registry Pack"), false)
+        );
         assert_eq!(other_game_info(&instances, None), (None, false));
 
         assert_eq!(

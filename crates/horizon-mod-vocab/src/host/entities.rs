@@ -45,10 +45,12 @@ pub trait EntitiesHost {
     /// Side: both.
     /// Whether `id` names an entity type in the game's registry (`EntityType.byString` finds it),
     /// such as `minecraft:zombie` or a mod's type. The check is literal: `id` is compared as
-    /// written, with its namespace (a bare `zombie` is not in the registry). The answer comes
-    /// from the loaded entity-type registry, which loads with the first world, so it is false
-    /// while no world has loaded it. Use it to validate a configured id before a mod acts on it,
-    /// for example whitelist or blacklist entries, which the game drops when unknown.
+    /// written, with its namespace (a bare `zombie` is not in the registry). A general
+    /// type a mod declared answers true from the time the mods' declarations are installed. Any
+    /// other answer comes from the loaded entity-type registry, which loads with the first world,
+    /// so it is false while no world has loaded it. Use it to validate a configured id before a
+    /// mod acts on it, for example whitelist or blacklist entries, which the game drops when
+    /// unknown.
     #[access(Metadata)]
     fn entity_type_exists(&self, id: &str) -> bool;
     /// Side: both.
@@ -1368,7 +1370,7 @@ pub trait EntitiesBackendMut {
     /// vehicle, a cycle, or a canceled mount or dismount. Mob vehicle capacity
     /// follows its species; minecarts store one passenger and boats store one
     /// mob and up to two passengers in total. Generic seats admit one passenger unless forced.
-    /// `force` bypasses normal admission checks, not these storage limits.
+    /// `force` bypasses normal admission checks and can exceed the seat limit.
     /// Player boarding cooldown and the strider's
     /// eye-in-lava admission check are not represented by the game.
     #[access(WorldOnly)]

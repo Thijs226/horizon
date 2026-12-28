@@ -1084,7 +1084,9 @@ impl Game<'_> {
         let mut mob = Mob::new(self.next_entity, t, from.position, from.yaw);
         horizon_client::mobs::conversion::single(&from, &mut mob, params);
         self.transfer_conversion_identity(from.id, mob.id);
-        if matches!(from.species(), Species::Zombie | Species::Husk) {
+        if horizon_client::mobs::doors::is_zombie(from.species())
+            && horizon_client::mobs::doors::is_zombie(mob.species())
+        {
             let at = [from.position.x, from.position.y, from.position.z];
             let special = self.local_difficulty(at).special();
             horizon_client::mobs::finalize::zombie_attributes(
@@ -10038,6 +10040,7 @@ impl Game<'_> {
                 models.set_rotation_cache_enabled(!self.settings.horizon.taa);
                 models.begin(&mut self.skin_frame.borrow_mut(), stored);
                 models.tagged = renderer.is_some_and(|r| r.skins_tagged());
+                models.creeper_poses = false;
             }
             None => self.skin_frame.borrow_mut().clear_draws(),
         }
@@ -10154,6 +10157,15 @@ impl Game<'_> {
         let section_precheck = !self.occlusion.shadow_casters.0
             && self.entity_culling_mode() != EntityCullingMode::Off;
         let mob_packs = horizon_client::mobs::render::packs(mob_data);
+        // Retained poses translate each part independently. Leave them,
+        // mod hooks and packs on the ordinary matrix walk.
+        self.skin_models.borrow_mut().creeper_poses = skinning
+            && self.settings.horizon.simple_distant_mobs == 0
+            && self.pack_ids.is_none()
+            && self.native_shaders.picked.is_empty()
+            && !atlas.core_models().entity
+            && !mob_packs.has_cem()
+            && mod_api::__private::mods().is_empty();
         // What custom entity model animations read of the frame (only when CEM packs are loaded).
         if mob_packs.has_cem() {
             horizon_client::mobs::cem_anim::set_frame(horizon_client::mobs::cem_anim::Frame {
@@ -11552,6 +11564,44 @@ mod tests {
             let new = uuid_text(game.uuid_for(id));
             assert_eq!(game.score.board.players_team(&new).unwrap().name, "test");
             assert!(game.score.board.players_team(&old).is_none());
+        });
+    }
+
+    /// Both of `Zombie`'s trackers end in `handleAttributes` on the mob the
+    /// conversion made, whichever kind converted: a drowned freezing into a
+    /// zombie gets the spawn rolls of a zombie (`KnockbackResistance`'s
+    /// `random_spawn_bonus`).
+    #[test]
+    #[ignore = "daily"]
+    fn a_drowned_freezing_into_a_zombie_gets_the_zombie_spawn_rolls() {
+        use horizon_client::mobs::conversion::Params;
+        use horizon_client::mobs::finalize::{Attr, value};
+        use horizon_core::geometry::Vec3;
+
+        super::super::native_entity_refs::tests::with_game(|game| {
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:drowned")
+                .unwrap()
+                .clone();
+            let from = Mob::new(100, kind, Vec3::ZERO, 0.0);
+            game.mobs.push(from.clone());
+            game.next_entity = 100;
+            let id = game
+                .convert_to(
+                    &from,
+                    "minecraft:zombie",
+                    Params {
+                        keep_equipment: false,
+                        preserve_can_pick_up_loot: true,
+                    },
+                    false,
+                    |_, _| {},
+                )
+                .unwrap();
+            let zombie = game.mobs.iter().find(|m| m.id == id).unwrap();
+            assert!(value(zombie, Attr::KnockbackResistance) > 0.0);
         });
     }
 

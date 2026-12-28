@@ -1750,6 +1750,29 @@ impl Game<'_> {
         (uuid, entity)
     }
 
+    /// The living of [`Self::fight_players`] whose box meets `area`, in its order, without what
+    /// it works out for each player (how visible each one's armor and effects leave it).
+    pub(super) fn fight_players_in(&self, area: Aabb) -> Vec<FightWho> {
+        let host = self.player.as_ref().filter(|p| {
+            p.bounds().intersects(area)
+                && !p.health.dead_or_dying()
+                && !self.current_staff_vanished()
+        });
+        let guests = self.lan.iter().flat_map(|h| {
+            h.hub.guests.iter().filter(move |g| {
+                super::lan_mobs::guest_bounds(g).intersects(area)
+                    && !g.dead
+                    && h.hub.here(g)
+                    && g.loaded
+                    && !h.staff_vanished(g.uuid)
+            })
+        });
+        host.map(|_| FightWho::Host)
+            .into_iter()
+            .chain(guests.map(|g| FightWho::Guest(g.conn)))
+            .collect()
+    }
+
     pub(super) fn fight_players(&self) -> Vec<FightPlayer> {
         let mut out = Vec::new();
         if let Some(p) = self.player.as_ref()
@@ -4256,7 +4279,13 @@ impl Game<'_> {
     /// The boss bars' draws on a `w` x `h` GUI.
     pub(super) fn boss_bar_draws(&self, w: i32, h: i32) -> Vec<hud_layout::GuiDraw> {
         let now = horizon_client::boss_overlay::now_millis();
-        let bars = self.boss_overlay.bars(now);
+        let mut bars = self.boss_overlay.bars(now);
+        if mod_api::__private::listened(mod_api::HookId::DrawnText) {
+            for bar in &mut bars {
+                bar.name = bar.name.resolve_legacy();
+                self.drawn_text(mod_api::DrawnTextKind::BossBarName, &mut bar.name);
+            }
+        }
         // NeoForge's `CustomizeGuiOverlayEvent.BossEventProgress`, asked per
         // bar only while a mod listens.
         let customized = mod_api::__private::listened(mod_api::HookId::CustomizeBossEventProgress);
@@ -5247,6 +5276,81 @@ impl Game<'_> {
                     && !e.is_spectator()
                     && !self.dragon.iter().any(|d| d.id == e.id())
                     && touches(e.bounds()))
+            })
+            || self.unlisted_entity_in(room)
+    }
+    /// [`Self::entity_in`] for the kinds outside the entity lists, and a connected client's
+    /// own copies of the ones it keeps apart. The sizes are `EntityType`'s; a cloud's is
+    /// `AreaEffectCloud.getDimensions`.
+    fn unlisted_entity_in(&self, room: Aabb) -> bool {
+        let meets = |at: [f64; 3], width: f32, height: f32| {
+            let at = Vec3::new(at[0], at[1], at[2]);
+            super::entity_sizes::make_bounding_box(at, width, height).intersects(room)
+        };
+        let knot = |fence: [i32; 3]| {
+            let at = horizon_client::mobs::leash::knot_state(fence);
+            meets(at.position.components(), 0.375, 0.5)
+        };
+        // Gone at once (`Entity.setRemoved`), before its list drops it.
+        let here = |target: Target| !self.target_removed(&target);
+        self.fishing_hooks_here()
+            .any(|(h, _)| h.bounds().intersects(room) && here(Target::Hook(h.id())))
+            || self
+                .remote_hooks
+                .iter()
+                .any(|h| h.bounds().intersects(room))
+            || self
+                .resident_entities
+                .knots
+                .iter()
+                .any(|k| knot(k.fence) && here(Target::Knot(k.id)))
+            || self.remote_knots.values().any(|&fence| knot(fence))
+            || self
+                .fangs
+                .list
+                .iter()
+                .any(|f| meets(f.pos, 0.5, 0.8) && here(Target::Fangs(f.id)))
+            || self
+                .breath_clouds
+                .iter()
+                .any(|c| meets(c.at, c.radius * 2.0, 0.5) && here(Target::Cloud(c.id)))
+            || self
+                .potions
+                .clouds
+                .iter()
+                .any(|c| meets(c.at, c.radius * 2.0, 0.5))
+            || self
+                .ominous_spawners
+                .iter()
+                .any(|s| meets(s.position, 0.25, 0.25) && here(Target::Spawner(s.id)))
+            || self
+                .potions
+                .thrown
+                .iter()
+                .any(|t| meets(t.position.components(), 0.25, 0.25))
+            || self
+                .end
+                .eye_motions()
+                .any(|(_, _, at)| meets(at.to_array(), 0.25, 0.25))
+            || self.bolts.iter().any(|b| meets(b.at, 0.0, 0.0))
+            || self.interactions.iter().any(|(&id, i)| {
+                self.client_interaction_bounds(id as u32, i)
+                    .intersects(room)
+            })
+            || self
+                .text_displays
+                .values()
+                .any(|d| meets(d.position().to_array(), 0.0, 0.0))
+            || self.others.iter().any(|o| {
+                let there = match &o.interaction {
+                    Some(i) => i.bounds(o.position).intersects(room),
+                    None => {
+                        let size = self.registered_entity_dimensions(&o.kind);
+                        let [w, h] = size.unwrap_or_default();
+                        meets(o.position.components(), w, h)
+                    }
+                };
+                there && here(Target::Other(o.id))
             })
     }
     /// `EnderDragonFight.tryRespawn`: a crystal on each side of the portal.

@@ -416,6 +416,33 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
             fluid_ticks: ProtoChunkTicks::default(),
         })
     }
+    /// The same chunk again, its blocks, heightmaps and ticks its own.
+    pub(crate) fn copy(&self) -> Self
+    where
+        B: Clone,
+    {
+        let blocks = &self.blocks;
+        Self {
+            stage: self.stage,
+            below_zero_retrogen: self.below_zero_retrogen.clone(),
+            position: self.position,
+            blocks: TerrainBlocks {
+                min_y: blocks.min_y,
+                height: blocks.height,
+                sections: blocks.sections.clone(),
+                non_air: blocks.non_air.clone(),
+                registry: blocks.registry,
+                properties: blocks.properties.clone(),
+                air: blocks.air,
+                void_air: blocks.void_air,
+                opaque_cache: AtomicU64::new(blocks.opaque_cache.load(Ordering::Relaxed)),
+            },
+            heightmaps: self.heightmaps.clone(),
+            postprocessing: self.postprocessing.clone(),
+            block_ticks: self.block_ticks.clone(),
+            fluid_ticks: self.fluid_ticks.clone(),
+        }
+    }
     pub(crate) fn registry(&self) -> &BlockRegistry {
         self.blocks.registry
     }
@@ -857,6 +884,34 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
             self.blocks.update_non_air(section, old_air, new_air, 1);
         }
         Ok(old)
+    }
+    /// [`Self::set_block_raw`] for every block of the section starting at block `y`, in
+    /// [`Self::section_states`] order, when that section is still all air. False (and nothing
+    /// written) when it isn't, or when a state is outside the registry.
+    pub fn fill_air_section(&mut self, y: i32, states: &[u32; 4096]) -> bool {
+        let Some(index) = self.blocks.section_index(y).filter(|_| y & 15 == 0) else {
+            return false;
+        };
+        let air = self.blocks.air;
+        if self.blocks.sections[index].uniform_state() != Some(air) {
+            return false;
+        }
+        let Some(section) = BlockSection::from_states(states, air, self.blocks.registry) else {
+            return false;
+        };
+        let non_air = match section.packed_palette() {
+            Some((_, _, palette, counts)) => palette
+                .iter()
+                .zip(counts)
+                .filter(|&(&state, _)| !self.block_properties(state).is_air())
+                .map(|(_, &count)| count)
+                .sum(),
+            None if self.block_properties(BlockStateId(states[0])).is_air() => 0,
+            None => 4096,
+        };
+        self.blocks.sections[index] = section;
+        self.blocks.non_air[index] = non_air;
+        true
     }
     /// `set_block_raw` for `len` blocks from `y` up, which all hold `old`.
     pub(crate) fn replace_run(

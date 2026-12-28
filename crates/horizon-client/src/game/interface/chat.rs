@@ -957,6 +957,19 @@ impl Game<'_> {
                 break;
             }
         }
+        // The features the open world can place, its data packs' and mods' among them. Like
+        // vanilla's worldgen registries they change with the world, not with `/reload`.
+        if self.remote.is_none()
+            && let Some(features) = self.res.behaviours().live_features()
+        {
+            let registries = &mut self.ui.registries.by_registry;
+            for registry in ["minecraft:worldgen/feature", "minecraft:worldgen/placed_feature"] {
+                if let Some(ids) = features.registry_ids(registry) {
+                    registries.entry(registry.to_owned()).or_default().ids =
+                        ids.iter().cloned().collect();
+                }
+            }
+        }
         // After the export: its damage type entry brings vanilla's tags, which the ids join.
         self.sync_damage_type_registry();
         let reg = &mut self.ui.registries;
@@ -974,6 +987,29 @@ impl Game<'_> {
             reg.entity_types.sort_unstable();
             reg.entity_types.dedup();
             keyed.ids.clone_from(&reg.entity_types);
+        }
+        // Mod-declared attributes (`Registrar::declare_attribute`) join both the
+        // flat list and the exported `minecraft:attribute` registry so `/attribute`
+        // accepts and completes them.
+        let mut mod_attributes: Vec<String> = self
+            .motion
+            .attributes
+            .attributes()
+            .map(|(_, attr)| attr.name.clone())
+            .filter(|id| !id.starts_with("minecraft:"))
+            .collect();
+        if !mod_attributes.is_empty() {
+            mod_attributes.sort_unstable();
+            mod_attributes.dedup();
+            let keyed = reg
+                .by_registry
+                .entry("minecraft:attribute".into())
+                .or_default();
+            reg.attributes.extend(keyed.ids.iter().cloned());
+            reg.attributes.extend(mod_attributes);
+            reg.attributes.sort_unstable();
+            reg.attributes.dedup();
+            keyed.ids.clone_from(&reg.attributes);
         }
         // Native component names were validated and frozen before resources loaded.
         // The same inventory supplies both wire IDs and command components.

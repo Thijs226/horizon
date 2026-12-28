@@ -186,7 +186,7 @@ fn stage_shared_libraries(
 }
 
 pub(super) struct Options<'a> {
-    pub consent: Option<&'a dyn Fn(&super::RegistryInventory) -> bool>,
+    pub consent: &'a super::approval::DependencyConsent<'a>,
     pub adapter: &'a Path,
     pub diagnostics: super::Diagnostics,
     pub on_timings: &'a dyn Fn(Option<PathBuf>),
@@ -194,7 +194,7 @@ pub(super) struct Options<'a> {
     pub on_units: &'a dyn Fn(usize, usize),
     /// Told the steps of copying and patching the game's functions.
     pub on_step: &'a dyn Fn(super::Step),
-    /// Gets the mods that take the game's versions of crates they locked at others.
+    /// Gets the mods that took other versions than the ones they locked.
     pub moved: &'a std::cell::RefCell<std::collections::BTreeSet<String>>,
 }
 
@@ -506,7 +506,8 @@ pub(super) fn compile(
         &sdk,
         options.diagnostics.verbose,
         options.on_step,
-    )?;
+    )
+    .map_err(Stopped::preparing_patch)?;
     if let Some(patch) = &patch {
         for name in &patch.names {
             let dir = patch.dir.join(name);
@@ -619,9 +620,12 @@ pub(super) fn compile(
     plan.fetch_with_patches(rust, out, &patches, options.diagnostics.verbose)?;
     let metadata = super::registry_inventory::read(rust, out)
         .map_err(|error| plan.explain_resolution(error))?;
-    let lock = super::read_lock(out)?;
+    let mut lock = super::read_lock(out)?;
     let resolved = super::registry_lock::RegistryLock::parse(&lock)?;
     plan.check(&resolved)?;
+    for note in plan.private_changes(&resolved)? {
+        super::append_log(&note)?;
+    }
     let mut game_names = plan.game.game_package_names();
     for registry in patches.values() {
         for name in registry.as_table().expect("validated SDK patches").keys() {
@@ -635,11 +639,11 @@ pub(super) fn compile(
         &plan.game,
     )?;
     let local_macros = metadata.local_macros(&out.join("native-api"))?;
-    let asks = inventory.added_crates > 0 || !local_macros.is_empty();
     inventory.proc_macros.extend(local_macros);
-    if asks && !options.consent.is_some_and(|ask| ask(&inventory)) {
-        return Err(inventory.refusal().into());
-    }
+    inventory.proc_macros.sort_unstable();
+    let asks = inventory.added_crates > 0
+        || !inventory.build_scripts.is_empty()
+        || !inventory.proc_macros.is_empty();
     let shared = stage_shared_libraries(
         out,
         &sdk_root,
@@ -651,9 +655,10 @@ pub(super) fn compile(
     )?;
     if let Some((provider, _)) = &shared {
         // Resolve the new local edges offline. Their addition may not move any pinned
-        // identity or attach new registry edges to the already-approved dependency graph.
+        // identity or attach new registry edges to the validated dependency graph.
         super::registry_inventory::read(rust, out)?;
-        let linked = super::registry_lock::RegistryLock::parse(&super::read_lock(out)?)?;
+        lock = super::read_lock(out)?;
+        let linked = super::registry_lock::RegistryLock::parse(&lock)?;
         if !resolved.unchanged_with_added_local(linked, SHARED) {
             return Err(
                 tr("Sharing registry dependencies changed the pinned package graph").into(),
@@ -666,6 +671,16 @@ pub(super) fn compile(
                 link_args: sibling_link_args(),
             },
         );
+    }
+    if asks {
+        // Review the final lock consumed by the offline, locked build, including
+        // the shared library package when present.
+        (options.consent)(&inventory, &lock, sdk.commit())?;
+        if super::read_lock(out)? != lock {
+            return Err(
+                tr("Sharing registry dependencies changed the pinned package graph").into(),
+            );
+        }
     }
     let mut externs = prebuilt::wrapper_externs(&deps)?;
     externs.insert("mod_vocab".into(), prebuilt::library(&deps, "mod_vocab")?);
@@ -1301,10 +1316,14 @@ mod tests {
             &declared,
             &resolution,
             Options {
-                consent: Some(&|inventory| {
+                consent: &|inventory, _, _| {
                     eprintln!("{}\n{}", inventory.label(), inventory.detail());
-                    approve
-                }),
+                    if approve {
+                        Ok(())
+                    } else {
+                        Err(inventory.refusal())
+                    }
+                },
                 adapter: &adapter,
                 diagnostics: super::super::Diagnostics::default(),
                 on_timings: &|_| {},

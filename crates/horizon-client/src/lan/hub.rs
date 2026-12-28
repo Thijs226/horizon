@@ -186,7 +186,7 @@ pub struct HubConfig {
     /// The shapes of the world's levels (their dimension types).
     pub levels: crate::chunk::LevelShapes,
     /// The own seeds of the runtime levels a mod opened with one, by id; the world's seed for
-    /// the others. Kept here, not in `levels`, whose tables are leaked.
+    /// the others. Reopening with a new seed can reuse the same level shapes.
     pub level_seeds: std::collections::BTreeMap<String, i64>,
 }
 
@@ -524,6 +524,9 @@ pub struct Hub {
     refreshing: Vec<(u128, u64)>,
     /// The type every client is shown an entity as (`entity_set_disguise`), by the entity's UUID.
     disguises: crate::fast_hash::FxHashMap<u128, Arc<str>>,
+    /// Every entity a mod has disguised, cleared since or not: the movement excuse can't tell
+    /// what each client has of one. The regions' hubs share it.
+    pub was_disguised: Arc<std::sync::RwLock<crate::fast_hash::FxHashSet<u128>>>,
     /// Entities whose disguise changed: their clients are sent them again.
     disguise_dirty: Vec<(u128, u64)>,
     pub lan: Lan,
@@ -1156,6 +1159,17 @@ impl Hub {
         hub
     }
 
+    /// Bind a newly lent shell before it encodes any chunks. A level can reopen with the
+    /// same name but a different type and height while this shell is in the spare pool.
+    pub fn bind_region_dimension(&mut self, from: &Hub) {
+        self.config.levels.clone_from(&from.config.levels);
+        if self.config.dimension == from.config.dimension {
+            self.refresh_dimension_shape();
+        } else {
+            self.set_dimension(&from.config.dimension);
+        }
+    }
+
     /// What a region's hub reads of the server's each tick: the rules and settings the game set on it.
     pub fn copy_region_settings(&mut self, from: &Hub) {
         self.ticks = self.ticks.max(from.ticks);
@@ -1227,6 +1241,7 @@ impl Hub {
         // The item ledger is the server's, shared: a region books its clicks and turns in it and
         // mints from its counter, exactly as the server hub does (main's antidupe host).
         self.provenance.clone_from(&from.provenance);
+        self.was_disguised.clone_from(&from.was_disguised);
         // Terrain view definitions and per-player assignments live in `lan.shared.terrain`, which
         // every region shell already shares via `Lan::detached`; each hub keeps its own
         // `terrain_resident` encoder cache.
@@ -1240,9 +1255,9 @@ impl Hub {
             {
                 own.test_now_ms = server.test_now_ms;
             }
-            // A live change of the settings reaches the players of every region.
-            if own.config != server.config {
-                own.config = server.config.clone();
+            // A live change of settings/state reaches the players of every region.
+            if own.config != server.config || !std::sync::Arc::ptr_eq(&own.cases, &server.cases) {
+                *own = server.for_region();
             }
         }
     }
@@ -1500,6 +1515,7 @@ impl Hub {
             node_hidden: std::collections::HashMap::new(),
             refreshing: Vec::new(),
             disguises: Default::default(),
+            was_disguised: Default::default(),
             disguise_dirty: Vec::new(),
             teams: Vec::new(),
             nicknames: std::collections::HashMap::new(),
@@ -4059,6 +4075,8 @@ impl Hub {
             } else {
                 ac.keep_lag_credit(&g, self.ticks);
             }
+            // `/anticheat alerts off` is for the session.
+            ac.set_alerts_for(g.uuid, true);
         }
         if !g.placed {
             return g;
@@ -6650,7 +6668,8 @@ impl Hub {
                 // the player (or land them on the ground, losing a falling attack's critical
                 // hit) before the game checks their reach and state.
                 S::Attack(p) => {
-                    if !self.anticheat_attack(i, p.id, events) {
+                    self.guests.update(i, |g| g.anticheat.digs.released());
+                    if !self.anticheat_attack(i, p.id, ctx, events) {
                         events.push(HostEvent::Packet(conn, Box::new(S::Attack(p))));
                         *held = self.move_queued(i);
                         *after_use = false;
@@ -6674,7 +6693,10 @@ impl Hub {
                     // A player's own moves were made in this drain already: what this tick
                     // ended with goes along, before a later client tick's move changes it.
                     let known = self.guests.update(i, |g| {
+                        let sprinting = g.client_sprinting && g.position_this_tick;
+                        g.anticheat.inventory_tracker.tick_end(sprinting);
                         g.position_this_tick = false;
+                        g.anticheat.digs.tick_end();
                         g.vehicle.is_none().then(|| g.end_movement_tick())
                     });
                     events.push(HostEvent::TickEnd(conn, known));
@@ -6847,6 +6869,7 @@ impl Hub {
                 // Lunge's impulse, and the server took two moves in the next tick
                 // (lunge_motion, every jump phase).
                 S::PlayerAction(p) => {
+                    self.anticheat_dig_packet(i, p.action, p.pos);
                     let stab = p.action == 9;
                     // RELEASE_USE_ITEM and CANCEL_USE_ITEM, for the prediction's record: in the
                     // tick being heard. SWAP_ITEM_WITH_OFFHAND gives the hand in use the other's
@@ -6938,6 +6961,8 @@ impl Hub {
                     if !(0..=6).contains(&p.input) {
                         p.input = 0;
                     }
+                    self.guests
+                        .update(i, |g| g.anticheat.inventory_tracker.arrived());
                     events.push(HostEvent::Packet(conn, Box::new(S::ContainerClick(p))));
                 }
                 // ServerboundSelectBundleItemPacket's constructor: no index below -1.
@@ -6968,6 +6993,7 @@ impl Hub {
             let end = known.filter(|_| g.vehicle.is_none() || !g.movement_this_tick);
             let end = end.unwrap_or_else(|| g.end_movement_tick());
             g.leave_movement_tick(end);
+            g.anticheat.handled_ticks += 1;
         });
     }
 
@@ -7003,6 +7029,7 @@ impl Hub {
         let pos = pos.map(|p| self.guests[i].rebase_player_position(p));
         if self.anticheat.is_some() {
             self.anticheat_moved(i, pos, rot, flags);
+            self.anticheat_rotation(i, rot, events);
         }
         let repeated = self.guests.update(i, |g| {
             if pos.is_some() {
@@ -8551,6 +8578,11 @@ impl Hub {
             entering.weather,
         );
         self.config.dimension = dimension.to_owned();
+        self.refresh_dimension_shape();
+    }
+
+    fn refresh_dimension_shape(&mut self) {
+        let dimension = &self.config.dimension;
         self.dimension_type = self
             .sync
             .id(

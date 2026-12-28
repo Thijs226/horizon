@@ -12,7 +12,9 @@ fn release_export_modifiers(
     keys: &HeldKeys,
 ) {
     horizon_client_input::modifiers::retain_held(modifiers, |key| {
-        physical.contains(&key) || keys.held_by(&key, Source::Agent)
+        physical.contains(&key)
+            || keys.held_by(&key, Source::Agent)
+            || keys.held_by(&key, Source::Touch)
     });
 }
 
@@ -157,13 +159,18 @@ pub(super) type TickMove = (Option<[f32; 2]>, bool, Option<[bool; 4]>);
 
 fn toggle_held_by_other_source(slot: usize, input_holds: bool, keys: &HeldKeys) -> bool {
     let key = [KeyCode::ShiftLeft, KeyCode::ControlLeft][slot];
-    input_holds || keys.held_by(&key, Source::Mod) || keys.held_by(&key, Source::Agent)
+    input_holds
+        || keys.held_by(&key, Source::Mod)
+        || keys.held_by(&key, Source::Agent)
+        || keys.held_by(&key, Source::Touch)
 }
 
 fn should_sync_toggle(slot: usize, toggles: &ToggleKeys, keys: &HeldKeys) -> bool {
     let key = [KeyCode::ShiftLeft, KeyCode::ControlLeft][slot];
     toggles.is_down(slot)
-        || (!keys.held_by(&key, Source::Mod) && !keys.held_by(&key, Source::Agent))
+        || (!keys.held_by(&key, Source::Mod)
+            && !keys.held_by(&key, Source::Agent)
+            && !keys.held_by(&key, Source::Touch))
 }
 
 impl Game<'_> {
@@ -291,7 +298,17 @@ impl Game<'_> {
                     && self.input_source.is_none();
                 !pad_latch && self.input_holds(["key.sneak", "key.sprint"][slot])
             }
-            Source::Pad => self.physical_input_holds(Ok(key)),
+            Source::Pad => {
+                self.physical_input_holds(Ok(key))
+                    || self.touch_holds_action(["key.sneak", "key.sprint"][slot])
+            }
+            // A touch release is dispatched only once no touch owner
+            // holds the action, so what remains is the pad's or the
+            // keyboard's hold.
+            Source::Touch => {
+                self.input_holds(["key.sneak", "key.sprint"][slot])
+                    || self.physical_input_holds(Ok(key))
+            }
             Source::Agent | Source::Mod => false,
         }
     }
@@ -619,8 +636,14 @@ impl Game<'_> {
             _ => return false,
         };
         match source {
-            Source::Keyboard | Source::Agent | Source::Mod => self.input_holds(mapping),
-            Source::Pad => self.physical_input_holds(Err(button)),
+            Source::Keyboard | Source::Agent | Source::Mod | Source::Touch => {
+                self.input_holds(mapping)
+            }
+            Source::Pad => {
+                self.physical_input_holds(Err(button))
+                    || self.touch_holds_action(mapping)
+                    || self.touch_holds_mouse(button)
+            }
         }
     }
 
@@ -818,12 +841,24 @@ impl Game<'_> {
             // A scripted run holds only what its script does.
             Some(_) if self.input_source_muted() => false,
             Some(source) => source.holds(mapping),
-            None => self.pad.holds_action(mapping),
+            // Touch buttons hold their labeled actions beside the pad's,
+            // including the held toolbar activators a custom button
+            // presses, which reach no mapping of their own.
+            #[cfg(target_os = "ios")]
+            None => {
+                self.pad.holds_action(mapping)
+                    || self.touch_holds_action(mapping)
+                    || self.touch_holds(mapping)
+            }
+            #[cfg(not(target_os = "ios"))]
+            None => self.pad.holds_action(mapping) || self.touch_holds_action(mapping),
         }
     }
 
     /// Turns the view by what the devices give this frame (`Entity.turn`).
     pub(super) fn input_look(&mut self, seconds: f32) {
+        #[cfg(target_os = "ios")]
+        self.touch_frame();
         // A scripted run turns the view only as its script says.
         if self.input_source_muted() {
             return;
@@ -1132,6 +1167,11 @@ mod tests {
         assert!(super::toggle_held_by_other_source(0, false, &keys));
         assert!(!super::should_sync_toggle(0, &toggles, &keys));
         keys.release(&KeyCode::ShiftLeft, Source::Agent);
+        // A custom touch button bound to Shift holds sneak the same way.
+        keys.press(KeyCode::ShiftLeft, Source::Touch);
+        assert!(super::toggle_held_by_other_source(0, false, &keys));
+        assert!(!super::should_sync_toggle(0, &toggles, &keys));
+        keys.release(&KeyCode::ShiftLeft, Source::Touch);
         assert!(!super::toggle_held_by_other_source(0, false, &keys));
         assert!(super::should_sync_toggle(0, &toggles, &keys));
     }

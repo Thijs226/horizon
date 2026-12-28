@@ -2335,6 +2335,7 @@ name = "horizon-anticheat"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
  "toml",
 ]
 
@@ -2421,6 +2422,7 @@ dependencies = [
  "horizon-world",
  "rayon",
  "tempfile",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -2488,6 +2490,7 @@ dependencies = [
  "horizon-telemetry",
  "horizon-test-macros",
  "horizon-threads",
+ "horizon-winit-ios",
  "horizon-world",
  "log",
  "naga",
@@ -2546,6 +2549,7 @@ dependencies = [
  "horizon-mod-api-macros",
  "horizon-theme",
  "horizon-threads",
+ "horizon-winit-ios",
  "log",
  "png",
  "winit",
@@ -2600,6 +2604,7 @@ dependencies = [
  "horizon-telemetry",
  "horizon-theme",
  "horizon-threads",
+ "horizon-winit-ios",
  "horizon-world",
  "log",
  "mio",
@@ -2690,6 +2695,7 @@ dependencies = [
  "horizon-system",
  "horizon-theme",
  "horizon-threads",
+ "horizon-winit-ios",
  "horizon-world",
  "image-webp",
  "indexmap",
@@ -2699,6 +2705,7 @@ dependencies = [
  "naga",
  "png",
  "pollster",
+ "pp-rs",
  "rustix 1.1.6",
  "serde",
  "serde_json",
@@ -2933,6 +2940,18 @@ name = "horizon-inventory"
 version = "0.1.0"
 dependencies = [
  "horizon-mod-api",
+]
+
+[[package]]
+name = "horizon-ios"
+version = "0.1.0"
+dependencies = [
+ "horizon-client",
+ "horizon-game",
+ "horizon-mod-host",
+ "horizon-mod-package",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]
@@ -3358,6 +3377,7 @@ dependencies = [
  "open",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "ureq",
  "url",
 ]
@@ -3379,6 +3399,10 @@ dependencies = [
  "horizon-server-files",
  "horizon-system",
  "horizon-world",
+ "quote",
+ "serde_json",
+ "sha2 0.10.9",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -3598,6 +3622,7 @@ version = "0.1.0"
 name = "horizon-splitscreen"
 version = "0.1.0"
 dependencies = [
+ "horizon-winit-ios",
  "winit",
 ]
 
@@ -3656,6 +3681,24 @@ dependencies = [
  "object 0.39.1",
  "rustc-demangle",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "horizon-winit-ios"
+version = "0.30.13"
+dependencies = [
+ "bitflags 2.13.2",
+ "block2 0.5.1",
+ "cfg_aliases",
+ "core-foundation 0.9.4",
+ "cursor-icon",
+ "dpi",
+ "objc2 0.5.3",
+ "objc2-foundation 0.2.2",
+ "objc2-ui-kit",
+ "raw-window-handle",
+ "smol_str",
+ "tracing",
 ]
 
 [[package]]

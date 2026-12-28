@@ -1,5 +1,5 @@
 [workspace]
-exclude = ["crates/horizon-telemetry-server", "launcher", "crates/horizon-mod-registry", "third_party/wgpu-hal", "third_party/naga", "third_party/pp-rs", "third_party/libmimalloc-sys", "tools/fixtures/paper-trace-mod"]
+exclude = ["crates/horizon-telemetry-server", "launcher", "crates/horizon-mod-registry", "third_party/wgpu-hal", "third_party/naga", "third_party/pp-rs", "third_party/libmimalloc-sys", "ios/rust/winit", "tools/fixtures/paper-trace-mod"]
 members = [
     "crates/horizon-guest-stack",
     "crates/horizon-mod-vocab",
@@ -91,6 +91,7 @@ members = [
     "crates/horizon-port-pack",
     "crates/horizon-port-pack-cli",
     "crates/horizon-shaders",
+    "ios/rust/horizon-ios",
     "crates/horizon-optifine",
     "crates/horizon-polytone",
     "crates/horizon-shader-api",
@@ -121,6 +122,7 @@ large_enum_variant = "allow"
 # skips DXGI adapters without IDXGIAdapter4/IDXGIAdapter3, reports desktop GL's
 # max_texture_units, blits depth/stencil copies on GLES, skips legacy Intel checks on
 # Metal, and guards Metal hosting_window off the main thread.
+# Metal returns a device error if it cannot create a command queue (#30050).
 # Vulkan returns a device error when vkCreateDevice refuses a feature or extension (#28521).
 # Desktop OpenGL 4.3 draws an indirect list with one glMultiDrawElementsIndirect, and
 # EGL asks for the newest desktop GL version first, as WGL does.

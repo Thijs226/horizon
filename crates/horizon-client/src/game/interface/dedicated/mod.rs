@@ -1064,40 +1064,22 @@ fn load_exploits() -> horizon_server_files::exploits::Exploits {
     }
 }
 
-/// `server.toml`'s `[mod_http]` (docs/modding/src/how-to/world/http-requests.md): the hosts each mod may reach with
-/// `http_get`. None without the file or the section, and (with an error logged) when it is wrong: then no mod
-/// reaches anything.
+/// The supervisor filters server.toml against local owner decisions for this exact
+/// engine. Direct launches, stale exports and missing or malformed handoffs grant nothing.
 fn load_mod_http() -> horizon_server_files::mod_http::ModHttp {
     use horizon_server_files::mod_http::ModHttp;
-    let Ok(text) = std::fs::read_to_string("server.toml") else {
+    if std::env::var("HORIZON_SUPERVISED").as_deref() != Ok("1") {
+        return ModHttp::default();
+    }
+    let Ok(text) = std::env::var("HORIZON_APPROVED_MOD_HTTP") else {
         return ModHttp::default();
     };
-    let section = toml::from_str::<toml::Table>(&text)
-        .map_err(|e| e.to_string())
-        .and_then(|mut t| match t.remove("mod_http") {
-            Some(section) => section
-                .try_into::<ModHttp>()
-                .map_err(|e| format!("[mod_http]: {e}"))
-                .and_then(|rules| rules.check().map(|()| rules)),
-            None => Ok(ModHttp::default()),
-        });
-    match section {
-        Ok(rules) => {
-            for (id, rule) in &rules.0 {
-                log(
-                    "INFO",
-                    &format!(
-                        "mod {id} may reach {} host(s) with http_get (server.toml [mod_http.{id}])",
-                        rule.hosts.len()
-                    ),
-                );
-            }
-            rules
-        }
-        Err(e) => {
+    match serde_json::from_str::<ModHttp>(&text) {
+        Ok(rules) if rules.check().is_ok() => rules,
+        _ => {
             log(
                 "ERROR",
-                &format!("server.toml: {e}; no mod reaches the network"),
+                "Invalid server approval list. Mod HTTP is disabled.",
             );
             ModHttp::default()
         }
@@ -3008,7 +2990,7 @@ impl Game<'_> {
             code_of_conducts,
             // DedicatedServer.serverLinks: `bug-report-link` as the only link
             // (ServerLinks.KnownLinkType.BUG_REPORT is id 0).
-            levels: self.level_shapes,
+            levels: self.level_shapes.clone(),
             horizon_clients_only: props
                 .raw
                 .get(horizon_client::lan::HORIZON_CLIENTS_ONLY)
@@ -3046,7 +3028,7 @@ impl Game<'_> {
             view_distance: props.view_distance.clamp(2, 32),
             simulation_distance: props.simulation_distance,
             dimension: self.dim.id().to_owned(),
-            levels: self.level_shapes,
+            levels: self.level_shapes.clone(),
             level_seeds: self.levels.runtime.seeds(),
             seed: self.level.seed,
             max_players: props.max_players.max(0) as usize,
@@ -3118,6 +3100,13 @@ impl Game<'_> {
                 );
             }
             host.hub.set_anticheat(anticheat);
+            let folder = std::path::Path::new("");
+            if let Err(error) = host.hub.keep_anticheat_case_numbers(folder) {
+                log(
+                    "WARN",
+                    &format!("[Anticheat] a restart may use case numbers again: {error}"),
+                );
+            }
             host.hub.set_chat_filter(chat_filter);
             host.hub.set_provenance(provenance);
             warn_removed_filter();
@@ -3985,7 +3974,7 @@ impl Game<'_> {
                 Ok(()) => log("INFO", "rng-tape done"),
                 Err(e) => log("WARN", &format!("rng-tape: {e}")),
             }
-            return;
+            return true;
         }
         match command {
             // Horizon's own, unlike its tree entry also here without the supervisor, to say why it does nothing.

@@ -256,7 +256,18 @@ impl ParsingContext<'_> {
             } else if ctx.external {
                 decl_initializer =
                     init.and_then(|expr| ctx.ctx.lift_up_const_expression(expr).ok());
-                late_initializer = None;
+                // Horizon: a global's initializer that is no constant (`vec2 a = fract(UV0);`)
+                // runs in the entry point, after the inputs are read and before `main`
+                // (`add_entry_point`), where it was dropped and the global read as zero.
+                late_initializer = match ctx.qualifiers.storage.0 {
+                    StorageQualifier::AddressSpace(AddressSpace::Function)
+                    | StorageQualifier::Output
+                        if decl_initializer.is_none() =>
+                    {
+                        init
+                    }
+                    _ => None,
+                };
             } else if let Some(init) = init {
                 // A loop runs a declaration again on each pass; a `const` keeps its value.
                 let is_const = ctx.qualifiers.storage.0 == StorageQualifier::Const;
@@ -563,6 +574,16 @@ impl ParsingContext<'_> {
             _ => unreachable!(),
         };
 
+        let layout = match (layout, qualifiers.storage.0) {
+            (StructLayout::Std140, StorageQualifier::AddressSpace(AddressSpace::Uniform))
+                if !qualifiers
+                    .layout_qualifiers
+                    .contains_key(&QualifierKey::String("push_constant".into())) =>
+            {
+                StructLayout::Std140Uniform
+            }
+            _ => layout,
+        };
         let mut members = Vec::new();
         let span = self.parse_struct_declaration_list(frontend, ctx, &mut members, layout)?;
         self.expect(frontend, TokenValue::RightBrace)?;
@@ -644,8 +665,15 @@ impl ParsingContext<'_> {
         let mut last_meta: Span;
 
         loop {
-            // TODO: type_qualifier
-
+            // Precision qualifiers are allowed on structure members, but Naga uses
+            // full precision. Accept one qualifier as in a declaration, without
+            // changing the member type or layout. Other qualifiers remain errors.
+            if self
+                .peek(frontend)
+                .is_some_and(|t| matches!(t.value, TokenValue::PrecisionQualifier(_)))
+            {
+                self.bump(frontend)?;
+            }
             let (base_ty, mut meta) = self.parse_type_non_void(frontend, ctx)?;
 
             loop {

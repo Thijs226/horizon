@@ -152,6 +152,12 @@ impl Game<'_> {
             )
         });
     }
+    /// `BaseSpawner.isNearPlayer` for the spawner block at `key`.
+    pub(in crate::game) fn spawner_near(&self, key: Pos, spawner: &Spawner) -> bool {
+        let at = [key.0, key.1, key.2].map(|c| f64::from(c) + 0.5);
+        let range = f64::from(spawner.required_player_range);
+        self.alive_player_near(at[0], at[1], at[2], range)
+    }
     fn server_tick_spawner(&mut self, key: Pos, spawner: &mut Spawner) -> Result<()> {
         self.server_tick_spawner_of(key, spawner, None)
     }
@@ -165,9 +171,7 @@ impl Game<'_> {
     ) -> Result<()> {
         // `BaseSpawner.serverTick` does nothing without an alive player in
         // range (`isNearPlayer`) or with the rule off: no level to build for it.
-        let at = [key.0, key.1, key.2].map(|c| f64::from(c) + 0.5);
-        let range = f64::from(spawner.required_player_range);
-        let near = self.alive_player_near(at[0], at[1], at[2], range);
+        let near = self.spawner_near(key, spawner);
         let active = self.spawner_active(key, cart, near);
         if !active
             || !self
@@ -424,7 +428,7 @@ impl Game<'_> {
         } else {
             // `BaseSpawner.serverTick` and `TrialSpawner.spawnMob` both
             // load any registered entity, but only finalize and equip mobs.
-            if r.id == "minecraft:player" || !self.entity_type_exists(r.id) {
+            if r.id == "minecraft:player" || !self.exported_entity_type_exists(r.id) {
                 return None;
             }
             let [width, height] = self
@@ -690,7 +694,7 @@ impl Game<'_> {
         let Some(display) = mob else {
             self.spawners.displays.remove(&key);
             self.load_entity_types();
-            return kind != "minecraft:player" && self.entity_type_exists(&kind);
+            return kind != "minecraft:player" && self.exported_entity_type_exists(&kind);
         };
         self.spawners.displays.insert(key, display);
         true
