@@ -210,13 +210,50 @@ def _generated_dir(relative, name):
         name == "out" or name.endswith((".world", ".world.new", ".world.old")))
 
 
-def _fingerprint_tree(root, tree):
-    """Every file under tree, minus generated outputs. Symlinked files are hashed
-    through the link; symlinked directories are not descended (a link loop must
-    not hang the walk, and a link out of the tree must not pull .local/ in);
-    broken links and non-regular files (fifos, sockets) are skipped. An
-    unreadable folder raises, like an unreadable file in fingerprint(): failing
-    loud beats silently resuming stale coverage."""
+# Everything a run writes directly under its report (--out) folder. When that
+# folder is nested inside a hashed tree the whole folder is excluded from the
+# fingerprint; when it IS a hashed tree (or contains one, the repo root
+# included) only these outputs are, so the inputs beside them stay hashed.
+_REPORT_OUTPUTS = ("summary.json", "summary.txt", "report.xml", "merged.exec",
+                   "nightly-latest.json", "exec", "harness", "harness-home",
+                   "logs", "shim", "tmp", "nightly")
+
+
+def _excluded_paths(root, exclude):
+    """Resolved paths fingerprint_paths() must skip for the report folder
+    `exclude` (None: nothing). Resolving both sides makes a symlinked --out
+    exclude the folder it points at, wherever it sits."""
+    if exclude is None:
+        return ()
+    root, exclude = root.resolve(), Path(exclude).resolve()
+    hashed = (root, root / "tools", root / "crates", root / ".cargo",
+              root / "mods" / "horizon" / "src" / "test" / "java")
+    if not any(tree.is_relative_to(exclude) for tree in hashed):
+        return (exclude,)
+    # An output name that contains the repo itself (an --out above a repo
+    # folder called e.g. "exec") is the repo, not a report output.
+    return tuple(entry for entry in (exclude / name for name in _REPORT_OUTPUTS)
+                 if not root.is_relative_to(entry))
+
+
+def _is_excluded(path, resolved, excluded):
+    """Whether path (at resolved location `resolved`) is under an excluded
+    path; a symlinked file also counts by where its target resolves, so a
+    link into the report folder cannot churn the fingerprint either."""
+    if any(resolved.is_relative_to(entry) for entry in excluded):
+        return True
+    return bool(excluded) and path.is_symlink() and \
+        any(path.resolve().is_relative_to(entry) for entry in excluded)
+
+
+def _fingerprint_tree(root, tree, excluded=()):
+    """Every file under tree, minus generated outputs and the excluded report
+    folder. Symlinked files are hashed through the link; symlinked directories
+    are not descended (a link loop must not hang the walk, and a link out of
+    the tree must not pull .local/ in); broken links and non-regular files
+    (fifos, sockets) are skipped. An unreadable folder raises, like an
+    unreadable file in fingerprint(): failing loud beats silently resuming
+    stale coverage."""
     found = []
 
     def fail(error):
@@ -225,42 +262,54 @@ def _fingerprint_tree(root, tree):
     for folder, dirs, files in os.walk(tree, onerror=fail):
         folder = Path(folder)
         relative = folder.relative_to(root)
+        # No symlinked folder is descended, so this resolves the root prefix
+        # (and a symlinked tree root) once per folder, not once per file.
+        resolved = folder.resolve()
+        if any(resolved.is_relative_to(entry) for entry in excluded):
+            dirs[:] = []
+            continue
         dirs[:] = [name for name in dirs
-                   if not _generated_dir(relative, name) and not (folder / name).is_symlink()]
+                   if not _generated_dir(relative, name) and not (folder / name).is_symlink()
+                   and not any((resolved / name).is_relative_to(entry) for entry in excluded)]
         for name in files:
             if name in _FINGERPRINT_SKIP_NAMES or Path(name).suffix.lower() in _FINGERPRINT_SKIP_SUFFIXES:
                 continue
             if relative.parts[:3] == ("tools", "shader_scenes", "reference") and name.lower().endswith(".png"):
                 continue  # generated reference renders; the scenes beside them are hashed
             path = folder / name
-            if path.is_file():
+            if path.is_file() and not _is_excluded(path, resolved / name, excluded):
                 found.append(path)
     return found
 
 
-def fingerprint_paths(root=None):
+def fingerprint_paths(root=None, exclude=None):
     """Every in-tree input a coverage run executes: all of tools/ (harness scripts,
     the corpus/helper modules and fixture data they read, lab/parity and the host
     config), every oracle Java source, all of crates/ (the Rust sources, Cargo
     inputs, shaders and data the probes and the game are built from), and the
     lockfiles. Generated outputs under tools/ and crates/ are excluded (see
-    _FINGERPRINT_SKIP_*). Coarse on purpose: the whole set is hashed globally, so
+    _FINGERPRINT_SKIP_*), as is the report folder `exclude`: with --out inside
+    tools/ or crates/ a rerun would otherwise hash its own summary/exec output
+    and never resume. Coarse on purpose: the whole set is hashed globally, so
     drifting coverage data is never silently resumed after a Rust-only, helper-only
     or fixture-only change."""
     root = Path(root) if root is not None else ROOT
+    excluded = _excluded_paths(root, exclude)
     paths = set()
     for tree in (root / "tools", root / "crates"):
         if tree.is_dir():
-            paths.update(_fingerprint_tree(root, tree))
+            paths.update(_fingerprint_tree(root, tree, excluded))
     oracle_tree = root / "mods" / "horizon" / "src" / "test" / "java"
     if oracle_tree.is_dir():
-        paths.update(oracle_tree.rglob("*.java"))
+        paths.update(path for path in oracle_tree.rglob("*.java")
+                     if not _is_excluded(path, root.resolve() / path.relative_to(root), excluded))
     for name in ("Cargo.toml", "Cargo.lock", "research-lock.json", "clippy.toml"):
         path = root / name
-        if path.is_file():
+        if path.is_file() and not _is_excluded(path, root.resolve() / name, excluded):
             paths.add(path)
     cargo_config = root / ".cargo" / "config.toml"
-    if cargo_config.is_file():
+    if cargo_config.is_file() and not _is_excluded(
+            cargo_config, root.resolve() / ".cargo" / "config.toml", excluded):
         paths.add(cargo_config)
     return sorted(path for path in paths if path.is_file())
 
@@ -283,13 +332,14 @@ def _tool_versions(java):
     return "\n".join(parts)
 
 
-def fingerprint(jars, java=None, root=None):
+def fingerprint(jars, java=None, root=None, exclude=None):
     """Content hash of everything a coverage run's meaning depends on: the tool's
     own rules (wrapper, includes), every execution input from fingerprint_paths()
-    (path, executable bits and content), the HORIZON_TEST_RESOURCES tree the
-    harnesses inherit (harness_environment's value, default included), the
-    toolchain versions, and both game jars. Global (not per harness): a change
-    anywhere invalidates resumes everywhere, which is safe, if coarse."""
+    (path, executable bits and content; the report folder `exclude` skipped, so
+    an in-tree --out never hashes its own output), the HORIZON_TEST_RESOURCES
+    tree the harnesses inherit (harness_environment's value, default included),
+    the toolchain versions, and both game jars. Global (not per harness): a
+    change anywhere invalidates resumes everywhere, which is safe, if coarse."""
     root = Path(root) if root is not None else ROOT
     digest = hashlib.sha256()
     digest.update(WRAPPER.encode())
@@ -298,7 +348,7 @@ def fingerprint(jars, java=None, root=None):
     digest.update(_tool_versions(java).encode())
     digest.update(b"\0HORIZON_TEST_RESOURCES\0")
     digest.update(os.environ.get("HORIZON_TEST_RESOURCES", str(Path(lab.RESOURCES))).encode())
-    for path in fingerprint_paths(root):
+    for path in fingerprint_paths(root, exclude=exclude):
         digest.update(b"\0")
         digest.update(str(path.relative_to(root)).encode())
         # The executable bits git tracks: chmod +x on a helper script is a
@@ -710,7 +760,9 @@ def main():
         java = java_binary(args.java)
         agent, cli = jacoco_jars(args.jacoco_dir or Path(os.environ.get(
             "VANILLA_COVERAGE_JACOCO_DIR") or (lab.LOCAL / "tools" / "jacoco" / VERSION)))
-        fingerprint_hex = fingerprint(jars, java=java)
+        # base_out, not out: a nightly also writes nightly-latest.json and
+        # earlier nightly folders under base_out, beside this run's out.
+        fingerprint_hex = fingerprint(jars, java=java, exclude=base_out)
     except (OSError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

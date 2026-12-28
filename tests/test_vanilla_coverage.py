@@ -118,32 +118,89 @@ class FingerprintInputs(unittest.TestCase):
                 write(root, relative, "generated v2")
             self.assertEqual(before, coverage.fingerprint({}, root=root))
 
+    def test_an_in_tree_report_folder_does_not_churn_the_fingerprint(self):
+        # --out inside tools/ or crates/: a rerun must not hash its own
+        # summary/exec output, or the fingerprint moves and resume never hits.
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.tree(root)
+            out = root / "tools" / "coverage"
+            write(root, "tools/coverage/summary.json", "report v1")
+            write(root, "tools/coverage/exec/food/sample.exec", "exec v1")
+            write(root, "tools/sibling.txt", "sibling v1")
+            paths = {path.relative_to(root).as_posix()
+                     for path in coverage.fingerprint_paths(root, exclude=out)}
+            self.assertNotIn("tools/coverage/summary.json", paths)
+            self.assertNotIn("tools/coverage/exec/food/sample.exec", paths)
+            self.assertIn("tools/sibling.txt", paths)
+            before = coverage.fingerprint({}, root=root, exclude=out)
+            write(root, "tools/coverage/summary.json", "report v2")
+            write(root, "tools/coverage/harness/food.json", "record")
+            self.assertEqual(before, coverage.fingerprint({}, root=root, exclude=out))
+            if os.name != "nt":  # a symlinked --out excludes where it points
+                link = root / "coverage-link"
+                link.symlink_to(out, target_is_directory=True)
+                self.assertEqual(before, coverage.fingerprint({}, root=root, exclude=link))
+            write(root, "tools/sibling.txt", "sibling v2")
+            self.assertNotEqual(before, coverage.fingerprint({}, root=root, exclude=out))
+
+    def test_a_report_folder_that_is_a_hashed_tree_keeps_its_inputs(self):
+        # --out == tools/ (or the root, or above it): only the report outputs
+        # directly under it are skipped, never the inputs beside them.
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.tree(root)
+            write(root, "tools/summary.json", "report v1")
+            write(root, "tools/exec/food/sample.exec", "exec v1")
+            for exclude in (root / "tools", root, root.parent):
+                with self.subTest(exclude=exclude):
+                    paths = {path.relative_to(root).as_posix()
+                             for path in coverage.fingerprint_paths(root, exclude=exclude)}
+                    self.assertIn("tools/orb_fire_corpus.py", paths)
+                    if exclude == root / "tools":
+                        self.assertNotIn("tools/summary.json", paths)
+                        self.assertNotIn("tools/exec/food/sample.exec", paths)
+            before = coverage.fingerprint({}, root=root, exclude=root / "tools")
+            write(root, "tools/summary.json", "report v2")
+            write(root, "tools/exec/food/sample.exec", "exec v2")
+            self.assertEqual(before, coverage.fingerprint({}, root=root, exclude=root / "tools"))
+            write(root, "tools/orb_fire_corpus.py", "helper v2")
+            self.assertNotEqual(before, coverage.fingerprint({}, root=root, exclude=root / "tools"))
+
     def test_the_fingerprint_covers_the_test_resources_environment(self):
         # harness_environment preserves HORIZON_TEST_RESOURCES for the run, so a
         # different resources tree must not resume coverage from another one.
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             self.tree(root)
-            with unittest.mock.patch.dict(os.environ):
+            # patched_environment restores removals too; it has no "unset"
+            # value, so pop inside it and set values in nested patches.
+            with patched_environment():
                 os.environ.pop("HORIZON_TEST_RESOURCES", None)
                 default = coverage.fingerprint({}, root=root)
                 # Naming the default explicitly is the same run, not a new input.
-                os.environ["HORIZON_TEST_RESOURCES"] = str(Path(coverage.lab.RESOURCES))
-                self.assertEqual(default, coverage.fingerprint({}, root=root))
-                os.environ["HORIZON_TEST_RESOURCES"] = str(root / "other-resources")
-                self.assertNotEqual(default, coverage.fingerprint({}, root=root))
+                with patched_environment(
+                        {"HORIZON_TEST_RESOURCES": str(Path(coverage.lab.RESOURCES))}):
+                    self.assertEqual(default, coverage.fingerprint({}, root=root))
+                with patched_environment(
+                        {"HORIZON_TEST_RESOURCES": str(root / "other-resources")}):
+                    self.assertNotEqual(default, coverage.fingerprint({}, root=root))
 
     @unittest.skipIf(os.name == "nt", "POSIX symlink and exec-bit semantics")
     def test_symlinks_and_exec_bits(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             self.tree(root)
-            target = write(root, "tools/real_fixture.txt", "v1")
+            # The target sits outside every hashed tree (only named root
+            # files are hashed), so the fingerprint can only move through
+            # the link itself, never through the target's own entry.
+            target = write(root, "real_fixture.txt", "v1")
             (root / "tools/linked_fixture.txt").symlink_to(target)
             (root / "tools/broken.txt").symlink_to(root / "tools/missing.txt")
             (root / "tools/loop").symlink_to(root / "tools", target_is_directory=True)
             paths = {path.relative_to(root).as_posix() for path in coverage.fingerprint_paths(root)}
             self.assertIn("tools/linked_fixture.txt", paths)
+            self.assertNotIn("real_fixture.txt", paths)
             self.assertNotIn("tools/broken.txt", paths)
             self.assertNotIn("tools/loop", paths)
             before = coverage.fingerprint({}, root=root)
