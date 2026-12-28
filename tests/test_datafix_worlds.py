@@ -430,6 +430,67 @@ class Downloads(unittest.TestCase):
                 self.assertFalse((self.root / 'java/escape.txt').exists())
                 self.assertFalse((self.root / 'escape.txt').exists())
 
+    def test_runtime_symlink_planted_after_validation_cannot_redirect_a_file(self):
+        # Validation sees a plain directory; swapping it for a link out of the
+        # runtime home before the file is created must be caught then, not
+        # trusted from the earlier check.
+        outside = self.root / 'outside'
+        outside.mkdir()
+        planted = self.root / 'java/runtime.partial/a'
+        mkdir = Path.mkdir
+
+        def swap(directory, *args, **kwargs):
+            mkdir(directory, *args, **kwargs)
+            if directory == planted and not directory.is_symlink():
+                directory.rmdir()
+                directory.symlink_to(outside, target_is_directory=True)
+
+        files = {'a': {'type': 'directory'}, 'a/x.txt': self.file_entry(b'hi')}
+        with mock.patch.object(Path, 'mkdir', swap), \
+                self.assertRaisesRegex(ValueError, 'escapes'):
+            self.runtime(files, io.BytesIO(b'hi'))
+        self.assertEqual(len(self.calls), 1)  # the manifest only: nothing fetched
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_runtime_link_chain_cannot_walk_out_after_creation(self):
+        # Each target looks confined before any link exists, but once sub -> .
+        # is in place, sub/../escape resolves outside the runtime home.
+        files = {'sub': {'type': 'link', 'target': '.'},
+                 'x': {'type': 'link', 'target': 'sub/../escape'}}
+        with self.assertRaisesRegex(ValueError, 'escapes'):
+            self.runtime(files)
+        self.assertFalse((self.root / 'java/runtime.partial/x').is_symlink())
+
+    def test_runtime_partial_named_file_publishes_its_own_bytes(self):
+        # a's temp must not be the path a.partial publishes to: hold a's body
+        # back until a.partial has landed, so a shared temp path would move
+        # a.partial's bytes onto a unverified.
+        files = {'a': self.file_entry(b'first'), 'a.partial': self.file_entry(b'second')}
+        for name in files:
+            files[name]['downloads']['raw']['url'] = f'https://invalid.test/{name}'
+        data = json.dumps({'files': files}).encode()
+        pin = {'manifest_url': 'https://invalid.test/manifest.json',
+               'manifest_sha1': hashlib.sha1(data).hexdigest()}
+        home = self.root / 'java/runtime.partial'
+        both_fetching = threading.Barrier(2)
+
+        class Slow(io.BytesIO):
+            def read(self, size=-1):
+                threading.Event().wait(0.5)
+                return super().read(size)
+
+        def fake(url, **kwargs):
+            if url == pin['manifest_url']:
+                return io.BytesIO(data)
+            both_fetching.wait(5)  # both temps exist before either body lands
+            return Slow(b'first') if url.endswith('/a') else io.BytesIO(b'second')
+
+        with mock.patch.object(datafix_worlds.urllib.request, 'urlopen', fake):
+            datafix_worlds.install_runtime(pin, home)
+        self.assertEqual((home / 'a').read_bytes(), b'first')
+        self.assertEqual((home / 'a.partial').read_bytes(), b'second')
+        self.assertEqual(sorted(path.name for path in home.iterdir()), ['a', 'a.partial'])
+
     def test_runtime_installs_files_and_inside_links(self):
         home = self.runtime({
             'bin': {'type': 'directory'},

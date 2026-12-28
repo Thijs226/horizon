@@ -244,14 +244,19 @@ def java(version):
     return str(exe)
 
 
-def _confined(home, name):
-    """home/name, refusing absolute names and .. or symlink escapes from home."""
+def _confined(root, name):
+    """root/name, refusing absolute names and .. or symlink escapes from root.
+
+    root is the already-resolved runtime home, pinned before validation.
+    Resolving name afresh on every call is the point: callers re-check at
+    creation time, so a symlink planted since validation, or an earlier
+    link in a chain, cannot redirect the write outside root.
+    """
     if not name:
         raise ValueError(f'{name!r}: empty path in runtime manifest')
-    root = home.resolve()
     target = (root / name).resolve()
     if target != root and root not in target.parents:
-        raise ValueError(f'{name}: escapes the runtime directory {home}')
+        raise ValueError(f'{name}: escapes the runtime directory {root}')
     return target
 
 
@@ -259,54 +264,84 @@ def install_runtime(pin, home):
     data, digest = _fetch_bytes(pin['manifest_url'], MANIFEST_LIMIT)
     if digest != pin['manifest_sha1']:
         sys.exit(f'{pin["manifest_url"]}: checksum mismatch')
+    if home.is_symlink():
+        raise ValueError(f'{home}: runtime directory is a link, refusing to install through it')
     if home.exists():
         shutil.rmtree(home)
+    root = home.resolve()
     # Validate every name and link target before writing or downloading
     # anything, so a hostile manifest cannot leave a half-installed escape.
-    # Links are created last and each target is checked against its own
-    # parent, so a chain of links cannot walk out of home either.
+    # That check alone is not enough: links are created last, so a chain
+    # (sub -> ., then x -> sub/../escape) only walks out once the earlier
+    # links exist, and a symlink swapped in after validation would redirect
+    # a later write. Every creation below therefore re-resolves and
+    # re-validates its path against the pinned root first.
     dirs, links, files = [], [], []
     for name, entry in sorted(json.loads(data)['files'].items()):
-        target = _confined(home, name)
+        target = _confined(root, name)
         if entry['type'] == 'directory':
-            dirs.append(target)
+            dirs.append(name)
         elif entry['type'] == 'link':
-            if target == home.resolve():
+            if target == root:
                 raise ValueError(f'{name}: link over the runtime directory itself')
             # A link target is read relative to the link's own directory.
             dest = Path(entry['target'])
             if not dest.is_absolute():
                 dest = target.parent / dest
-            root, dest = home.resolve(), dest.resolve()
+            dest = dest.resolve()
             if dest != root and root not in dest.parents:
-                raise ValueError(f'{name}: link target {entry["target"]!r} escapes the runtime directory {home}')
-            links.append((target, entry['target']))
+                raise ValueError(f'{name}: link target {entry["target"]!r} escapes the runtime directory {root}')
+            links.append((name, entry['target']))
         else:
-            if target == home.resolve():
+            if target == root:
                 raise ValueError(f'{name}: file over the runtime directory itself')
-            files.append((name, target, entry))
-    for target in dirs:
-        target.mkdir(parents=True, exist_ok=True)
+            files.append((name, entry))
+    for name in dirs:
+        _confined(root, name).mkdir(parents=True, exist_ok=True)
 
     def fetch(file):
-        name, target, entry = file
+        name, entry = file
         raw = entry['downloads']['raw']
+        target = _confined(root, name)
+        if target == root:
+            raise ValueError(f'{name}: file over the runtime directory itself')
         target.parent.mkdir(parents=True, exist_ok=True)
-        partial = target.with_name(target.name + '.partial')
+        target = _confined(root, name)
+        # A unique temp in the same directory: a fixed name + '.partial'
+        # collides with a manifest entry literally named that, and under
+        # the pool one file could publish the other's unverified bytes.
+        fd, partial_name = tempfile.mkstemp(dir=target.parent, prefix=target.name + '.', suffix='.partial')
+        partial = Path(partial_name)
         try:
-            with partial.open('wb') as out:
+            with os.fdopen(fd, 'wb') as out:
+                # mkstemp makes 0600; keep the modes a plain create gave.
+                os.fchmod(fd, 0o755 if entry.get('executable') else 0o644)
                 digest = _fetch(raw['url'], _limit(raw), out.write)
             if digest != raw['sha1']:
                 raise SystemExit(f'{name}: checksum mismatch')
+            if _confined(root, name) != target:
+                raise ValueError(f'{name}: path changed during download, refusing to publish')
             partial.replace(target)
+            partial = None
         finally:
-            partial.unlink(missing_ok=True)
-        if entry.get('executable'):
-            target.chmod(0o755)
+            if partial is not None:
+                partial.unlink(missing_ok=True)
     with ThreadPoolExecutor(max_workers=16) as pool:  # hundreds of small files: minutes one after the other
         list(pool.map(fetch, files))
-    for target, to in links:
+    for name, to in links:
+        target = _confined(root, name)
+        if target == root:
+            raise ValueError(f'{name}: link over the runtime directory itself')
         target.parent.mkdir(parents=True, exist_ok=True)
+        # Re-check with the earlier links in place: both where this link
+        # lands and where its target now resolves through them.
+        target = _confined(root, name)
+        dest = Path(to)
+        if not dest.is_absolute():
+            dest = target.parent / dest
+        dest = dest.resolve()
+        if dest != root and root not in dest.parents:
+            raise ValueError(f'{name}: link target {to!r} escapes the runtime directory {root}')
         target.symlink_to(to)
 
 
