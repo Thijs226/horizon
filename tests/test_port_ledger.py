@@ -518,6 +518,17 @@ class PortLedgerMapRustCheckTests(unittest.TestCase):
                 mod inner { pub fn real() { fn nested() {} } }
                 #[test] fn unit() {}
                 impl Widget { #[cfg(test)] fn helper(&self) {} }
+                #[cfg(all(test, unix))] pub fn compound_test() {}
+                #[cfg(all(false, unix))] pub fn compound_false() {}
+                #[cfg(any(false, all(test, unix)))] pub fn compound_nested() {}
+                mod compound_hidden { #![cfg(all(test, unix))] use super::*; fn compound_helper_only() {} }
+                impl Widget { #[cfg(all(test, unix))] fn compound_method(&self) {} }
+                #[cfg(any(test, unix))] pub fn kept_any() {}
+                #[cfg(not(test))] pub fn kept_not() {}
+                #[cfg(all(not(test), unix))] pub fn kept_all_not() {}
+                #[cfg(not(any(test, unix)))] pub fn kept_not_any() {}
+                #[cfg(all(feature = "a", not(feature = "b")))] pub fn kept_features() {}
+                mod kept_inner_mod { #![cfg(any(test, unix))] pub fn kept_inner() {} }
             """)
             self.track_sources(root)
             paths = ["../outside.rs", "crates/loose.rs", "crates/file.txt"]
@@ -525,8 +536,12 @@ class PortLedgerMapRustCheckTests(unittest.TestCase):
                 (root / name).write_text("fn fake() {}")
             tsv = root / "tools/port_map/batch.tsv"
             tsv.parent.mkdir(parents=True)
-            names = ["single", "hidden", "generated", "nested", "unit", "helper", "helper_only"]
-            tsv.write_text("".join(f"Foo.{name}\tport\tcrates/demo/src/lib.rs::{name}\n" for name in names + ["real"])
+            names = ["single", "hidden", "generated", "nested", "unit", "helper", "helper_only",
+                     "compound_test", "compound_false", "compound_nested", "compound_helper_only",
+                     "compound_method"]
+            kept = ["real", "kept_any", "kept_not", "kept_all_not", "kept_not_any", "kept_features",
+                    "kept_inner"]
+            tsv.write_text("".join(f"Foo.{name}\tport\tcrates/demo/src/lib.rs::{name}\n" for name in names + kept)
                            + "".join(f"Foo.fake{i}\tinline\t{path}::fake\n" for i, path in enumerate(paths))
                            + "Foo\thome\tcrates/demo/src/lib.rs, ../outside.rs\n")
             result = self.run_rust_check(root, "--json")

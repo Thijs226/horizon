@@ -3082,8 +3082,148 @@ cov(); search();
 """
 
 
-MAP_DISABLED = re.compile(r"#\s*(!?)\s*\[\s*(?:test|cfg\s*\(\s*(?:test|false|any\s*\(\s*\))\s*,?\s*\))\s*\]")
 MAP_FN = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe|extern)\s+)*fn\s+([A-Za-z_]\w*)")
+MAP_ATTR = re.compile(r"#\s*(!?)\s*\[")
+CFG_TOKEN = re.compile(r'[A-Za-z_]\w*|"(?:[^"\\]|\\.)*"|[(),=]')
+
+
+def _cfg_never_in_production(text):
+    """True if a cfg predicate cannot hold in a non-test build.
+
+    `test`/`false` are false and `true` is true there; every other atom (unix,
+    feature = "...", ...) may or may not hold, so the predicate disables its item
+    only when it is false for every assignment of those unknown atoms. Hence
+    all(test, unix) and any(false, all(test, unix)) disable, while any(test, unix),
+    not(test) and not(any(test, unix)) keep the item. Unparseable predicates keep it.
+    """
+    tokens, pos = [], 0
+    for m in CFG_TOKEN.finditer(text):
+        if text[pos:m.start()].strip():
+            return False
+        tokens.append(m.group())
+        pos = m.end()
+    if text[pos:].strip() or not tokens:
+        return False
+    index = 0
+
+    def parse():
+        nonlocal index
+        if index >= len(tokens) or not re.fullmatch(r"[A-Za-z_]\w*", tokens[index]):
+            raise ValueError
+        name = tokens[index]
+        index += 1
+        if index < len(tokens) and tokens[index] == "=":
+            index += 1
+            if index >= len(tokens) or not tokens[index].startswith('"'):
+                raise ValueError
+            value = tokens[index]
+            index += 1
+            return ("atom", f"{name}={value}")
+        if index < len(tokens) and tokens[index] == "(":
+            if name not in ("all", "any", "not"):
+                raise ValueError
+            index += 1
+            args = []
+            while index < len(tokens) and tokens[index] != ")":
+                args.append(parse())
+                if index < len(tokens) and tokens[index] == ",":
+                    index += 1
+                elif index >= len(tokens) or tokens[index] != ")":
+                    raise ValueError
+            if index >= len(tokens):
+                raise ValueError
+            index += 1
+            if name == "not" and len(args) != 1:
+                raise ValueError
+            return (name, args)
+        return ("atom", name)
+
+    try:
+        root = parse()
+        if index != len(tokens):
+            return False
+    except (ValueError, RecursionError):
+        return False
+    known = {"test": False, "false": False, "true": True}
+    variables = []
+
+    def collect(node):
+        if node[0] == "atom":
+            if node[1] not in known and node[1] not in variables:
+                variables.append(node[1])
+        else:
+            for arg in node[1]:
+                collect(arg)
+
+    collect(root)
+
+    def evaluate(node, assignment):
+        kind, value = node
+        if kind == "atom":
+            return known.get(value, assignment.get(value))
+        if kind == "not":
+            result = evaluate(value[0], assignment)
+            return None if result is None else not result
+        results = [evaluate(arg, assignment) for arg in value]
+        if kind == "all":
+            return False if False in results else True if all(r is True for r in results) else None
+        return True if True in results else False if all(r is False for r in results) else None
+
+    def satisfiable(assignment):
+        result = evaluate(root, assignment)
+        if result is not None:
+            return result
+        var = next(v for v in variables if v not in assignment)
+        return satisfiable({**assignment, var: True}) or satisfiable({**assignment, var: False})
+
+    return not satisfiable({})
+
+
+def _map_disabled(text):
+    """(disabled, inner_disabled) from the attributes in a header segment.
+
+    An item is disabled by #[test] or by any #[cfg(...)] that cannot hold in a
+    non-test build; an inner #![cfg(...)] of that kind disables the enclosing
+    module instead. cfg_attr never disables the item itself, so it is ignored.
+    """
+    def closing(s, start, opener, closer):
+        """Index just past the closer matching the opener before `start`, or None."""
+        depth, i, in_string = 1, start, False
+        while i < len(s) and depth:
+            c = s[i]
+            if in_string:
+                if c == "\\":
+                    i += 1
+                elif c == '"':
+                    in_string = False
+            elif c == '"':
+                in_string = True
+            elif c == opener:
+                depth += 1
+            elif c == closer:
+                depth -= 1
+            i += 1
+        return i if not depth else None
+
+    disabled = inner_disabled = False
+    pos = 0
+    while m := MAP_ATTR.search(text, pos):
+        if (i := closing(text, m.end(), "[", "]")) is None:
+            break
+        body = text[m.end():i - 1].strip()
+        pos = i
+        if body == "test":
+            item_disabled = True
+        elif cfg := re.match(r"cfg\s*\(", body):
+            j = closing(body, cfg.end(), "(", ")")
+            item_disabled = (j is not None and body[j:].strip() in ("", ",")
+                             and _cfg_never_in_production(body[cfg.end():j - 1]))
+        else:
+            item_disabled = False
+        if item_disabled:
+            disabled = True
+            inner_disabled = inner_disabled or bool(m.group(1))
+    return disabled, inner_disabled
 
 
 def _parse_rust_decls_at(root_and_path):
@@ -3094,7 +3234,21 @@ def _parse_rust_decls_at(root_and_path):
     """
     root_str, rel_path = root_and_path
     text = rust_path(rel_path, root_str).read_text(encoding="utf-8", errors="replace")
-    code, _, _ = blank_rust(text)
+    code, _, strings = blank_rust(text)
+    string_offsets = [offset for offset, _ in strings]
+    string_ids = {}
+
+    def segment(start, end):
+        # blank_rust blanks string literals; put back a placeholder per distinct
+        # value so cfg atoms like feature = "a" and feature = "b" stay distinct.
+        seg = code[start:end]
+        lo = bisect.bisect_left(string_offsets, start)
+        hi = bisect.bisect_left(string_offsets, end)
+        for offset, value in reversed(strings[lo:hi]):
+            ident = string_ids.setdefault(value, len(string_ids))
+            seg = seg[:offset - start] + f'"v{ident}"' + seg[offset - start:]
+        return seg
+
     decls = set()
     # A tuple lists the allowed owners at item scope. None excludes the entire subtree
     # (function bodies, macro token trees, disabled items and other expression blocks).
@@ -3109,11 +3263,11 @@ def _parse_rust_decls_at(root_and_path):
         elif c == "{":
             owners = None
             if scopes[-1] is not None and not paren:
-                header = " ".join(code[seg_start:i].split())
-                disabled = MAP_DISABLED.search(header)
-                header = RUST_ATTR_PREFIX.sub("", header)
+                raw_header = code[seg_start:i]
+                disabled, inner_disabled = _map_disabled(segment(seg_start, i)) if "#" in raw_header else (False, False)
+                header = re.sub(r"^(?:#!?\[[^\]]*\]\s*)+", "", " ".join(raw_header.split()))
                 if disabled:
-                    if disabled.group(1):  # #![cfg(...)] applies to the enclosing module
+                    if inner_disabled:  # #![cfg(...)] applies to the enclosing module
                         scopes[-1] = None
                 elif fn := MAP_FN.match(header):
                     decls.update((owner, fn.group(1)) for owner in scopes[-1])
@@ -3133,9 +3287,8 @@ def _parse_rust_decls_at(root_and_path):
             seg_start = i + 1
         elif c == ";" and paren == 0:
             # A disabled module can begin with an import, before its first item with braces.
-            if scopes[-1] is not None and (disabled := MAP_DISABLED.search(code, seg_start, i)):
-                if disabled.group(1):
-                    scopes[-1] = None
+            if scopes[-1] is not None and "#" in code[seg_start:i] and _map_disabled(segment(seg_start, i))[1]:
+                scopes[-1] = None
             seg_start = i + 1
     return rel_path, decls
 
