@@ -541,6 +541,444 @@ class Reruns(unittest.TestCase):
                 self.assertEqual(len(reexec.missing(lines)), found)
                 self.assertEqual(reexec.missing(reexec.fix(list(lines))), [])
 
+    def test_a_struct_pattern_shadows_the_command(self):
+        for case, source, found in (
+            ("let struct pattern", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                let S { c } = pair();
+                c.arg("--include-ignored");
+                c.status();""", 1),
+            ("let struct pattern with a renamed field still names the command", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                let S { c: _d } = pair();
+                c.arg("--include-ignored");
+                c.status();""", 0),
+            ("struct pattern nested in a tuple pattern", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                let (S { c }, _x) = pair();
+                c.arg("--include-ignored");
+                c.status();""", 1),
+            ("if let struct pattern", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                if let S { c } = pair() { c.arg("--include-ignored"); }
+                c.status();""", 1),
+            ("for struct pattern, outer name resumes after", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                for S { c } in others { c.arg("--include-ignored"); }
+                c.status();""", 1),
+            ("match struct pattern arm", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                match x { S { c } => c.arg("--include-ignored"), _ => {} }
+                c.status();""", 1),
+            ("match struct pattern arm block", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                match x { S { c } => { c.arg("--include-ignored"); } _ => {} }
+                c.status();""", 1),
+            ("closure struct pattern parameter", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                let f = |S { c }| c.arg("--include-ignored");
+                c.status();""", 1),
+            ("closure struct pattern parameter block", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                let f = |S { c }| { c.arg("--include-ignored"); };
+                c.status();""", 1),
+            ("struct pattern alias from a scrutinee block", """
+                let mut c = Command::new(current_exe());
+                if let S { child } = { S { child: &mut c } } {
+                    child.args(["--exact", n]);
+                    child.status();
+                }""", 1),
+        ):
+            with self.subTest(case=case):
+                lines = textwrap.dedent(source).split("\n")
+                self.assertEqual(len(reexec.missing(lines)), found)
+                self.assertEqual(reexec.missing(reexec.fix(list(lines))), [])
+
+    def test_a_destructuring_assignment_rebinds_the_command(self):
+        for case, source, found in (
+            ("tuple destructuring assignment", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                (c, _x) = pair();
+                c.arg("--include-ignored");
+                c.status();""", 1),
+            ("slice destructuring assignment", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                [c, _x] = pair();
+                c.arg("--include-ignored");
+                c.status();""", 1),
+            ("struct destructuring assignment", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                S { c } = pair();
+                c.arg("--include-ignored");
+                c.status();""", 1),
+            ("nested destructuring assignment", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                ((c, _x), _y) = pair();
+                c.arg("--include-ignored");
+                c.status();""", 1),
+            ("destructuring assignment moves the command to the other name", """
+                let mut c = Command::new(current_exe());
+                let mut child = make();
+                (child, _x) = (c, 1);
+                child.args(["--exact", n]);
+                child.status();""", 1),
+            ("destructuring assignment borrows the command", """
+                let mut c = Command::new(current_exe());
+                let mut child = make();
+                (child, _x) = (&mut c, 1);
+                child.args(["--exact", n]);
+                c.arg("--include-ignored");
+                child.status();""", 0),
+            ("conditional destructuring assignment leaves the other path", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                if replace { (c, _x) = pair(); }
+                c.arg("--include-ignored");
+                c.status();""", 0),
+            ("destructuring assignment swapping two names", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                let mut other = make();
+                (c, other) = (other, c);
+                other.arg("--include-ignored");
+                other.status();""", 0),
+        ):
+            with self.subTest(case=case):
+                lines = textwrap.dedent(source).split("\n")
+                self.assertEqual(len(reexec.missing(lines)), found)
+                self.assertEqual(reexec.missing(reexec.fix(list(lines))), [])
+
+    def test_an_assignment_in_a_header_or_scrutinee_always_runs(self):
+        for case, source, found in (
+            ("if condition block", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                if { c = make(); true } {}
+                c.arg("--include-ignored");
+                c.status();""", 1),
+            ("while condition block", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                while { c = make(); false } {}
+                c.arg("--include-ignored");
+                c.status();""", 1),
+            ("for iterable block", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                for _x in { c = make(); others } {}
+                c.arg("--include-ignored");
+                c.status();""", 1),
+            ("if let scrutinee block", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                if let Some(_x) = { c = make(); opt } {}
+                c.arg("--include-ignored");
+                c.status();""", 1),
+            ("match scrutinee block", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                match { c = make(); x } { _ => {} }
+                c.arg("--include-ignored");
+                c.status();""", 1),
+            ("match scrutinee tuple", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                match (c = make(), x).1 { _ => {} }
+                c.arg("--include-ignored");
+                c.status();""", 1),
+            ("match scrutinee in a let", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                let _y = match (c = make(), x).1 { _ => 1 };
+                c.arg("--include-ignored");
+                c.status();""", 1),
+            ("if condition tuple", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                if (c = make(), true).1 {}
+                c.arg("--include-ignored");
+                c.status();""", 1),
+            ("while condition tuple", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                while (c = make(), false).1 {}
+                c.arg("--include-ignored");
+                c.status();""", 1),
+            ("for iterable tuple", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                for _x in (c = make(), others).1 {}
+                c.arg("--include-ignored");
+                c.status();""", 1),
+            ("if let scrutinee tuple", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                if let Some(_x) = (c = make(), opt).1 {}
+                c.arg("--include-ignored");
+                c.status();""", 1),
+            ("short-circuited condition assignment leaves the other path", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                if cond && (c = make(), true).1 {}
+                c.arg("--include-ignored");
+                c.status();""", 0),
+            ("short-circuited condition block leaves the other path", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                if cond && { c = make(); true } {}
+                c.arg("--include-ignored");
+                c.status();""", 0),
+            ("else if condition assignment leaves the other path", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                if cond {} else if (c = make(), true).1 {}
+                c.arg("--include-ignored");
+                c.status();""", 0),
+            ("assignment in the body is still conditional", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                if { true } { c = make(); }
+                c.arg("--include-ignored");
+                c.status();""", 0),
+            ("flag in the body after a condition assignment does not count", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                if { c = make(); true } { c.arg("--include-ignored"); }
+                c.status();""", 1),
+            ("flag in an arm after a scrutinee assignment does not count", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                match { c = make(); x } { _ => c.arg("--include-ignored") }
+                c.status();""", 1),
+            ("assignment in a match guard block, flag in its arm", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                match x { Some(_) if { c = make(); true } => c.arg("--include-ignored"), _ => {} }
+                c.status();""", 1),
+            ("assignment in a nested if inside a condition block is conditional", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                if { if cond { c = make(); } true } {}
+                c.arg("--include-ignored");
+                c.status();""", 0),
+        ):
+            with self.subTest(case=case):
+                lines = textwrap.dedent(source).split("\n")
+                self.assertEqual(len(reexec.missing(lines)), found)
+                self.assertEqual(reexec.missing(reexec.fix(list(lines))), [])
+
+    def test_replace_swap_and_deref_assignment_rebind_the_command(self):
+        for case, source, found in (
+            ("mem::replace", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                std::mem::replace(&mut c, make());
+                c.arg("--include-ignored");
+                c.status();""", 1),
+            ("mem::swap", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                std::mem::swap(&mut c, &mut other);
+                c.arg("--include-ignored");
+                c.status();""", 1),
+            ("mem::swap moves the command to the other name", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                let mut other = make();
+                std::mem::swap(&mut c, &mut other);
+                other.arg("--include-ignored");
+                other.status();""", 0),
+            ("selection on the name a swap moved the command to", """
+                let mut c = Command::new(current_exe());
+                let mut other = make();
+                std::mem::swap(&mut c, &mut other);
+                other.args(["--exact", n]);
+                other.status();""", 1),
+            ("mem::replace returns the command", """
+                let mut c = Command::new(current_exe());
+                let mut old = std::mem::replace(&mut c, make());
+                old.args(["--exact", n]);
+                old.status();""", 1),
+            ("flag on the command mem::replace returned", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                let mut old = std::mem::replace(&mut c, make());
+                old.arg("--include-ignored");
+                old.status();""", 0),
+            ("assignment through a borrowed alias", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                let child = &mut c;
+                *child = make();
+                c.arg("--include-ignored");
+                c.status();""", 1),
+            ("conditional mem::replace leaves the other path", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                if replace { std::mem::replace(&mut c, make()); }
+                c.arg("--include-ignored");
+                c.status();""", 0),
+        ):
+            with self.subTest(case=case):
+                lines = textwrap.dedent(source).split("\n")
+                self.assertEqual(len(reexec.missing(lines)), found)
+                self.assertEqual(reexec.missing(reexec.fix(list(lines))), [])
+
+    def test_an_alias_through_a_destructure_or_a_call_is_followed(self):
+        for case, source, found in (
+            ("tuple destructure move", """
+                let mut c = Command::new(current_exe());
+                let (mut child, _x) = (c, 1);
+                child.args(["--exact", n]);
+                child.status();""", 1),
+            ("tuple destructure borrow, flag on the original", """
+                let mut c = Command::new(current_exe());
+                let (child, _x) = (&mut c, 1);
+                child.args(["--exact", n]);
+                c.arg("--include-ignored");
+                child.status();""", 0),
+            ("slice destructure move", """
+                let mut c = Command::new(current_exe());
+                let [mut child, _x] = [c, other];
+                child.args(["--exact", n]);
+                child.status();""", 1),
+            ("struct destructure move", """
+                let mut c = Command::new(current_exe());
+                let S { mut child } = S { child: c };
+                child.args(["--exact", n]);
+                child.status();""", 1),
+            ("nested destructure move", """
+                let mut c = Command::new(current_exe());
+                let (Some(mut child), _x) = (Some(c), 1);
+                child.args(["--exact", n]);
+                child.status();""", 1),
+            ("identity borrow", """
+                let mut c = Command::new(current_exe());
+                let child = std::convert::identity(&mut c);
+                child.args(["--exact", n]);
+                child.status();""", 1),
+            ("identity borrow, flag on the original", """
+                let mut c = Command::new(current_exe());
+                let child = identity(&mut c);
+                child.args(["--exact", n]);
+                c.arg("--include-ignored");
+                child.status();""", 0),
+            ("identity move in an assignment", """
+                let mut c = Command::new(current_exe());
+                let mut child = make();
+                child = identity(c);
+                child.args(["--exact", n]);
+                child.status();""", 1),
+            ("wrapped borrow unwrapped", """
+                let mut c = Command::new(current_exe());
+                let child = Some(&mut c).unwrap();
+                child.args(["--exact", n]);
+                child.status();""", 1),
+            ("wrapped move unwrapped", """
+                let mut c = Command::new(current_exe());
+                let mut child = Some(c).unwrap();
+                child.args(["--exact", n]);
+                child.status();""", 1),
+            ("wrapped borrow expected, flag on the original", """
+                let mut c = Command::new(current_exe());
+                let child = Some(&mut c).expect("child");
+                child.args(["--exact", n]);
+                c.arg("--include-ignored");
+                child.status();""", 0),
+            ("let-else tuple destructure move", """
+                let mut c = Command::new(current_exe());
+                let (mut child, _x) = (c, 1) else { return };
+                child.args(["--exact", n]);
+                child.status();""", 1),
+            ("match tuple scrutinee destructure", """
+                let mut c = Command::new(current_exe());
+                match (c, 1) { (mut child, _x) => { child.args(["--exact", n]); child.status(); } }""", 1),
+        ):
+            with self.subTest(case=case):
+                lines = textwrap.dedent(source).split("\n")
+                self.assertEqual(len(reexec.missing(lines)), found)
+                self.assertEqual(reexec.missing(reexec.fix(list(lines))), [])
+
+    def test_a_closure_that_reassigns_the_command(self):
+        # A closure body is read as code that may run (a flag added in one counts, as above), so a
+        # reassignment in one is likewise only conditional until the closure is seen to be called:
+        # an uncalled or conditionally called closure leaves the path where the flag lands on the
+        # original, but a definite call before the flag means the flag lands on the replacement.
+        for case, source, found in (
+            ("reassigned in a closure that is then called", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                let mut f = || c = make();
+                f();
+                c.arg("--include-ignored");
+                c.status();""", 1),
+            ("reassigned in a closure block that is then called", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                let mut f = || { c = make(); };
+                f();
+                c.arg("--include-ignored");
+                c.status();""", 1),
+            ("reassigned in an immediately called closure", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                (|| c = make())();
+                c.arg("--include-ignored");
+                c.status();""", 1),
+            ("reassigned in a closure that is never called", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                let mut f = || c = make();
+                c.arg("--include-ignored");
+                c.status();""", 0),
+            ("reassigned in a conditionally called closure", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                let mut f = || c = make();
+                if replace { f(); }
+                c.arg("--include-ignored");
+                c.status();""", 0),
+            ("conditionally reassigned in a called closure", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                let mut f = || if replace { c = make(); };
+                f();
+                c.arg("--include-ignored");
+                c.status();""", 0),
+            ("reassigned in a closure assigned then called", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                let mut f = || {};
+                f = || c = make();
+                f();
+                c.arg("--include-ignored");
+                c.status();""", 1),
+            ("reassigned in a closure shadowed at the call", """
+                let mut c = Command::new(current_exe());
+                c.args(["--exact", n]);
+                let mut f = || c = make();
+                { let f = || {}; f(); }
+                c.arg("--include-ignored");
+                c.status();""", 0),
+        ):
+            with self.subTest(case=case):
+                lines = textwrap.dedent(source).split("\n")
+                self.assertEqual(len(reexec.missing(lines)), found)
+                self.assertEqual(reexec.missing(reexec.fix(list(lines))), [])
+
     def test_a_command_made_inside_an_argument_is_not_the_outer_one(self):
         nested = 'String::from_utf8(Command::new("pwd").arg({}).output().unwrap().stdout)'
         for flags, found in ((('"--include-ignored"', '"-P"'), 0), (('"-q"', '"--include-ignored"'), 1)):
