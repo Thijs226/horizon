@@ -135,6 +135,44 @@ fn std140_two_row_matrices_keep_padded_columns_and_nested_array_strides() {
 }
 
 #[test]
+fn std140_whole_aggregate_copies_with_two_row_matrices() {
+    // Copying a whole struct/array out of the block must rebuild the declared
+    // value type, not load the padded in-memory type into a local.
+    fragment(
+        "struct Item { float lead; mat3x2 m; float tail; };
+         layout(std140, binding=0) uniform U { Item item; mat2 pair[2]; } u;
+         void main() {
+             Item it = u.item;
+             mat2 p[2] = u.pair;
+             color = it.lead + it.m[0].x + p[1][1].y + it.tail;
+         }",
+    );
+}
+
+#[test]
+fn std140_aggregate_values_keep_declared_type_in_every_context() {
+    // The rebuilt declared type must also serve as a function argument and
+    // result, a ternary branch, and an equality operand, and nested or
+    // merely padded aggregates copy whole too.
+    fragment(
+        "struct Item { float lead; mat3x2 m; float tail; };
+         layout(std140, binding=0) uniform U {
+             Item item; Item items[2]; float weights[2];
+         } u;
+         float pick(Item it) { return it.m[1].y; }
+         Item make() { return u.item; }
+         void main() {
+             Item a = make();
+             Item b = u.items[int(a.lead)];
+             float w[2] = u.weights;
+             Item c = a.lead > 0.0 ? u.item : a;
+             bool same = u.item == a && u.weights == w && u.item != b;
+             color = pick(u.item) + b.tail + w[1] + c.lead + (same ? 1.0 : 0.0);
+         }",
+    );
+}
+
+#[test]
 fn std430_two_row_and_std140_three_row_matrices_keep_native_strides() {
     let words = fragment(
         "layout(std430, binding=0) readonly buffer S { mat3x2 compact; float end; } s;
@@ -250,4 +288,57 @@ fn shared_switch_body_falls_through_to_the_next_case() {
         .unwrap();
     let (_, branch) = code.find(|(op, _)| *op == Op::Branch).unwrap();
     assert_eq!(branch[0], target(2));
+}
+
+#[test]
+fn std140_storage_whole_aggregate_copies_and_stores() {
+    // A std140 buffer block pads the same way a uniform block does, so whole
+    // copies in both directions (including through inout/out parameters,
+    // which spill to a local) must rebuild/decompose the declared type.
+    fragment(
+        "struct Item { float lead; float w[2]; float tail; };
+         layout(std140, binding=0) buffer B { Item item; float w[2]; } b;
+         void bump(inout Item it) { it.tail += 1.0; }
+         void fill(out Item it) { it.lead = 2.0; }
+         void main() {
+             Item it = b.item;
+             float x[2] = b.w;
+             bump(b.item);
+             fill(b.item);
+             b.item = it;
+             b.w = x;
+             color = it.lead + it.w[0] + x[1];
+         }",
+    );
+}
+
+#[test]
+fn std140_whole_aggregate_copies_from_block_arrays_and_globals() {
+    // Block arrays, anonymous blocks, nested arrays, and a global
+    // initializer all reach the same whole-load path.
+    fragment(
+        "struct Item { float lead; mat3x2 m; float tail; };
+         layout(std140, binding=0) uniform U { Item items[2][2]; } u[2];
+         layout(std140, binding=1) uniform V { Item vitem; };
+         Item g = vitem;
+         void main() {
+             Item items[2][2] = u[1].items;
+             color = items[1][1].m[0].x + g.lead + g.tail;
+         }",
+    );
+}
+
+#[test]
+fn std140_storage_whole_copy_with_atomic_member() {
+    // The declared-type rebuild must not disturb atomic upgrades of members.
+    fragment(
+        "struct Item { int count; int w[2]; float tail; };
+         layout(std140, binding=0) buffer B { Item item; } b;
+         void main() {
+             int old = atomicAdd(b.item.count, 1);
+             Item it = b.item;
+             b.item = it;
+             color = float(old + it.count + it.w[1]) + it.tail;
+         }",
+    );
 }
