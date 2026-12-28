@@ -42,7 +42,11 @@ NEWLINE = re.compile(r"\n")
 # `let mut c = std::process::` before a `Command::new(`.
 VARIABLE = re.compile(r"\b(\w+)\s*(?::[^=;{}]*)?=\s*(?:\{\s*)*(?:\w+\s*::\s*)*\Z")
 # `let mut child = c;`, `child = &mut c;` or `let child = c.arg(..)`: another variable for the command in one of {}.
-MOVED = r"\b(\w+)\s*(?::[^=;{{}}]*)?=\s*(?:&\s*(?:mut\b\s*)?)?(?:{})\b\s*[;.]"
+# Groups: the new name, a borrow marker, the tracked name, and what follows it (`;` a move, `.` a method borrow).
+MOVED = r"\b(\w+)\s*(?::[^=;{{}}]*)?=\s*(&\s*(?:mut\b\s*)?)?\(?\s*({})\b\s*\)?\s*([;.])"
+# A `let`/`for` pattern, up to its `=`/`in` (or the `;` of a bare declaration): names in it are newly bound.
+PATTERN = re.compile(r"\b(?:let|for)\s+(.+?)(?:(?<![=!<>])=(?![=>])|\s+in\b|;)", re.S)
+CONDITION = re.compile(r"\b(?:if|while)\s+let\b|\bfor\b")
 # How far before a `Command::new(` its variable is looked for.
 BINDING = 400
 NESTING = re.compile(r"Command::new\(|[()\[\]{},]")
@@ -84,13 +88,27 @@ def without_nested(code, begin, end):
     return spans if nested is not None else [*spans, (position, end)]
 
 
+def rebound_names(code, begin, end, names):
+    """Tracked names the statement in `code[begin:end]` binds to something else, each to whether a `let`/`for`
+    binds it (shadowing only until its block ends) rather than an assignment (for good)."""
+    text = code[begin:end]
+    rebound = {}
+    if pattern := PATTERN.search(text):
+        rebound = {name: True for name in names if re.search(rf"\b{name}\b", pattern[1])}
+    for name in names:
+        if name not in rebound and re.search(rf"(?<![\w.]){name}\s*=(?![=>])", text):
+            rebound[name] = False
+    return rebound
+
+
 def command_spans(code, start):
     """The spans of blanked `code` that build and run the command made at `start`: the statement there and, when it
     puts the command in a variable, the later ones that name it (or a variable it is moved to or borrowed by), up to
     the one that runs it. Where the statement
     neither runs it nor puts it in a variable (a closure makes it, say), every later one without a command of its own
-    counts. At most 40 lines, and never past the end of the helper that returns it built (a `}` left of the first
-    line)."""
+    counts. A name the command is moved out of, or that a later `let`/assignment binds to something else, stops
+    counting: what that name then selects belongs to another command. At most 40 lines, and never past the end of
+    the helper that returns it built (a `}` left of the first line)."""
     line = code.rfind("\n", 0, start) + 1
     indent = len(code[line:start]) - len(code[line:start].lstrip())
     limit = len(code)
@@ -100,22 +118,61 @@ def command_spans(code, start):
             limit = newline.start()
             break
     bound = VARIABLE.search(code, max(0, start - BINDING), start)
-    spans, names = [], {bound[1]} if bound else set()
+    # Tracked names, each with the brace depth its binding lives at (an alias bound in a block stops counting
+    # when the block ends); names a `let` in a block shadows until that block ends; and every `let`/`for`
+    # binding seen, so an assignment into a block-local name expires with the block too.
+    names = {bound[1]: 0} if bound else {}
+    shadowed, locals_, depth, spans = {}, {}, 0, []
     for begin, end in pieces(code, start, limit):
         own = without_nested(code, begin, end)
+        piece_depth = depth
+        depth = max(0, depth + code[begin:end].count("{") - code[begin:end].count("}"))
         if begin != start:
-            held = "|".join(sorted(names))
-            if names and not any(re.compile(rf"\b(?:{held})\b").search(code, *span) for span in own):
-                continue
-            if any(START.search(code, *span) for span in own):
-                taken = re.compile(rf"\b({held})\s*=").search(code, begin, end) if names else None
-                if taken:
-                    names.discard(taken[1])  # it now holds another command
-                    if not names:
-                        break
-                continue
-            if names and (moved := re.compile(MOVED.format(held)).search(code, begin, end)):
-                names.add(moved[1])
+            for name in [n for n, lives in names.items() if lives > piece_depth]:
+                del names[name]
+            for name in [n for n, lives in shadowed.items() if lives > piece_depth]:
+                names[name] = 0
+                del shadowed[name]
+            for stack in locals_.values():
+                while stack and stack[-1] > piece_depth:
+                    stack.pop()
+            if pattern := PATTERN.search(code[begin:end]):
+                lives = depth if CONDITION.search(code, begin, end) else piece_depth
+                for name in re.findall(r"\w+", pattern[1]):
+                    locals_.setdefault(name, []).append(lives)
+            if not names:
+                if shadowed:
+                    continue
+                if bound:
+                    break  # nothing names the command any more
+                if any(START.search(code, *span) for span in own):
+                    continue  # another command's statement, for an unbound (closure-made) rerun
+            else:
+                held = "|".join(sorted(names))
+                if not any(re.compile(rf"\b(?:{held})\b").search(code, *span) for span in own):
+                    continue
+                moved = None if any(START.search(code, *span) for span in own) else \
+                    re.compile(MOVED.format(held)).search(code, begin, end)
+                if moved:
+                    new, borrow, source, follows = moved.groups()
+                    if new != source:
+                        let_bound = bool(re.search(rf"\blet\s+(?:mut\s+)?{new}\b",
+                                                   code[begin:moved.start() + len(new)]))
+                        names[new] = (depth if CONDITION.search(code, begin, end) else piece_depth) if let_bound \
+                            else (locals_.get(new) or [0])[-1]
+                        if not borrow and follows == ";":
+                            names.pop(source, None)  # moved out: reusing the name is another command
+                else:
+                    rebound = rebound_names(code, begin, end, names)
+                    if rebound or any(START.search(code, *span) for span in own):
+                        # It now holds another command (or a new one): its selections no longer count.
+                        for name, let_bound in rebound.items():
+                            names.pop(name, None)
+                            if let_bound:
+                                shadowed[name] = depth if CONDITION.search(code, begin, end) else piece_depth
+                        if not names and not shadowed:
+                            break
+                        continue
         spans += own
         if any(END.search(code, *span) for span in own):
             break

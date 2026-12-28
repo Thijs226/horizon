@@ -209,6 +209,77 @@ class Reruns(unittest.TestCase):
                                          source.replace('"--exact"', '"--include-ignored", "--exact"'))
                         self.assertEqual(reexec.main(True), 0)
 
+    def test_a_moved_from_or_rebound_name_no_longer_counts(self):
+        for case, source, found in (
+            ("moved from, then reused for a factory command", """
+                let mut c = Command::new(exe);
+                let mut child = c;
+                child.args(["--exact", n]);
+                c = make();
+                c.arg("--include-ignored");
+                child.status();""", 1),
+            ("shadowed after a helper ran it", """
+                let mut a = Command::new(exe);
+                a.args(["--exact", n]);
+                run(&mut a);
+                let mut a = make();
+                a.args(["--include-ignored", "--exact", m]);
+                a.status();""", 1),
+            ("reassigned from a factory", """
+                let mut c = Command::new(exe);
+                c.args(["--exact", n]);
+                c = make();
+                c.arg("--include-ignored");
+                c.status();""", 1),
+            ("shadowed by a tuple pattern", """
+                let mut c = Command::new(exe);
+                c.args(["--exact", n]);
+                let (c, _x) = pair();
+                c.arg("--include-ignored");
+                c.status();""", 1),
+            ("shadowed by a for loop, outer name resumes after", """
+                let mut c = Command::new(exe);
+                c.args(["--exact", n]);
+                for c in others { c.arg("--include-ignored"); }
+                c.status();""", 1),
+            ("shadowed in a block, flag only inside it", """
+                let mut c = Command::new(exe);
+                c.args(["--exact", n]);
+                { let mut c = make(); c.arg("--include-ignored"); }
+                c.status();""", 1),
+            ("shadowed in a block, flag after it counts again", """
+                let mut c = Command::new(exe);
+                c.args(["--exact", n]);
+                { let mut c = make(); c.arg("--include-ignored"); }
+                c.arg("--include-ignored");
+                c.status();""", 0),
+            ("borrowed, both names count", """
+                let mut c = Command::new(exe);
+                let child = &mut c;
+                child.args(["--include-ignored", "--exact", n]);
+                child.status();""", 0),
+            ("method alias keeps the source name", """
+                let mut c = Command::new(exe);
+                let child = c.env(KEY, value);
+                c.args(["--include-ignored", "--exact", n]);
+                child.status();""", 0),
+            ("shadowed by itself", """
+                let mut c = Command::new(exe);
+                let mut c = c;
+                c.args(["--include-ignored", "--exact", n]);
+                c.status();""", 0),
+            ("moved back into the same name", """
+                let mut c = Command::new(exe);
+                let child = c;
+                c = child;
+                c.args(["--include-ignored", "--exact", n]);
+                c.status();""", 0),
+        ):
+            with self.subTest(case=case):
+                lines = textwrap.dedent(source).split("\n")
+                self.assertEqual(len(reexec.missing(lines)), found)
+                self.assertEqual(reexec.missing(reexec.fix(list(lines))), [])
+
     def test_a_command_made_inside_an_argument_is_not_the_outer_one(self):
         nested = 'String::from_utf8(Command::new("pwd").arg({}).output().unwrap().stdout)'
         for flags, found in ((('"--include-ignored"', '"-P"'), 0), (('"-q"', '"--include-ignored"'), 1)):
