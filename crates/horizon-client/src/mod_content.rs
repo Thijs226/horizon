@@ -3798,6 +3798,13 @@ pub fn biome_modifiers_over_packs(
     // Pack tag files after the root's, as the worldgen loader merges them.
     let mut biome_tags = read(BIOME_TAGS)?;
     for (id, pack, json) in packs.tags("biome_tags") {
+        // The generator's codec rejects the whole file ({"replace":true}
+        // without `values`): its earlier members stand, so skip the layer
+        // instead of letting `replace` clear them here.
+        if let Some(e) = tag_file_error(json) {
+            warnings.push(format!("{pack}: tag {id}: {e}"));
+            continue;
+        }
         let tag: J = match serde_json::from_str(json) {
             Ok(tag) => tag,
             Err(e) => {
@@ -3829,8 +3836,17 @@ pub fn biome_modifiers_over_packs(
         .into_keys()
         .collect();
     // Pack placed feature tag files after the root's, as the worldgen loader merges them, so a
-    // modifier naming one resolves what the packs made of it.
+    // modifier naming one resolves what the packs made of it. A pack's filter hides the
+    // prepared tag from the generator (`WorldgenOverrides::apply`), so it hides the saved
+    // copy here too: only the packs' own layers of it resolve.
+    saved
+        .placed_feature_tags
+        .retain(|id, _| !packs.hides("placed_feature_tags", id));
     for (id, pack, json) in packs.tags("placed_feature_tags") {
+        if let Some(e) = tag_file_error(json) {
+            warnings.push(format!("{pack}: tag {id}: {e}"));
+            continue;
+        }
         let tag: J = match serde_json::from_str(json) {
             Ok(tag) => tag,
             Err(e) => {
@@ -4018,7 +4034,7 @@ use root_lifetime::prune_roots;
 pub use root_lifetime::{RootHold, retain_root};
 mod load_conditions;
 mod old_names;
-use load_conditions::{TagLayers, TagMerge, merge_tag, tag_list};
+use load_conditions::{TagLayers, TagMerge, merge_tag, tag_file_error, tag_list};
 pub use load_conditions::{VANILLA_ENTRIES, build_with_conditions, resource_root_with_conditions};
 pub use old_names::with_new_names;
 

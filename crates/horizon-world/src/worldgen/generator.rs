@@ -4817,6 +4817,22 @@ mod tests {
         dir.write_bundle("world_presets.json", &[]);
         dir.write_bundle("features.json", &[]);
         dir.write_bundle("placed_features.json", &[]);
+        // The configured and placed feature tag bundles are separate files:
+        // loading must not read one as the other.
+        dir.write_bundle(
+            "feature_tags.json",
+            &[(
+                "test:configured",
+                serde_json::json!({"values": ["test:feature"]}),
+            )],
+        );
+        dir.write_bundle(
+            "placed_feature_tags.json",
+            &[(
+                "test:placed",
+                serde_json::json!({"values": ["test:placed_feature"]}),
+            )],
+        );
         dir.write_bundle(
             "biomes.json",
             &[(
@@ -4858,6 +4874,12 @@ mod tests {
             "file/p",
             r#"{"values":["minecraft:lava"]}"#.into(),
         );
+        ov.add_tag(
+            "placed_feature_tags",
+            "test:placed",
+            "file/p",
+            r#"{"values":["test:extra_placed"]}"#.into(),
+        );
         let data =
             GeneratorData::load_with(dir.path(), registry, &ov).expect("load synthetic data");
 
@@ -4875,6 +4897,19 @@ mod tests {
             "{:?}",
             data.warnings()
         );
+        // `load_with` read each tag bundle from its own file and layered the
+        // pack's placed feature tag over the prepared one only.
+        let placed = resources.placed_tag_definitions().unwrap();
+        let placed = placed.build(|id, _| Some(id.to_owned())).unwrap();
+        assert_eq!(
+            placed.tags["test:placed"],
+            ["test:placed_feature", "test:extra_placed"]
+        );
+        assert!(!placed.tags.contains_key("test:configured"));
+        let configured = resources.feature_tag_definitions().unwrap();
+        let configured = configured.build(|id, _| Some(id.to_owned())).unwrap();
+        assert_eq!(configured.tags["test:configured"], ["test:feature"]);
+        assert!(!configured.tags.contains_key("test:placed"));
     }
     /// A pack's level on a generator nobody registered: opening it is an
     /// error for the caller to report, and the noise levels still build.

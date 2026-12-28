@@ -952,3 +952,153 @@ fn biome_modifier_features_may_name_a_mods_placed_feature_tag() {
     assert_eq!(ores["values"], serde_json::json!(["zinc:ore_zinc"]));
     fs::remove_dir_all(&scratch).unwrap();
 }
+
+/// Zinc with a placed feature tag of its ore and a modifier naming the tag
+/// in every overworld biome.
+fn zinc_placed_tag_mod(dir: &Path) -> ContentMod {
+    folder_mod(
+        dir,
+        &[
+            ("horizon-mod.toml", &manifest("zinc", "")),
+            (
+                "data/zinc/worldgen/feature/ore_zinc.json",
+                r#"{"type":"minecraft:ore","config":{}}"#,
+            ),
+            (
+                "data/zinc/worldgen/placed_feature/ore_zinc.json",
+                r#"{"feature":"zinc:ore_zinc","placement":[]}"#,
+            ),
+            (
+                "data/zinc/tags/worldgen/placed_feature/ores.json",
+                r#"{"values":["zinc:ore_zinc"]}"#,
+            ),
+            (
+                "data/zinc/neoforge/biome_modifier/ores.json",
+                r##"{"type":"neoforge:add_features","biomes":"#minecraft:is_overworld",
+                    "features":"#zinc:ores","step":"underground_ores"}"##,
+            ),
+        ],
+    )
+}
+
+/// The features of `biome` after the modifiers replay over `packs`.
+fn replayed_features(
+    root: &Path,
+    packs: &horizon_world::worldgen::overrides::WorldgenOverrides,
+    biome: &str,
+) -> serde_json::Value {
+    let after = biome_modifiers_over_packs(root, packs, &[])
+        .unwrap()
+        .expect("the packs change the modifiers' outcome");
+    let text = after
+        .entries("biomes")
+        .find(|(id, _)| *id == biome)
+        .unwrap_or_else(|| panic!("{biome} unchanged"))
+        .1;
+    let doc: serde_json::Value = serde_json::from_str(text).unwrap();
+    doc["features"].clone()
+}
+
+/// A mod tag file the tag codec rejects ({"values":[42]}) is left out with a
+/// warning: the valid lower layer stands in the prepared bundle, instead of
+/// the generator rejecting the whole bundle over the numeric entry.
+#[test]
+fn a_mod_tag_the_codec_rejects_is_left_out() {
+    let base = biome_base("biome-modifier-bad-tag");
+    let scratch = base.parent().unwrap().to_owned();
+    let zinc = zinc_placed_tag_mod(&scratch.join("zinc"));
+    let bad = folder_mod(
+        &scratch.join("bad"),
+        &[
+            ("horizon-mod.toml", &manifest("bad", "")),
+            (
+                "data/zinc/tags/worldgen/placed_feature/ores.json",
+                r#"{"replace":true,"values":[42]}"#,
+            ),
+        ],
+    );
+    let out = scratch.join("out");
+    let warnings = build_fixture(&base, Path::new(""), &[zinc, bad], &out).unwrap();
+    assert!(
+        warnings.iter().any(|w| w
+            .starts_with("mod bad: data/zinc/tags/worldgen/placed_feature/ores.json: left out:")),
+        "{warnings:?}"
+    );
+    let tags: BTreeMap<String, String> =
+        serde_json::from_slice(&fs::read(out.join("worldgen/placed_feature_tags.json")).unwrap())
+            .unwrap();
+    let ores: serde_json::Value = serde_json::from_str(&tags["zinc:ores"]).unwrap();
+    assert_eq!(ores["values"], serde_json::json!(["zinc:ore_zinc"]));
+    assert_eq!(
+        biome_features(&out)["minecraft:plains"][6],
+        serde_json::json!(["minecraft:ore_coal", "zinc:ore_zinc"])
+    );
+    fs::remove_dir_all(&scratch).unwrap();
+}
+
+/// A pack tag file the codec rejects ({"replace":true} without `values`)
+/// clears nothing in modifier replay, for biome and placed feature tags
+/// alike: the generator retains the earlier members, and so does replay.
+#[test]
+fn a_pack_tag_the_codec_rejects_clears_nothing_in_replay() {
+    let base = biome_base("biome-modifier-rejected-replace");
+    let scratch = base.parent().unwrap().to_owned();
+    let zinc = zinc_placed_tag_mod(&scratch.join("zinc"));
+    let out = scratch.join("out");
+    build_fixture(&base, Path::new(""), &[zinc], &out).unwrap();
+    let mut packs = horizon_world::worldgen::overrides::WorldgenOverrides::default();
+    packs.add_tag(
+        "biome_tags",
+        "minecraft:is_overworld",
+        "file/pack",
+        r#"{"replace":true}"#.into(),
+    );
+    packs.add_tag(
+        "placed_feature_tags",
+        "zinc:ores",
+        "file/pack",
+        r#"{"replace":true}"#.into(),
+    );
+    assert_eq!(
+        replayed_features(&out, &packs, "minecraft:plains")[6],
+        serde_json::json!(["minecraft:ore_coal", "zinc:ore_zinc"])
+    );
+    fs::remove_dir_all(&scratch).unwrap();
+}
+
+/// A pack filter hiding the prepared placed feature tag hides the saved
+/// copy in replay too: only the pack's own layer of the tag resolves, as in
+/// the generator.
+#[test]
+fn a_filtered_prepared_placed_tag_stays_hidden_in_replay() {
+    let base = biome_base("biome-modifier-filtered-tag");
+    let scratch = base.parent().unwrap().to_owned();
+    let zinc = zinc_placed_tag_mod(&scratch.join("zinc"));
+    let out = scratch.join("out");
+    build_fixture(&base, Path::new(""), &[zinc], &out).unwrap();
+    let filter = horizon_world::pack_filter::PackFilter::from_meta(
+        "file/pack",
+        &serde_json::json!({"filter": {"block": [{
+            "namespace": "^zinc$",
+            "path": "^tags/worldgen/placed_feature/ores\\.json$"
+        }]}}),
+    )
+    .unwrap();
+    let mut packs = horizon_world::worldgen::overrides::WorldgenOverrides::default();
+    packs.hide_mod_terrain(
+        &filter,
+        "placed_feature_tags",
+        ["zinc:ores".to_owned()].iter(),
+    );
+    packs.add_tag(
+        "placed_feature_tags",
+        "zinc:ores",
+        "file/pack",
+        r#"{"values":["minecraft:ore_coal"]}"#.into(),
+    );
+    assert_eq!(
+        replayed_features(&out, &packs, "minecraft:plains")[6],
+        serde_json::json!(["minecraft:ore_coal"])
+    );
+    fs::remove_dir_all(&scratch).unwrap();
+}

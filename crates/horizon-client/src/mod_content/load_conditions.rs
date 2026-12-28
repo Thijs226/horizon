@@ -15,6 +15,17 @@ pub(super) fn tag_conditions_hold(
     Ok(allowed)
 }
 
+/// Whether a whole tag file decodes with the generator's tag codec
+/// (`TagFile::from_json`: `values` required, every entry an id or an
+/// `{id, required}` object, `replace`/`remove` well formed). A file it
+/// rejects changes nothing in vanilla's `TagLoader`, so callers warn and
+/// skip the whole layer rather than merging its readable fields.
+pub(super) fn tag_file_error(json: &str) -> Option<String> {
+    horizon_world::worldgen::tags::TagFile::from_json(json)
+        .err()
+        .map(|e| e.to_string())
+}
+
 /// A tag file's `key` list (`values`, `remove`); empty where it has none.
 pub(super) fn tag_list<'a>(tag: &'a J, key: &str) -> &'a [J] {
     match tag.get(key) {
@@ -328,6 +339,14 @@ pub fn build_with_conditions(
                         warnings.push(format!("mod {}: {file}: left out: no values", m.id));
                         continue;
                     };
+                    // The whole file must decode with the generator's tag codec:
+                    // a malformed entry ({"values":[42]}) merged into a prepared
+                    // bundle would make the generator reject that bundle, even
+                    // unreferenced. Skip this layer; lower layers stand.
+                    if let Some(e) = tag_file_error(&serde_json::to_string(&doc)?) {
+                        warnings.push(format!("mod {}: {file}: left out: {e}", m.id));
+                        continue;
+                    }
                     let replace = doc.get("replace") == Some(&J::Bool(true));
                     let ns = file.split('/').nth(1).unwrap_or_default();
                     let shared = !m.content.namespaces.iter().any(|n| n == ns);
