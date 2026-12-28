@@ -492,6 +492,39 @@ pub fn build_with_conditions(
     for (name, doc) in &bundles {
         overlay.write(name, &serde_json::to_vec(doc)?)?;
     }
+    // Configured feature tags likewise; vanilla may give the registry none, so the
+    // bundle may not be in the base yet.
+    let configured_feature_tags: Vec<(String, &TagMerge)> = tags
+        .iter()
+        .filter_map(|(file, merge)| {
+            let (ns, path) = file
+                .strip_prefix("data/")?
+                .split_once("/tags/worldgen/feature/")?;
+            Some((format!("{ns}:{}", path.strip_suffix(".json")?), merge))
+        })
+        .collect();
+    if !configured_feature_tags.is_empty() {
+        let mut doc = if base.join(CONFIGURED_FEATURE_TAGS).exists() {
+            read_json(&base.join(CONFIGURED_FEATURE_TAGS))?
+        } else {
+            J::Obj(Vec::new())
+        };
+        for (id, merge) in configured_feature_tags {
+            let text = match doc.get(&id) {
+                Some(J::Str(t)) if !merge.replaced => Some(t.clone()),
+                _ => None,
+            };
+            let merged = merge_tag(
+                text.as_deref(),
+                &merge.layers(),
+                merge.replaced,
+                CONFIGURED_FEATURE_TAGS,
+                conditions,
+            )?;
+            doc.set(&id, J::Str(merged));
+        }
+        overlay.write(CONFIGURED_FEATURE_TAGS, &serde_json::to_vec(&doc)?)?;
+    }
     // Biome tags, merged into the worldgen loader's bundle as block tags are.
     let biome_tags: Vec<(String, &TagMerge)> = tags
         .iter()

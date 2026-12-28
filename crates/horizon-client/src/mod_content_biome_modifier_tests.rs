@@ -260,6 +260,64 @@ fn configured_features_load_from_the_26_3_path() {
     fs::remove_dir_all(scratch).unwrap();
 }
 
+/// A mod's configured feature tags join the worldgen loader's bundle: its
+/// addition to a vanilla tag keeps vanilla's entries, its own tag is there,
+/// and a base with no bundle yet gains one.
+#[test]
+fn mod_configured_feature_tags_join_the_feature_tag_bundle() {
+    let files = [
+        ("horizon-mod.toml", manifest("zinc", "")),
+        (
+            "data/zinc/worldgen/feature/flower.json",
+            r#"{"type":"minecraft:simple_block","config":{}}"#.to_owned(),
+        ),
+        (
+            "data/minecraft/tags/worldgen/feature/can_spawn_from_bone_meal.json",
+            r#"{"values":["zinc:flower"]}"#.to_owned(),
+        ),
+        (
+            "data/zinc/tags/worldgen/feature/flowers.json",
+            r#"{"values":["zinc:flower"]}"#.to_owned(),
+        ),
+    ];
+    let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (*a, b.as_str())).collect();
+    for (tag, vanilla) in [
+        (
+            "feature-tags",
+            Some(r#"{"values":["minecraft:flower_default"]}"#),
+        ),
+        ("feature-tags-absent", None),
+    ] {
+        let base = biome_base(tag);
+        let scratch = base.parent().unwrap().to_owned();
+        if let Some(vanilla) = vanilla {
+            let bundle: BTreeMap<&str, &str> =
+                [("minecraft:can_spawn_from_bone_meal", vanilla)].into();
+            fs::write(
+                base.join("worldgen/feature_tags.json"),
+                serde_json::to_string(&bundle).unwrap(),
+            )
+            .unwrap();
+        }
+        let m = folder_mod(&scratch.join("zinc"), &files);
+        let out = scratch.join("out");
+        build_fixture(&base, Path::new(""), &[m], &out).unwrap();
+        let tags: BTreeMap<String, String> =
+            serde_json::from_slice(&fs::read(out.join("worldgen/feature_tags.json")).unwrap())
+                .unwrap();
+        let bone_meal: serde_json::Value =
+            serde_json::from_str(&tags["minecraft:can_spawn_from_bone_meal"]).unwrap();
+        let expected: Vec<&str> = match vanilla {
+            Some(_) => vec!["minecraft:flower_default", "zinc:flower"],
+            None => vec!["zinc:flower"],
+        };
+        assert_eq!(bone_meal["values"], serde_json::json!(expected));
+        let flowers: serde_json::Value = serde_json::from_str(&tags["zinc:flowers"]).unwrap();
+        assert_eq!(flowers["values"], serde_json::json!(["zinc:flower"]));
+        fs::remove_dir_all(&scratch).unwrap();
+    }
+}
+
 /// A world's data pack that replaces a vanilla biome (Terralith's plains)
 /// keeps the mods' modifier features, and a pack's own biome its tag puts
 /// under the modifier's selector gets them: modifiers apply after
