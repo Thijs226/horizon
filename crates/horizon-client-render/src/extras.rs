@@ -1436,8 +1436,10 @@ mod tests {
     #[test]
     fn skin_layers_depth_round_trips_and_rejects_other_values() {
         for depth in SKIN_LAYERS_DEPTHS {
-            let mut e = Extras::default();
-            e.three_d_skin_layers_depth = depth;
+            let e = Extras {
+                three_d_skin_layers_depth: depth,
+                ..Extras::default()
+            };
             assert_eq!(
                 Extras::parse(&e.serialize()).three_d_skin_layers_depth,
                 depth
