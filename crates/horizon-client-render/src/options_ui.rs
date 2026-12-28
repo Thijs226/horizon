@@ -3291,7 +3291,9 @@ impl OptionsUi {
                 let mut opts: Vec<Opt> = (0..MODEL_PART_KEYS.len()).map(Opt::ModelPart).collect();
                 // Horizon's own: the outer layer as real pixels, not one box.
                 opts.push(Opt::SkinLayers3d);
-                opts.push(Opt::SkinLayers3dDepth);
+                if horizon_extras() {
+                    opts.push(Opt::SkinLayers3dDepth);
+                }
                 opts.push(Opt::MainHand);
                 pairs(&opts)
             }
