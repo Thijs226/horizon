@@ -3392,16 +3392,47 @@ fn render_visible_with_packs(
     // The parts a mod's `render_player_pre` or `render_living_pre` hid this frame: the body and the
     // layers over its own model (`getParentModel`) draw without them, the armour and the other
     // layers below with every part.
+    // The 3D skin layers' slabs reach past the armour that covers the flat outer layer in
+    // vanilla, so on the extruded body a part an armour piece is drawn over is left out too
+    // (`skin_layers::ARMOUR_COVER`, #30811). A slot holds a piece only when the worn stack
+    // has an armour layer for it (an elytra or a carved pumpkin has none and covers
+    // nothing), and a slot whose base armour a mod hid covers nothing either, as in
+    // `humanoid_armor`.
+    let mut covered: [&str; 6] = [""; 6];
+    let mut covered_len = 0;
+    if custom_body.is_none() && m.skin_3d.is_some() {
+        let stock = super::stock_layer_mask::hidden_stock_layers();
+        let slots = [
+            mod_api::ArmorLayerSlot::Head,
+            mod_api::ArmorLayerSlot::Chest,
+            mod_api::ArmorLayerSlot::Legs,
+            mod_api::ArmorLayerSlot::Feet,
+        ];
+        for (i, slot) in slots.into_iter().enumerate() {
+            if worn.armor[i].is_some() && stock.armor_visibility(slot).0 {
+                for part in super::skin_layers::ARMOUR_COVER[i] {
+                    covered[covered_len] = part;
+                    covered_len += 1;
+                }
+            }
+        }
+    }
+    let covered = &covered[..covered_len];
     let mut hidden_poses = Option::<anim::PooledPoses>::None;
-    let body_poses: &Poses = if hidden.is_empty() {
+    let body_poses: &Poses = if hidden.is_empty() && covered.is_empty() {
         &poses
     } else {
         let hp = hidden_poses.get_or_insert_with(Poses::pooled);
         hp.copy_from(&poses);
-        let has_cape = m.kind.layer("player#cape").is_some();
-        if let Err(name) = hide_parts(hp, &hidden, has_cape) {
-            report_unknown_hidden_part(&m.kind.id, name);
-            return;
+        if !hidden.is_empty() {
+            let has_cape = m.kind.layer("player#cape").is_some();
+            if let Err(name) = hide_parts(hp, &hidden, has_cape) {
+                report_unknown_hidden_part(&m.kind.id, name);
+                return;
+            }
+        }
+        for part in covered {
+            hp.visible(part, false);
         }
         &*hp
     };

@@ -13,6 +13,10 @@
 //! 64×64 RGBA skin and cached by the game; the model tree, part names and the
 //! texture's normalised UVs are the ones the renderer already uses, so both
 //! the CPU and the GPU (`super::skin`) pose paths draw it unchanged.
+//!
+//! The slabs reach a full texel past the flat layer — further than the
+//! armour vanilla covers that layer with — so the draw leaves a covered
+//! part out instead of letting it poke through the armour (`ARMOUR_COVER`).
 use super::{Part, Polygon};
 
 /// The parts of `PlayerModel` that make up the outer layer, as the prepared
@@ -24,6 +28,25 @@ pub const OUTER_PARTS: [&str; 6] = [
     "right_sleeve",
     "left_pants",
     "right_pants",
+];
+
+/// The outer-layer parts a worn armour piece covers, per armour slot in
+/// `horizon_items::equipment::ARMOR`'s order (head, chest, legs, feet).
+///
+/// Vanilla's flat outer layer sits under the armour, which is inflated past
+/// it, so a covered part is simply never seen. The extruded slabs reach a
+/// full texel past the flat layer — further than the armour — so a covered
+/// part has to be left out of the draw instead (`super::render`), or its
+/// slabs poke through the armour (#30811). The mapping follows the armour
+/// models: a helmet covers the whole head, a chestplate the torso and both
+/// arms, leggings both legs. Boots cover only the feet and the leg's lower
+/// end, where the pants layer has no part of its own, so they cover nothing
+/// here and the pants stay drawn over them, as in vanilla.
+pub const ARMOUR_COVER: [&[&str]; 4] = [
+    &["hat"],
+    &["jacket", "left_sleeve", "right_sleeve"],
+    &["left_pants", "right_pants"],
+    &[],
 ];
 
 /// The size of a prepared skin image: `resample_64` always hands out this
@@ -276,6 +299,23 @@ mod tests {
         };
         let out = extrude(&model, &skin([0, 0, 0, 0]), 64, 1.0).expect("a jacket");
         assert!(out.polygons.is_empty());
+    }
+
+    #[test]
+    fn armour_covers_the_outer_parts_it_is_worn_over() {
+        // Every covered part is one the extrusion replaces, and together the
+        // slots cover the whole outer layer.
+        let mut all: Vec<&str> = ARMOUR_COVER.concat();
+        for part in &all {
+            assert!(OUTER_PARTS.contains(part), "{part}");
+        }
+        all.sort_unstable();
+        all.dedup();
+        let mut outer: Vec<&str> = OUTER_PARTS.to_vec();
+        outer.sort_unstable();
+        assert_eq!(all, outer);
+        // Boots cover no outer part: the pants layer stays over them.
+        assert!(ARMOUR_COVER[3].is_empty());
     }
 
     #[test]

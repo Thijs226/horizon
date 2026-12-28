@@ -470,6 +470,88 @@ fn a_sleeping_upside_down_mob_is_not_flipped() {
     );
 }
 
+/// Armour covers the 3D skin layers' extruded outer layer as it covers the
+/// flat one in vanilla (#30811): a part a worn piece is drawn over leaves the
+/// extruded body, boots cover no outer part, and the flat body (no
+/// `skin_3d`) keeps every part under the same armour.
+#[test]
+fn armour_covers_the_extruded_outer_layer_but_not_the_flat_one() {
+    let (mut mob, data) = humanoid_zombie();
+    let atlas = |_: &str| Some([0.0, 0.0, 1.0, 1.0]);
+    let cube = |x: f32| serde_json::json!({ "pose": [x, 0.0, 0.0], "polygons": [[[x, 0.0, 0.0, 0.0, 0.0], [x + 1.0, 0.0, 0.0, 1.0, 0.0], [x + 1.0, 1.0, 0.0, 1.0, 1.0], [x, 1.0, 0.0, 0.0, 1.0]]] });
+    let with_child = |x: f32, child: &str| {
+        let mut part = cube(x);
+        part["children"] = serde_json::json!({ child: cube(x) });
+        part
+    };
+    // Every base part carrying its outer part, one face each.
+    let model = serde_json::json!({ "children": {
+        "head": with_child(0.0, "hat"), "body": with_child(0.0, "jacket"),
+        "right_arm": with_child(-5.0, "right_sleeve"), "left_arm": with_child(5.0, "left_sleeve"),
+        "right_leg": with_child(-2.0, "right_pants"), "left_leg": with_child(2.0, "left_pants"),
+    }});
+    mob.skin_3d = Some(std::sync::Arc::new(Part::parse("root", &model)));
+    // A worn piece per slot (`equipment::ARMOR`'s order); the kind has no
+    // armour models, so the armour itself draws nothing here and only the
+    // body's change is measured.
+    let no_layers: &[(String, Option<u32>)] = &[];
+    let worn = |slots: [bool; 4]| WornArmor {
+        armor: std::array::from_fn(|i| {
+            slots[i].then(|| WornPiece {
+                layers: no_layers,
+                trim: None,
+            })
+        }),
+        body: None,
+    };
+    let draw = |mob: &Mob, worn: &WornArmor| {
+        let mut out = Vec::new();
+        render_with_hidden(
+            mob,
+            0.5,
+            glam::DVec3::ZERO,
+            &atlas,
+            0xf0f0,
+            &data,
+            worn,
+            &[],
+            Default::default(),
+            None,
+            &mut out,
+        );
+        out.len()
+    };
+    let face = 4;
+    let whole = draw(&mob, &worn([false; 4]));
+    assert_eq!(whole, 12 * face, "six base parts and six outer parts");
+    assert_eq!(draw(&mob, &worn([true, false, false, false])), whole - face, "the helmet covers the hat");
+    assert_eq!(
+        draw(&mob, &worn([false, true, false, false])),
+        whole - 3 * face,
+        "the chestplate covers the jacket and both sleeves"
+    );
+    assert_eq!(
+        draw(&mob, &worn([false, false, true, false])),
+        whole - 2 * face,
+        "the leggings cover both pants"
+    );
+    assert_eq!(draw(&mob, &worn([false, false, false, true])), whole, "boots cover no outer part");
+    assert_eq!(draw(&mob, &worn([true; 4])), whole - 6 * face, "a full set leaves the base parts");
+
+    // The flat body under the same armour: the layer sits under the armour
+    // on its own, so nothing is left out.
+    let mut flat_kind = (*mob.kind).clone();
+    flat_kind.model = std::sync::Arc::new(Part::parse("root", &model));
+    let mut flat = Mob::new(
+        1,
+        std::sync::Arc::new(flat_kind),
+        horizon_core::geometry::Vec3::ZERO,
+        0.0,
+    );
+    flat.age = 37;
+    assert_eq!(draw(&flat, &worn([true; 4])), whole);
+}
+
 #[test]
 fn living_model_posed_edits_and_resets_parts_refuses_bad_edits_and_skips_when_unlistened() {
     use std::sync::{Arc, Mutex};
