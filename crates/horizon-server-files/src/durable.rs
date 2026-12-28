@@ -34,6 +34,13 @@ fn sync_dir(path: &Path) -> io::Result<()> {
 /// `to` may not exist yet. On Windows, a move refused while another handle
 /// holds either file for a moment is made again ([`retry_busy`]).
 pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    // The directory handle the rename is synced through (POSIX; Windows has
+    // no directory handle to sync, and its write-through move is journaled
+    // by NTFS) is opened before the move: a directory that can be searched
+    // but not read then refuses the replacement outright, instead of the
+    // rename committing and only its sync reporting the error.
+    #[cfg(unix)]
+    let directory = fs::File::open(parent_dir(to))?;
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -74,7 +81,9 @@ pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
     }
     #[cfg(not(windows))]
     fs::rename(from, to)?;
-    sync_dir(parent_dir(to))
+    #[cfg(unix)]
+    directory.sync_all()?;
+    Ok(())
 }
 
 /// How long [`retry_busy`] waits before each new try, in milliseconds: about 2 s in all.
@@ -756,5 +765,33 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A directory that can be searched and written but not read cannot be
+    /// opened for the rename's sync, so the replacement is refused before
+    /// anything is committed: the old file keeps its bytes and the new one
+    /// is still there to retry with.
+    #[cfg(unix)]
+    #[test]
+    fn a_replacement_into_an_unreadable_directory_commits_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::durable::scratch_dir("durable-unreadable-dir");
+        let from = dir.join("new");
+        let to = dir.join("server.properties");
+        std::fs::write(&from, b"new").unwrap();
+        std::fs::write(&to, b"old").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o311)).unwrap();
+        if std::fs::File::open(&dir).is_ok() {
+            // Root reads regardless of the mode; nothing to refuse.
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        let refused = replace(&from, &to);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(refused.is_err());
+        assert_eq!(std::fs::read(&to).unwrap(), b"old");
+        assert_eq!(std::fs::read(&from).unwrap(), b"new");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
