@@ -120,6 +120,11 @@ IDENTITY_COLUMNS = ("dev", "ino", "ctime")
 # column would come back as a lossy real instead). Rows stored unoffset by an earlier shim then simply miss and
 # are replaced, as rows from before the columns do.
 IDENTITY_OFFSET = 1 << 63
+# Ctime granularity is the filesystem's, and can be coarse: a same-size rewrite that puts mtime back within the
+# same tick as the file's creation leaves the whole identity unchanged, and the recorded hash would answer for
+# other bytes (seen on a CI runner). Like git's racily-clean entries, a file whose ctime is this recent is
+# hashed uncached and never answered from the memo; once it is older than the window it memoizes as usual.
+RACY_CTIME_NS = 2_000_000_000
 
 
 class Uncached(Exception):
@@ -228,6 +233,8 @@ class Hashes:
         def identity(stat):
             """The identity a hash is stored and matched under, or None when a value won't fit SQLite's signed
             integers even offset (then the file is hashed uncached: a miss, never a failure)."""
+            if stat.st_ctime_ns > time.time_ns() - RACY_CTIME_NS:
+                return None
             values = (stat.st_size, stat.st_mtime_ns, stat.st_dev - IDENTITY_OFFSET,
                       stat.st_ino - IDENTITY_OFFSET, stat.st_ctime_ns)
             return values if all(-IDENTITY_OFFSET <= value < IDENTITY_OFFSET for value in values) else None

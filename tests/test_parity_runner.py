@@ -1978,7 +1978,9 @@ class OracleReuseTests(unittest.TestCase):
             db.close()
             with mock.patch.object(parity_shim, "CACHE", cache):
                 hashes = parity_shim.Hashes()
-                self.assertEqual(hashes.file(str(path)), hashlib.sha256(b"CCCC").hexdigest())
+                # Past the racily-recent ctime window, so the new hash is recorded over the stale row.
+                with mock.patch.object(time, "time_ns", return_value=time.time_ns() + 10_000_000_000):
+                    self.assertEqual(hashes.file(str(path)), hashlib.sha256(b"CCCC").hexdigest())
                 hashes.close()
                 # Upgraded in place, not fallen back from: the columns exist and the stale row was replaced.
                 db = sqlite3.connect(cache / "hashes.sqlite")
@@ -1998,7 +2000,8 @@ class OracleReuseTests(unittest.TestCase):
             hashes = parity_shim.Hashes()
             stamp = path.stat()
             identity = SimpleNamespace(st_size=stamp.st_size, st_mtime_ns=stamp.st_mtime_ns,
-                                       st_dev=2**63 + 678, st_ino=2**63 + 12345, st_ctime_ns=stamp.st_ctime_ns)
+                                       st_dev=2**63 + 678, st_ino=2**63 + 12345,
+                                       st_ctime_ns=stamp.st_ctime_ns - 10_000_000_000)  # not racily recent
             with mock.patch.object(os, "stat", return_value=identity), \
                     mock.patch.object(os, "fstat", return_value=identity):
                 self.assertEqual(hashes.file(str(path)), hashlib.sha256(b"AAAA").hexdigest())
@@ -2027,9 +2030,11 @@ class OracleReuseTests(unittest.TestCase):
                 link.unlink()
                 link.symlink_to(first)
                 return stream
-            with mock.patch.object(parity_shim, "open", relinking, create=True):
-                self.assertEqual(hashes.file(str(link)), hashlib.sha256(b"BBBB").hexdigest())  # the bytes read
-            self.assertEqual(hashes.file(str(link)), hashlib.sha256(b"AAAA").hexdigest())
+            # Past the racily-recent ctime window, so the hash is recorded and the second call consults it.
+            with mock.patch.object(time, "time_ns", return_value=time.time_ns() + 10_000_000_000):
+                with mock.patch.object(parity_shim, "open", relinking, create=True):
+                    self.assertEqual(hashes.file(str(link)), hashlib.sha256(b"BBBB").hexdigest())  # the bytes read
+                self.assertEqual(hashes.file(str(link)), hashlib.sha256(b"AAAA").hexdigest())
             hashes.close()
 
     def test_a_damaged_hash_database_is_removed_before_the_shims_start_only_by_a_run_owning_the_cache(self):
