@@ -521,7 +521,18 @@ pub fn build_with_conditions(
                 CONFIGURED_FEATURE_TAGS,
                 conditions,
             )?;
-            doc.set(&id, J::Str(merged));
+            // The world decodes this bundle whole (`TagFile::from_json` via
+            // `placed_tag_definitions`), so a merged tag that does not decode
+            // (e.g. a malformed entry such as `17`) would fail generator
+            // creation for every world. The per-file pack layer only warns
+            // and skips such a file, so do the same here: warn and leave the
+            // base entry unchanged.
+            match horizon_world::worldgen::tags::TagFile::from_json(&merged) {
+                Ok(_) => doc.set(&id, J::Str(merged)),
+                Err(e) => {
+                    warnings.push(format!("{CONFIGURED_FEATURE_TAGS}: tag {id} left out: {e}"))
+                }
+            }
         }
         overlay.write(CONFIGURED_FEATURE_TAGS, &serde_json::to_vec(&doc)?)?;
     }
