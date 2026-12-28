@@ -10,6 +10,7 @@
 //! reads and checks items and poses them; the game draws them.
 
 pub mod account;
+pub mod contributor;
 mod emote;
 mod emote_pose;
 pub mod emote_wheel;

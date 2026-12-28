@@ -288,6 +288,7 @@ impl Game<'_> {
         let mut slim = std::collections::HashSet::new();
         // PlayerSkin.cape of each resolved skin.
         let mut capes: HashMap<u128, String> = HashMap::new();
+        let entry_uuids: Vec<u128> = entries.iter().map(|(uuid, _)| *uuid).collect();
         for (uuid, textures) in entries {
             // PlayerInfo.createSkinLookup: only the local player's own skin
             // may be unsigned (`requireSecure`); the signature state itself
@@ -342,6 +343,27 @@ impl Game<'_> {
                 self.store_skin(OFFLINE.into(), rgba.to_vec());
             }
             capes.insert(local, OFFLINE.into());
+        }
+        // Contributor capes (#30700): with the option on, a player whose
+        // contributor rank is known wears the rank cape on this client
+        // instead of their equipped cape. No rank is known until the
+        // GitHub-linking backend lands (`contributor::rank_of`), so this
+        // overrides nothing yet; non-Horizon clients are unaffected either
+        // way, as the profile cape is untouched.
+        if self.settings.extras.contributor_cape {
+            for uuid in entry_uuids {
+                if let Some(rank) = horizon_cosmetics::contributor::rank_of(uuid)
+                    && let Some((location, rgba)) =
+                        horizon_client::skins::contributor_cape(rank.id())
+                {
+                    if !self.skin_slots.contains(&location)
+                        || !self.gui.atlas.sprites.contains_key(&location)
+                    {
+                        self.store_skin(location.clone(), rgba.to_vec());
+                    }
+                    capes.insert(uuid, location);
+                }
+            }
         }
         // PlayerInfo.getSkin: the downloaded skin and its model, else the
         // profile's default skin (DefaultPlayerSkin.get), slim or wide.

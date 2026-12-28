@@ -240,6 +240,10 @@ pub struct Extras {
     /// painted texel of a player's outer layer drawn as a slab
     /// (`horizon_client::mobs::skin_layers`).
     pub three_d_skin_layers: bool,
+    /// Contributor capes (`contributorCape`, Options → Skin Customization):
+    /// draw a player's contributor-rank cape instead of their equipped cape
+    /// (`horizon_cosmetics::contributor`, #30700). Off by default.
+    pub contributor_cape: bool,
     /// Fix reversed hotbar scrolling with Shift held on macOS (MC-266429,
     /// `macosShiftHotbarScrollFix`, Options, Controls): macOS turns a Shift
     /// wheel scroll horizontal and vanilla negates that axis, so the hotbar
@@ -299,6 +303,7 @@ impl Default for Extras {
             music_off: Vec::new(),
             music_page: false,
             three_d_skin_layers: false,
+            contributor_cape: false,
             macos_shift_hotbar_scroll_fix: false,
             pvp: Default::default(),
         }
@@ -491,6 +496,7 @@ impl Extras {
                 }
                 "musicPage" => e.music_page = flag(e.music_page),
                 SKIN_LAYERS_KEY => e.three_d_skin_layers = flag(e.three_d_skin_layers),
+                "contributorCape" => e.contributor_cape = flag(e.contributor_cape),
                 "macosShiftHotbarScrollFix" => {
                     e.macos_shift_hotbar_scroll_fix = flag(e.macos_shift_hotbar_scroll_fix)
                 }
@@ -560,6 +566,10 @@ impl Extras {
             bool_text(self.macos_shift_hotbar_scroll_fix),
             self.title_banner_mode.key(),
         );
+        text.push_str(&format!(
+            "contributorCape:{}\n",
+            bool_text(self.contributor_cape)
+        ));
         text.push_str(&format!(
             "reloadAnimation:{}\n",
             bool_text(self.reload_animation)
@@ -1081,6 +1091,15 @@ impl Item {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contributor_cape_is_off_by_default_and_round_trips() {
+        assert!(!Extras::default().contributor_cape);
+        let on = Extras::parse("contributorCape:true\n");
+        assert!(on.contributor_cape);
+        assert!(Extras::parse(&on.serialize()).contributor_cape);
+        assert!(!Extras::parse("contributorCape:false\n").contributor_cape);
+    }
 
     /// An official mod gets its own extra's written keys, as the extra read them; any other
     /// mod, and a key the file lacks, gets nothing.

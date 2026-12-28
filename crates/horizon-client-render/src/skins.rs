@@ -1237,6 +1237,32 @@ pub fn offline_cape() -> Option<&'static [u8]> {
     .as_deref()
 }
 
+/// A contributor-rank cape (#30700): its atlas location and its bundled
+/// HD texture as `process_cape` lays it out, by rank id
+/// (`horizon_cosmetics::contributor::Rank::id`). `None` for an unknown id.
+pub fn contributor_cape(rank_id: &str) -> Option<(String, &'static [u8])> {
+    static CAPES: std::sync::OnceLock<Vec<(&'static str, Vec<u8>)>> = std::sync::OnceLock::new();
+    let capes = CAPES.get_or_init(|| {
+        [
+            ("iron", include_bytes!("../../horizon-client/assets/horizon/textures/entity/contributor_cape/iron.png").as_slice()),
+            ("gold", include_bytes!("../../horizon-client/assets/horizon/textures/entity/contributor_cape/gold.png").as_slice()),
+            ("diamond", include_bytes!("../../horizon-client/assets/horizon/textures/entity/contributor_cape/diamond.png").as_slice()),
+            ("netherite", include_bytes!("../../horizon-client/assets/horizon/textures/entity/contributor_cape/netherite.png").as_slice()),
+            ("king", include_bytes!("../../horizon-client/assets/horizon/textures/entity/contributor_cape/king.png").as_slice()),
+        ]
+        .into_iter()
+        .filter_map(|(id, png)| {
+            let (w, h, rgba) = crate::hud::decode_bytes(png).ok()?;
+            Some((id, process_cape(w, h, &rgba)?))
+        })
+        .collect()
+    });
+    capes
+        .iter()
+        .find(|(id, _)| *id == rank_id)
+        .map(|(id, rgba)| (format!("capes/contributor/{id}"), rgba.as_slice()))
+}
+
 /// The skin the launcher gives an offline name (`HORIZON_OFFLINE_SKIN`, a
 /// PNG's path, and `HORIZON_OFFLINE_SKIN_MODEL`, `classic` or `slim`;
 /// launcher/src/skins.rs): its 64x64 RGBA as `process_legacy_skin` lays it
