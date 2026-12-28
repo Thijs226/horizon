@@ -4,23 +4,26 @@
 Fails naming every `#[test]` function that is not `#[ignore]`d and starts a process, directly or through a helper
 function of the same file. A function starts one when its body:
 - runs a built `Command`: `.spawn()` (a thread's `spawn` takes its closure, so an empty one is a process's), or
-  `.output()` / `.status()` on a receiver not known to be another type, in a file that names `Command` and a body
-  that builds one (`Command`, `.arg(`, `.args(`, `.env(`, `.current_dir(`), as other types have methods of those
-  two names (a status effect's `.status()`);
-  a finish on an explicitly Command-typed parameter, a bare same-file Command-returning helper, or a local
-  bound from one of those or `Command::new` also counts (shadowing bindings are followed), as does a UFCS
-  finish `Command::output(&mut ...)` / `Command::status(&mut ...)` / `Command::spawn(&mut ...)`;
+  `.output()` / `.status()` in a file that names `Command` and a body that builds one (`Command` or a name it is
+  imported under, `use std::process::Command as Cmd;`, `.arg(`, `.args(`, `.env(`, `.current_dir(`), as other types
+  have methods of those two names (a status effect's `.status()`); a direct finish on an explicitly Command-typed
+  parameter (an imported alias counts as the type too) or a bare same-file Command-returning helper also counts;
 - calls a helper listed in tools/ci/process-spawns.txt (one file: a helper in another file or package that starts a
-  process; a `use ... as` alias of one, or of a prefix of one (`use crate::Hardware as Hw; Hw::detect()`),
-  counts too);
-- calls a function of the same file that starts one (bare, `self.`, `Self::`, `super::` or `Type::`), until nothing
-  changes.
+  process; a `use ... as` alias of one counts too);
+- calls a function of the same file that starts one (bare, `self.`, `self::`, `Self::`, `super::` or `Type::`, with
+  further path segments after `self::`/`super::`), until nothing changes.
 Starting a process on a loaded machine can take ten times its measured time (cargo-horizon-mod's internals test:
 0.5 s measured, 5.47 s on the runner), so the daily run, not `verify`, runs these tests. Move one with
 `#[ignore = "daily"]` and its row, `python3 tools/ci/move_to_daily.py apply LIST`, reason `child-process`.
 
+A finish on a receiver known to be another type does not count: locals bound from a Command-typed parameter, a
+same-file Command-returning helper or `Command::new` (or an imported alias's `::new`) are tracked through
+shadowing bindings, a UFCS finish (`Command::output(&mut ...)` and kin) counts, and a listed helper's prefix
+alias (`use crate::Hardware as Hw; Hw::detect()`) counts too.
+
 Limits (tools/ci/rust_tests.py reads the source, it does not compile it): calls are matched by name, so a
-same-file helper `new` that starts a process also matches another type's `new(` in that file; a helper in another
+same-file helper `new` that starts a process also matches another type's `new(` in that file, and a `Command` alias
+imported anywhere in the file counts under that name throughout it; a helper in another
 file is followed only through the list, and a call through a trait object, a stored closure or a macro is not
 followed. A local bound only by a pattern (a `for`/`match`/closure binding without a `Command` annotation, or
 a destructuring `let`) is not tracked as a `Command`, and a `Command` type alias's UFCS finish is not followed.
@@ -49,7 +52,14 @@ FINISH = re.compile(r"\.\s*(?:output|status)\s*\(\s*\)")
 BUILDS = re.compile(r"\bCommand\b|\.\s*(?:args?|env|current_dir)\s*\(")
 COMMAND = re.compile(r"\bCommand\b")
 COMMAND_TYPE = r"(?:(?:(?:std|tokio)\s*::\s*)?process\s*::\s*)?Command"
+COMMAND_PARAM_PREFIX = r"\s*(?:mut\s+)?([A-Za-z_]\w*)\s*:\s*(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?"
+COMMAND_PARAM = re.compile(COMMAND_PARAM_PREFIX + COMMAND_TYPE + r"\s*")
 COMMAND_RETURN = re.compile(r"\s*->\s*" + COMMAND_TYPE + r"\s*(?:where\b.*)?", re.S)
+USE = re.compile(r"\buse\s+([^;]*);")
+# The paths an imported `Command` alias must come from: another crate's `Command` (a mod API's, say) is not one.
+COMMAND_PATHS = frozenset({("std", "process", "Command"), ("tokio", "process", "Command"),
+                           ("process", "Command")})
+PARENS = re.compile(r"[()]")
 SIGNATURE_DELIMITERS = re.compile(r"->|[<>(){},\[\]]")
 GROUP_END = {"<": ">", "(": ")", "[": "]", "{": "}"}
 CALL_ARGS = r"\s*(?:::\s*<[^(){};]*>\s*)?\("
@@ -76,7 +86,7 @@ COMMAND_ANNOTATION = re.compile(r"\s*(?:&\s*(?:'\s*\w+\s+)?(?:mut\s+)?)?" + COMM
 WINDOWS = frozenset({"windows"})
 WINDOWS_ONLY = re.compile(r"#\s*\[\s*cfg\s*\(\s*(?:windows|target_os\s*=\s*\"windows\")\s*\)\s*\]")
 # Any attribute `Function.is_test` accepts. A file without one has no test to report, and is not parsed.
-TEST_HINT = re.compile(r"#\s*\[\s*(?:\w+\s*::\s*)*test\b")
+TEST_HINT = re.compile(r"#\s*\[\s*(?:(?:\w+\s*::\s*)*test|cfg_attr)\b")
 # The crates/horizon-client tree also builds horizon-client-lib (its [lib] path reaches into it).
 SHARED = {"crates/horizon-client": ("horizon-client", "horizon-client-lib")}
 
@@ -140,13 +150,6 @@ def outer_signature(signature):
         elif token != "->":
             return (), ""
     return (), ""
-
-
-def local_call(name):
-    """A call of the same file's function `name`: bare, as a method of `self`, or through `Self::`, `super::` or a
-    type (`Scene::new(`); never through a module path (`thread::spawn(` is not a helper `spawn`)."""
-    return re.compile(r"(?<![\w$:.])(?:(?:Self|super|[A-Z]\w*)\s*::\s*|self\s*\.\s*)?" + re.escape(name)
-                      + CALL_ARGS)
 
 
 def aliased_names(source, listed):
@@ -267,12 +270,23 @@ def split_top(texts):
     return [*parts, texts[start:]]
 
 
-def param_bindings(params):
+def command_annotation(aliases):
+    """COMMAND_ANNOTATION widened to the names `Command` is imported under in this file."""
+    if not aliases:
+        return COMMAND_ANNOTATION
+    names = "|".join(re.escape(alias) for alias in aliases)
+    return re.compile(r"\s*(?:&\s*(?:'\s*\w+\s+)?(?:mut\s+)?)?(?:"
+                      + COMMAND_TYPE + r"|" + names + r")\s*")
+
+
+def param_bindings(params, aliases=()):
     """(name, state) for every name a parameter list (a list of token lists) binds.
 
-    State is True for an explicitly `Command`-typed parameter, False for one annotated with another type, and
-    None for a pattern binding or an unannotated closure parameter, whose type is not known here.
+    State is True for an explicitly `Command`-typed parameter (an imported alias counts as the type), False for
+    one annotated with another type, and None for a pattern binding or an unannotated closure parameter, whose
+    type is not known here.
     """
+    annotation_pattern = command_annotation(aliases)
     bindings = []
     for texts in params:
         # An attribute on a parameter binds nothing, wherever it sits in the pattern.
@@ -296,18 +310,19 @@ def param_bindings(params):
         if len(simple) == 1 and IDENT.fullmatch(simple[0].removeprefix("r#")) \
                 and simple[0].removeprefix("r#") != "self":
             annotation = " ".join(stripped[colon + 1:]) if colon is not None else ""
-            state = bool(COMMAND_ANNOTATION.fullmatch(annotation)) if colon is not None else None
+            state = bool(annotation_pattern.fullmatch(annotation)) if colon is not None else None
             bindings.append((simple[0].removeprefix("r#"), state))
         else:
             bindings += [(name, None) for name in pattern_names(pattern)]
     return bindings
 
 
-def runs_command(body, builders, non_builders, parameters):
+def runs_command(body, builders, non_builders, parameters, aliases=()):
     """(whether `body` finishes a tracked Command, whether it finishes a receiver of unknown type).
 
     Tracked are Command-typed parameters, locals bound from a same-file Command-returning helper or `Command::new`
-    (or moved from another tracked local, or annotated `Command`), and direct finishes on such a helper or
+    (or an imported alias's `::new`, or moved from another tracked local, or annotated `Command`), and direct
+    finishes on such a helper or
     `Command::new`; a UFCS finish `Command::output(&mut ...)` counts whatever it is handed. A binding's state is
     True for a tracked Command, False for a local known to be another type (annotated so, or bound from a same-file
     helper returning another type), and None when its type is not known here (a pattern binding, or a local bound
@@ -318,7 +333,8 @@ def runs_command(body, builders, non_builders, parameters):
     """
     tokens = [(match[0], match.start(), match.end()) for match in TOKEN.finditer(body)]
     texts = [token[0] for token in tokens]
-    builders, non_builders = set(builders), set(non_builders)
+    builders, non_builders, aliases = set(builders), set(non_builders), frozenset(aliases)
+    annotation_pattern = command_annotation(aliases)
     # name -> stack of (brace depth, state, statement-scope id or None); the innermost visible entry wins.
     bindings = {}
     for name, state in parameters:
@@ -412,7 +428,8 @@ def runs_command(body, builders, non_builders, parameters):
         return index >= len(texts) or texts[index] in (";", ",", ")", "]", "}", "{", "&&", "||", "else", "=>")
 
     def command_path_end(index):
-        """The index just past `Command::new(...)` (any std/tokio/process prefix) starting at `index`, or None."""
+        """The index just past `Command::new(...)` (any std/tokio/process prefix, or an imported alias's
+        `::new(...)`) starting at `index`, or None."""
         segments, cursor = [], index
         while cursor + 1 < len(texts) and IDENT.fullmatch(name_at(cursor) or "") and texts[cursor + 1] == "::":
             segments.append(name_at(cursor))
@@ -421,8 +438,9 @@ def runs_command(body, builders, non_builders, parameters):
             cursor += 1
             if cursor + 1 < len(texts) and texts[cursor] == "::":
                 cursor += 1
-        if segments and segments[-1] == "Command" and all(
-                segment in ("std", "tokio", "process") for segment in segments[:-1]) and name_at(cursor) == "new":
+        if segments and (segments[-1] == "Command" and all(
+                segment in ("std", "tokio", "process") for segment in segments[:-1])
+                or len(segments) == 1 and segments[0] in aliases) and name_at(cursor) == "new":
             return call_end(cursor + 1)
         return None
 
@@ -660,7 +678,7 @@ def runs_command(body, builders, non_builders, parameters):
             if len(simple) == 1 and IDENT.fullmatch(simple[0].removeprefix("r#")):
                 if colon is not None:
                     annotation = body[tokens[index + 1 + colon][2]:tokens[end][1]] if end < len(texts) else ""
-                    state = bool(COMMAND_ANNOTATION.fullmatch(annotation))
+                    state = bool(annotation_pattern.fullmatch(annotation))
                 elif end < len(texts) and texts[end] == "=":
                     state = True if rhs_is_command(end + 1) else False if rhs_is_known_non(end + 1) else None
                 else:
@@ -695,7 +713,7 @@ def runs_command(body, builders, non_builders, parameters):
         elif text == "fn" and index + 1 < len(texts) and IDENT.fullmatch(name_at(index + 1) or ""):
             parameters_text, _ = outer_signature(body[tokens[index + 1][2]:])
             for bound_name, state in param_bindings(
-                    [[match[0] for match in TOKEN.finditer(parameter)] for parameter in parameters_text]):
+                    [[match[0] for match in TOKEN.finditer(parameter)] for parameter in parameters_text], aliases):
                 bind(bound_name, state, brace + 1)
             barriers.append(brace + 1)
         elif text == "|" and index not in closure_ends and previous in CLOSURE_PREV:
@@ -712,7 +730,7 @@ def runs_command(body, builders, non_builders, parameters):
                     break
                 cursor += 1
             if cursor < len(texts) and texts[cursor] == "|":
-                bound = param_bindings(split_top(texts[index + 1:cursor]))
+                bound = param_bindings(split_top(texts[index + 1:cursor]), aliases)
                 if bound and not any(token in ("let", "if", "while", "match", "for", "return", "in", "as")
                                      for token in texts[index + 1:cursor]):
                     closure_ends.add(cursor)
@@ -744,7 +762,7 @@ def runs_command(body, builders, non_builders, parameters):
                     entry = visible(name_at(argument)) if argument < len(texts) else None
                     if entry and entry[1] and argument + 1 < len(texts) and texts[argument + 1] == ")":
                         return True, unknown_finish
-            if name in ("std", "tokio", "process", "Command") and previous != "." \
+            if (name in ("std", "tokio", "process", "Command") or name in aliases) and previous != "." \
                     and not (previous == "::" and index >= 2
                              and (IDENT.fullmatch(name_at(index - 2) or "") or texts[index - 2] in (">", ")", "]"))):
                 if (end := command_path_end(index)) is not None and chain(end, finish=True):
@@ -775,6 +793,84 @@ def runs_command(body, builders, non_builders, parameters):
     return False, unknown_finish
 
 
+def local_call(name):
+    """A call of the same file's function `name`: bare, as a method of `self`, or through `self::`, `Self::`,
+    `super::` or a type (`Scene::new(`); further path segments may follow `self::`/`super::`
+    (`self::sub::helper(` is the same file's `helper` when `sub` is written in it), but never a plain module path
+    (`thread::spawn(` is not a helper `spawn`)."""
+    return re.compile(r"(?<![\w$:.])(?:(?:Self|[A-Z]\w*)\s*::\s*"
+                      r"|(?:self|super)\s*::\s*(?:[A-Za-z_]\w*\s*::\s*)*|self\s*\.\s*)?" + re.escape(name)
+                      + CALL_ARGS)
+
+
+def direct_finish(body, name, call=False):
+    """Match a bare receiver (or a bare call, with balanced arguments) immediately finished."""
+    pattern = r"(?<![\w$:.])" + re.escape(name) + r"\b"
+    if call:
+        pattern += CALL_ARGS
+    for match in re.finditer(pattern, body):
+        if body[:match.start()].rstrip().endswith((".", ":")):
+            continue  # a qualified name/field even if whitespace follows its separator
+        end = match.end()
+        if call:
+            depth = 1
+            for paren in PARENS.finditer(body, end):
+                depth += 1 if paren[0] == "(" else -1
+                if not depth:
+                    end = paren.end()
+                    break
+            else:
+                continue
+        while end < len(body) and body[end].isspace():
+            end += 1
+        if FINISH.match(body, end):
+            return True
+    return False
+
+
+def use_leaves(tree, prefix=()):
+    """(path, alias) for every leaf of a `use` tree: `std::{fs, process::Command as Cmd}` gives
+    `(("std", "fs"), None)` and `(("std", "process", "Command"), "Cmd")`. A `self` leaf is its prefix itself."""
+    leaves = []
+    parts, depth, start = [], 0, 0
+    for index, char in enumerate(tree):
+        depth += (char == "{") - (char == "}")
+        if char == "," and not depth:
+            parts.append(tree[start:index])
+            start = index + 1
+    parts.append(tree[start:])
+    for part in parts:
+        part = part.strip()
+        if not part:
+            continue
+        if "{" in part:
+            head, _, rest = part.partition("{")
+            segments = tuple(segment.strip() for segment in head.split("::") if segment.strip())
+            leaves += use_leaves(rest.rpartition("}")[0], prefix + segments)
+        else:
+            split = re.split(r"\s+as\s+", part, maxsplit=1)
+            name, alias = split if len(split) == 2 else (part, "")
+            segments = tuple(segment.strip() for segment in name.split("::") if segment.strip())
+            leaves.append((prefix if segments == ("self",) else prefix + segments, alias.strip() or None))
+    return leaves
+
+
+def command_aliases(text):
+    """The names `Command` is imported under in blanked `text` (`use std::process::Command as Cmd;`, grouped
+    forms included), so a body building one through the alias is seen building a `Command`."""
+    return [alias for statement in USE.findall(text) for path, alias in use_leaves(statement)
+            if alias and alias != "_" and path in COMMAND_PATHS and re.fullmatch(r"[A-Za-z_]\w*", alias)]
+
+
+def aliased_patterns(aliases):
+    """BUILDS, COMMAND_PARAM and COMMAND_RETURN widened to the imported `Command` aliases."""
+    names = "|".join(re.escape(alias) for alias in aliases)
+    type_ = r"(?:" + COMMAND_TYPE + r"|" + names + r")"
+    return (re.compile(r"\b(?:" + names + r")\b|" + BUILDS.pattern),
+            re.compile(COMMAND_PARAM_PREFIX + type_ + r"\s*"),
+            re.compile(r"\s*->\s*" + type_ + r"\s*(?:where\b.*)?", re.S))
+
+
 def offenders_in(source, listed):
     """(test function, how it starts a process) for every un-ignored test in `source` that starts one."""
     if not TEST_HINT.search(source):
@@ -784,7 +880,12 @@ def offenders_in(source, listed):
     # already blanked by rust_tests.functions), so decide this on a comment/string-free view of the source.
     # Plain substrings first, as `rust_tests.blank` is slow and most test files have nothing to find.
     spawns = "spawn" in source and bool(SPAWN.search(source))
-    command = "Command" in source and bool(COMMAND.search(rust_tests.blank(source)))
+    blanked = rust_tests.blank(source) if "Command" in source else ""
+    command = bool(COMMAND.search(blanked))
+    # An alias is imported by naming `Command`, so `command` already holds wherever one is found.
+    aliases = command_aliases(blanked) if command else []
+    builds, command_param, command_return = aliased_patterns(aliases) if aliases else \
+        (BUILDS, COMMAND_PARAM, COMMAND_RETURN)
     if not spawns and not command and not any(
             all(part in source for part in name.split("::")) for name in names):
         return []
@@ -794,44 +895,68 @@ def offenders_in(source, listed):
     # Only unique names: two same-file helpers with the same name may return different types.
     name_counts = Counter(function.name for function in found) if command else {}
     builders, non_builders, parameters_of, local_finish, fallback_finish = [], [], {}, {}, {}
+    command_parameters = {}
     if command:
         for function in found:
             parameters, tail = outer_signature(function.signature)
             parameters_of[id(function)] = param_bindings(
-                [[match[0] for match in TOKEN.finditer(parameter)] for parameter in parameters])
-            if name_counts[function.name] != 1:
-                continue
-            if COMMAND_RETURN.fullmatch(tail):
+                [[match[0] for match in TOKEN.finditer(parameter)] for parameter in parameters], aliases)
+            command_parameters[id(function)] = [match[1] for parameter in parameters
+                                                  if (match := command_param.fullmatch(parameter))]
+            if name_counts[function.name] == 1 and command_return.fullmatch(tail):
                 builders.append(function.name)
-            elif not tail.strip() or tail.strip().startswith("where"):
+            elif name_counts[function.name] == 1 and (not tail.strip() or tail.strip().startswith("where")):
                 non_builders.append(function.name)  # no return type: it returns `()`, not a Command
-            elif tail.strip().startswith("->"):
+            elif name_counts[function.name] == 1 and tail.strip().startswith("->"):
                 return_type = tail.strip()[2:].strip()
                 # A return type naming Command (`Result<Command>`), a trait object, `Self` or a bare generic
                 # could still hand back a Command, so only a plain other type is known not to.
                 if not re.search(r"\bCommand\b", return_type) \
+                        and not any(re.search(r"\b" + re.escape(alias) + r"\b", return_type) for alias in aliases) \
                         and not re.match(r"(?:Self|impl|dyn)\b", return_type) \
                         and not re.fullmatch(r"[A-Z]", return_type.split()[0] if return_type else ""):
                     non_builders.append(function.name)
         for function in found:
+            if command_parameters[id(function)]:
+                parameters_of[id(function)] = [(name, True if name in command_parameters[id(function)] else state)
+                                               for name, state in parameters_of[id(function)]]
             tracked = unknown = False
             if FINISH.search(function.body) or UFCS_ANY.search(function.body):
-                tracked, unknown = runs_command(function.body, builders, non_builders, parameters_of[id(function)])
+                tracked, unknown = runs_command(function.body, builders, non_builders, parameters_of[id(function)],
+                                                aliases)
             local_finish[id(function)] = tracked
             # The body-wide fallback is the safety net for a finish the tracker cannot attribute (a local bound
             # from another module's builder, a pattern-bound Command, a field): it counts only when some finish's
             # receiver is of unknown type, so a finish on a local known to be another type does not trip it.
-            fallback_finish[id(function)] = unknown and bool(BUILDS.search(function.body))
+            fallback_finish[id(function)] = unknown and bool(builds.search(function.body))
     starting = {}
 
-    def how(function):
-        if SPAWN.search(function.body) or command and (local_finish[id(function)]
-                                                        or fallback_finish[id(function)]):
-            return "runs a Command"
+    def listed_or_chain(function):
         return next((name for name, (short, pattern) in patterns.items()
                      if short in function.body and pattern.search(function.body)), None) or next(
             (f"{name} -> {chain}" for name, chain in starting.items()
              if name in function.body and local_call(name).search(function.body)), None)
+
+    def how(function):
+        if SPAWN.search(function.body) or command and FINISH.search(function.body) and builds.search(function.body):
+            return "runs a Command"
+        if command and FINISH.search(function.body) and (
+            any(direct_finish(function.body, parameter) for parameter in command_parameters[id(function)])
+            or any(name in function.body and direct_finish(function.body, name, call=True) for name in builders)
+        ):
+            return "runs a Command"
+        return listed_or_chain(function)
+
+    # The body-wide look above, guarded by the tracker verdicts: a tracked finish counts, and without a spawn
+    # or a fallback finish it must not name a finish on a receiver known to be another type.
+    how_body_wide = how
+
+    def how(function):
+        if command and local_finish[id(function)]:
+            return "runs a Command"
+        if not SPAWN.search(function.body) and not fallback_finish.get(id(function)):
+            return listed_or_chain(function)
+        return how_body_wide(function)
 
     changed = True
     while changed:
