@@ -295,11 +295,109 @@ def production_source(source):
             i = start + 1
             continue
         if inner:
-            return ''.join('\n' if c == '\n' else ' ' for c in source)
+            # An inner attribute applies to its enclosing scope, not to the
+            # whole file: #![cfg(test)] at the top of `mod fixtures { .. }`
+            # makes only that module test-only. Blank the enclosing item
+            # (its header through the matching '}'); only an inner
+            # attribute with no enclosing block covers the whole file.
+            stack = []
+            for idx in range(start):
+                if ts[idx][0] == '{':
+                    stack.append(idx)
+                elif ts[idx][0] == '}' and stack:
+                    stack.pop()
+            if not stack:
+                return ''.join('\n' if c == '\n' else ' ' for c in source)
+            open_idx = stack[-1]
+            # The item header runs back to the previous item boundary
+            # (';', '{' or '}' at nesting depth 0); ';' inside () or []
+            # (e.g. fn parameters) is not a boundary.
+            depth = 0
+            k = open_idx - 1
+            while k >= 0:
+                value = ts[k][0]
+                if not depth and value in (';', '{', '}'):
+                    break
+                if value in (')', ']'):
+                    depth += 1
+                elif value in ('(', '['):
+                    depth -= 1
+                k -= 1
+            depth = 1
+            j = open_idx + 1
+            while j < len(ts) and depth:
+                depth += (ts[j][0] == '{') - (ts[j][0] == '}')
+                j += 1
+            stop = ts[j - 1][1] + 1 if depth == 0 else len(source)
+            spans.append((ts[k + 1][1], stop))
+            i = j
+            continue
+        # Identify the attributed item's kind, skipping any further
+        # attributes, visibility and modifiers, so a const/static
+        # initializer is not mistaken for an item body below. A 'const'
+        # directly before 'fn' is a fn modifier, not a const item.
+        kind = None
+        k = end + 1
+        while k < len(ts):
+            value = ts[k][0]
+            if value == '#' and k + 1 < len(ts) and ts[k + 1][0] == '[':
+                depth = 1
+                k += 2
+                while k < len(ts) and depth:
+                    depth += (ts[k][0] == '[') - (ts[k][0] == ']')
+                    k += 1
+            elif value == 'pub':
+                k += 1
+                if k < len(ts) and ts[k][0] == '(':
+                    depth = 1
+                    k += 1
+                    while k < len(ts) and depth:
+                        depth += (ts[k][0] == '(') - (ts[k][0] == ')')
+                        k += 1
+            elif value in ('unsafe', 'async', 'extern'):
+                k += 1
+                if value == 'extern' and k < len(ts) and ts[k][0].startswith('"'):
+                    k += 1
+            elif value == 'const':
+                if k + 1 < len(ts) and ts[k + 1][0] in ('fn', 'async', 'unsafe'):
+                    k += 1  # 'const fn' modifier: keep looking for 'fn'.
+                else:
+                    kind = 'const'
+                    break
+            else:
+                kind = value
+                break
+        if kind in ('const', 'static'):
+            # A const/static item ends at its terminating ';' at depth 0.
+            # Its initializer may span several blocks (if/else, match, a
+            # bare block), so consume every block until that ';' rather
+            # than stopping after the first balanced block.
+            braces = parens = 0
+            j = end + 1
+            stop = len(source)
+            while j < len(ts):
+                value = ts[j][0]
+                if value == ';' and not braces and not parens:
+                    stop = ts[j][1] + 1
+                    j += 1
+                    break
+                braces += (value == '{') - (value == '}')
+                parens += (value in ('(', '[')) - (value in (')', ']'))
+                j += 1
+            spans.append((ts[start][1], stop))
+            i = j
+            continue
         # Skip the attributed item, mirroring code_tokens: up to its '{'
-        # (then the balanced block) or its ';'.
+        # (then the balanced block) or its ';'. A ';' or '{' inside nested
+        # () or [] (e.g. an array type in a fn parameter) does not end
+        # the header.
         j = end + 1
-        while j < len(ts) and ts[j][0] not in ('{', ';'):
+        parens = 0
+        while j < len(ts):
+            value = ts[j][0]
+            if not parens and value in ('{', ';'):
+                break
+            parens += (value in ('(', '[')) - (value in (')', ']'))
             j += 1
         if j < len(ts) and ts[j][0] == '{':
             depth = 1

@@ -106,6 +106,37 @@ const E: &str = "pub struct AfterTestMods;";
             self.assertEqual([f.rsplit(' ', 1)[-1] for f in failures],
                              ['Sneaky', 'AlsoSneaky', 'AfterTestMods'])
 
+    def test_inner_cfg_test_blanks_only_the_enclosing_module(self):
+        source = '''const Before: &str = "pub struct Before;";
+mod fixtures { #![cfg(test)] const F: &str = "pub struct Fixture;"; }
+const After: &str = "pub struct After;";
+'''
+        production = production_source(source)
+        self.assertIn('Before', production)
+        self.assertIn('After', production)
+        self.assertNotIn('Fixture', production)
+        names = [name for _, _, name in template_violations(production)]
+        self.assertEqual(names, ['Before', 'After'])
+
+    def test_cfg_test_header_semicolon_inside_nested_delimiters(self):
+        source = '''#[cfg(test)] fn fixture(_: [u8; 4]) { let s = "pub struct Fixture;"; }
+const After: &str = "pub struct After;";
+'''
+        production = production_source(source)
+        self.assertNotIn('Fixture', production)
+        names = [name for _, _, name in template_violations(production)]
+        self.assertEqual(names, ['After'])
+
+    def test_cfg_test_const_initializer_spans_multiple_blocks(self):
+        source = '''#[cfg(test)] const EX: &str = if true { "pub struct Fixture;" } else { "pub struct OtherFixture;" };
+const After: &str = "pub struct After;";
+'''
+        production = production_source(source)
+        self.assertNotIn('Fixture', production)
+        self.assertNotIn('OtherFixture', production)
+        names = [name for _, _, name in template_violations(production)]
+        self.assertEqual(names, ['After'])
+
     def test_missing_declarations_include_aliases_and_generics(self):
         source = 'pub struct A<T>(T); pub enum B { A } pub type C<T> = Vec<T>;'
         self.assertEqual([n for _, n in violations(source)], ['A', 'B', 'C'])
