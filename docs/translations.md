@@ -70,8 +70,11 @@ What the project does not check, the import does:
   map of key to text, repeats a key, is larger than 4 MiB (no more is read) or holds a string longer than 4,096
   characters; the message names the language and the file. An empty file or `[]` is a language with nothing
   exported. A download folder that does not exist, holds anything but one `<locale>.json` per language, or (for
-  the approved download) names a language the translations download does not fails the run the same way, so a
-  partial download never reads as proofreads withdrawn; a lang file that exists but does not parse is refused
+  the approved download) names a language the translations download does not fails the run the same way. A folder
+  that exists but omits a language is different: Crowdin writes no approved file for a language nothing is
+  proofread in, so that language's recorded marks are withdrawn — but only within the one-run cap in the rules
+  below; more than that fails the run and writes nothing, as a partial approved download would look the same.
+  A lang file that exists but does not parse is refused
   rather than overwritten, and every write is staged beside its target and renamed into place only once all of
   them are ready.
 - **Untranslated strings.** Crowdin writes the English sentence into a string nobody translated unless the export

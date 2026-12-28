@@ -23,7 +23,8 @@ Either way the language keeps the text it had. An export that is not a flat map 
 larger than MAX_EXPORT_BYTES or holds a string longer than MAX_TEXT_CHARS fails the run, naming the
 language, before anything is written. So does an export folder that does not exist, holds a file
 that is not a `<locale>.json` export, or (for `--approved`) names a language `--translations`
-does not: a partial export must never look like proofreads withdrawn. A lang file that exists but
+does not: a partial export must never look like proofreads withdrawn in bulk (a language the
+approved folder omits withdraws its marks only within `withdrawal_cap`). A lang file that exists but
 does not parse fails the run too, rather than being overwritten from an empty reading of it, and
 the writes themselves are staged beside their targets and renamed into place only once every one
 of them is ready.
@@ -431,7 +432,11 @@ def inventory(folder: Path, table: dict[str, str],
                              "there, or the path is wrong")
     found: dict[str, Path] = {}
     unmapped, twice, unexpected = [], [], []
-    for path in sorted(folder.iterdir()):
+    try:
+        paths = sorted(folder.iterdir())
+    except OSError as error:  # exists, but cannot be listed: as untrustworthy as missing
+        raise InventoryError(f"{folder}: cannot list the export folder: {error}") from None
+    for path in paths:
         if not path.is_file() or path.suffix != ".json":
             unexpected.append(f"{folder.name}/{path.name}")
             continue
@@ -499,12 +504,20 @@ def merge(existing: dict[str, str], incoming: dict[str, str],
 
 
 def read_keys(path: Path) -> list[str]:
-    """The keys the sync recorded in one language last run (a missing or broken file means none)."""
+    """The keys the sync recorded in one language last run. A missing file is a first sync and
+    means none; a file that exists but cannot be read, does not parse or is not a list of keys
+    is InventoryError — read as none, it would leave every withdrawn approval's mark in place."""
+    if not os.path.lexists(path):
+        return []
     try:
         keys = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-    return [key for key in keys if isinstance(key, str)] if isinstance(keys, list) else []
+    except (OSError, ValueError, RecursionError) as error:
+        raise InventoryError(f"{path}: cannot read the sync record: {error}; "
+                             "refusing to guess which marks it owns") from None
+    if not isinstance(keys, list) or not all(isinstance(key, str) for key in keys):
+        raise InventoryError(f"{path}: the sync record is not a list of keys; "
+                             "refusing to guess which marks it owns")
+    return keys
 
 
 def keys_bytes(keys: list[str]) -> bytes | None:
@@ -527,8 +540,12 @@ def write_all(writes: list[tuple[Path, bytes | None]]) -> None:
     """Every planned write (None deletes the file), staged as a temp file beside its target and
     renamed into place with `os.replace` only once all of them are staged: a failure while
     staging — a full disk, a folder that cannot be created — leaves the tree as it was instead
-    of half-synced, and no reader ever sees a lang file mid-write."""
+    of half-synced, and no reader ever sees a lang file mid-write. A failure while committing
+    (a replace, or a deletion after the replaces) restores every target already changed from
+    the bytes it had, so that cannot leave a half-synced tree either."""
     staged: list[tuple[Path, Path]] = []
+    changed: list[Path] = []
+    originals: dict[Path, tuple[bytes, int] | None] = {}
     try:
         for path, data in writes:
             if data is None:
@@ -542,12 +559,41 @@ def write_all(writes: list[tuple[Path, bytes | None]]) -> None:
                 file.write(data)
             # mkstemp makes the temp file owner-only; the file it replaces keeps its own mode.
             os.chmod(temporary, path.stat().st_mode & 0o777 if path.exists() else 0o644)
+        # What each target holds now, before the first change, so a later failure can put it
+        # back. These are lang files and records, small enough to hold.
+        for path, _ in writes:
+            if path not in originals:
+                originals[path] = ((path.read_bytes(), path.stat().st_mode & 0o777)
+                                   if path.is_file() else None)
         for temporary, path in staged:
             os.replace(temporary, path)
-        staged.clear()
+            changed.append(path)
         for path, data in writes:
             if data is None and path.exists():
                 path.unlink()
+                changed.append(path)
+    except BaseException:
+        for path in reversed(changed):
+            try:
+                original = originals[path]
+                if original is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    data, mode = original
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    handle, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.",
+                                                    suffix=".tmp")
+                    temporary = Path(name)
+                    try:
+                        with os.fdopen(handle, "wb") as file:
+                            file.write(data)
+                        os.chmod(temporary, mode)
+                        os.replace(temporary, path)
+                    finally:
+                        temporary.unlink(missing_ok=True)
+            except OSError:
+                pass  # best effort: the failure that brought us here is the one reported
+        raise
     finally:
         for temporary, _ in staged:
             temporary.unlink(missing_ok=True)

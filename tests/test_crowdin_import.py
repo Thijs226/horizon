@@ -585,6 +585,88 @@ class SyncTests(unittest.TestCase):
             self.assertEqual([path.name for path in lang.iterdir() if path.name.endswith(".tmp")],
                              [])
 
+    def test_an_export_folder_that_cannot_be_listed_fails_the_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, lang, review, export = self.fixture(tmp)
+            write(export, "es-ES.json", {"horizon.a": "Pera"})
+            before = (lang / "es_es.json").read_bytes()
+            with mock.patch.object(Path, "iterdir", side_effect=PermissionError("denied")):
+                code, _, err = run("--translations", export, "--approved", root / "approved",
+                                   "--lang", lang, "--review", review)
+            self.assertEqual(code, 1)
+            self.assertIn("cannot list the export folder", err)
+            self.assertEqual((lang / "es_es.json").read_bytes(), before)
+            self.assertFalse(review.exists())
+
+    def test_a_deletion_that_fails_restores_the_files_already_written(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, lang, review, export = self.fixture(tmp)
+            approved = root / "approved"
+            write(export, "es-ES.json", {"horizon.c": "Picota"})
+            write(approved, "es-ES.json", {"horizon.c": "Picota"})
+            run("--translations", export, "--approved", approved, "--lang", lang,
+                "--review", review)
+            (approved / "es-ES.json").unlink()  # the approval is withdrawn: record and state go
+            state = root / "crowdin/es_es.json"
+            before = {path: path.read_bytes()
+                      for path in (lang / "es_es.json", review / "es_es.json", state)}
+            unlink = Path.unlink
+
+            def refuse_state(path, missing_ok=False):
+                if path.parent.name == "crowdin":
+                    raise PermissionError("denied")
+                return unlink(path, missing_ok=missing_ok)
+
+            with mock.patch.object(Path, "unlink", refuse_state):
+                with self.assertRaises(PermissionError):
+                    run("--translations", export, "--approved", approved, "--lang", lang,
+                        "--review", review)
+            # The lang file was replaced and the record deleted before the state deletion
+            # failed; both are back as they were, not half-synced.
+            self.assertEqual({path: path.read_bytes() for path in before}, before)
+
+    def test_a_corrupt_sync_record_fails_the_run_and_keeps_the_marks(self):
+        # A missing record is a first sync (covered by a person's own entry surviving); one
+        # that exists but cannot be read as a list of keys must not read as "owns nothing",
+        # which would keep a withdrawn approval's mark.
+        for body in (b'["horizon.a",', b'{"horizon.a": true}', b"[1]", None):
+            with self.subTest(body), tempfile.TemporaryDirectory() as tmp:
+                root, lang, review, export = self.fixture(tmp)
+                write(export, "es-ES.json", {"horizon.a": "Manzana"})
+                write(review, "es_es.json", {"horizon.a": "Manzana"})
+                state = root / "crowdin/es_es.json"
+                state.parent.mkdir()
+                if body is None:
+                    state.mkdir()  # exists, but cannot be read as a file
+                else:
+                    state.write_bytes(body)
+                before = (lang / "es_es.json").read_bytes()
+                code, _, err = run("--translations", export, "--approved", root / "approved",
+                                   "--lang", lang, "--review", review)
+                self.assertEqual(code, 1)
+                self.assertIn("crowdin/es_es.json", err)
+                self.assertEqual((lang / "es_es.json").read_bytes(), before)
+                self.assertEqual(json.loads((review / "es_es.json").read_text(encoding="utf-8")),
+                                 {"horizon.a": "Manzana"})
+
+    def test_a_lang_file_the_json_decoder_refuses_fails_naming_it(self):
+        # A huge number and deep nesting are refused by the decoder with a plain ValueError
+        # or RecursionError, not JSONDecodeError; either is a corrupt file, not a crash.
+        cases = {"en_us.json": '{"horizon.a": ' + "1" * 5000 + "}",
+                 "es_es.json": '{"horizon.a": ' + "[" * 10_000 + "]" * 10_000 + "}"}
+        for name, body in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                root, lang, review, export = self.fixture(tmp)
+                (lang / name).write_text(body, encoding="utf-8")
+                write(export, "es-ES.json", {"horizon.a": "Pera"})
+                before = (lang / "es_es.json").read_bytes()
+                code, _, err = run("--translations", export, "--approved", root / "approved",
+                                   "--lang", lang, "--review", review)
+                self.assertEqual(code, 1)
+                self.assertIn(name, err)
+                self.assertEqual((lang / "es_es.json").read_bytes(), before)
+                self.assertFalse(review.exists())
+
     def test_staging_a_corrupt_lang_file_fails_and_stages_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
             root, lang, review, export = self.fixture(tmp)
