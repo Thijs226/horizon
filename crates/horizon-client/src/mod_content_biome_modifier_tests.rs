@@ -1006,15 +1006,39 @@ fn replayed_features(
 fn a_mod_tag_the_codec_rejects_is_left_out() {
     let base = biome_base("biome-modifier-bad-tag");
     let scratch = base.parent().unwrap().to_owned();
-    let zinc = zinc_placed_tag_mod(&scratch.join("zinc"));
-    // `bad` declares the `zinc` namespace, so its tag file for zinc's tag is
-    // a loadable mod file and the tag codec's rejection is what leaves it out.
+    // The tag lives in the shared `minecraft` namespace, which any mod may
+    // add tag layers to: `bad` needs no namespace of its own for its layer
+    // to be loadable (declaring `zinc` would clash with the zinc mod), so
+    // the tag codec's rejection is what leaves its layer out.
+    let zinc = folder_mod(
+        &scratch.join("zinc"),
+        &[
+            ("horizon-mod.toml", &manifest("zinc", "")),
+            (
+                "data/zinc/worldgen/feature/ore_zinc.json",
+                r#"{"type":"minecraft:ore","config":{}}"#,
+            ),
+            (
+                "data/zinc/worldgen/placed_feature/ore_zinc.json",
+                r#"{"feature":"zinc:ore_zinc","placement":[]}"#,
+            ),
+            (
+                "data/minecraft/tags/worldgen/placed_feature/ores.json",
+                r#"{"values":["zinc:ore_zinc"]}"#,
+            ),
+            (
+                "data/zinc/neoforge/biome_modifier/ores.json",
+                r##"{"type":"neoforge:add_features","biomes":"#minecraft:is_overworld",
+                    "features":"#minecraft:ores","step":"underground_ores"}"##,
+            ),
+        ],
+    );
     let bad = folder_mod(
         &scratch.join("bad"),
         &[
-            ("horizon-mod.toml", &manifest("bad", "\"zinc\"")),
+            ("horizon-mod.toml", &manifest("bad", "")),
             (
-                "data/zinc/tags/worldgen/placed_feature/ores.json",
+                "data/minecraft/tags/worldgen/placed_feature/ores.json",
                 r#"{"replace":true,"values":[42]}"#,
             ),
         ],
@@ -1022,14 +1046,15 @@ fn a_mod_tag_the_codec_rejects_is_left_out() {
     let out = scratch.join("out");
     let warnings = build_fixture(&base, Path::new(""), &[zinc, bad], &out).unwrap();
     assert!(
-        warnings.iter().any(|w| w
-            .starts_with("mod bad: data/zinc/tags/worldgen/placed_feature/ores.json: left out:")),
+        warnings.iter().any(|w| w.starts_with(
+            "mod bad: data/minecraft/tags/worldgen/placed_feature/ores.json: left out:"
+        )),
         "{warnings:?}"
     );
     let tags: BTreeMap<String, String> =
         serde_json::from_slice(&fs::read(out.join("worldgen/placed_feature_tags.json")).unwrap())
             .unwrap();
-    let ores: serde_json::Value = serde_json::from_str(&tags["zinc:ores"]).unwrap();
+    let ores: serde_json::Value = serde_json::from_str(&tags["minecraft:ores"]).unwrap();
     assert_eq!(ores["values"], serde_json::json!(["zinc:ore_zinc"]));
     assert_eq!(
         biome_features(&out)["minecraft:plains"][6],
