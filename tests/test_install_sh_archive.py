@@ -9,6 +9,7 @@ Headless, no network: --archive installs unchecked, and a fake uname picks the L
 
 import io
 import os
+import re
 import shutil
 import subprocess
 import tarfile
@@ -62,13 +63,36 @@ class InstallShArchive(unittest.TestCase):
         fake.mkdir()
         (fake / "uname").write_text('#!/bin/sh\ncase "$1" in -m) echo x86_64 ;; *) echo Linux ;; esac\n')
         (fake / "uname").chmod(0o755)
+        self.fake = fake
         self.env = {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}", "HOME": str(w)}
 
-    def install(self, archive, version="mybuild"):
+    def install(self, archive, version="mybuild", umask=None):
         return subprocess.run(
             ["sh", str(INSTALL), "--archive", str(archive), "--version", version,
              "--dir", str(self.dir), "--bin", str(self.bin)],
-            cwd=self.cwd, env=self.env, capture_output=True, text=True, timeout=60)
+            cwd=self.cwd, env=self.env, capture_output=True, text=True, timeout=60,
+            preexec_fn=(lambda: os.umask(umask)) if umask is not None else None)
+
+    def fake_mv_interrupting_after_backup(self, sig, fail_restore=False):
+        """An mv that really moves, then signals the installer once the old release is set aside.
+
+        With fail_restore, moving the set-aside release back (the only move out of .previous) fails.
+        """
+        refuse = ('case "$1" in */.previous.*/release) exit 1 ;; esac\n'
+                  if fail_restore else "")
+        mv = self.fake / "mv"
+        mv.write_text(
+            "#!/bin/sh\n"
+            f"{refuse}"
+            f'"{shutil.which("mv")}" "$@"\n'
+            "status=$?\n"
+            'case "$2" in\n'
+            "  */.previous.*/release)\n"
+            f'    kill -{sig} "$PPID"\n'
+            "    ;;\n"
+            "esac\n"
+            "exit $status\n")
+        mv.chmod(0o755)
 
     def assert_kept(self, run, message):
         self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
@@ -154,6 +178,40 @@ class InstallShArchive(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual(victim.read_text(), "precious\n")
         self.assertFalse((self.bin / "horizon-server").is_symlink())
+
+    def test_interrupted_after_setting_the_old_release_aside_restores_it(self):
+        good = self.archive("good.tar.gz", [("pkg/horizon-server", SERVER, 0o755)])
+        for sig, code in (("HUP", 129), ("INT", 130), ("TERM", 143)):
+            with self.subTest(signal=sig):
+                self.fake_mv_interrupting_after_backup(sig)
+                run = self.install(good)
+                self.assertEqual(run.returncode, code, run.stdout + run.stderr)
+                self.assertEqual((self.release / "keep.txt").read_text(), "keep\n")
+                self.assertEqual(os.readlink(self.dir / "current"), str(self.release))
+                self.assertEqual([p.name for p in (self.dir / "releases").iterdir()], ["mybuild"])
+
+    def test_failed_restore_reports_the_retained_backup_without_masking_the_signal(self):
+        good = self.archive("good.tar.gz", [("pkg/horizon-server", SERVER, 0o755)])
+        self.fake_mv_interrupting_after_backup("TERM", fail_restore=True)
+        run = self.install(good)
+        self.assertEqual(run.returncode, 143, run.stdout + run.stderr)
+        self.assertFalse(self.release.exists())
+        retained = re.search(rf"{re.escape(str(self.dir))}/releases/\.previous\.[^/\s]+/release",
+                             run.stderr)
+        self.assertIsNotNone(retained, run.stderr)
+        self.assertEqual((Path(retained.group(0)) / "keep.txt").read_text(), "keep\n")
+
+    def test_replacing_launchers_preserves_their_permissions_under_a_tight_umask(self):
+        self.bin.mkdir(parents=True)
+        for tool, mode in (("horizon-server", 0o755), ("horizon-prepare", 0o750)):
+            (self.bin / tool).write_text("#!/bin/sh\necho old\n")
+            (self.bin / tool).chmod(mode)
+        good = self.archive("good.tar.gz", [("pkg/horizon-server", SERVER, 0o755)])
+        run = self.install(good, umask=0o077)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        for tool, mode in (("horizon-server", 0o755), ("horizon-prepare", 0o750)):
+            self.assertEqual((self.bin / tool).stat().st_mode & 0o7777, mode, tool)
+            self.assertIn("current/" + tool, (self.bin / tool).read_text())
 
     @unittest.skipUnless(shutil.which("unzip"), "unzip needed")
     def test_zip_archive_installs(self):

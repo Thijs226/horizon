@@ -54,13 +54,30 @@ esac
 TMP=$(mktemp -d)
 STAGED=
 BACKUP=
+RELEASE=
 cleanup() {
-  rm -rf "$TMP"
-  [ -z "$STAGED" ] || rm -rf "$STAGED"
+  STATUS=$?
+  trap - EXIT HUP INT TERM
+  # Interrupted (or failed) after the installed release was set aside but before the staged one took
+  # its place: put the old one back, before the staging folder goes. A release that did get installed
+  # is never overwritten, and a restore that fails says where the old release is kept, without
+  # masking the failure that brought us here.
+  if [ -n "$BACKUP" ] && [ -n "$RELEASE" ] \
+    && { [ -e "$BACKUP/release" ] || [ -L "$BACKUP/release" ]; } \
+    && [ ! -e "$RELEASE" ] && [ ! -L "$RELEASE" ]; then
+    mv "$BACKUP/release" "$RELEASE" 2>/dev/null \
+      || echo "horizon install: could not restore the previous release; it is in $BACKUP/release" >&2
+  fi
+  rm -rf "$TMP" || true
+  [ -z "$STAGED" ] || rm -rf "$STAGED" || true
   # An empty .previous folder is litter; one still holding the old release is the way back, so it stays.
   [ -z "$BACKUP" ] || rmdir "$BACKUP" 2>/dev/null || true
+  exit "$STATUS"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 if [ -n "$ARCHIVE" ]; then
   # An archive already here (a build of your own, or one fetched by hand): checking it is up to you. Its version
   # still names the release folder, so it must be a tag.
@@ -208,9 +225,21 @@ ln -sfn "$RELEASE" "$DIR/current"
 # replaced, never written through.
 QUOTED=$(printf '%s' "$DIR" | sed "s/'/'\\\\''/g")
 for tool in horizon-server horizon-prepare; do
+  # Keep an existing launcher's permissions (a tight umask must not narrow 0755 to 0700); a link's
+  # target is neither written through nor copied, the link itself is replaced below.
+  MODE=
+  if [ -f "$BIN/$tool" ] && [ ! -L "$BIN/$tool" ]; then
+    MODE=$(stat -c %a "$BIN/$tool" 2>/dev/null || stat -f %Lp "$BIN/$tool" 2>/dev/null || true)
+    case "$MODE" in ''|*[!0-7]*) MODE= ;; esac
+  fi
   rm -f "$BIN/$tool"
   printf '#!/bin/sh\nexec %s "$@"\n' "'$QUOTED/current/$tool'" > "$BIN/$tool"
-  chmod +x "$BIN/$tool"
+  if [ -n "$MODE" ]; then
+    chmod "$MODE" "$BIN/$tool"
+    chmod u+rx "$BIN/$tool"
+  else
+    chmod +x "$BIN/$tool"
+  fi
 done
 [ -z "$BACKUP" ] || rm -rf "$BACKUP" || echo "horizon install: the previous $TAG is still in $BACKUP" >&2
 
