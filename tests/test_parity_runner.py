@@ -979,9 +979,12 @@ class ParityRunnerTests(unittest.TestCase):
             cache = {str(source): [[before.st_size, before.st_mtime_ns], "stale"]}
             hasher = parity.Hasher(cache)
             self.assertEqual(hasher(source), hashlib.sha256(b"aaaa").hexdigest())
-            source.write_text("bbbb")
-            os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
-            self.assertEqual(hasher(source), hashlib.sha256(b"bbbb").hexdigest())
+            if os.name != "nt":  # there the ctime is the creation time, which an in-place rewrite keeps
+                # The clock files are stamped with moves every few milliseconds: rewrite until it has.
+                while source.stat().st_ctime_ns == before.st_ctime_ns:
+                    source.write_text("bbbb")
+                    os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+                self.assertEqual(hasher(source), hashlib.sha256(b"bbbb").hexdigest())
             # A replacement of the same size and mtime is another file, and also misses.
             other = Path(temp, "b.rs")
             other.write_text("cccc")
@@ -995,15 +998,16 @@ class ParityRunnerTests(unittest.TestCase):
             source.write_text("aaaa")
             cache = {}
             hasher = parity.Hasher(cache)
-            self.assertEqual(hasher(source), hashlib.sha256(b"aaaa").hexdigest())
-            # Racily clean: answered from memory in this process, but nothing persisted for the next,
-            # which must hash again and so sees a rewrite that kept size and mtime.
-            self.assertEqual(cache, {})
-            before = source.stat()
-            source.write_text("bbbb")
-            os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
-            self.assertEqual(parity.Hasher(cache)(source), hashlib.sha256(b"bbbb").hexdigest())
-            self.assertEqual(cache, {})
+            with mock.patch.object(parity.time, "time_ns", lambda: source.stat().st_ctime_ns):
+                self.assertEqual(hasher(source), hashlib.sha256(b"aaaa").hexdigest())
+                # Racily clean: answered from memory in this process, but nothing persisted for the next,
+                # which must hash again and so sees a rewrite that kept size and mtime.
+                self.assertEqual(cache, {})
+                before = source.stat()
+                source.write_text("bbbb")
+                os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+                self.assertEqual(parity.Hasher(cache)(source), hashlib.sha256(b"bbbb").hexdigest())
+                self.assertEqual(cache, {})
             # Once the ctime is settled the digest is recorded and reused without rereading.
             settled = source.stat().st_ctime_ns + parity.RACY_NS + 1
             with mock.patch.object(parity.time, "time_ns", return_value=settled):
