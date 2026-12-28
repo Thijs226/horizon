@@ -204,7 +204,7 @@ impl TerrainBlockStates for GenBlockStates {
 
 /// The seed-independent resources, at the path the internals list names.
 pub mod data;
-pub use data::GeneratorData;
+pub use data::{GeneratorData, TectonicWorldgenSettings};
 #[cfg(test)]
 use data::{RING_CACHE_LIMIT, build_tags};
 mod noise_settings;
@@ -2130,6 +2130,9 @@ where
     }
     fn sea_level(&self) -> i32 {
         self.pipeline.settings.sea_level
+    }
+    fn monument_offset(&self) -> Option<i32> {
+        self.pipeline.data.tectonic_settings().monument_offset
     }
     fn generator_min_y(&self) -> i32 {
         if self.pipeline.flat.is_some() {
@@ -4161,7 +4164,12 @@ impl OverworldGenerator {
                 temperatures: data
                     .temperatures
                     .iter()
-                    .map(|s| BiomeTemperature::for_generation(*s))
+                    .map(|s| {
+                        BiomeTemperature::for_generation_with_snow_start_offset(
+                            *s,
+                            data.tectonic_settings().snow_start_offset,
+                        )
+                    })
                     .collect(),
                 terrain_context: SamplerContext::cached(),
                 biome_context: SamplerContext::cached(),
@@ -4494,6 +4502,45 @@ mod tests {
         )]);
         let none = WorldgenOverrides::default();
         assert!(build_tags(&broken, &none, "biome_tags", &mut dropped, known).is_err());
+    }
+    #[test]
+    fn colliding_pack_biome_tags_resolve_without_losing_missing_references() {
+        let mut ov = WorldgenOverrides::default();
+        let mut references = Vec::new();
+        // `an` and `c0` have the same Java hash. Eleven distinct combinations
+        // force a tree bin both for the tags and for the parent's dependencies.
+        for mask in 0..11 {
+            let suffix: String = (0..4)
+                .map(|bit| if mask & (1 << bit) == 0 { "an" } else { "c0" })
+                .collect();
+            let id = format!("p:{suffix}");
+            ov.add_tag(
+                "biome_tags",
+                &id,
+                "file/p",
+                format!(r#"{{"values":["p:biome{mask}"]}}"#),
+            );
+            references.push(format!("#{id}"));
+        }
+        ov.add_tag(
+            "biome_tags",
+            "p:all",
+            "file/p",
+            serde_json::json!({"values": references}).to_string(),
+        );
+        ov.add_tag(
+            "biome_tags",
+            "p:broken",
+            "file/p",
+            r##"{"values":["#p:missing"]}"##.into(),
+        );
+        let mut dropped = Vec::new();
+        let tags = build_tags(&BTreeMap::new(), &ov, "biome_tags", &mut dropped, |_| true).unwrap();
+        let expected: Vec<_> = (0..11).map(|i| format!("p:biome{i}")).collect();
+        assert_eq!(tags["p:all"], expected);
+        assert!(!tags.contains_key("p:broken"));
+        assert_eq!(dropped.len(), 1);
+        assert!(dropped[0].contains("p:missing"));
     }
     /// A pack's filter may hide a tag another one names: that one is dropped, and the world loads.
     #[test]
@@ -7948,6 +7995,208 @@ mod tests {
         assert_eq!(snowy, dry);
         assert_eq!(snow(serde_json::json!(["#pack:cold"])), (dry, dry));
         assert_eq!(snow(serde_json::json!([["minecraft:ore_coal"]])), (0, dry));
+    }
+
+    /// A pack's `tags/worldgen/feature` file tags configured features. A placed feature of the same
+    /// id is not in the tag, and a biome step can't name it.
+    #[test]
+    fn a_packs_feature_tag_is_not_a_placed_feature_tag() {
+        let mut fixture = build_synthetic_reuse_data();
+        let plains = fixture.data.biome_id("minecraft:plains").unwrap();
+        let data = Arc::get_mut(&mut fixture.data).unwrap();
+        let json = &mut data.biome_json[plains.0 as usize];
+        let mut biome: serde_json::Value = serde_json::from_str(json).unwrap();
+        biome["features"] = serde_json::json!(["#pack:frosts"]);
+        *json = biome.to_string();
+        let resources = data.feature_resources.as_mut().unwrap();
+        resources.features.insert(
+            "pack:frost".into(),
+            r#"{"type":"minecraft:freeze_top_layer"}"#.into(),
+        );
+        resources.placed.insert(
+            "pack:frost".into(),
+            r#"{"feature":"pack:frost","placement":[]}"#.into(),
+        );
+        for tag in ["pack:frosts", "minecraft:can_spawn_from_bone_meal"] {
+            resources.feature_tag_layers.push((
+                tag.into(),
+                "file/pack".into(),
+                r#"{"values":["pack:frost"]}"#.into(),
+            ));
+        }
+
+        let live = super::super::live::LiveFeatures::new(&fixture.data)
+            .unwrap()
+            .unwrap();
+        let (feature, placed) = (
+            "minecraft:worldgen/feature",
+            "minecraft:worldgen/placed_feature",
+        );
+        for (registry, tagged) in [(feature, true), (placed, false)] {
+            assert_eq!(live.registry_contains(registry, "pack:frost"), Some(true));
+            for tag in ["pack:frosts", "minecraft:can_spawn_from_bone_meal"] {
+                assert_eq!(
+                    live.registry_tag_contains(registry, "pack:frost", tag),
+                    Some(tagged),
+                    "{registry} {tag}"
+                );
+            }
+        }
+        assert_eq!(
+            live.registry_tag_members(feature, "pack:frosts"),
+            Some(&["pack:frost".to_owned()][..])
+        );
+        assert_eq!(live.registry_tag_members(placed, "pack:frosts"), None);
+        assert!(live.bone_meal_features(plains).is_empty());
+        drop(live);
+
+        assert!(!fixture.data.freezes_top(plains));
+        let error = OverworldGenerator::for_world(
+            Arc::clone(&fixture.data),
+            12345,
+            "minecraft:normal",
+            "minecraft:overworld",
+            false,
+        )
+        .err()
+        .expect("the biome step names no placed feature tag");
+        assert!(
+            error
+                .to_string()
+                .contains("unknown feature tag #pack:frosts"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn pack_feature_tags_merge_into_bone_meal_and_configured_tags() {
+        let mut fixture = build_synthetic_reuse_data();
+        let plains = fixture.data.biome_id("minecraft:plains").unwrap();
+        let data = Arc::get_mut(&mut fixture.data).unwrap();
+        let json = &mut data.biome_json[plains.0 as usize];
+        let mut biome: serde_json::Value = serde_json::from_str(json).unwrap();
+        biome["features"] = serde_json::json!([["pack:base_flower", "pack:extra_flower"]]);
+        *json = biome.to_string();
+        let resources = data.feature_resources.as_mut().unwrap();
+        let flower = r#"{"type":"minecraft:no_op"}"#;
+        resources
+            .features
+            .insert("pack:base_flower".into(), flower.into());
+        resources
+            .features
+            .insert("pack:extra_flower".into(), flower.into());
+        resources.placed.insert(
+            "pack:base_flower".into(),
+            r#"{"feature":"pack:base_flower","placement":[]}"#.into(),
+        );
+        resources.placed.insert(
+            "pack:extra_flower".into(),
+            r#"{"feature":"pack:extra_flower","placement":[]}"#.into(),
+        );
+        resources.feature_tags.insert(
+            "minecraft:can_spawn_from_bone_meal".into(),
+            r#"{"values":["pack:base_flower"]}"#.into(),
+        );
+        resources.feature_tag_layers.push((
+            "minecraft:can_spawn_from_bone_meal".into(),
+            "file/meadow".into(),
+            r#"{"replace":false,"values":["pack:extra_flower"]}"#.into(),
+        ));
+
+        let live = super::super::live::LiveFeatures::new(&fixture.data)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            live.bone_meal_features(plains),
+            &["pack:base_flower", "pack:extra_flower"]
+        );
+        assert_eq!(
+            live.registry_tag_contains(
+                "minecraft:worldgen/feature",
+                "pack:extra_flower",
+                "minecraft:can_spawn_from_bone_meal",
+            ),
+            Some(true)
+        );
+        drop(live);
+
+        // A higher pack with replace:true drops earlier entries.
+        let data = Arc::get_mut(&mut fixture.data).unwrap();
+        data.feature_resources
+            .as_mut()
+            .unwrap()
+            .feature_tag_layers
+            .push((
+                "minecraft:can_spawn_from_bone_meal".into(),
+                "file/override".into(),
+                r#"{"replace":true,"values":["pack:extra_flower"]}"#.into(),
+            ));
+        let replaced = super::super::live::LiveFeatures::new(&fixture.data)
+            .unwrap()
+            .unwrap();
+        assert_eq!(replaced.bone_meal_features(plains), &["pack:extra_flower"]);
+        drop(replaced);
+
+        // A higher pack that filters the tag file hides the game's flowers, so only the flower of
+        // its own file, which does not replace, remains.
+        let tag = "minecraft:can_spawn_from_bone_meal";
+        let filter = crate::pack_filter::PackFilter::from_meta(
+            "file/filter",
+            &serde_json::json!({"filter": {"block": [{
+                "namespace": "^minecraft$",
+                "path": "^tags/worldgen/feature/can_spawn_from_bone_meal\\.json$"
+            }]}}),
+        )
+        .unwrap();
+        let data = Arc::get_mut(&mut fixture.data).unwrap();
+        let resources = data.feature_resources.as_mut().unwrap();
+        let (prepared, layers) = (
+            resources.feature_tags.clone(),
+            resources.feature_tag_layers.clone(),
+        );
+        let mut packs = super::super::overrides::WorldgenOverrides::default();
+        packs.hide_mod_terrain(&filter, "feature_tags", prepared.keys());
+        packs.add_tag(
+            "feature_tags",
+            tag,
+            "file/filter",
+            r#"{"values":["pack:extra_flower"]}"#.into(),
+        );
+        resources.feature_tags = packs.apply("feature_tags", prepared.clone());
+        resources.feature_tag_layers = packs
+            .tags("feature_tags")
+            .map(|(id, pack, json)| (id.to_owned(), pack.to_owned(), json.to_owned()))
+            .collect();
+        let filtered = super::super::live::LiveFeatures::new(&fixture.data)
+            .unwrap()
+            .unwrap();
+        assert_eq!(filtered.bone_meal_features(plains), &["pack:extra_flower"]);
+        drop(filtered);
+        let data = Arc::get_mut(&mut fixture.data).unwrap();
+        let resources = data.feature_resources.as_mut().unwrap();
+        (resources.feature_tags, resources.feature_tag_layers) = (prepared, layers);
+
+        // A file the codec rejects changes no entries, but its tag exists, empty, for the tags
+        // that name it.
+        let data = Arc::get_mut(&mut fixture.data).unwrap();
+        let layers = &mut data.feature_resources.as_mut().unwrap().feature_tag_layers;
+        for (tag, json) in [
+            ("demo:bad", r#"{"values":[false]}"#),
+            (
+                "minecraft:can_spawn_from_bone_meal",
+                r##"{"values":["#demo:bad"]}"##,
+            ),
+            (
+                "minecraft:can_spawn_from_bone_meal",
+                r#"{"replace":true,"values":[false]}"#,
+            ),
+        ] {
+            layers.push((tag.into(), "file/rejected".into(), json.into()));
+        }
+        let rejected = super::super::live::LiveFeatures::new(&fixture.data)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rejected.bone_meal_features(plains), &["pack:extra_flower"]);
     }
 
     #[test]

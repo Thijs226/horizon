@@ -26,6 +26,12 @@ pub struct Check {
 }
 
 impl Check {
+    /// Keep the file transaction when the switch owes the player a backup.
+    pub(crate) fn for_native(self, other_exclusions: bool) -> Option<Self> {
+        (!self.mods.trials.is_empty() || !self.mods.fitting.is_empty() || other_exclusions)
+            .then_some(self)
+    }
+
     /// What moving `home` from `on` to `to` does. Workers only.
     pub(crate) fn of(home: &Path, on: &str, to: &str) -> Result<Self, String> {
         let mods = next_build::check(home, to)?;
@@ -156,6 +162,7 @@ fn judge(
 /// Err when the saves can't be listed.
 fn at_stake(home: &Path, mods: &Mods) -> Result<Vec<World>, String> {
     let mut ids: Vec<String> = mods.unfit.iter().map(|m| m.id.clone()).collect();
+    ids.extend(mods.trials.iter().map(|(id, _)| id.clone()));
     ids.extend(
         mods.fitting
             .iter()
@@ -197,7 +204,9 @@ fn forget_fitting(i: &Instance, mods: &Mods) -> Result<(), String> {
 
 /// Nothing to ask: every mod loads, or the player already went on without those that don't.
 fn nothing_new(i: &Instance, mods: &Mods) -> bool {
-    mods.fitting.is_empty() && mods.unfit.iter().all(|m| i.held.without.contains(&left(m)))
+    mods.trials.is_empty()
+        && mods.fitting.is_empty()
+        && mods.unfit.iter().all(|m| i.held.without.contains(&left(m)))
 }
 
 /// Moves the hold from `on` to `to`, `without` these mods. The instance stays held on `to`: a newer
@@ -243,11 +252,21 @@ fn other_version(instance: &Instance) -> String {
 /// `instance` plays native build `built` from now on. False, and nothing changes, when the player
 /// chose another version or channel since.
 pub(crate) fn play_native(instance: &Instance, built: &str) -> Result<bool, String> {
+    // A native build may be shared. Remember the previous version on this instance.
+    let old = crate::native_mods::playing(instance);
+    let previous = crate::native_mods::about(built).and_then(|next| {
+        if old != next.base {
+            return (!old.is_empty()).then_some(old);
+        }
+        let (tag, base) = instance.held.previous_native.as_ref()?;
+        (Some(tag) == instance.version.as_ref()).then(|| base.clone())
+    });
     let mut moved = false;
     instances::edit_id(&instance.id, |meta| {
         moved = meta.version == instance.version
             && meta.channel.unwrap_or_default() == instance.channel;
         if moved {
+            meta.held.previous_native = previous.map(|base| (built.to_owned(), base));
             meta.version = Some(built.to_owned());
         }
     })
@@ -267,6 +286,7 @@ fn take_back(meta: &mut instances::Meta, started: &Started) {
             return;
         }
         meta.version = from.clone();
+        meta.held.previous_native = started.held.previous_native.clone();
     }
     if meta.version.is_none() && meta.held.on != started.held.on {
         meta.held = started.held.clone();
@@ -410,6 +430,11 @@ fn update_with(
     check: &Check,
     install: impl Fn(&Path, &Mods, Before<'_>) -> Result<(), NotInstalled>,
 ) -> Result<Outcome, String> {
+    // A file-only update has no build result and cannot recover a failed
+    // startup. Only switch_native may commit a plan that promises trials.
+    if !check.mods.trials.is_empty() {
+        return Err(tr("This update needs to try native mods. Update from the launcher window so you can recover if startup fails.").into());
+    }
     let instance = instances::find(id)?;
     carry_out(&instance, check, Goal::Held, install)
 }
@@ -422,15 +447,29 @@ pub struct NativeAfter {
     mods: Vec<native_status::Mod>,
 }
 
-/// [`NativeAfter`] of `instance` once `check` is done. Workers only.
-pub fn native_after(instance: &Instance, check: &Check) -> Result<NativeAfter, String> {
+/// A staged build or the reduced update the player can choose after a failed download.
+pub enum NativePlan {
+    Ready(NativeAfter),
+    Failed(Box<Failed>),
+}
+
+/// Stage the native update without changing the instance. Workers only.
+pub fn native_after(instance: &Instance, check: &Check) -> Result<NativePlan, String> {
+    native_after_with(&instance.home, check, next_build::native_after)
+}
+
+fn native_after_with(
+    home: &Path,
+    check: &Check,
+    stage: impl FnOnce(&Path, &str, &Mods, &Path) -> Result<Vec<native_status::Mod>, NotInstalled>,
+) -> Result<NativePlan, String> {
     let out = tempfile::tempdir().map_err(|e| e.to_string())?;
-    match next_build::native_after(&instance.home, &check.to, &check.mods, out.path()) {
-        Ok(mods) => Ok(NativeAfter { home: out, mods }),
+    match stage(home, &check.to, &check.mods, out.path()) {
+        Ok(mods) => Ok(NativePlan::Ready(NativeAfter { home: out, mods })),
         Err(NotInstalled::Stopped(why)) => Err(why),
         Err(NotInstalled::Changed(_)) => Err(changed().into()),
         Err(NotInstalled::Failed(failed)) => {
-            Err(Failed::of(&instance.home, check, &failed)?.said.join("\n"))
+            Failed::of(home, check, &failed).map(|failed| NativePlan::Failed(Box::new(failed)))
         }
     }
 }
@@ -523,6 +562,7 @@ fn carry_out(
             Goal::Native { built, .. } => Some((instance.version.clone(), built.to_owned())),
         },
         then: matches!(goal, Goal::Held).then(|| instances::Held {
+            previous_native: None,
             on: Some(check.to.clone()),
             stayed: None,
             without: check.mods.unfit.iter().map(left).collect(),
@@ -641,6 +681,9 @@ pub fn names(on: &str, to: &str) -> (String, String) {
 /// What the dialog and the command line say first.
 pub fn headline(check: &Check) -> String {
     let (_, to) = names(&check.on, &check.to);
+    if !check.mods.trials.is_empty() {
+        return trf("Some mods may need an update for {build}. The build tries them and leaves out any that fail.", &[("build",&to)]);
+    }
     let off = check.mods.unfit.len();
     let args = [
         ("build", to.as_str()),
@@ -677,6 +720,9 @@ pub fn lines(w: &Waiting) -> Vec<String> {
         State::Ask(check) | State::Stayed(check) => {
             out.push(headline(check));
             out.extend(check.mods.fitting.iter().map(replaced));
+            out.extend(check.mods.trials.iter().map(|(id, version)| {
+                format!("{id} {version}: {}", crate::native_mods::fit::untested())
+            }));
             out.extend(check.mods.unfit.iter().map(left_out));
         }
     }

@@ -754,7 +754,8 @@ def stage(lang: Path, folder: Path, write: bool = True,
 
     Crowdin reads translations from the folder the `translation` pattern in `crowdin.yml` names, which
     is a staging folder and empty on a fresh checkout. Without this step the first run would seed the
-    project with nothing, and the download after it would carry no translation at all.
+    project with nothing, and the download after it would carry no translation at all. A lang file that
+    can't be read stops it before anything is written, English first: it says which keys may go up.
     """
     locales = LAUNCHER_LOCALES if launcher else LOCALES
     english_name = LAUNCHER_ENGLISH if launcher else GAME_ENGLISH

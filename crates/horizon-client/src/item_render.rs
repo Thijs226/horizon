@@ -64,6 +64,8 @@ pub struct ItemQuad {
     /// On an unenchanted GUI model this is instead the optional `core/item` UV
     /// in the same stitched sheet.
     pub gui_glint_uv: Option<[[f32; 2]; 4]>,
+    /// `gui_glint_uv` is on the blocks atlas's sheet, not the items one (`core/item` only).
+    pub gui_blocks: bool,
     pub normal: Vec3,
     pub color: u32,
     pub foil: Foil,
@@ -384,7 +386,10 @@ impl ItemRenderState {
                 return None;
             }
             let stored = skin.store.item(baked, skin.frame)?;
-            if renderer.sprites.any_translucent(&stored.runs, baked) {
+            if renderer
+                .sprites
+                .any_translucent(&stored.runs, baked, sprites)
+            {
                 return None;
             }
             rects.clear();
@@ -611,6 +616,17 @@ pub fn argb(color: i32) -> u32 {
     color as u32
 }
 
+/// The atlas sprite a quad of `sprite` draws: the missing one for a name the atlas doesn't have.
+/// A mod names any sprite it likes, so no table may keep a name before this.
+fn drawn_sprite<'a>(sprite: &'a str, sprites: &HashMap<String, Rect>) -> &'a str {
+    let name = sprite_name(sprite);
+    if sprites.contains_key(name) {
+        name
+    } else {
+        crate::hud::MISSING_SPRITE
+    }
+}
+
 /// `ItemFeatureRenderer.prepareMainSubmit` for one cuboid layer.
 fn submit_quads(
     renderer: &ItemRenderer,
@@ -647,7 +663,7 @@ fn submit_quads(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     });
-    let mut last_glint: Option<(&str, Option<Rect>)> = None;
+    let mut last_glint: Option<(&str, Option<(Rect, bool)>)> = None;
     for q in &baked.quads {
         let rect = match last_rect {
             Some((sprite, rect)) if sprite == q.material.sprite => rect,
@@ -682,7 +698,7 @@ fn submit_quads(
             _ => {
                 let translucent = renderer
                     .sprites
-                    .translucent(sprite_name(&q.material.sprite));
+                    .translucent(drawn_sprite(&q.material.sprite, sprites));
                 last = Some((&q.material.sprite, translucent));
                 translucent
             }
@@ -695,29 +711,30 @@ fn submit_quads(
         // dripleaf, #4855; the inside of a held hay block, #4801) and stacks a
         // jelly shell's partial alpha until it looks opaque (#4508).
         let translucent = translucent || q.material.force_translucent;
+        let gui_sprite = (atlas.is_some() || core_atlas.is_some())
+            .then(|| match last_glint {
+                Some((sprite, found)) if sprite == q.material.sprite => found,
+                _ => {
+                    let name = sprite_name(&q.material.sprite);
+                    let found = match (&core_atlas, &atlas) {
+                        (Some(core_atlas), _) => core_atlas.get(name).copied(),
+                        (None, Some(atlas)) => atlas.sprites.get(name).map(|r| (*r, false)),
+                        (None, None) => None,
+                    };
+                    last_glint = Some((&q.material.sprite, found));
+                    found
+                }
+            })
+            .flatten();
         sink.quad(ItemQuad {
             pos,
             uv,
             foil_uv: q.uv,
             nested: layer.nested,
-            gui_glint_uv: (atlas.is_some() || core_atlas.is_some())
-                .then(|| match last_glint {
-                    Some((sprite, rect)) if sprite == q.material.sprite => rect,
-                    _ => {
-                        let name = sprite_name(&q.material.sprite);
-                        let rect = match (&core_atlas, &atlas) {
-                            (Some(core_atlas), _) => core_atlas.get(name).copied(),
-                            (None, Some(atlas)) => atlas.sprites.get(name).copied(),
-                            (None, None) => None,
-                        };
-                        last_glint = Some((&q.material.sprite, rect));
-                        rect
-                    }
-                })
-                .flatten()
-                .map(|r| {
-                    q.uv.map(|[u, v]| [r.u0 + (r.u1 - r.u0) * u, r.v0 + (r.v1 - r.v0) * v])
-                }),
+            gui_glint_uv: gui_sprite.map(|(r, _)| {
+                q.uv.map(|[u, v]| [r.u0 + (r.u1 - r.u0) * u, r.v0 + (r.v1 - r.v0) * v])
+            }),
+            gui_blocks: gui_sprite.is_some_and(|(_, blocks)| blocks),
             normal: normals.face(q.facing),
             color: argb(color),
             foil,
@@ -773,18 +790,24 @@ impl FileSprites {
             return hit;
         }
         self.mask(sprite);
+        // One with no texture file (the missing sprite) is kept too, or every draw loads it again.
         self.translucent
-            .read()
-            .ok()
-            .and_then(|cache| cache.get(sprite).copied())
-            .unwrap_or(false)
+            .write()
+            .is_ok_and(|mut cache| *cache.entry(sprite.to_owned()).or_insert(false))
     }
-    fn any_translucent(&self, runs: &[crate::mobs::skin::ItemRun], baked: &BakedItemModel) -> bool {
+    fn any_translucent(
+        &self,
+        runs: &[crate::mobs::skin::ItemRun],
+        baked: &BakedItemModel,
+        sprites: &HashMap<String, Rect>,
+    ) -> bool {
+        let drawn = |run: &crate::mobs::skin::ItemRun| {
+            drawn_sprite(&baked.quads[run.quad].material.sprite, sprites)
+        };
         if let Ok(cache) = self.translucent.read() {
             let mut all_known = true;
             for run in runs {
-                let sprite = sprite_name(&baked.quads[run.quad].material.sprite);
-                match cache.get(sprite) {
+                match cache.get(drawn(run)) {
                     Some(&true) => return true,
                     Some(&false) => {}
                     None => {
@@ -797,8 +820,7 @@ impl FileSprites {
                 return false;
             }
         }
-        runs.iter()
-            .any(|run| self.translucent(sprite_name(&baked.quads[run.quad].material.sprite)))
+        runs.iter().any(|run| self.translucent(drawn(run)))
     }
     fn png(&self, sprite: &str, directory: &str) -> String {
         crate::atlas_sources::texture_resource(sprite, directory)
@@ -943,7 +965,7 @@ pub struct ItemRenderer {
     /// without rules.
     pub cit: Option<cit::CitModels>,
     glint_atlas: Mutex<GlintAtlas>,
-    core_gui_atlas: Mutex<HashMap<String, Rect>>,
+    core_gui_atlas: Mutex<crate::hud::ItemSprites>,
     core_gui: std::sync::atomic::AtomicBool,
 }
 
@@ -1008,16 +1030,27 @@ impl ItemRenderer {
         Ok(())
     }
 
-    /// Install the GPU-side GUI item material atlas derived from the baked item sprites.
-    pub fn install_core_gui(
+    /// Prepare the GPU-side GUI atlas without changing the items the current renderer draws.
+    /// `build` gets the items atlas's layout and, for a pack with a `core/item`, the blocks one's.
+    pub fn prepare_core_gui(
         &self,
-        install: impl FnOnce(&HashMap<String, Rect>) -> HashMap<String, Rect>,
-    ) {
+        hud: &crate::hud::HudAtlas,
+        build: impl FnOnce([&HashMap<String, Rect>; 2]) -> crate::hud::ItemSprites,
+    ) -> crate::hud::ItemSprites {
         let atlas = self
             .glint_atlas
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let installed = install(&atlas.sprites);
+        let blocks = match atlas.laid_out {
+            Some((maximum, padding)) if hud.has_item_shader() => {
+                glint_atlas::blocks(&self.sprites.root, hud, padding, maximum)
+            }
+            _ => HashMap::new(),
+        };
+        build([&atlas.sprites, &blocks])
+    }
+
+    pub fn install_core_gui(&self, installed: crate::hud::ItemSprites) {
         let enabled = !installed.is_empty();
         *self
             .core_gui_atlas
@@ -1429,6 +1462,7 @@ impl ItemRenderer {
                     geometry: entry.model,
                     extents: entry.extents,
                     tints,
+                    own_quads: 0,
                 },
                 pose,
                 item_transform,
@@ -1453,6 +1487,28 @@ impl ItemRenderer {
                 .map(|p| match &p.kind {
                     SpecialPartKind::Model(model) => {
                         model_part(model, p.tints.clone(), p.pose, p.item_transform.clone())
+                    }
+                    SpecialPartKind::Quads(quads) => {
+                        // Only the geometry is drawn: the rest of the model is `base`'s.
+                        let geometry = BakedItemModel {
+                            quads: quads.clone(),
+                            uses_block_light: false,
+                            particle: horizon_assets::model::Material {
+                                sprite: horizon_assets::item_bake::MISSING_SPRITE.to_owned(),
+                                force_translucent: false,
+                            },
+                            transforms: Default::default(),
+                        };
+                        PreparedPart {
+                            content: PreparedPartContent::Model {
+                                extents: Arc::new(corners(&geometry)),
+                                geometry: Arc::new(geometry),
+                                tints: p.tints.clone(),
+                                own_quads: quads.len(),
+                            },
+                            pose: p.pose,
+                            item_transform: p.item_transform.clone(),
+                        }
                     }
                     SpecialPartKind::Stack { stack, display } => PreparedPart {
                         content: PreparedPartContent::Stack {
@@ -1511,7 +1567,20 @@ impl ItemRenderer {
                     geometry,
                     extents,
                     tints,
+                    own_quads,
                 } => {
+                    let own_quads = NESTED_STACKS.with(|s| {
+                        s.own_quads.set(s.own_quads.get() + own_quads);
+                        s.own_quads.get()
+                    });
+                    if own_quads > mod_api::MAX_SPECIAL_MODEL_QUADS {
+                        warn_nested_stack_once(
+                            &current_stack.item,
+                            "too many renderers' quads in one draw",
+                        );
+                        refused = true;
+                        break;
+                    }
                     layers.push(LayerRender {
                         geometry: LayerGeometry::Quads(geometry.clone()),
                         tints: tints.clone(),
@@ -1794,11 +1863,12 @@ fn sprite_layer_key(sprite: &str, mask: Option<&str>) -> String {
 /// `CuboidItemModelWrapper.computeExtents`: the distinct quad corners.
 fn corners(baked: &BakedItemModel) -> Vec<Vec3> {
     let mut out: Vec<Vec3> = Vec::new();
+    let mut seen = FxHashSet::default();
     for q in &baked.quads {
         for p in q.positions {
-            let p = Vec3::from(p);
-            if !out.contains(&p) {
-                out.push(p);
+            // Adding 0.0 makes -0.0 and 0.0 one corner.
+            if seen.insert(p.map(|v| (v + 0.0).to_bits())) {
+                out.push(Vec3::from(p));
             }
         }
     }
@@ -1815,6 +1885,8 @@ enum PreparedPartContent {
         geometry: Arc<BakedItemModel>,
         extents: Arc<Vec<Vec3>>,
         tints: Vec<i32>,
+        /// How many of the quads the renderer made itself, not a model file.
+        own_quads: usize,
     },
     Stack {
         stack: StackView,
@@ -1831,6 +1903,8 @@ struct PreparedPart {
 struct NestedStackState {
     depth: std::cell::Cell<usize>,
     expanded: std::cell::Cell<usize>,
+    /// The quads renderers made themselves, over every nested stack.
+    own_quads: std::cell::Cell<usize>,
     active: std::cell::RefCell<Vec<(StackView, DisplayContext)>>,
 }
 thread_local! {
@@ -1838,6 +1912,7 @@ thread_local! {
         NestedStackState {
             depth: std::cell::Cell::new(0),
             expanded: std::cell::Cell::new(0),
+            own_quads: std::cell::Cell::new(0),
             active: std::cell::RefCell::new(Vec::new()),
         }
     };
@@ -1854,8 +1929,9 @@ impl Drop for ResolveDepthGuard {
         NESTED_STACKS.with(|s| {
             let next = s.depth.get().saturating_sub(1);
             s.depth.set(next);
-            if next == 0 && s.expanded.get() > 0 {
+            if next == 0 {
                 s.expanded.set(0);
+                s.own_quads.set(0);
             }
         });
     }
@@ -2928,6 +3004,7 @@ mod tests {
             uv: [[0.0, 0.0]; 4],
             foil_uv: [[0.0, 0.0]; 4],
             gui_glint_uv: None,
+            gui_blocks: false,
             normal: Vec3::Z,
             color: 0x00FF_FFFF,
             foil: Foil::None,
