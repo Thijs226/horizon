@@ -267,6 +267,90 @@ class GameBootCheck(unittest.TestCase):
                 ("in_the_else_branch", "with_game"),
             ])
 
+    def test_an_attributed_match_arm_does_not_break_the_scan(self):
+        self.assertEqual(self.offenders("""\
+            #[test]
+            fn attributed() { match () { #[allow(unreachable_patterns)] _ => with_game(), } }
+            #[test]
+            fn attributed_binding() {
+                match Some(1) { #[cfg(unix)] Some(with_game) => run(with_game), _ => {} }
+            }
+            """), [("attributed", "with_game")])
+
+    def test_a_local_shadow_does_not_hide_a_qualified_fixture(self):
+        self.assertEqual(self.offenders("""\
+            #[test]
+            fn qualified() { let with_game = 1; crate::fixtures::with_game(|_| {}); }
+            #[test]
+            fn qualified_type() { struct Game; crate::Game::new(); }
+            #[test]
+            fn unqualified() { let with_game = 1; run(with_game); }
+            """), [("qualified", "with_game"), ("qualified_type", "Game::new")])
+
+    def test_a_plain_gen_alias_is_the_fixture_in_rust_2021(self):
+        source = "use crate::with_game_at as gen;\n#[test]\nfn t() { gen(); }\n"
+        self.assertEqual([(f.name, chain) for f, chain in
+                          check.offenders(source, [*self.NAMES, "with_game_at"])],
+                         [("t", "gen -> with_game_at")])
+
+    def test_nested_generic_arguments_do_not_end_a_closure_scope(self):
+        self.assertEqual(self.offenders("""\
+            #[test]
+            fn nested_turbofish() { let f = |with_game: usize| consume::<Vec<u8>, _>(with_game); }
+            #[test]
+            fn after_the_closure() { let f = |with_game: usize| consume::<Vec<u8>, _>(with_game); run(with_game); }
+            """), [("after_the_closure", "with_game")])
+
+    def test_a_const_generic_parameter_shadows_a_value_not_a_type(self):
+        self.assertEqual(self.offenders("""\
+            use crate::Game as G;
+            fn type_use<const G: usize>() { G::new(); }
+            fn value_use<const with_game: usize>() { run(with_game); }
+            #[test]
+            fn through_helper() { type_use::<0>(); }
+            #[test]
+            fn const_value() { value_use::<0>(); }
+            """), [("through_helper", "type_use -> G::new -> Game::new")])
+
+    def test_a_block_valued_iterator_still_sees_the_fixture(self):
+        self.assertEqual(self.offenders("""\
+            #[test]
+            fn in_the_iterator() { for with_game in { with_game(); [1] } {} }
+            #[test]
+            fn in_the_body() { for with_game in { [1] } { run(with_game); } }
+            """), [("in_the_iterator", "with_game")])
+
+    def test_a_raw_identifier_is_not_the_keyword_it_spells(self):
+        self.assertEqual(self.offenders("""\
+            fn r#let<T>(_: T) {}
+            #[test]
+            fn raw_call() { r#let(with_game()); }
+            """), [("raw_call", "with_game")])
+
+    def test_a_block_like_match_arm_needs_no_comma_to_end_its_shadow(self):
+        self.assertEqual(self.offenders("""\
+            #[test]
+            fn next_arm() {
+                match Some(1) { Some(with_game) => if true { run(with_game); } None => with_game(), }
+            }
+            #[test]
+            fn only_arm() {
+                match Some(1) { Some(with_game) => if true { run(with_game); } None => {}, }
+            }
+            """), [("next_arm", "with_game")])
+
+    def test_a_parenthesised_or_pattern_closure_parameter_binds(self):
+        self.assertEqual(self.offenders("""\
+            enum E { A(usize), B(usize) }
+            #[test]
+            fn or_pattern() { let f = |(E::A(with_game) | E::B(with_game))| run(with_game); }
+            #[test]
+            fn after_the_closure() {
+                let f = |(E::A(with_game) | E::B(with_game))| run(with_game);
+                run(with_game);
+            }
+            """), [("after_the_closure", "with_game")])
+
     def test_import_aliases_reach_fixtures_directly_and_through_helpers(self):
         self.assertEqual(self.offenders("""\
             use crate::fixtures::{other, with_game as with_base_game};

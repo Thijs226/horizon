@@ -36,8 +36,8 @@ from tools.ci import rust_tests  # noqa: E402
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = Path(__file__).with_name("game-boot-fixtures.txt")
 LAUNCHER_MODEL_NAMES = {"Game::new", "with_game"}
-USE = re.compile(r"\buse\s+([^;]+);")
-AS = re.compile(r"\bas\b")
+USE = re.compile(r"(?<!r#)\buse\s+([^;]+);")
+AS = re.compile(r"(?<!r#)\bas\b")
 IMPORT_ALIAS = re.compile(r"([^\s:{},*]+)\s+as\s+([^\s:{},*]+)")
 IDENT = re.compile(r"(?:r#)?[^\W\d]\w*")
 BRACES = re.compile(r"[{}]")
@@ -47,9 +47,10 @@ KEYWORDS = frozenset({"_", "as", "async", "await", "break", "const", "continue",
                       "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true",
                       "type", "union", "unsafe", "use", "where", "while", "Some", "None", "Ok", "Err"})
 # Strict keywords: a function or alias of one of these names is always written raw (`r#match()`), so the
-# plain word in a body is the keyword, never a use of it.
+# plain word in a body is the keyword, never a use of it. (`gen` is absent: plain in the launcher's
+# Rust 2021, and a 2024 alias of it written `r#gen` still matches the optional raw prefix.)
 RAW_KEYWORDS = frozenset({"as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
-                          "extern", "false", "fn", "for", "gen", "if", "impl", "in", "let", "loop", "match",
+                          "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match",
                           "mod", "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct",
                           "super", "trait", "true", "try", "type", "unsafe", "use", "where", "while"})
 
@@ -183,6 +184,8 @@ def _scan_top_level(text, start, match, end=None):
             if not depth:
                 return None, index
             depth -= 1
+        elif char == "<" and angle and not depth:
+            angle += 1  # a nested generic argument (`consume::<Vec<u8>, _>`), not a comparison
         elif char == ">" and angle and not depth:
             angle -= 1
         elif not depth and not angle and match(index):
@@ -298,19 +301,26 @@ def _parameter_bindings(text, offset=0):
 
 
 def _generic_names(text):
-    """The type parameter names a `<...>` group's contents declare (`T: Bound, const N: usize, U = V`)."""
+    """(name, is_const) for the parameters a `<...>` group's contents declare.
+
+    A type parameter (`T: Bound`, `U = V`) shadows a type name; a const parameter (`const N: usize`)
+    occupies the value namespace instead, so it shadows a value and leaves a type of its name alone.
+    A lifetime (`'a`) shadows neither."""
     names = []
     for start, end in _split_top_level(text):
         segment = text[start:end]
         for first, last in rust_tests.attribute_token_trees(segment):
             segment = segment[:first] + " " * (last - first) + segment[last:]
         match = IDENT.search(segment)
-        if match and match[0].removeprefix("r#") not in ("const", "dyn", "impl"):
-            names.append(match[0].removeprefix("r#"))
-        elif match:  # `const N: usize`: the name follows the keyword
+        if not match or segment[:match.start()].rstrip().endswith("'"):
+            continue
+        if match[0].removeprefix("r#") not in ("const", "dyn", "impl"):
+            names.append((match[0].removeprefix("r#"), False))
+        else:  # `const N: usize`: the name follows the keyword
             following = IDENT.search(segment, match.end())
             if following:
-                names.append(following[0].removeprefix("r#"))
+                names.append((following[0].removeprefix("r#"),
+                              match[0].removeprefix("r#") == "const"))
     return names
 
 
@@ -342,26 +352,106 @@ def _bindings(body, signature):
     def excluded_at(position):
         return any(start <= position < end for start, end in excluded)
 
-    def block_at(position):
-        """(open, just past close) of the first top-level block at or after `position`, or None."""
-        found, _ = _scan_top_level(body, position, lambda index: body[index] in "{;")
-        if found is None or body[found] != "{":
-            return None
-        return found, closing.get(found, len(body))
+    def block_at(position, expression=False):
+        """(open, just past close) of the block at or after `position`, or None.
+
+        With `expression`, `position` starts an expression that a block follows (a `for` iterator, a
+        `match` scrutinee, an `if let` initializer): blocks that belong to that expression -- a
+        block-valued iterator (`for x in { xs } {}`), a nested `if`/`match`, a macro's braces -- are
+        passed over, so the block returned is the body or arms block, never the expression's own."""
+        if not expression:
+            found, _ = _scan_top_level(body, position, lambda index: body[index] in "{;")
+            if found is None or body[found] != "{":
+                return None
+            return found, closing.get(found, len(body))
+        index, operand = position, True
+        while index < len(body):
+            def interesting(at):
+                if body[at] in "{;":
+                    return True
+                if body[at] not in "imwfluact":  # first letters of the block-like keywords below
+                    return False
+                before = _before(body, at)
+                if before >= 0 and ((body[before] == "." and body[before - 1:before] != ".")
+                                    or body[:before + 1].endswith("::")):
+                    return False  # a method or path segment, not the keyword
+                return any(_keyword_at(body, at, word)
+                           for word in ("if", "match", "while", "for", "loop", "unsafe", "async",
+                                        "try", "const"))
+            found, _ = _scan_top_level(body, index, interesting)
+            if found is None or body[found] == ";":
+                return None
+            if body[found] != "{":
+                end = block_like_end(found)
+                if end is None:
+                    return None
+                index, operand = end, False
+                continue
+            region = body[index:found].rstrip()
+            if region:
+                word = re.search(r"(r#)?[^\W\d]\w*$", region)
+                operand = region.endswith(("..", "..=")) or region[-1] in "=<>+-*/%&|^!,:;" \
+                    or bool(word and not word[1] and word[0] in
+                            ("return", "yield", "break", "move", "else", "in", "mut"))
+            if not operand:
+                return found, closing.get(found, len(body))
+            index, operand = closing.get(found, len(body)), False
+        return None
+
+    def block_like_end(position):
+        """Just past the block-like expression at `position` (`if .. {} else {}`, `match .. {}`,
+        `unsafe {}`, a labelled block, a macro's braces), or None if none starts there."""
+        label = re.match(r"'[^\W\d]\w*\s*:", body[position:])
+        if label:
+            position = _after(body, position + label.end())
+            if position < len(body) and body[position] == "{":
+                return closing.get(position, len(body))
+        for word in ("if", "match", "while", "for"):
+            if _keyword_at(body, position, word):
+                block = block_at(position + len(word), expression=True)
+                if not block:
+                    return None
+                end = block[1]
+                while word == "if":
+                    following = _after(body, end)
+                    if not _keyword_at(body, following, "else"):
+                        break
+                    following = _after(body, following + len("else"))
+                    if _keyword_at(body, following, "if"):
+                        block = block_at(following + len("if"), expression=True)
+                        if not block:
+                            return None
+                        end = block[1]
+                    elif following < len(body) and body[following] == "{":
+                        end = closing.get(following, len(body))
+                        break
+                    else:
+                        break
+                return end
+        for word in ("loop", "unsafe", "async", "try", "const"):
+            if _keyword_at(body, position, word):
+                block = block_at(position + len(word))
+                return block[1] if block else None
+        macro = re.match(r"(?:r#)?[^\W\d]\w*(?:\s*::\s*(?:r#)?[^\W\d]\w*)*\s*!\s*\{",
+                         body[position:])
+        if macro:
+            return closing.get(position + macro.end() - 1, len(body))
+        return None
 
     # The function's own parameters and type parameters shadow for the whole body.
     rest = signature.lstrip()
     if rest.startswith("<"):
         end = _matching(rest, 0, "<", ">")
-        for name in _generic_names(rest[1:end - 1]):
-            bind(name, type_shadow=(0, len(body)))
+        for name, is_const in _generic_names(rest[1:end - 1]):
+            bind(name, shadow=(0, len(body)) if is_const else None,
+                 type_shadow=None if is_const else (0, len(body)))
         rest = rest[end:].lstrip()
     if rest.startswith("("):
         for name, _, _ in _parameter_bindings(rest[1:_matching(rest, 0, "(", ")") - 1]):
             bind(name, shadow=(0, len(body)))
 
     # Nested functions: the name is an item of its enclosing block, its parameters shadow in its body.
-    for match in re.finditer(r"\bfn\s+(?:r#)?([^\W\d]\w*)", body):
+    for match in re.finditer(r"(?<!r#)\bfn\s+(?:r#)?([^\W\d]\w*)", body):
         if excluded_at(match.start()) or body[:match.start()].rstrip().endswith((".", "::")):
             continue
         name, position = match[1], _after(body, match.end())
@@ -383,13 +473,14 @@ def _bindings(body, signature):
         if block:
             for bound, first, last in parameters:
                 bind(bound, span=(first, last), shadow=block)
-            for bound in generics:
-                bind(bound, type_shadow=block)
+            for bound, is_const in generics:
+                bind(bound, shadow=block if is_const else None,
+                     type_shadow=None if is_const else block)
 
     # Other nested items. A unit or tuple struct, a `const` and a `static` are values; the rest name types
     # or modules, which shadow only a path's first segment. An enum's variants are definitions, not uses.
-    for match in re.finditer(r"\b(const|static|struct|enum|trait|type|union|mod)\s+(?:mut\s+)?(?:r#)?([^\W\d]\w*)",
-                             body):
+    items = r"(?<!r#)\b(const|static|struct|enum|trait|type|union|mod)\s+(?:mut\s+)?(?:r#)?([^\W\d]\w*)"
+    for match in re.finditer(items, body):
         kind, name = match[1], match[2]
         if excluded_at(match.start()) or name in KEYWORDS:
             continue
@@ -406,12 +497,12 @@ def _bindings(body, signature):
                 if variant and variant[0].removeprefix("r#") not in KEYWORDS:
                     bind(variant[0].removeprefix("r#"),
                          span=(start + variant.start(), start + variant.end()))
-    for match in re.finditer(r"\bmacro_rules\s*!\s*(?:r#)?([^\W\d]\w*)", body):
+    for match in re.finditer(r"(?<!r#)\bmacro_rules\s*!\s*(?:r#)?([^\W\d]\w*)", body):
         if not excluded_at(match.start()):
             bind(match[1], span=(match.start(1), match.end(1)))
 
     # `let` bindings, plain and in an `if`/`while` condition (a let-chain's later `let` included).
-    for match in re.finditer(r"\blet\b", body):
+    for match in re.finditer(r"(?<!r#)\blet\b", body):
         if excluded_at(match.start()) or body[:match.start()].rstrip().endswith((".", "::")):
             continue
         equals, stopped = _scan_top_level(body, match.end(), lambda index: body[index] in "=;"
@@ -435,8 +526,13 @@ def _bindings(body, signature):
         elif condition:
             clause, _ = _scan_top_level(body, equals + 1, lambda index: body[index] in "{;"
                                         or body.startswith("&&", index))
-            block = block_at(equals + 1)
-            start = clause if clause is not None else len(body)
+            block = block_at(equals + 1, expression=True)
+            # The shadow starts at the body, or at a let-chain's `&&` (later clauses see the binding);
+            # a block-valued initializer still sees the outer name.
+            if block and (clause is None or clause >= block[0] or body[clause] == "{"):
+                start = block[0]
+            else:
+                start = clause if clause is not None else len(body)
             shadow = (start, block[1] if block else len(body))
         else:
             # From the statement's end: the initializer (and a let-else block) still sees the outer name.
@@ -446,7 +542,7 @@ def _bindings(body, signature):
             bind(name, span=(first, last), shadow=shadow)
 
     # `for` patterns shadow in the loop body; the iterator expression still sees the outer name.
-    for match in re.finditer(r"\bfor\b", body):
+    for match in re.finditer(r"(?<!r#)\bfor\b", body):
         following = _after(body, match.end())
         if excluded_at(match.start()) or body[:match.start()].rstrip().endswith((".", "::")) \
                 or following >= len(body) or body[following] == "<":
@@ -455,7 +551,7 @@ def _bindings(body, signature):
                                    or _keyword_at(body, index, "in"))
         if found is None or not _keyword_at(body, found, "in"):
             continue
-        block = block_at(found + 2)
+        block = block_at(found + 2, expression=True)
         if not block:
             continue
         excluded.append((match.start(), found))
@@ -463,10 +559,20 @@ def _bindings(body, signature):
             bind(name, span=(first, last), shadow=block)
 
     def expression_end(start):
-        """Where the expression at `start` ends: its block, or the top-level `;`/`,`/closer after it."""
+        """Where the expression at `start` ends: its block, or the top-level `;`/`,`/closer after it.
+
+        A block-like expression (`if .. {}`, `match .. {}`, `unsafe {}`) needs no trailing comma in a
+        match arm, so it ends at its block unless an operator, postfix or `as` continues it."""
         following = _after(body, start)
         if following < len(body) and body[following] == "{":
             return closing.get(following, len(body))
+        end = block_like_end(following)
+        if end is not None:
+            following = _after(body, end)
+            if following >= len(body) or body[following] in ",;})]":
+                return end
+            if body[following] not in ".?[(+-*/%&|^<>!=" and not _keyword_at(body, following, "as"):
+                return end
         _, stopped = _scan_top_level(body, start, lambda index: body[index] in ";,")
         return stopped
 
@@ -483,7 +589,17 @@ def _bindings(body, signature):
             if not (body[before] == ">" and body[before - 1:before] == "=") \
                     and not (word and word[0] in ("return", "move", "async")):
                 continue
-        closing_bar = body.find("|", index + 1)
+        closing_bar, depth = -1, 0
+        for at in range(index + 1, len(body)):
+            if body[at] in "([{":
+                depth += 1
+            elif body[at] in ")]}":
+                depth -= 1
+                if depth < 0:
+                    break
+            elif body[at] == "|" and not depth:
+                closing_bar = at
+                break
         if closing_bar < 0:
             continue
         parameters = body[index + 1:closing_bar]
@@ -513,12 +629,12 @@ def _bindings(body, signature):
             bind(name, span=(first, last), shadow=shadow)
 
     # Match arm patterns shadow in the arm, its guard included.
-    for match in re.finditer(r"\bmatch\b", body):
+    for match in re.finditer(r"(?<!r#)\bmatch\b", body):
         following = _after(body, match.end())
         if excluded_at(match.start()) or body[:match.start()].rstrip().endswith((".", "::")) \
                 or following >= len(body) or body[following] == "!":
             continue
-        block = block_at(match.end())
+        block = block_at(match.end(), expression=True)
         if not block:
             continue
         position = block[0] + 1
@@ -526,10 +642,10 @@ def _bindings(body, signature):
             while position < block[1] and body[position] in " \t\r\n,;":
                 position += 1
             while body[position:position + 1] == "#":
-                spans = rust_tests.attribute_token_trees(body[position:block[1]])
-                if not spans or spans[0][0]:
+                attributes = rust_tests.attribute_token_trees(body[position:block[1]])
+                if not attributes or attributes[0][0]:
                     break
-                position = _after(body, position + spans[0][1])
+                position = _after(body, position + attributes[0][1])
             arrow, stopped = _scan_top_level(body, position, lambda index: body.startswith("=>", index),
                                               block[1] - 1)
             if arrow is None:
@@ -561,10 +677,15 @@ def _uses(body, name, pattern, bindings, method_call):
     else:
         shadowed = shadows.get(name, ())
         bound = spans.get(name, ())
-    hidden = [*excluded, *bound, *shadowed]
+    hidden = [*excluded, *bound]
     for match in pattern.finditer(body):
         start, end = match.span()
         if any(first <= start < last for first, last in hidden):
+            continue
+        # A local binding shadows only the unqualified name: `crate::fixtures::with_game` and
+        # `crate::Game::new` still reach the fixture however the local names read.
+        qualified = body[:start].rstrip().endswith("::")
+        if not qualified and any(first <= start < last for first, last in shadowed):
             continue
         before = _before(body, start)
         after = _after(body, end)
