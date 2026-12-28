@@ -1274,11 +1274,7 @@ mod tests {
                 "chat text {bad:?}"
             );
             assert!(
-                line_for(
-                    place,
-                    &json!({ "x": 1, "y": 2, "z": 3, "item": bad })
-                )
-                .is_err(),
+                line_for(place, &json!({ "x": 1, "y": 2, "z": 3, "item": bad })).is_err(),
                 "place --item {bad:?}"
             );
         }
