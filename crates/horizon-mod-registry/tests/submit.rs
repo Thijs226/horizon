@@ -48,6 +48,8 @@ struct Mock {
     native_dispatches: Vec<Value>,
     /// GitHub refuses to dispatch a native build.
     native_dispatch_fails: bool,
+    /// GitHub takes this long to answer a dispatch it has taken.
+    native_dispatch_slow: Option<std::time::Duration>,
     native_release: Option<(String, String)>,
     /// Every request GitHub got, as "METHOD path".
     requests: Vec<String>,
@@ -189,11 +191,17 @@ async fn mock_github() -> (String, Shared) {
         .route(
             "/repos/o/r/actions/workflows/native-build.yml/dispatches",
             post(|State(s): State<Shared>, Json(body): Json<Value>| async move {
-                let mut s = s.lock().unwrap();
-                if s.native_dispatch_fails {
-                    return StatusCode::INTERNAL_SERVER_ERROR;
+                let slow = {
+                    let mut s = s.lock().unwrap();
+                    if s.native_dispatch_fails {
+                        return StatusCode::INTERNAL_SERVER_ERROR;
+                    }
+                    s.native_dispatches.push(body);
+                    s.native_dispatch_slow
+                };
+                if let Some(slow) = slow {
+                    tokio::time::sleep(slow).await;
                 }
-                s.native_dispatches.push(body);
                 StatusCode::NO_CONTENT
             }),
         )
@@ -1435,6 +1443,23 @@ impl Client {
             .await;
         (status, json)
     }
+
+    /// A native build of `count` mods that aren't in the registry.
+    async fn request_native_build_of_missing(&mut self, count: usize) -> (StatusCode, Value) {
+        let mods: Vec<Value> = (0..count)
+            .map(|i| json!({"id": format!("missing_{i}"), "version": "1.0.0", "sha256": BUILD_SHA}))
+            .collect();
+        let body = json!({"target": BUILD_TARGET, "base": BUILD_BASE, "mods": mods});
+        let (status, json, _) = self
+            .send(
+                Request::post("/api/mods/native-builds")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await;
+        (status, json)
+    }
 }
 
 #[tokio::test]
@@ -1716,6 +1741,79 @@ async fn a_native_build_github_refuses_to_dispatch_uses_up_no_builds() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["status"], "queued");
     assert_eq!(mock.lock().unwrap().native_dispatches.len(), 1);
+}
+
+/// Checking a build before it counts would let the poll limit bound the
+/// check's GitHub fetches — 120 checks of 64 mods an hour from one
+/// address. The check has its own budget instead, the hour's builds
+/// checked at their worst case (12 × 66 fetches): twelve largest checks
+/// fit, the thirteenth is refused before GitHub is asked, and none of
+/// them used up a build.
+#[tokio::test]
+async fn a_native_builds_check_is_bounded_by_its_own_budget() {
+    let (mut client, mock) = setup().await;
+    native_example(&mock);
+    native_base_on_main(&mock, BUILD_BASE);
+    for _ in 0..12 {
+        let (status, body) = client.request_native_build_of_missing(64).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("is not in the registry"),
+            "{body}"
+        );
+    }
+    let (status, body) = client.request_native_build_of_missing(64).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("too many native build checks"),
+        "{body}"
+    );
+    let s = mock.lock().unwrap();
+    assert!(s.native_dispatches.is_empty());
+    // Each refused check stopped at its first missing mod, and the
+    // thirteenth never reached GitHub's entries at all.
+    let entries = s
+        .requests
+        .iter()
+        .filter(|r| r.contains("/contents/mods/"))
+        .count();
+    assert_eq!(entries, 12, "{:?}", s.requests);
+}
+
+/// A dispatch GitHub never answers may still have started the build, so
+/// it keeps its count in the windows: twelve timed-out dispatches use up
+/// the address's builds for the hour, where twelve answered refusals
+/// (above) use up none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_native_build_dispatch_that_times_out_keeps_its_count() {
+    let (mut client, mock) =
+        setup_with(|gh| gh.call_timeout = std::time::Duration::from_millis(300)).await;
+    native_example(&mock);
+    native_base_on_main(&mock, BUILD_BASE);
+    mock.lock().unwrap().native_dispatch_slow = Some(std::time::Duration::from_secs(3));
+    for _ in 0..12 {
+        let (status, body) = client.request_native_build(BUILD_BASE).await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{body}");
+    }
+    // GitHub took every dispatch; only its answers were late.
+    assert_eq!(mock.lock().unwrap().native_dispatches.len(), 12);
+    mock.lock().unwrap().native_dispatch_slow = None;
+    let (status, body) = client.request_native_build(BUILD_BASE).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("too many native build requests"),
+        "{body}"
+    );
+    assert_eq!(mock.lock().unwrap().native_dispatches.len(), 12);
 }
 
 /// The limits count the TCP peer unless the service is told a proxy fronts it: a client reaching

@@ -62,6 +62,18 @@ const BUILDS_PER_HOUR: usize = 120;
 /// Status polls per address per hour, and from everyone: each one costs a GitHub API call.
 const POLLS_PER_ADDRESS: usize = 120;
 const POLLS_PER_HOUR: usize = 1200;
+/// GitHub fetches a native build's check may make per address per hour, and
+/// from everyone. A check fetches each mod's entry, the taken-down list and
+/// the base comparison: at most `MAX_SET_MODS + 2`. Checking before the
+/// build windows are counted (so a refused check uses up no builds) would
+/// otherwise let the poll limits bound checks, at ten times the build
+/// limits: 120 checks of 64 mods an hour from one address. This budget is
+/// the old bound instead — the checks the hour's builds could have made —
+/// and a check is charged its worst case up front, pass or fail, so the
+/// fetches it actually makes never pass it. It counts no builds: a refused
+/// check still leaves the build windows untouched.
+const VERIFY_FETCHES_PER_ADDRESS: usize = BUILDS_PER_ADDRESS * (MAX_SET_MODS + 2);
+const VERIFY_FETCHES_PER_HOUR: usize = BUILDS_PER_HOUR * (MAX_SET_MODS + 2);
 /// How long a dispatched native build is deduplicated.
 const DISPATCH_DEDUP_WINDOW: Duration = Duration::from_secs(15 * 60);
 /// How long a dispatched build counts as running when its archive hasn't shown up: about the
@@ -190,6 +202,9 @@ struct Inner {
     dispatched: Mutex<HashMap<String, (Instant, String)>>,
     /// Status polls in the last hour, by client address ("" for everyone's).
     poll_windows: Windows,
+    /// GitHub fetches native build checks were charged in the last hour,
+    /// by client address ("" for everyone's).
+    verify_windows: Windows,
     ratings: Mutex<Ratings>,
     /// `GET /api/mods/ratings`' body, and when it was made.
     totals: Mutex<Option<(Instant, String)>>,
@@ -209,6 +224,7 @@ impl App {
             build_windows: Mutex::default(),
             dispatched: Mutex::default(),
             poll_windows: Mutex::default(),
+            verify_windows: Mutex::default(),
             ratings: Mutex::new(ratings),
             totals: Mutex::default(),
             signed_index,
@@ -631,14 +647,16 @@ pub struct Form {
     pub changelog: String,
 }
 
-fn take(window: &mut VecDeque<Instant>, max: usize) -> bool {
+/// Whether `count` more fit in `window` under `max`, dropping what has
+/// aged out of it.
+fn take(window: &mut VecDeque<Instant>, max: usize, count: usize) -> bool {
     while window
         .front()
         .is_some_and(|t| t.elapsed() > Duration::from_secs(3600))
     {
         window.pop_front();
     }
-    window.len() < max
+    window.len() + count <= max
 }
 
 /// The origin a URL names: `scheme://host[:port]`, without a path. An
@@ -681,18 +699,20 @@ fn signed_in_here(app: &Inner, headers: &HeaderMap) -> Result<(String, u64), Ref
     Ok(account)
 }
 
-/// Whether one more for `login` fits under both hourly limits, dropping
-/// what has aged out of the windows.
+/// Whether `count` more for `login` fit under both hourly limits,
+/// dropping what has aged out of the windows.
 fn fits(
     windows: &mut HashMap<String, VecDeque<Instant>>,
     login: &str,
     per_account: usize,
     per_hour: usize,
+    count: usize,
 ) -> bool {
-    take(windows.entry(String::new()).or_default(), per_hour)
+    take(windows.entry(String::new()).or_default(), per_hour, count)
         && take(
             windows.entry(login.to_lowercase()).or_default(),
             per_account,
+            count,
         )
 }
 
@@ -700,22 +720,41 @@ fn fits(
 /// counting it: a request that is over a limit is refused before it is
 /// checked, and counted under the caller's lock once it has been.
 fn window_open(windows: &Windows, login: &str, per_account: usize, per_hour: usize) -> bool {
-    fits(&mut windows.lock().unwrap(), login, per_account, per_hour)
+    fits(
+        &mut windows.lock().unwrap(),
+        login,
+        per_account,
+        per_hour,
+        1,
+    )
 }
 
 /// Counts one more for `login` and for everyone, unless either is at its
 /// hourly limit: when it was counted, for [`refund`].
 fn allow(windows: &Windows, login: &str, per_account: usize, per_hour: usize) -> Option<Instant> {
+    allow_n(windows, login, per_account, per_hour, 1)
+}
+
+/// Counts `count` more for `login` and for everyone, all or none, unless
+/// either hourly limit has less than `count` left: when they were
+/// counted. A native build's check is charged this way, its worst-case
+/// GitHub fetches at once, before any of them is made.
+fn allow_n(
+    windows: &Windows,
+    login: &str,
+    per_account: usize,
+    per_hour: usize,
+    count: usize,
+) -> Option<Instant> {
     let mut windows = windows.lock().unwrap();
-    if !fits(&mut windows, login, per_account, per_hour) {
+    if !fits(&mut windows, login, per_account, per_hour, count) {
         return None;
     }
     let at = Instant::now();
-    windows.entry(String::new()).or_default().push_back(at);
-    windows
-        .entry(login.to_lowercase())
-        .or_default()
-        .push_back(at);
+    for key in [String::new(), login.to_lowercase()] {
+        let window = windows.entry(key).or_default();
+        window.extend(std::iter::repeat_n(at, count));
+    }
     Some(at)
 }
 
@@ -1560,8 +1599,24 @@ async fn request_native_build(
     // Checked before a running build's place or the build windows are
     // taken: a request that can't dispatch (a mod that isn't in the
     // registry, a base off main, GitHub down) uses up neither, so it
-    // can't fill the hour's builds for everyone else. Until it dispatches
-    // it has cost a poll, which is what bounds how often this check runs.
+    // can't fill the hour's builds for everyone else. The check itself
+    // is charged to its own budget first, its worst-case fetches (an
+    // entry per mod, the taken-down list, the base comparison) all at
+    // once: the poll it cost so far would bound it ten times looser.
+    if allow_n(
+        &inner.verify_windows,
+        &ip,
+        VERIFY_FETCHES_PER_ADDRESS,
+        VERIFY_FETCHES_PER_HOUR,
+        request.mods.len() + 2,
+    )
+    .is_none()
+    {
+        return Err(Refusal::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many native build checks this hour: try again later",
+        ));
+    }
     verify_native_build(&inner, &request).await?;
 
     // Counted and given a running build's place under one lock, checked
@@ -1588,14 +1643,21 @@ async fn request_native_build(
         dispatched.insert(key.clone(), (Instant::now(), ip.clone()));
         counted
     };
-    let dispatch = dispatch_native_build(&inner, request).await;
-    if dispatch.is_err() {
-        // It never dispatched: its place and its count in the windows are
-        // given back, as a refused check's never were taken.
-        inner.dispatched.lock().unwrap().remove(&key);
-        refund(&inner.build_windows, &ip, counted);
+    match dispatch_native_build(&inner, request).await {
+        Ok(()) => Ok(response),
+        Err((refusal, confirmed_refusal)) => {
+            // Its running place is given back either way. Its count in
+            // the windows is given back only when GitHub answered and
+            // refused: a dispatch that timed out or never got an answer
+            // may still have started the build, so it keeps its count,
+            // as a refused check's never was taken.
+            inner.dispatched.lock().unwrap().remove(&key);
+            if confirmed_refusal {
+                refund(&inner.build_windows, &ip, counted);
+            }
+            Err(refusal)
+        }
     }
-    dispatch.map(|()| response)
 }
 
 /// Whether `key`'s build was dispatched recently enough to still be on
@@ -1675,10 +1737,23 @@ async fn verify_native_build(inner: &Inner, request: &BuildRequest) -> Result<()
     .map_err(|e| Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
 }
 
-/// A checked native build request's build, dispatched.
-async fn dispatch_native_build(inner: &Inner, request: BuildRequest) -> Result<(), Refusal> {
+/// Whether a failed dispatch is known not to have started the build:
+/// GitHub answered with a status and refused it. No answer (status 0: a
+/// timeout, a dropped connection) proves nothing — the dispatch may have
+/// landed — so only a confirmed refusal earns its build count back.
+fn dispatch_refused(e: &github::Failure) -> bool {
+    e.status != 0
+}
+
+/// A checked native build request's build, dispatched. A failure carries
+/// whether it is a confirmed refusal ([`dispatch_refused`]); a dispatch
+/// task that itself failed confirms nothing.
+async fn dispatch_native_build(
+    inner: &Inner,
+    request: BuildRequest,
+) -> Result<(), (Refusal, bool)> {
     let gh = inner.config.github.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), Refusal> {
+    tokio::task::spawn_blocking(move || -> Result<(), (Refusal, bool)> {
         let mut mods_str = String::new();
         for m in &request.mods {
             if !mods_str.is_empty() {
@@ -1689,10 +1764,18 @@ async fn dispatch_native_build(inner: &Inner, request: BuildRequest) -> Result<(
             mods_str.push_str(&m.version);
         }
         gh.dispatch_native_build("main", &request.target, &request.base, &mods_str)
-            .map_err(github_down)
+            .map_err(|e| {
+                let refused = dispatch_refused(&e);
+                (github_down(e), refused)
+            })
     })
     .await
-    .map_err(|e| Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| {
+        (
+            Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            false,
+        )
+    })?
 }
 
 async fn get_native_build(
@@ -2016,6 +2099,44 @@ mod tests {
         assert!(is_target_triple("aarch64-apple-darwin"));
         assert!(!is_target_triple("riscv64gc-unknown-linux-gnu"));
     }
+    /// A check's fetches are charged all at once or not at all: a charge
+    /// that only partly fits under either limit counts nothing, so the
+    /// fetches made never pass the budget however checks interleave.
+    #[test]
+    fn a_charge_counts_all_at_once_or_not_at_all() {
+        let windows: Windows = Mutex::default();
+        assert!(allow_n(&windows, "192.0.2.1", 10, 15, 6).is_some());
+        // Four left for the address: five don't fit, and counting none of
+        // them leaves room for the four.
+        assert!(allow_n(&windows, "192.0.2.1", 10, 15, 5).is_none());
+        assert!(allow_n(&windows, "192.0.2.1", 10, 15, 4).is_some());
+        assert!(allow_n(&windows, "192.0.2.1", 10, 15, 1).is_none());
+        // Another address has its own ten, but everyone's fifteen bound it
+        // to the five left.
+        assert!(allow_n(&windows, "192.0.2.2", 10, 15, 6).is_none());
+        assert!(allow_n(&windows, "192.0.2.2", 10, 15, 5).is_some());
+        assert!(allow_n(&windows, "192.0.2.2", 10, 15, 1).is_none());
+        // The budget a largest check is charged against is the builds'
+        // own bound: an hour of builds, each checked at its worst case.
+        assert_eq!(VERIFY_FETCHES_PER_ADDRESS, 12 * 66);
+        assert_eq!(VERIFY_FETCHES_PER_HOUR, 120 * 66);
+    }
+
+    /// Only an answer from GitHub proves a dispatch was refused: a
+    /// timeout or a dropped connection may still have started the build.
+    #[test]
+    fn only_an_answered_dispatch_is_a_refusal() {
+        let failure = |status, timed_out| github::Failure {
+            status,
+            message: String::new(),
+            timed_out,
+        };
+        assert!(dispatch_refused(&failure(500, false)));
+        assert!(dispatch_refused(&failure(422, false)));
+        assert!(!dispatch_refused(&failure(0, true)));
+        assert!(!dispatch_refused(&failure(0, false)));
+    }
+
     #[tokio::test]
     async fn healthz_names_the_shader_api_this_build_serves() {
         let body = healthz().await;
