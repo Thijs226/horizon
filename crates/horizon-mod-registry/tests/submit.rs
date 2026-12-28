@@ -46,6 +46,8 @@ struct Mock {
     native_comparisons: HashMap<String, (StatusCode, Value)>,
     native_checks: usize,
     native_dispatches: Vec<Value>,
+    /// GitHub refuses to dispatch a native build.
+    native_dispatch_fails: bool,
     native_release: Option<(String, String)>,
     /// Every request GitHub got, as "METHOD path".
     requests: Vec<String>,
@@ -187,7 +189,11 @@ async fn mock_github() -> (String, Shared) {
         .route(
             "/repos/o/r/actions/workflows/native-build.yml/dispatches",
             post(|State(s): State<Shared>, Json(body): Json<Value>| async move {
-                s.lock().unwrap().native_dispatches.push(body);
+                let mut s = s.lock().unwrap();
+                if s.native_dispatch_fails {
+                    return StatusCode::INTERNAL_SERVER_ERROR;
+                }
+                s.native_dispatches.push(body);
                 StatusCode::NO_CONTENT
             }),
         )
@@ -1404,10 +1410,20 @@ const BUILD_SHA: &str = "0000000000000000000000000000000000000000000000000000000
 
 impl Client {
     async fn request_native_build(&mut self, base: &str) -> (StatusCode, Value) {
+        self.request_native_build_for(BUILD_TARGET, base, "native_example")
+            .await
+    }
+
+    async fn request_native_build_for(
+        &mut self,
+        target: &str,
+        base: &str,
+        id: &str,
+    ) -> (StatusCode, Value) {
         let body = json!({
-            "target": BUILD_TARGET,
+            "target": target,
             "base": base,
-            "mods": [{"id": "native_example", "version": "1.0.0", "sha256": BUILD_SHA}],
+            "mods": [{"id": id, "version": "1.0.0", "sha256": BUILD_SHA}],
         });
         let (status, json, _) = self
             .send(
@@ -1593,6 +1609,113 @@ async fn running_builds_are_capped_and_repeats_are_free() {
     let (status, body) = client.request_native_build(&base(4)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(mock.lock().unwrap().native_dispatches.len(), 5);
+}
+
+/// `native_example` 1.0.0 published in the mock registry, as a native mod.
+fn native_example(mock: &Shared) {
+    mock.lock().unwrap().main.insert(
+        "mods/native_example.toml".into(),
+        format!(
+            "id = \"native_example\"\nkind = \"native-mod\"\nowners = [\"alice\"]\n\n[[versions]]\n\
+             version = \"1.0.0\"\npublished = \"2026-01-01\"\ngame = \"26.3\"\n\
+             file = \"native_example.hmod\"\nsha256 = \"{BUILD_SHA}\"\n"
+        ),
+    );
+}
+
+/// The mock GitHub says `base` is on Horizon's main.
+fn native_base_on_main(mock: &Shared, base: &str) {
+    mock.lock().unwrap().native_comparisons.insert(
+        base.into(),
+        (
+            StatusCode::OK,
+            json!({"status": "behind", "merge_base_commit": {"sha": base}}),
+        ),
+    );
+}
+
+/// A target the workflow doesn't build is refused before GitHub is asked
+/// anything: more of them than an address may build in an hour still
+/// leave its builds for a target that is built.
+#[tokio::test]
+async fn a_native_build_for_an_unbuilt_target_is_refused_before_github() {
+    let (mut client, mock) = setup().await;
+    native_example(&mock);
+    native_base_on_main(&mock, BUILD_BASE);
+    for _ in 0..13 {
+        let (status, body) = client
+            .request_native_build_for("riscv64gc-unknown-linux-gnu", BUILD_BASE, "native_example")
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("is not a valid target triple"),
+            "{body}"
+        );
+    }
+    assert!(mock.lock().unwrap().requests.is_empty());
+    let (status, body) = client.request_native_build(BUILD_BASE).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "queued");
+    assert_eq!(mock.lock().unwrap().native_dispatches.len(), 1);
+}
+
+/// A build whose check fails (here a mod that isn't in the registry) is
+/// counted against neither the address's builds nor everyone's: more
+/// failures than an address may build in an hour, then a build that
+/// checks out still dispatches.
+#[tokio::test]
+async fn a_native_build_that_fails_its_check_uses_up_no_builds() {
+    let (mut client, mock) = setup().await;
+    native_example(&mock);
+    native_base_on_main(&mock, BUILD_BASE);
+    for _ in 0..13 {
+        let (status, body) = client
+            .request_native_build_for(BUILD_TARGET, BUILD_BASE, "missing_mod")
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("is not in the registry"),
+            "{body}"
+        );
+    }
+    {
+        let s = mock.lock().unwrap();
+        assert!(s.native_dispatches.is_empty());
+        assert_eq!(s.native_checks, 0);
+    }
+    let (status, body) = client.request_native_build(BUILD_BASE).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "queued");
+    let s = mock.lock().unwrap();
+    assert_eq!(s.native_dispatches.len(), 1);
+    assert_eq!(s.native_checks, 1);
+}
+
+/// A build GitHub refuses to dispatch gives its count in the windows
+/// back, as its running place already was: more refusals than an address
+/// may build in an hour, then one GitHub takes still dispatches.
+#[tokio::test]
+async fn a_native_build_github_refuses_to_dispatch_uses_up_no_builds() {
+    let (mut client, mock) = setup().await;
+    native_example(&mock);
+    native_base_on_main(&mock, BUILD_BASE);
+    mock.lock().unwrap().native_dispatch_fails = true;
+    for _ in 0..13 {
+        let (status, body) = client.request_native_build(BUILD_BASE).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    }
+    assert!(mock.lock().unwrap().native_dispatches.is_empty());
+    mock.lock().unwrap().native_dispatch_fails = false;
+    let (status, body) = client.request_native_build(BUILD_BASE).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "queued");
+    assert_eq!(mock.lock().unwrap().native_dispatches.len(), 1);
 }
 
 /// The limits count the TCP peer unless the service is told a proxy fronts it: a client reaching

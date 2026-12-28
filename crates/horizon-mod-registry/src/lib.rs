@@ -541,7 +541,7 @@ async fn rate(
     if !index::valid_id(&id) {
         return Err(Refusal::new(StatusCode::NOT_FOUND, "no such project"));
     }
-    if !allow(&inner.rated, &login, RATINGS_PER_ACCOUNT, RATINGS_PER_HOUR) {
+    if allow(&inner.rated, &login, RATINGS_PER_ACCOUNT, RATINGS_PER_HOUR).is_none() {
         return Err(Refusal::new(
             StatusCode::TOO_MANY_REQUESTS,
             "too many ratings this hour: try again later",
@@ -681,19 +681,55 @@ fn signed_in_here(app: &Inner, headers: &HeaderMap) -> Result<(String, u64), Ref
     Ok(account)
 }
 
+/// Whether one more for `login` fits under both hourly limits, dropping
+/// what has aged out of the windows.
+fn fits(
+    windows: &mut HashMap<String, VecDeque<Instant>>,
+    login: &str,
+    per_account: usize,
+    per_hour: usize,
+) -> bool {
+    take(windows.entry(String::new()).or_default(), per_hour)
+        && take(
+            windows.entry(login.to_lowercase()).or_default(),
+            per_account,
+        )
+}
+
+/// Whether [`allow`] would count one more for `login` now, without
+/// counting it: a request that is over a limit is refused before it is
+/// checked, and counted under the caller's lock once it has been.
+fn window_open(windows: &Windows, login: &str, per_account: usize, per_hour: usize) -> bool {
+    fits(&mut windows.lock().unwrap(), login, per_account, per_hour)
+}
+
 /// Counts one more for `login` and for everyone, unless either is at its
-/// hourly limit.
-fn allow(windows: &Windows, login: &str, per_account: usize, per_hour: usize) -> bool {
+/// hourly limit: when it was counted, for [`refund`].
+fn allow(windows: &Windows, login: &str, per_account: usize, per_hour: usize) -> Option<Instant> {
     let mut windows = windows.lock().unwrap();
-    let account = login.to_lowercase();
-    let ok = take(windows.entry(String::new()).or_default(), per_hour)
-        && take(windows.entry(account.clone()).or_default(), per_account);
-    if ok {
-        let at = Instant::now();
-        windows.entry(String::new()).or_default().push_back(at);
-        windows.entry(account).or_default().push_back(at);
+    if !fits(&mut windows, login, per_account, per_hour) {
+        return None;
     }
-    ok
+    let at = Instant::now();
+    windows.entry(String::new()).or_default().push_back(at);
+    windows
+        .entry(login.to_lowercase())
+        .or_default()
+        .push_back(at);
+    Some(at)
+}
+
+/// Gives back the one [`allow`] counted for `login` at `at`: what it was
+/// counted for never happened, so it doesn't use up the hour.
+fn refund(windows: &Windows, login: &str, at: Instant) {
+    let mut windows = windows.lock().unwrap();
+    for key in [String::new(), login.to_lowercase()] {
+        if let Some(window) = windows.get_mut(&key)
+            && let Some(counted) = window.iter().position(|counted| *counted == at)
+        {
+            window.remove(counted);
+        }
+    }
 }
 
 /// The answer to a file that is too big.
@@ -740,7 +776,7 @@ async fn submit(
         if length.and_then(|l| l.to_str().ok()?.parse::<usize>().ok()) > Some(MAX_BODY) {
             return Err(too_big());
         }
-        if !allow(&inner.recent, &account.0, PER_ACCOUNT, PER_HOUR) {
+        if allow(&inner.recent, &account.0, PER_ACCOUNT, PER_HOUR).is_none() {
             return Err(Refusal::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "too many submissions this hour: try again later",
@@ -1454,7 +1490,7 @@ async fn request_native_build(
     // Until it dispatches, a request costs what a status poll does: a built or already queued
     // build is answered without using up the build windows (one address can't fill them for
     // the launchers asking for builds that exist).
-    if !allow(&inner.poll_windows, &ip, POLLS_PER_ADDRESS, POLLS_PER_HOUR) {
+    if allow(&inner.poll_windows, &ip, POLLS_PER_ADDRESS, POLLS_PER_HOUR).is_none() {
         return Err(Refusal::new(
             StatusCode::TOO_MANY_REQUESTS,
             "too many native build requests this hour: try again later",
@@ -1467,6 +1503,15 @@ async fn request_native_build(
     if payload.mods.len() > MAX_SET_MODS {
         return Err(bad(format!(
             "at most {MAX_SET_MODS} mods per native build request"
+        )));
+    }
+    // Only the targets a poll answers for are built: another triple would
+    // dispatch a workflow that can only fail, holding a running build's
+    // place while it does.
+    if !is_target_triple(&payload.target) {
+        return Err(bad(format!(
+            "{:?} is not a valid target triple",
+            payload.target
         )));
     }
 
@@ -1489,51 +1534,106 @@ async fn request_native_build(
         return Ok(response);
     }
 
-    // The same build dispatched recently is still on its way; otherwise this request takes one of
-    // the running builds' places, given back if it doesn't dispatch.
+    // The same build dispatched recently is still on its way, and is
+    // answered without checking it again. A request over the running or
+    // hourly limits is refused here too, before it is checked: checking
+    // costs a GitHub call per mod.
     {
         let mut dispatched = inner.dispatched.lock().unwrap();
         dispatched.retain(|_, (at, _)| at.elapsed() < BUILD_RUNS_FOR);
-        if dispatched
-            .get(&key)
-            .is_some_and(|(at, _)| at.elapsed() < DISPATCH_DEDUP_WINDOW)
-        {
+        if dispatched_recently(&dispatched, &key) {
             return Ok(response);
         }
-        let theirs = dispatched.values().filter(|(_, from)| *from == ip).count();
-        if dispatched.len() >= BUILDS_RUNNING || theirs >= BUILDS_RUNNING_PER_ADDRESS {
-            return Err(Refusal::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "too many native builds are running: try again when one has finished",
-            ));
+        if running_full(&dispatched, &ip) {
+            return Err(running_refusal());
         }
-        if !allow(
+        if !window_open(
             &inner.build_windows,
             &ip,
             BUILDS_PER_ADDRESS,
             BUILDS_PER_HOUR,
         ) {
-            return Err(Refusal::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "too many native build requests this hour: try again later",
-            ));
+            return Err(builds_refusal());
         }
-        dispatched.insert(key.clone(), (Instant::now(), ip.clone()));
     }
-    let dispatch = check_and_dispatch(&inner, request).await;
+
+    // Checked before a running build's place or the build windows are
+    // taken: a request that can't dispatch (a mod that isn't in the
+    // registry, a base off main, GitHub down) uses up neither, so it
+    // can't fill the hour's builds for everyone else. Until it dispatches
+    // it has cost a poll, which is what bounds how often this check runs.
+    verify_native_build(&inner, &request).await?;
+
+    // Counted and given a running build's place under one lock, checked
+    // again there: requests checked at the same time can't pass the
+    // limits together, and one whose build another request dispatched
+    // meanwhile is answered as queued, uncounted.
+    let counted = {
+        let mut dispatched = inner.dispatched.lock().unwrap();
+        dispatched.retain(|_, (at, _)| at.elapsed() < BUILD_RUNS_FOR);
+        if dispatched_recently(&dispatched, &key) {
+            return Ok(response);
+        }
+        if running_full(&dispatched, &ip) {
+            return Err(running_refusal());
+        }
+        let Some(counted) = allow(
+            &inner.build_windows,
+            &ip,
+            BUILDS_PER_ADDRESS,
+            BUILDS_PER_HOUR,
+        ) else {
+            return Err(builds_refusal());
+        };
+        dispatched.insert(key.clone(), (Instant::now(), ip.clone()));
+        counted
+    };
+    let dispatch = dispatch_native_build(&inner, request).await;
     if dispatch.is_err() {
+        // It never dispatched: its place and its count in the windows are
+        // given back, as a refused check's never were taken.
         inner.dispatched.lock().unwrap().remove(&key);
+        refund(&inner.build_windows, &ip, counted);
     }
     dispatch.map(|()| response)
 }
 
-/// A native build request's mods checked against the registry, then its build dispatched.
-async fn check_and_dispatch(inner: &Inner, request: BuildRequest) -> Result<(), Refusal> {
-    // Verify all requested mods exist in the registry, match version and sha256, and are not revoked
-    let mods_to_check = request.mods.clone();
+/// Whether `key`'s build was dispatched recently enough to still be on
+/// its way.
+fn dispatched_recently(dispatched: &HashMap<String, (Instant, String)>, key: &str) -> bool {
+    dispatched
+        .get(key)
+        .is_some_and(|(at, _)| at.elapsed() < DISPATCH_DEDUP_WINDOW)
+}
+
+/// Whether the running builds' places, everyone's or `ip`'s, are all taken.
+fn running_full(dispatched: &HashMap<String, (Instant, String)>, ip: &str) -> bool {
+    let theirs = dispatched.values().filter(|(_, from)| from == ip).count();
+    dispatched.len() >= BUILDS_RUNNING || theirs >= BUILDS_RUNNING_PER_ADDRESS
+}
+
+fn running_refusal() -> Refusal {
+    Refusal::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        "too many native builds are running: try again when one has finished",
+    )
+}
+
+fn builds_refusal() -> Refusal {
+    Refusal::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        "too many native build requests this hour: try again later",
+    )
+}
+
+/// A native build request checked against the registry: every mod is a
+/// native mod there, at the version and SHA-256 asked for, none taken
+/// down, and the base is on Horizon's main.
+async fn verify_native_build(inner: &Inner, request: &BuildRequest) -> Result<(), Refusal> {
+    let request = request.clone();
     let gh = inner.config.github.clone();
     tokio::task::spawn_blocking(move || -> Result<(), Refusal> {
-        for m in &mods_to_check {
+        for m in &request.mods {
             let entry = gh.entry(&m.id).map_err(github_down)?;
             let Some((entry, _blob)) = entry else {
                 return Err(bad(format!("mod {:?} is not in the registry", m.id)));
@@ -1556,7 +1656,7 @@ async fn check_and_dispatch(inner: &Inner, request: BuildRequest) -> Result<(), 
             }
         }
         let revoked = gh.revoked().map_err(github_down)?;
-        if let Some(m) = mods_to_check.iter().find(|m| {
+        if let Some(m) = request.mods.iter().find(|m| {
             revoked.iter().any(|r| {
                 r.id == m.id
                     && r.sha256
@@ -1566,16 +1666,19 @@ async fn check_and_dispatch(inner: &Inner, request: BuildRequest) -> Result<(), 
         }) {
             return Err(bad(format!("{}@{} was taken down", m.id, m.version)));
         }
-        Ok(())
-    })
-    .await
-    .map_err(|e| Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
-
-    let gh = inner.config.github.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), Refusal> {
         if !gh.native_base_on_main(&request.base).map_err(github_down)? {
             return Err(bad("the base commit must be on Horizon's main branch"));
         }
+        Ok(())
+    })
+    .await
+    .map_err(|e| Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+}
+
+/// A checked native build request's build, dispatched.
+async fn dispatch_native_build(inner: &Inner, request: BuildRequest) -> Result<(), Refusal> {
+    let gh = inner.config.github.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), Refusal> {
         let mut mods_str = String::new();
         for m in &request.mods {
             if !mods_str.is_empty() {
@@ -1598,7 +1701,7 @@ async fn get_native_build(
     headers: HeaderMap,
     Query(query): Query<NativeBuildQuery>,
 ) -> Result<Json<serde_json::Value>, Refusal> {
-    if !allow(
+    if allow(
         &app.0.poll_windows,
         &client_ip(
             &app.0.config,
@@ -1607,7 +1710,9 @@ async fn get_native_build(
         ),
         POLLS_PER_ADDRESS,
         POLLS_PER_HOUR,
-    ) {
+    )
+    .is_none()
+    {
         return Err(Refusal::new(
             StatusCode::TOO_MANY_REQUESTS,
             "too many native build polls this hour: try again later",
