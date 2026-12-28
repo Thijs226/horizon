@@ -207,7 +207,26 @@ impl Game<'_> {
         let Some((_, r, dynamic_handle, slim)) = self.first_person_arm_skin() else {
             return;
         };
-        let Some(arm) = self.res.player_arm(slim, left).as_ref() else {
+        // 3D skin layers: the first-person arm wears the extruded sleeve
+        // from the local player's cached 3D model (built at the configured
+        // depth), not the flat inflated sleeve of the plain arm part.
+        let extruded_arm = self
+            .settings
+            .extras
+            .three_d_skin_layers
+            .then(|| {
+                self.player_model
+                    .as_ref()
+                    .and_then(|model| model.skin_3d.as_ref())
+                    .and_then(|model| {
+                        model
+                            .children
+                            .iter()
+                            .find(|c| c.name == if left { "left_arm" } else { "right_arm" })
+                    })
+            })
+            .flatten();
+        let Some(arm) = extruded_arm.or_else(|| self.res.player_arm(slim, left).as_ref()) else {
             return;
         };
         let z_rot = if left { -0.1 } else { 0.1 };
