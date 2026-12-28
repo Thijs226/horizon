@@ -193,6 +193,44 @@ class NoteTests(unittest.TestCase):
         self.assertTrue(ov.CLEARED.startswith(ov.MARKER))
 
 
+class FillFunctionsTests(unittest.TestCase):
+    def candidate(self):
+        p = pull(1, files=["tools/ci/overlap_note.py"])
+        p.funcs = {("x.py", "before")}
+        return p
+
+    def test_a_failed_fetch_aborts_instead_of_clearing(self):
+        p = self.candidate()
+        with mock.patch.object(ov, "present", return_value=set()), \
+                mock.patch.object(ov, "git", side_effect=RuntimeError("git fetch: no such ref")):
+            with self.assertRaises(RuntimeError):
+                ov.fill_functions([p])
+        self.assertEqual(p.funcs, {("x.py", "before")})
+
+    def test_a_head_still_missing_after_the_fetch_aborts(self):
+        p = self.candidate()
+        with mock.patch.object(ov, "present", return_value=set()), \
+                mock.patch.object(ov, "git", return_value=""):
+            with self.assertRaises(RuntimeError):
+                ov.fill_functions([p])
+        self.assertEqual(p.funcs, {("x.py", "before")})
+
+    def test_a_failed_diff_aborts_instead_of_clearing(self):
+        p = self.candidate()
+        with mock.patch.object(ov, "present", return_value={p.head}), \
+                mock.patch.object(ov, "git", side_effect=RuntimeError("git diff: bad base")):
+            with self.assertRaises(RuntimeError):
+                ov.fill_functions([p], base="no-such-base")
+        self.assertEqual(p.funcs, {("x.py", "before")})
+
+    def test_a_good_diff_still_fills(self):
+        p = self.candidate()
+        with mock.patch.object(ov, "present", return_value={p.head}), \
+                mock.patch.object(ov, "git", return_value=DIFF):
+            ov.fill_functions([p])
+        self.assertIn(("tools/lan_e2e.py", "check_chest"), p.funcs)
+
+
 class PresentTests(unittest.TestCase):
     def test_reports_held_commits_without_fetching_the_others(self):
         def run(cwd, *args):
