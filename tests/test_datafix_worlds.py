@@ -225,6 +225,35 @@ class SourcePublication(unittest.TestCase):
                 self.assertEqual((world / 'level.dat').read_text(), 'fresh')
                 self.assertEqual((manual / 'level.dat').read_text(), 'supplied')
 
+    def test_build_problems_are_not_stamped_or_reused(self):
+        import shutil
+
+        def generate(contents, problems):
+            def build(name):
+                world = datafix_worlds.worlds_dir(name) / name
+                shutil.rmtree(world, ignore_errors=True)
+                world.mkdir(parents=True)
+                (world / 'level.dat').write_text(contents)
+                (world / 'datafix-source.json').write_text(json.dumps({'problems': problems}))
+                return problems
+            return build
+
+        problems = [['setblock 1 100 1 minecraft:chest', ['Unknown block']]]
+        stamp = self.root / 'locks/26.3.sha256'
+        for force in (False, True):
+            with (mock.patch.object(datafix_worlds, 'build', generate('missing scene', problems)),
+                  self.assertRaisesRegex(ValueError, '26.3.*1 problem'),
+                  datafix_worlds.source('26.3', force=force)):
+                self.fail('accepted a world whose scene generation reported problems')
+            self.assertEqual(stamp.read_bytes(), b'pending')
+            with (mock.patch.object(datafix_worlds, 'build', generate('fresh', [])),
+                  contextlib.redirect_stdout(io.StringIO()),
+                  datafix_worlds.source('26.3', force=force) as world):
+                self.assertEqual((world / 'level.dat').read_text(), 'fresh')
+        # The first rejected save was kept aside with its problems, not reused.
+        backups = list((self.root / 'gen').glob('unverified-*/26.3/datafix-source.json'))
+        self.assertEqual([json.loads(path.read_text())['problems'] for path in backups], [problems])
+
     def test_legacy_probes_do_not_move_or_filter_the_next_1_12_scene(self):
         scene = datafix_worlds.scene12
 

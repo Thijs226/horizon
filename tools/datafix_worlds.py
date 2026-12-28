@@ -564,7 +564,14 @@ def prepared_source(name, stamp, force):
     # Even outside WORLDS a failed replacement must remain recognizable as
     # generated. Only a genuinely hand-supplied save has no receipt.
     publish(stamp, b'pending')
-    build(name)  # both builders rename a complete .partial tree into place
+    problems = build(name)  # both builders rename a complete .partial tree into place
+    if problems:
+        # A failed scene command means missing content: never stamp such a
+        # world valid. The stamp stays pending, so the next attempt keeps
+        # this save aside as unverified (its datafix-source.json lists the
+        # problems) and rebuilds instead of reusing it.
+        raise ValueError(f'{name}: scene generation reported {len(problems)} problem(s), '
+                         f'refusing to stamp the world valid: {problems[0]!r}')
     expected = source_digest(world)
     check_recipe()
     publish(stamp, prefix + expected.encode())
