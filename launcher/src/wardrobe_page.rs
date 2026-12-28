@@ -397,16 +397,55 @@ fn tell_the_game(uuid: &str, saved: &Saved, selected: bool) {
     }
 }
 
+/// The visibility wish still waiting to be sent in `saved`, if any.
+fn waiting_visible(saved: &Saved) -> Option<bool> {
+    saved.pending.iter().rev().find_map(|c| match c {
+        Change::Visible(on) => Some(*on),
+        Change::Equip { .. } => None,
+    })
+}
+
+/// Reconciles `saved`'s waiting visibility wish with the shared switch its owner last
+/// held (`switch`), against what the service confirmed for them: an unconfirmed switch
+/// value waits to be sent, and a switch back at the confirmed value makes an older
+/// waiting wish obsolete instead of letting it be restored on reselection. Whether
+/// `saved` changed.
+fn reconcile_visible(saved: &mut Saved, switch: bool, confirmed: bool) -> bool {
+    if switch != confirmed {
+        if waiting_visible(saved) == Some(switch) {
+            return false;
+        }
+        saved.change(Change::Visible(switch));
+        true
+    } else if waiting_visible(saved).is_some() {
+        saved.pending.retain(|c| !matches!(c, Change::Visible(_)));
+        if let Some(me) = &mut saved.me {
+            me.visible = switch;
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// Puts `mine` on the shared switch, keeping its other settings.
+fn show_mine(mine: bool) {
+    let home = backend::game_home();
+    let switches = Prefs::load(&home);
+    if switches.mine != mine {
+        let switches = Prefs { mine, ..switches };
+        if let Err(e) = switches.save(&home) {
+            eprintln!("Horizon: the cosmetics switches are not saved: {e}");
+        }
+    }
+}
+
 /// What Show my cosmetics shows for `uuid`: the wish still waiting to be sent, else what the
 /// service last confirmed for them, else their kept answer, else shown (the service's default
 /// for an account it never heard about, as `prefs::unsent` reads it).
 fn mine_shows(uuid: &str) -> bool {
     let saved = Saved::load(&dir(), uuid);
-    let waiting = saved.pending.iter().rev().find_map(|c| match c {
-        Change::Visible(on) => Some(*on),
-        Change::Equip { .. } => None,
-    });
-    waiting
+    waiting_visible(&saved)
         .or_else(|| prefs::confirmed(&backend::game_home(), uuid))
         .or_else(|| saved.me.as_ref().map(|m| m.visible))
         .unwrap_or(true)
@@ -415,15 +454,7 @@ fn mine_shows(uuid: &str) -> bool {
 /// Points the shared switch at `uuid`'s own visibility (`mine_shows`), so it never carries
 /// another player's wish into their game, where it would be sent for them.
 fn point_mine_at(uuid: &str) {
-    let home = backend::game_home();
-    let switches = Prefs::load(&home);
-    let mine = mine_shows(uuid);
-    if switches.mine != mine {
-        let switches = Prefs { mine, ..switches };
-        if let Err(e) = switches.save(&home) {
-            eprintln!("Horizon: the cosmetics switches are not saved: {e}");
-        }
-    }
+    show_mine(mine_shows(uuid));
 }
 
 /// A day, in the player's time zone (Unix seconds).
@@ -579,6 +610,7 @@ impl Launcher {
             return;
         }
         let had = self.wardrobe.is_some();
+        let outgoing = self.wardrobe.as_ref().map(|w| w.uuid.clone());
         let kept = (self.wardrobes_aside.iter()).position(|w| Some(&w.uuid) == selected.as_ref());
         let kept = kept.map(|i| self.wardrobes_aside.swap_remove(i));
         if let Some(mut last) = std::mem::replace(&mut self.wardrobe, kept) {
@@ -587,12 +619,19 @@ impl Launcher {
             self.wardrobes_aside.push(last);
         }
         self.wardrobe_reload = true;
-        // Selected elsewhere (another window, a sign-in): the shared switch is the new
-        // player's now, before any trip for them can succeed or fail. Chosen here, `play_as`
-        // already pointed it, and pointing again writes the same value.
-        if had {
-            if let Some(now) = &selected {
-                point_mine_at(now);
+        // Selected elsewhere (another window, a sign-in): park the wish the shared switch
+        // holds with its owner, then the switch is the new player's, before any trip for
+        // them can succeed or fail. Chosen here, `play_as` already parked and pointed it
+        // (`mine_owner` is the new player), so the outgoing Wardrobe's wish is not parked
+        // again from a switch that no longer holds it.
+        if had || self.mine_owner.is_some() {
+            let owner = self.mine_owner.clone().or(outgoing);
+            if let Some(owner) = owner.filter(|o| Some(o.as_str()) != selected.as_deref()) {
+                self.park_mine(&owner);
+            }
+            match &selected {
+                Some(now) => self.point_mine(now),
+                None => self.mine_owner = None,
             }
         }
     }
@@ -601,25 +640,65 @@ impl Launcher {
     /// the game, say) stays waiting with them instead of riding the shared switch to `now`,
     /// whose own visibility the switch shows from here on.
     pub(super) fn mine_follows_selection(&mut self, was: Option<&str>, now: &str) {
-        if let Some(was) = was.filter(|was| *was != now) {
-            if let Some(wish) = prefs::unsent(&backend::game_home(), was) {
-                let mut saved = Saved::load(&dir(), was);
-                let waiting = saved.pending.iter().rev().find_map(|c| match c {
-                    Change::Visible(on) => Some(*on),
-                    Change::Equip { .. } => None,
-                });
-                if waiting != Some(wish) {
-                    saved.change(Change::Visible(wish));
-                    if let Err(e) = saved.save(&dir(), was) {
-                        eprintln!("Horizon: the outfit is not saved: {e}");
+        // The switch holds its tracked owner's wish, or `was`'s until this window first
+        // points it; park that player's wish, whoever the selection moved from.
+        let owner = self.mine_owner.clone().or_else(|| was.map(str::to_owned));
+        if let Some(owner) = owner.filter(|o| o != now) {
+            self.park_mine(&owner);
+        }
+        self.point_mine(now);
+    }
+
+    /// Parks the wish the shared switch holds with `was`, its owner, reconciled against
+    /// what the service confirmed for them (`reconcile_visible`).
+    fn park_mine(&mut self, was: &str) {
+        let wish = Prefs::load(&backend::game_home()).mine;
+        self.park_mine_wish(was, wish);
+    }
+
+    /// `park_mine` for a known `wish`: on disk and in `was`'s Wardrobe. A save that
+    /// fails keeps the wish in `mine_unparked` instead of dropping the only copy when
+    /// the switch is pointed at the next player.
+    fn park_mine_wish(&mut self, was: &str, wish: bool) {
+        let confirmed = prefs::confirmed(&backend::game_home(), was).unwrap_or(true);
+        let mut saved = Saved::load(&dir(), was);
+        if reconcile_visible(&mut saved, wish, confirmed) {
+            match saved.save(&dir(), was) {
+                Ok(()) => {
+                    if self.mine_unparked.as_ref().is_some_and(|(u, _)| u == was) {
+                        self.mine_unparked = None;
                     }
-                    if let Some(w) = self.wardrobe_of(was) {
-                        w.saved.change(Change::Visible(wish));
-                    }
+                }
+                Err(e) => {
+                    eprintln!("Horizon: the outfit is not saved: {e}");
+                    self.mine_unparked = Some((was.to_owned(), wish));
+                }
+            }
+            if let Some(w) = self.wardrobe_of(was) {
+                reconcile_visible(&mut w.saved, wish, confirmed);
+            }
+        } else if self.mine_unparked.as_ref().is_some_and(|(u, _)| u == was) {
+            // Already parked as reconciled; nothing is retained any more.
+            self.mine_unparked = None;
+        }
+    }
+
+    /// Points the shared switch at `now`'s own visibility and notes them its owner. A
+    /// wish of theirs that could not be parked is retried first, and shown on the
+    /// switch even if it still cannot be saved.
+    fn point_mine(&mut self, now: &str) {
+        if let Some((uuid, wish)) = self.mine_unparked.clone() {
+            if uuid == now {
+                self.park_mine_wish(now, wish);
+                if self.mine_unparked.is_some() {
+                    show_mine(wish);
+                    self.mine_owner = Some(now.to_owned());
+                    return;
                 }
             }
         }
         point_mine_at(now);
+        self.mine_owner = Some(now.to_owned());
     }
 
     /// The open Wardrobe, if it is still the selected player's.
@@ -654,6 +733,14 @@ impl Launcher {
         if let Err(e) = saved.save(&dir(), &w.uuid) {
             eprintln!("Horizon: the outfit is not saved: {e}");
         }
+        // A failed trip can restore a waiting wish the shared switch no longer shows
+        // (its background save overwrote the parked wish before the player was
+        // reselected): the switch is pointed back at it below, once it is saved.
+        let restored = trip
+            .result
+            .is_err()
+            .then(|| waiting_visible(&saved))
+            .flatten();
         w.saved = saved;
         if trip.result.is_ok() {
             tell_the_game(&w.uuid, &w.saved, selected);
@@ -682,6 +769,16 @@ impl Launcher {
         };
         w.toast = said.map(|s| (s, Instant::now()));
         let reached = w.status == Status::Ready;
+        if selected {
+            match restored {
+                Some(wish) => {
+                    show_mine(wish);
+                    self.mine_owner = Some(trip.uuid.clone());
+                }
+                None if reached => self.mine_owner = Some(trip.uuid.clone()),
+                None => {}
+            }
+        }
         self.restyle = true;
         if reached && self.accounts.accounts.iter().any(|a| a.uuid == trip.uuid) {
             self.wardrobe_send(&trip.uuid, cx);
@@ -694,6 +791,7 @@ impl Launcher {
         let Some(w) = self.selected_wardrobe() else {
             return;
         };
+        let owner = matches!(change, Change::Visible(_)).then(|| w.uuid.clone());
         if let Change::Visible(on) = change {
             // The game's switch shows the wish at once; its confirmation follows the service.
             let home = backend::game_home();
@@ -708,6 +806,9 @@ impl Launcher {
         w.saved.change(change);
         if let Err(e) = w.saved.save(&dir(), &w.uuid) {
             eprintln!("Horizon: the outfit is not saved: {e}");
+        }
+        if let Some(owner) = owner {
+            self.mine_owner = Some(owner);
         }
         self.restyle = true;
         let Some(w) = self.wardrobe.as_mut() else {
@@ -2084,5 +2185,92 @@ mod tests {
             "A's waiting wish is the switch again"
         );
         assert_eq!(waiting(B), []);
+    }
+
+    #[test]
+    fn reconciling_a_parked_wish_keeps_only_what_the_service_has_not_confirmed() {
+        let mut saved = Saved::default();
+        // Asked in the game, never confirmed: it waits with its player.
+        assert!(reconcile_visible(&mut saved, false, true));
+        assert_eq!(waiting_visible(&saved), Some(false));
+        // Parked already: nothing changes.
+        assert!(!reconcile_visible(&mut saved, false, true));
+        // Turned back on in the game, at the confirmed value: the older wish is
+        // obsolete and must not be restored on reselection.
+        assert!(reconcile_visible(&mut saved, true, true));
+        assert_eq!(waiting_visible(&saved), None);
+        assert!(!reconcile_visible(&mut saved, true, true));
+        // A wish the service has since confirmed is not kept waiting either.
+        saved.pending.push(Change::Visible(false));
+        assert!(reconcile_visible(&mut saved, false, false));
+        assert_eq!(waiting_visible(&saved), None);
+    }
+
+    #[gpui::test]
+    fn an_external_selection_parks_the_outgoing_wish(cx: &mut gpui::TestAppContext) {
+        if two_players("an_external_selection_parks_the_outgoing_wish").is_none() {
+            return;
+        }
+        let (launcher, cx) = cx.add_window_view(Launcher::new);
+        launcher.update(cx, |this, cx| drop(this.wardrobe_page(cx)));
+        cx.run_until_parked();
+        // A asked in the game for cosmetics hidden; the service still has both shown.
+        let home = backend::game_home();
+        prefs::set_confirmed(&home, A, true).unwrap();
+        prefs::set_confirmed(&home, B, true).unwrap();
+        Prefs {
+            mine: false,
+            ..Prefs::load(&home)
+        }
+        .save(&home)
+        .unwrap();
+        // Another window selects B; the open page follows.
+        launcher.update(cx, |this, cx| {
+            let mut accounts = Accounts::load();
+            accounts.play_as(B).unwrap();
+            accounts.save().unwrap();
+            this.accounts = accounts;
+            let _ = this.wardrobe_page(cx);
+        });
+        assert_eq!(
+            waiting(A),
+            [Change::Visible(false)],
+            "A's wish waits with A"
+        );
+        assert!(Prefs::load(&home).mine, "the switch is B's now");
+        assert_eq!(waiting(B), []);
+        cx.run_until_parked();
+        assert_eq!(waiting(A), [Change::Visible(false)]);
+    }
+
+    #[gpui::test]
+    fn a_wish_turned_back_in_the_game_is_not_restored(cx: &mut gpui::TestAppContext) {
+        if two_players("a_wish_turned_back_in_the_game_is_not_restored").is_none() {
+            return;
+        }
+        // A hid cosmetics offline, then turned them back on in the game while the
+        // service still confirmed them shown: selecting away and back keeps them shown.
+        let home = backend::game_home();
+        prefs::set_confirmed(&home, A, true).unwrap();
+        prefs::set_confirmed(&home, B, true).unwrap();
+        let mut saved = Saved::default();
+        saved.change(Change::Visible(false));
+        saved.save(&dir(), A).unwrap();
+        Prefs {
+            mine: true,
+            ..Prefs::load(&home)
+        }
+        .save(&home)
+        .unwrap();
+        let (launcher, _cx) = cx.add_window_view(Launcher::new);
+        launcher.update(cx, |this, _| {
+            this.play_as(B);
+            this.play_as(A);
+        });
+        assert_eq!(waiting(A), [], "the obsolete wish is gone");
+        assert!(
+            Prefs::load(&home).mine,
+            "the switch stays as the game left it"
+        );
     }
 }

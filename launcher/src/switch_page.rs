@@ -55,7 +55,9 @@ impl Launcher {
 
     pub(super) fn play_as(&mut self, uuid: &str) {
         let mut accounts = Accounts::load();
-        let was = accounts.selected().map(|a| a.uuid.clone());
+        // The previous player is this window's selection, whose wish the shared switch
+        // holds; accounts.json may already name another player (another window, the CLI).
+        let was = self.accounts.selected().map(|a| a.uuid.clone());
         let done = accounts.play_as(uuid).and_then(|()| accounts.save());
         match done {
             Ok(()) => {
