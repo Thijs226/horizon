@@ -260,6 +260,71 @@ def runtime_reexport_names(source):
     return names
 
 
+def production_source(source):
+    """Blank out cfg(test)-only items, keeping every other byte in place.
+
+    The old textual split on '#[cfg(test)]' discarded the whole rest of a
+    generator file when that substring first appeared in a comment or a
+    string, and also at the first real test-module declaration near the top
+    of a file. Tokenising first means comments and string/char literals are
+    single tokens that can never look like an attribute, and only the item
+    a real test-only attribute is attached to is removed. Blanking (rather
+    than deleting) preserves offsets and line numbers for the template
+    check, and string literals outside test items survive for it.
+    """
+    ts = tokens(source)
+    spans = []
+    i = 0
+    while i < len(ts):
+        start = i
+        # An inner attribute is '#', '!', '[', ...; a plain one drops the '!'.
+        shift = 1 if (ts[i][0] == '#' and i + 1 < len(ts)
+                      and ts[i + 1][0] == '!') else 0
+        inner = bool(shift)
+        if not (ts[i][0] == '#' and i + shift + 3 < len(ts)
+                and ts[i + shift + 1][0] == '['
+                and ts[i + shift + 2][0] == 'cfg'
+                and ts[i + shift + 3][0] == '('):
+            i = start + 1
+            continue
+        end = i + shift + 4
+        while end < len(ts) and ts[end][0] != ']':
+            end += 1
+        if end >= len(ts) or not cfg_requires_test(
+                [v for v, _ in ts[i + shift + 4:end - 1]]):
+            i = start + 1
+            continue
+        if inner:
+            return ''.join('\n' if c == '\n' else ' ' for c in source)
+        # Skip the attributed item, mirroring code_tokens: up to its '{'
+        # (then the balanced block) or its ';'.
+        j = end + 1
+        while j < len(ts) and ts[j][0] not in ('{', ';'):
+            j += 1
+        if j < len(ts) and ts[j][0] == '{':
+            depth = 1
+            j += 1
+            while j < len(ts) and depth:
+                depth += (ts[j][0] == '{') - (ts[j][0] == '}')
+                j += 1
+            stop = ts[j - 1][1] + 1
+        elif j < len(ts):
+            stop = ts[j][1] + 1
+            j += 1
+        else:
+            stop = len(source)
+        spans.append((ts[start][1], stop))
+        i = j
+    if not spans:
+        return source
+    chars = list(source)
+    for first, last in spans:
+        for k in range(first, last):
+            if chars[k] != '\n':
+                chars[k] = ' '
+    return ''.join(chars)
+
+
 def repository_violations(root=ROOT):
     sources = {}
     for crate in ('horizon-mod-api', 'horizon-mod-vocab'):
@@ -286,7 +351,7 @@ def repository_violations(root=ROOT):
         source = path.read_text(encoding="utf-8")
         # Only production string literals, never Rust generator implementation
         # types or cfg(test) fixture programs, are emitted API templates.
-        production = source.split('#[cfg(test)]', 1)[0]
+        production = production_source(source)
         for source_line, line, name in template_violations(production):
             result.append(f'{path.relative_to(root)}:{source_line}: template line {line}: {name}')
     return result

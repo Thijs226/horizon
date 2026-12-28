@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from tools.check_mod_api_wire import (
-    API_TEMPLATE_FILES, violations, template_violations,
+    API_TEMPLATE_FILES, violations, template_violations, production_source,
     repository_violations, runtime_reexport_names, decode_literal,
 )
 
@@ -82,6 +82,29 @@ class WireGuardFixtures(unittest.TestCase):
             self.assertEqual(repository_violations(root), [])
             api.write_text('pub use horizon_mod_runtime::attachments::*;')
             self.assertTrue(any('wildcard' in f for f in repository_violations(root)))
+
+    def test_cfg_test_substring_in_comment_or_string_does_not_truncate_templates(self):
+        source = '''// #[cfg(test)]
+const A: &str = "pub struct Sneaky;";
+const B: &str = "#[cfg(test)]";
+const C: &str = "pub struct AlsoSneaky;";
+#[cfg(test)]
+mod tests { const D: &str = "pub struct TestFixture;"; }
+#[cfg(test)]
+mod fixture_decl;
+const E: &str = "pub struct AfterTestMods;";
+'''
+        names = [name for _, _, name in template_violations(production_source(source))]
+        self.assertEqual(names, ['Sneaky', 'AlsoSneaky', 'AfterTestMods'])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for relative in API_TEMPLATE_FILES:
+                template = root / 'crates/horizon-mod-api-gen/src' / relative
+                template.parent.mkdir(parents=True, exist_ok=True)
+                template.write_text(source if relative == 'lib.rs' else '')
+            failures = repository_violations(root)
+            self.assertEqual([f.rsplit(' ', 1)[-1] for f in failures],
+                             ['Sneaky', 'AlsoSneaky', 'AfterTestMods'])
 
     def test_missing_declarations_include_aliases_and_generics(self):
         source = 'pub struct A<T>(T); pub enum B { A } pub type C<T> = Vec<T>;'
