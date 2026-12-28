@@ -523,6 +523,9 @@ class PortLedgerMapRustCheckTests(unittest.TestCase):
                 #[cfg(any(false, all(test, unix)))] pub fn compound_nested() {}
                 mod compound_hidden { #![cfg(all(test, unix))] use super::*; fn compound_helper_only() {} }
                 impl Widget { #[cfg(all(test, unix))] fn compound_method(&self) {} }
+                #[cfg(test,)] pub fn trailing_comma() {}
+                #[cfg(any(),)] mod trailing_empty { fn trailing_hidden() {} }
+                mod trailing_inner { #![cfg(test,)] use super::*; fn trailing_helper() {} }
                 #[cfg(any(test, unix))] pub fn kept_any() {}
                 #[cfg(not(test))] pub fn kept_not() {}
                 #[cfg(all(not(test), unix))] pub fn kept_all_not() {}
@@ -538,7 +541,7 @@ class PortLedgerMapRustCheckTests(unittest.TestCase):
             tsv.parent.mkdir(parents=True)
             names = ["single", "hidden", "generated", "nested", "unit", "helper", "helper_only",
                      "compound_test", "compound_false", "compound_nested", "compound_helper_only",
-                     "compound_method"]
+                     "compound_method", "trailing_comma", "trailing_hidden", "trailing_helper"]
             kept = ["real", "kept_any", "kept_not", "kept_all_not", "kept_not_any", "kept_features",
                     "kept_inner"]
             tsv.write_text("".join(f"Foo.{name}\tport\tcrates/demo/src/lib.rs::{name}\n" for name in names + kept)

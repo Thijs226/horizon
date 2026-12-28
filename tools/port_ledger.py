@@ -3140,6 +3140,8 @@ def _cfg_never_in_production(text):
 
     try:
         root = parse()
+        if index < len(tokens) and tokens[index] == ",":
+            index += 1  # a trailing comma is valid: #[cfg(test,)], #[cfg(any(),)]
         if index != len(tokens):
             return False
     except (ValueError, RecursionError):
