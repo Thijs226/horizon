@@ -12,6 +12,7 @@ jobs:
     # One of our small runners (horizon-light), out of GitHub's pool: no checkout, no code of the pull request
     # (docs/ci-runners.md). SELF_HOSTED_CI=off: GitHub's runners.
     runs-on: ${{ vars.SELF_HOSTED_CI != 'off' && fromJSON('["self-hosted", "linux", "horizon-light"]') || 'blacksmith-2vcpu-ubuntu-2404' }}
+    timeout-minutes: 10
     steps:
       - name: Cancel the pull request's unfinished runs
         env:
@@ -19,13 +20,32 @@ jobs:
           REPO: ${{ github.repository }}
           BRANCH: ${{ github.event.pull_request.head.ref }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CLOSED_AT: ${{ github.event.pull_request.closed_at }}
         run: |
-          # Every head the pull request had, not only its last: a run-parity label added on an older head left that
-          # run queued after the merge (#3104, 2026-10-29). Its branch in its own repository names its runs (another
-          # fork can have a branch of the same name).
+          # Cancel only runs belonging to this closed pull request and created at or before its close, so a
+          # replacement pull request opened from the same fork branch after the close is never touched (the same
+          # filter stale-prs.yml applies to the pull requests it closes). Its branch in its own repository names
+          # its runs (another fork can have a branch of the same name).
+          # The filter runs in real jq (installed on the runners, tools/ci/checks-runners.sh), not `gh --jq`:
+          # gh's --jq takes only the program, so the --arg bindings stale-prs.yml passes it do not parse.
           for status in queued in_progress waiting pending requested; do
-            gh api -X GET "repos/$REPO/actions/runs" -f branch="$BRANCH" -f event=pull_request -f status="$status" \
-              -f per_page=100 --jq ".workflow_runs[] | select(.head_repository.full_name == \"$HEAD_REPO\") | .id"
+            gh api --paginate -X GET "repos/$REPO/actions/runs" -f branch="$BRANCH" -f event=pull_request -f status="$status" \
+              -f per_page=100 \
+              | jq -r --arg repo "$HEAD_REPO" --arg sha "$HEAD_SHA" --arg closed "$CLOSED_AT" --argjson num "$PR_NUMBER" '
+                .workflow_runs[]
+                | select(.head_repository.full_name == $repo)
+                | select(.created_at <= $closed)
+                | select(
+                    if (.pull_requests | length) > 0 then
+                      any(.pull_requests[]; .number == $num)
+                    else
+                      .head_sha == $sha
+                    end
+                  )
+                | .id
+              '
           done | sort -u | while read -r id; do
             gh run cancel -R "$REPO" "$id" || true
           done
