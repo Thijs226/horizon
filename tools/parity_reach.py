@@ -31,6 +31,11 @@ from pathlib import Path
 import re
 import subprocess
 
+# The version of what parse() makes of a file's bytes, part of every reach-cache key: bump it whenever a change
+# here (or to the rust_code blanking parity.py passes in) would parse the same bytes differently, or entries an
+# older parser wrote would be trusted forever. Entries from before versioning, and from other versions, simply
+# never match a key: a miss, re-parsed and replaced in the saved cache.
+PARSE_VERSION = 1
 IDENT = r"[A-Za-z_]\w*"
 WORD = re.compile(rf"\b({IDENT})\b")
 MOD_DECLARATION = re.compile(rf"\bmod\s+({IDENT})\s*;")
@@ -225,8 +230,8 @@ class SourceGraph:
     """The workspace's Rust sources, parsed once: what each file names, defines and declares."""
 
     def __init__(self, root, rust_code, cache=None):
-        """cache: a dict of earlier parses by content digest, which the graph reuses and adds to (parity.py keeps it
-        in .local/parity-runner/reach-cache.json)."""
+        """cache: a dict of earlier parses by versioned content digest (PARSE_VERSION), which the graph reuses and
+        adds to (parity.py keeps it in .local/parity-runner/reach-cache.json)."""
         self.root = Path(root)
         self.rust_code = rust_code
         self.cache = {} if cache is None else cache
@@ -365,7 +370,7 @@ class SourceGraph:
         except OSError:
             self.files[path] = None
             return None
-        digest = hashlib.sha256(data).hexdigest()
+        digest = f"v{PARSE_VERSION}:{hashlib.sha256(data).hexdigest()}"
         self.used.add(digest)
         if digest in self.cache:
             self.files[path] = parsed = self.cache[digest]
@@ -788,20 +793,52 @@ DECLARATION_LINE = re.compile(rf"\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+({IDENT})\s*;
 
 
 def declarations(text, names, keep_rest):
-    """A Rust file's `mod` declarations of names, each with the attribute lines just above it; with keep_rest, the
-    whole text except the declarations of other modules instead."""
-    lines, found, attributes = text.splitlines(), [], []
-    for line in lines:
-        if line.strip().startswith("#[") and not line.strip().startswith("#!["):
-            attributes.append(line.strip())
+    """A Rust file's `mod` declarations of names, each with the attributes above it; with keep_rest, the whole
+    text except the declarations of other modules instead. An attribute may span lines, and comments or blank
+    lines may sit between it and its declaration: either way it still belongs to that declaration, so adding or
+    dropping it counts. (Comments and blank lines are the rest of the text, kept with keep_rest even above another
+    module's declaration; above a named one they are kept only with keep_rest, as before.)"""
+    found, pending = [], []  # (is_attribute, line) waiting for the declaration or item they belong to
+    attribute_depth = comment_depth = 0  # inside a multiline attribute, or a block comment between attributes
+    for line in text.splitlines():
+        stripped = line.strip()
+        if attribute_depth:
+            pending.append((True, stripped))
+            attribute_depth += _bracket_delta(stripped)
+            continue
+        if comment_depth:
+            pending.append((False, line))
+            comment_depth += stripped.count("/*") - stripped.count("*/")
+            continue
+        if stripped.startswith("#["):
+            pending.append((True, stripped))
+            attribute_depth = _bracket_delta(stripped)
+            continue
+        if not stripped or stripped.startswith("//"):
+            pending.append((False, line))
+            continue
+        if stripped.startswith("/*"):
+            pending.append((False, line))
+            comment_depth = stripped.count("/*") - stripped.count("*/")
             continue
         match = DECLARATION_LINE.match(line)
         if match and match.group(1) in names:
-            found += attributes + [line.strip()]
+            found += [pending_line for is_attribute, pending_line in pending if keep_rest or is_attribute]
+            found.append(stripped)
         elif keep_rest and not match:
-            found += attributes + [line]
-        attributes = []
-    return "\n".join(found + attributes)
+            found += [pending_line for _, pending_line in pending] + [line]
+        elif keep_rest:  # another module's declaration goes, with its attributes; comments above it stay
+            found += [pending_line for is_attribute, pending_line in pending if not is_attribute]
+        pending = []
+    found += [pending_line for is_attribute, pending_line in pending if keep_rest or is_attribute]
+    return "\n".join(found)
+
+
+def _bracket_delta(line):
+    """How much a line of an attribute opens `[` over closing it, string literals aside (a `]` in one closes
+    nothing)."""
+    without_strings = re.sub(r'r#*"(?:[^"]|"(?!#))*"#*|"(?:\\.|[^"\\])*"', '""', line)
+    return without_strings.count("[") - without_strings.count("]")
 
 
 def declarations_changed(root, path, children, base, whole):

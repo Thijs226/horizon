@@ -92,6 +92,34 @@ class ReachTests(unittest.TestCase):
         self.assertNotEqual(parity_reach.declarations(text + "pub fn f() {}\n", {"used"}, True),
                             parity_reach.declarations(text, {"used"}, True))
 
+    def test_an_attribute_spanning_lines_or_separated_from_its_module_still_counts(self):
+        # Dropping such an attribute changes the declaration, in both views: it is not lost on the way to `mod`.
+        for text in ("#[cfg(\n    test)]\nmod used;\n", "#[cfg(test)]\n// a note\nmod used;\n",
+                     "#[cfg(test)]\n\nmod used;\n", "#[cfg(test)]\n/* a note\n   spanning lines */\nmod used;\n"):
+            with self.subTest(text=text):
+                self.assertIn("#[cfg(", parity_reach.declarations(text, {"used"}, False))
+                self.assertNotEqual(parity_reach.declarations(text, {"used"}, False),
+                                    parity_reach.declarations("mod used;\n", {"used"}, False))
+                self.assertNotEqual(parity_reach.declarations(text, {"used"}, True),
+                                    parity_reach.declarations("mod used;\n", {"used"}, True))
+        # Another module's multiline attribute still goes with its declaration, and a comment above it stays.
+        text = "// a note\n#[cfg(\n    test)]\nmod other;\npub fn f() {}\n"
+        self.assertEqual(parity_reach.declarations(text, {"used"}, True), "// a note\npub fn f() {}")
+
+    def test_a_parse_from_an_older_parser_is_not_reused(self):
+        # Entries keyed by content alone, as before PARSE_VERSION, miss: the file is parsed again. What the
+        # current parser saves is keyed by its version and reused.
+        import hashlib
+        text = (self.root / "crates/a/src/lib.rs").read_text()
+        stale = {"declarations": [], "items": [], "glob": False, "file_names": []}
+        graph = parity_reach.SourceGraph(self.root, parity.rust_code,
+                                         {hashlib.sha256(text.encode()).hexdigest(): stale})
+        self.assertIn(["used", [], None, False], graph.parse("crates/a/src/lib.rs")["declarations"])
+        saved = graph.saved_cache()
+        self.assertTrue(saved and all(key.startswith(f"v{parity_reach.PARSE_VERSION}:") for key in saved))
+        again = parity_reach.SourceGraph(self.root, parity.rust_code, saved)
+        self.assertIn(["used", [], None, False], again.parse("crates/a/src/lib.rs")["declarations"])
+
     def test_a_new_file_counts_once_it_is_reached(self):
         (self.root / "crates/a/src/lib.rs").write_text("pub mod used;\nmod extra;\n")
         workspace(self.root, {"crates/a/src/extra.rs": "impl crate::used::Thing { pub fn method(&self) -> u32 { 5 } }\n"})

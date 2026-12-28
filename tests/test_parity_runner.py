@@ -1921,7 +1921,7 @@ class OracleReuseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(parity_shim, "CACHE", Path(temp) / "cache"):
             path = parity_shim.CACHE / "hashes.sqlite"
             hashes = parity_shim.Hashes()
-            hashes.db.execute("insert into hashes values ('marker', 0, 0, 'x')")
+            hashes.db.execute("insert into hashes (path, size, mtime, sha) values ('marker', 0, 0, 'x')")
             hashes.db.commit()
             hashes.close()
             for failing in (Failing, FailingStore, Busy):
@@ -1946,6 +1946,41 @@ class OracleReuseTests(unittest.TestCase):
             self.assertEqual(hashes.file(parity_shim.__file__), expected)
             self.assertEqual(path.read_bytes(), garbage)
 
+    def test_a_hash_is_reused_only_for_the_same_file_unchanged(self):
+        # A same-size rewrite that puts mtime back, and a replacement file with the same size and mtime, are not
+        # the file the recorded hash was taken from: neither may be answered with it.
+        from tools import parity_shim
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(parity_shim, "CACHE", Path(temp) / "cache"):
+            path = Path(temp) / "input.bin"
+            path.write_bytes(b"AAAA")
+            hashes = parity_shim.Hashes()
+            self.assertEqual(hashes.file(str(path)), hashlib.sha256(b"AAAA").hexdigest())
+            stamp = path.stat()
+            path.write_bytes(b"BBBB")
+            os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            self.assertEqual(hashes.file(str(path)), hashlib.sha256(b"BBBB").hexdigest())
+            replacement = Path(temp) / "replacement.bin"
+            replacement.write_bytes(b"CCCC")
+            os.utime(replacement, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            os.replace(replacement, path)
+            self.assertEqual(hashes.file(str(path)), hashlib.sha256(b"CCCC").hexdigest())
+            hashes.close()
+            # A database from before the identity columns: its rows hold none, so one matching on size and mtime
+            # alone is a miss, and the columns are added in place rather than the database being remade.
+            import sqlite3
+            cache = Path(temp) / "old-cache"
+            cache.mkdir()
+            db = sqlite3.connect(cache / "hashes.sqlite")
+            db.execute("pragma journal_mode=wal")
+            db.execute("create table hashes (path text primary key, size int, mtime int, sha text)")
+            db.execute("insert into hashes values (?, ?, ?, 'stale')", (str(path), 4, stamp.st_mtime_ns))
+            db.commit()
+            db.close()
+            with mock.patch.object(parity_shim, "CACHE", cache):
+                hashes = parity_shim.Hashes()
+                self.assertEqual(hashes.file(str(path)), hashlib.sha256(b"CCCC").hexdigest())
+                hashes.close()
+
     def test_a_damaged_hash_database_is_removed_before_the_shims_start_only_by_a_run_owning_the_cache(self):
         import sqlite3
         from tools import parity_shim
@@ -1955,7 +1990,7 @@ class OracleReuseTests(unittest.TestCase):
             parity.check_oracle_hashes(cache, repair=True)  # none yet: nothing to do
             self.assertFalse(path.exists())
             hashes = parity_shim.Hashes()
-            hashes.db.execute("insert into hashes values ('marker', 0, 0, 'x')")
+            hashes.db.execute("insert into hashes (path, size, mtime, sha) values ('marker', 0, 0, 'x')")
             hashes.db.commit()
             hashes.close()
             # A sound one is kept.
@@ -1989,7 +2024,8 @@ class OracleReuseTests(unittest.TestCase):
             # One with a damaged page: a page of the table overwritten.
             db = sqlite3.connect(path)
             db.execute("pragma journal_mode=delete")
-            db.executemany("insert into hashes values (?, 0, 0, 'x')", ((f"p{i:06d}",) for i in range(5000)))
+            db.executemany("insert into hashes (path, size, mtime, sha) values (?, 0, 0, 'x')",
+                           ((f"p{i:06d}",) for i in range(5000)))
             db.commit()
             db.close()
             data = bytearray(path.read_bytes())
