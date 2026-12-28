@@ -851,15 +851,28 @@ def typed(value, kinds):
 def merge_results(directory, base, revision, steps):
     """Fill the steps from the parts' result files; returns the slowest part's seconds. A check that should have run
     fails unless a part ran that very check on this clean commit, against this base: a part that crashed, never started
-    or checked something else must not read as passed."""
-    results, changed, slowest = {}, set(), 0
+    or checked something else must not read as passed. A file counts only as its own part's: named <part>.json, in
+    the results directory or that part's self-check-<part> artifact directory, claiming no other part's checks, and
+    the only file for its part — anything else could let one part's run overwrite another's verdict."""
+    results, changed, duplicates, seen, seconds = {}, set(), set(), {}, {}
     for path in sorted(directory.rglob("*.json")):
         try:
             found = json.loads(path.read_text(encoding="utf-8"))
             if (found["commit"], found["base"], found["clean"]) != (revision[0], base, True) or revision[1]:
                 continue
+            part = typed(found["part"], (str,))
+            if part not in PARTS or path.name != f"{part}.json" or \
+                    path.parent not in (directory, directory / f"self-check-{part}"):
+                raise ValueError(f"{part!r} results belong in {part}.json or self-check-{part}/{part}.json")
+            if part in seen:  # two verdicts for one part's checks: neither counts, whichever sorted first
+                duplicates.add(part)
+                seconds.pop(part, None)
+                for name in PARTS[part]:
+                    results.pop(name, None)
+                raise ValueError(f"duplicate {part} results in {seen[part]} and {path}; neither counts")
+            seen[part] = path
             if found["changed_during_run"]:
-                changed.add(found["part"])
+                changed.add(part)
                 continue
             # Checked whole before anything counts: a damaged file adds nothing.
             machine = {name: typed(found["machine"][name], (bool,)) for name in ("gpu_tests_skipped", "prepared_data")}
@@ -867,7 +880,9 @@ def merge_results(directory, base, revision, steps):
                             for name, result in found["steps"].items()}
             for line in (line for result in part_results.values() for line in result["timings"]):
                 typed(line, (str,))
-            slowest = max(slowest, found["seconds"])
+            if foreign := sorted(part_results.keys() - PARTS[part]):
+                raise ValueError(f"the {part} part does not run {', '.join(foreign)}")
+            seconds[part] = typed(found["seconds"], (int, float))
             results.update(part_results)
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
             print(f"pr_ready: {path} is no part's result: {error!r}", file=sys.stderr)
@@ -891,9 +906,10 @@ def merge_results(directory, base, revision, steps):
         else:
             step.status = "fail"
             step.machine = {"gpu_tests_skipped": False, "prepared_data": True}  # ran nowhere: the failure says it all
-            step.detail = (f"the checkout changed while the {part} part ran" if part in changed else
+            step.detail = (f"duplicate results from the {part} part; neither counts" if part in duplicates else
+                           f"the checkout changed while the {part} part ran" if part in changed else
                            f"no result from the {part} part for this commit, base and selection")
-    return slowest
+    return max(seconds.values(), default=0)
 
 
 def plan(args, base, changed, crates_of, libraries, dependencies, review_base=None):

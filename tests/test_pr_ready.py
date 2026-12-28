@@ -522,6 +522,58 @@ class PrReadyTests(unittest.TestCase):
                 due, steps = self.merged(Path(folder), changed, **merging)
                 self.assertEqual({name for name, step in steps.items() if step.status == "fail"}, due)
 
+    def test_merging_reads_the_self_check_artifact_layout(self):
+        # self-check.yml downloads each part's artifact into its own self-check-<part> directory.
+        changed = {"crates/horizon-client/src/game.rs"}
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            self.saved_parts(folder, changed)
+            for part in pr_ready.PARTS:
+                (folder / f"self-check-{part}").mkdir()
+                (folder / f"{part}.json").rename(folder / f"self-check-{part}" / f"{part}.json")
+            due, steps = self.merged(folder, changed)
+        self.assertEqual({name for name in due if steps[name].status != "pass"}, set())
+
+    def test_merging_ignores_a_result_written_by_the_wrong_part(self):
+        changed = {"crates/horizon-client/src/game.rs"}
+        for forged in ("artifact", "foreign step", "stray file"):
+            with self.subTest(forged=forged), tempfile.TemporaryDirectory() as folder:
+                folder = Path(folder)
+                self.saved_parts(folder, changed)
+                clippy = json.loads((folder / "clippy.json").read_text(encoding="utf-8"))
+                clippy["steps"]["clippy"].update(status="fail", detail="lint error")
+                (folder / "clippy.json").write_text(json.dumps(clippy), encoding="utf-8")
+                passing = {**clippy, "steps": {"clippy": {**clippy["steps"]["clippy"], "status": "pass"}}}
+                if forged == "artifact":  # the python part's artifact carrying a clippy verdict
+                    (folder / "self-check-python").mkdir()
+                    (folder / "self-check-python" / "clippy.json").write_text(json.dumps(passing), encoding="utf-8")
+                elif forged == "foreign step":  # the python part claiming a check it does not run
+                    python = json.loads((folder / "python.json").read_text(encoding="utf-8"))
+                    python["steps"].update(passing["steps"])
+                    (folder / "python.json").write_text(json.dumps(python), encoding="utf-8")
+                else:
+                    (folder / "zzz.json").write_text(json.dumps({**passing, "part": "python"}), encoding="utf-8")
+                _, steps = self.merged(folder, changed)
+                self.assertEqual((steps["clippy"].status, steps["clippy"].detail), ("fail", "lint error"))
+                self.assertEqual(steps["client unit tests"].status, "pass")
+
+    def test_merging_counts_neither_of_two_results_for_one_part(self):
+        changed = {"crates/horizon-client/src/game.rs"}
+        for flat_status in ("pass", "fail"):
+            with self.subTest(flat_status=flat_status), tempfile.TemporaryDirectory() as folder:
+                folder = Path(folder)
+                self.saved_parts(folder, changed)
+                clippy = json.loads((folder / "clippy.json").read_text(encoding="utf-8"))
+                clippy["steps"]["clippy"]["status"] = flat_status
+                (folder / "clippy.json").write_text(json.dumps(clippy), encoding="utf-8")
+                clippy["steps"]["clippy"]["status"] = "fail" if flat_status == "pass" else "pass"
+                (folder / "self-check-clippy").mkdir()
+                (folder / "self-check-clippy" / "clippy.json").write_text(json.dumps(clippy), encoding="utf-8")
+                _, steps = self.merged(folder, changed)
+                self.assertEqual(steps["clippy"].status, "fail")
+                self.assertIn("duplicate results from the clippy part", steps["clippy"].detail)
+                self.assertEqual(steps["Python tests"].status, "pass")
+
     def test_merging_keeps_a_parity_run_that_this_machine_can_only_list(self):
         changed = {"crates/horizon-client/src/game.rs"}
         for status in ("pass", "fail"):
