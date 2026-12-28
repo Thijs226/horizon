@@ -118,12 +118,27 @@ fn parent_dir(path: &Path) -> &Path {
 /// cannot keep them is not replaced, and the error says so. A failed
 /// publication removes the temporary.
 pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_inner(path, bytes, true, false)
+}
+
+/// [`write`] for a file holding secrets (`server.properties`): a file that does not exist yet
+/// is its owner's only, never the default mode, and a link at `path` is replaced itself rather
+/// than written through, so a planted link cannot redirect the secrets elsewhere. An existing
+/// file keeps its permissions and, on Unix, its owner and group, as in [`write`].
+pub fn write_private_preserving(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_inner(path, bytes, false, true)
+}
+
+fn write_inner(path: &Path, bytes: &[u8], follow_link: bool, private_new: bool) -> io::Result<()> {
     use std::io::Write;
     // Through a link to the file it names, so the link is not replaced by a plain file. A link to
-    // nothing is replaced itself.
+    // nothing is replaced itself, as is any link when `follow_link` is off: what it names is
+    // neither written nor taken as the file being replaced, so its permissions and owner are
+    // not inherited either.
     let resolved;
+    let mut link_replaced = false;
     let path = match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => match fs::canonicalize(path) {
+        Ok(meta) if meta.file_type().is_symlink() && follow_link => match fs::canonicalize(path) {
             Ok(target) => {
                 resolved = target;
                 resolved.as_path()
@@ -131,17 +146,26 @@ pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => path,
             Err(error) => return Err(error),
         },
+        Ok(meta) if meta.file_type().is_symlink() => {
+            link_replaced = true;
+            path
+        }
         _ => path,
     };
     // A missing file is a new one; failing to look at one is an error, not a new file.
-    let old = match fs::metadata(path) {
-        Ok(meta) => Some(meta),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
+    let old = if link_replaced {
+        None
+    } else {
+        match fs::metadata(path) {
+            Ok(meta) => Some(meta),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        }
     };
     // With a file to keep the permissions of, the temporary one is owner-only until it has them, so it
-    // is never more readable than what it replaces. A new file gets the default mode.
-    let (temporary, mut file) = create_sibling(path, NEW, old.is_some())?;
+    // is never more readable than what it replaces. A new file gets the default mode, or is
+    // owner-only when it holds secrets.
+    let (temporary, mut file) = create_sibling(path, NEW, private_new || old.is_some())?;
     let written = (|| {
         file.write_all(bytes)?;
         if let Some(old) = &old {
@@ -585,6 +609,35 @@ mod tests {
             .is_symlink();
         assert!(is_link);
         assert_eq!(std::fs::read_to_string(&real).unwrap(), "through");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A secrets file made through `write_private_preserving` is owner-only when new, and a
+    /// link planted at its path is replaced itself: what it names is neither written nor
+    /// lends the new file its (wider) permissions.
+    #[cfg(unix)]
+    #[test]
+    fn a_private_file_replaces_a_planted_link_instead_of_writing_through_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::durable::scratch_dir("private-durable-link");
+        let elsewhere = dir.join("elsewhere.txt");
+        std::fs::write(&elsewhere, "untouched").unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let path = dir.join("server.properties");
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        write_private_preserving(&path, b"secret").unwrap();
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "untouched");
+        assert!(
+            !std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "secret");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
