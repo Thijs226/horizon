@@ -111,11 +111,13 @@ Which settings each page shows, their descriptions and costs are in `crates/hori
 
 **3D Skin Layers** (Options → Skin Customization, `threeDSkinLayers` in `horizon-extras.txt`, off by
 default) draws the outer skin layer as its own geometry instead of one box inflated by 0.25 px:
-every texel the skin paints becomes a slab one texel deep, with its sides filled in where the next
+every texel the skin paints becomes a slab, with its sides filled in where the next
 texel is transparent. Hats, hoods, hair, jackets, sleeves and cuffs then have a silhouette of their
 own, and the gaps between painted texels stay open instead of showing a coloured film over the
 body. The model is built once per skin (and slim/wide) from the 64×64 image the game already
-decodes and is cached with it, so the option costs nothing while it is off.
+decodes and is cached with it, so the option costs nothing while it is off. The slab depth is
+configurable beside the toggle (`threeDSkinLayersDepth`: 0.5, 1.0, 1.5 or 2.0 model units,
+default 1.0 — one texel).
 
 ## Leaf culling
 

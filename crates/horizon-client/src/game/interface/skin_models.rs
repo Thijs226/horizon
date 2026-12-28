@@ -1,5 +1,5 @@
 //! The cache behind the `threeDSkinLayers` option: one extruded model per
-//! (skin, slim) pair, capped and evicting the least recently used entry.
+//! (skin, slim, depth) triple, capped and evicting the least recently used entry.
 //!
 //! A wholesale clear would rebuild every skin on screen at once when a busy
 //! server pushed the list over the cap, so an insert drops exactly one entry
@@ -10,17 +10,17 @@ use std::sync::Arc;
 
 use horizon_client::mobs::Part;
 
-/// One entry per (skin, slim).
+/// One entry per (skin, slim, depth bits).
 #[derive(Default)]
 pub(super) struct SkinModels {
-    entries: HashMap<(String, bool), (u64, Arc<Part>)>,
+    entries: HashMap<(String, bool, u32), (u64, Arc<Part>)>,
     clock: u64,
 }
 
 impl SkinModels {
     const CAP: usize = 512;
 
-    pub(super) fn get(&mut self, key: &(String, bool)) -> Option<Arc<Part>> {
+    pub(super) fn get(&mut self, key: &(String, bool, u32)) -> Option<Arc<Part>> {
         self.clock += 1;
         let clock = self.clock;
         let (stamp, model) = self.entries.get_mut(key)?;
@@ -28,7 +28,7 @@ impl SkinModels {
         Some(model.clone())
     }
 
-    pub(super) fn insert(&mut self, key: (String, bool), model: Arc<Part>) {
+    pub(super) fn insert(&mut self, key: (String, bool, u32), model: Arc<Part>) {
         self.clock += 1;
         if self.entries.len() >= Self::CAP
             && let Some(oldest) = self
@@ -67,14 +67,14 @@ mod tests {
     fn the_cap_evicts_the_least_recently_used_skin() {
         let mut models = SkinModels::default();
         for i in 0..SkinModels::CAP {
-            models.insert((format!("skin{i}"), false), part());
+            models.insert((format!("skin{i}"), false, 1.0f32.to_bits()), part());
         }
         // Touch the first one so the second becomes the oldest.
-        assert!(models.get(&("skin0".to_owned(), false)).is_some());
-        models.insert(("new".to_owned(), false), part());
+        assert!(models.get(&("skin0".to_owned(), false, 1.0f32.to_bits())).is_some());
+        models.insert(("new".to_owned(), false, 1.0f32.to_bits()), part());
         assert_eq!(models.len(), SkinModels::CAP);
-        assert!(models.get(&("skin1".to_owned(), false)).is_none());
-        assert!(models.get(&("skin0".to_owned(), false)).is_some());
-        assert!(models.get(&("new".to_owned(), false)).is_some());
+        assert!(models.get(&("skin1".to_owned(), false, 1.0f32.to_bits())).is_none());
+        assert!(models.get(&("skin0".to_owned(), false, 1.0f32.to_bits())).is_some());
+        assert!(models.get(&("new".to_owned(), false, 1.0f32.to_bits())).is_some());
     }
 }

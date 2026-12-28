@@ -377,6 +377,7 @@ impl Opt {
                 "options.modelPart.hat",
             ][i],
             Opt::SkinLayers3d => "horizon.options.three_d_skin_layers",
+            Opt::SkinLayers3dDepth => "horizon.options.three_d_skin_layers_depth",
             Opt::MacosShiftHotbarScrollFix => "horizon.options.macos_shift_hotbar_scroll_fix",
             Opt::MainHand => "options.mainHand",
             Opt::AllowServerListing => "options.allowServerListing",
@@ -917,6 +918,9 @@ impl Opt {
             } else {
                 "options.off"
             }),
+            Opt::SkinLayers3dDepth => {
+                Text::literal(format!("{:.1}", s.extras.three_d_skin_layers_depth))
+            }
             Opt::MacosShiftHotbarScrollFix => on_off(s.extras.macos_shift_hotbar_scroll_fix),
             Opt::ToggleAttack => tr(if s.toggle_attack {
                 "options.key.toggle"
@@ -1251,6 +1255,15 @@ impl Opt {
             Opt::ToggleCrouch => s.toggle_crouch = !s.toggle_crouch,
             Opt::ToggleSprint => s.toggle_sprint = !s.toggle_sprint,
             Opt::SkinLayers3d => s.extras.three_d_skin_layers = !s.extras.three_d_skin_layers,
+            Opt::SkinLayers3dDepth => {
+                let depths = crate::extras::SKIN_LAYERS_DEPTHS;
+                let i = depths
+                    .iter()
+                    .position(|d| *d == s.extras.three_d_skin_layers_depth)
+                    .unwrap_or(1);
+                s.extras.three_d_skin_layers_depth =
+                    depths[usize::from(next(i as u8, depths.len() as u8))];
+            }
             Opt::MacosShiftHotbarScrollFix => {
                 s.extras.macos_shift_hotbar_scroll_fix = !s.extras.macos_shift_hotbar_scroll_fix
             }
@@ -3278,6 +3291,7 @@ impl OptionsUi {
                 let mut opts: Vec<Opt> = (0..MODEL_PART_KEYS.len()).map(Opt::ModelPart).collect();
                 // Horizon's own: the outer layer as real pixels, not one box.
                 opts.push(Opt::SkinLayers3d);
+                opts.push(Opt::SkinLayers3dDepth);
                 opts.push(Opt::MainHand);
                 pairs(&opts)
             }

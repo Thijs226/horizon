@@ -11,6 +11,10 @@ pub const FILE: &str = "horizon-extras.txt";
 pub const SHADER_PACK_KEY: &str = "horizon.shader_pack";
 /// The 3D skin layers line, here and in the `options.txt` that held it first.
 const SKIN_LAYERS_KEY: &str = "threeDSkinLayers";
+const SKIN_LAYERS_DEPTH_KEY: &str = "threeDSkinLayersDepth";
+/// The 3D skin layers extrusion depths on offer, in model units
+/// (1 = one skin texel, the depth the feature shipped with).
+pub const SKIN_LAYERS_DEPTHS: [f32; 4] = [0.5, 1.0, 1.5, 2.0];
 /// The emote wheel's key, here and in the `key_key.emote` line #10092 wrote to `options.txt`.
 const EMOTE_KEY: &str = "emoteKey";
 /// The fullbright toggle's key (`key.fullbright`), which vanilla has no line for at all.
@@ -240,6 +244,9 @@ pub struct Extras {
     /// painted texel of a player's outer layer drawn as a slab
     /// (`horizon_client::mobs::skin_layers`).
     pub three_d_skin_layers: bool,
+    /// How far each 3D skin layer texel is extruded, in model units
+    /// (`threeDSkinLayersDepth`, one of `SKIN_LAYERS_DEPTHS`).
+    pub three_d_skin_layers_depth: f32,
     /// Fix reversed hotbar scrolling with Shift held on macOS (MC-266429,
     /// `macosShiftHotbarScrollFix`, Options, Controls): macOS turns a Shift
     /// wheel scroll horizontal and vanilla negates that axis, so the hotbar
@@ -299,6 +306,7 @@ impl Default for Extras {
             music_off: Vec::new(),
             music_page: false,
             three_d_skin_layers: false,
+            three_d_skin_layers_depth: 1.0,
             macos_shift_hotbar_scroll_fix: false,
             pvp: Default::default(),
         }
@@ -491,6 +499,15 @@ impl Extras {
                 }
                 "musicPage" => e.music_page = flag(e.music_page),
                 SKIN_LAYERS_KEY => e.three_d_skin_layers = flag(e.three_d_skin_layers),
+                SKIN_LAYERS_DEPTH_KEY => {
+                    if let Some(depth) = value
+                        .parse::<f32>()
+                        .ok()
+                        .and_then(|v| SKIN_LAYERS_DEPTHS.iter().find(|d| **d == v))
+                    {
+                        e.three_d_skin_layers_depth = *depth;
+                    }
+                }
                 "macosShiftHotbarScrollFix" => {
                     e.macos_shift_hotbar_scroll_fix = flag(e.macos_shift_hotbar_scroll_fix)
                 }
@@ -560,6 +577,10 @@ impl Extras {
             bool_text(self.macos_shift_hotbar_scroll_fix),
             self.title_banner_mode.key(),
         );
+        text.push_str(&format!(
+            "{SKIN_LAYERS_DEPTH_KEY}:{}\n",
+            self.three_d_skin_layers_depth
+        ));
         text.push_str(&format!(
             "reloadAnimation:{}\n",
             bool_text(self.reload_animation)
@@ -1410,6 +1431,31 @@ mod tests {
         assert_eq!(cps.per_second(0.95), 10);
         assert_eq!(cps.per_second(1.25), 7);
         assert_eq!(cps.per_second(3.0), 0);
+    }
+
+    #[test]
+    fn skin_layers_depth_round_trips_and_rejects_other_values() {
+        for depth in SKIN_LAYERS_DEPTHS {
+            let mut e = Extras::default();
+            e.three_d_skin_layers_depth = depth;
+            assert_eq!(
+                Extras::parse(&e.serialize()).three_d_skin_layers_depth,
+                depth
+            );
+        }
+        // Only the offered depths parse; anything else keeps the default.
+        for bad in ["0", "0.75", "3", "-1", "deep", "NaN"] {
+            assert_eq!(
+                Extras::parse(&format!("threeDSkinLayersDepth:{bad}\n"))
+                    .three_d_skin_layers_depth,
+                1.0,
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            Extras::parse("threeDSkinLayersDepth:1.5\n").three_d_skin_layers_depth,
+            1.5
+        );
     }
 
     #[test]

@@ -231,7 +231,8 @@ impl Game<'_> {
         if !self.settings.extras.three_d_skin_layers {
             return None;
         }
-        let key = (skin.to_owned(), slim);
+        let depth = self.settings.extras.three_d_skin_layers_depth;
+        let key = (skin.to_owned(), slim, depth.to_bits());
         if let Some(model) = self.skin_3d.borrow_mut().get(&key) {
             return Some(model);
         }
@@ -245,7 +246,7 @@ impl Game<'_> {
             &base,
             &image,
             skin_layers::SIZE,
-            skin_layers::DEPTH,
+            depth,
         )?);
         self.skin_3d.borrow_mut().insert(key, model.clone());
         Some(model)

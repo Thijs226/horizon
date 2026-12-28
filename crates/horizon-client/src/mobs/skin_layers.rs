@@ -254,6 +254,27 @@ mod tests {
     }
 
     #[test]
+    fn the_slab_depth_follows_the_configured_depth() {
+        let model = Part {
+            name: "hat".into(),
+            pose: [0.0; 9],
+            polygons: vec![face()],
+            children: Vec::new(),
+        };
+        for (depth, expected) in [(0.5, 1.0), (1.0, 1.5), (2.0, 2.5)] {
+            let out = extrude(&model, &skin([255, 0, 0, 0]), 64, depth).expect("a hat");
+            let top = out.polygons[0].vertices;
+            for v in top {
+                assert!(
+                    (v[2] - expected).abs() < 1e-6,
+                    "depth {depth}: slab face at {}, expected {expected}",
+                    v[2]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_band_filling_a_bent_outer_layer_is_extruded_with_it() {
         let mut band = Part {
             name: super::super::LIMBS[0].filler_overlay.to_owned(),
