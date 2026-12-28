@@ -113,6 +113,30 @@ class StructKindFixtures(unittest.TestCase):
             self.assertEqual(found[name][2], False, name)
         self.assertEqual(found['E'][2], True)
 
+    def test_parenthesized_comparisons_do_not_hide_fields(self):
+        found = kinds('pub struct A { pub x: m!(1 < 2), y: u8 }\n'
+                      'pub struct B { pub x: m!(1 < 2), pub y: u8 }\n'
+                      'pub struct C { pub x: HashMap<u8, u8>, y: u8 }\n'
+                      'pub struct D { pub x: HashMap<u8, u8>, pub y: u8 }')
+        self.assertEqual(found['A'][2], False)
+        self.assertEqual(found['B'][2], True)
+        self.assertEqual(found['C'][2], False)
+        self.assertEqual(found['D'][2], True)
+
+    def test_raw_attribute_names_classify_like_ordinary_spellings(self):
+        found = kinds('#[r#non_exhaustive] pub struct A { pub x: u8 }\n'
+                      '#[r#derive(Default)] pub struct B { pub x: u8 }\n'
+                      '#[cfg_attr(all(), r#non_exhaustive)] pub struct C { pub x: u8 }\n'
+                      '#[cfg_attr(all(), r#derive(Default))] pub struct D { pub x: u8 }\n'
+                      '#[r#cfg_attr(all(), non_exhaustive)] pub struct E { pub x: u8 }\n'
+                      '#[cfg_attr(feature = "x", r#non_exhaustive)] pub struct F { pub x: u8 }')
+        self.assertEqual(found['A'][:2], [True, False])
+        self.assertEqual(found['B'][:2], [False, True])
+        self.assertEqual(found['C'][:2], [True, False])
+        self.assertEqual(found['D'][:2], [False, True])
+        self.assertEqual(found['E'][:2], [True, False])
+        self.assertEqual(found['F'], [False, False, True])
+
     def test_generic_and_lifetime_structs_are_read(self):
         found = kinds("pub struct A<'a, T: Into<u8>> where T: Clone { pub x: &'a T }")
         self.assertEqual(found['A'], [False, False, True])

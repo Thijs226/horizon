@@ -153,6 +153,25 @@ def _cfg_truth(condition):
     return None
 
 
+def _normalize_raw_idents(item):
+    """Collapse raw-identifier spellings (`r#derive`) the tokenizer split apart.
+
+    `#[r#non_exhaustive]` and `#[r#derive(Default)]` are the same attributes
+    as the ordinary spellings, including nested inside `cfg_attr(...)`, so
+    classification must not depend on the `r#` prefix.
+    """
+    out, i = [], 0
+    while i < len(item):
+        if item[i:i + 2] == ['r', '#'] and i + 2 < len(item) \
+                and re.match(r'^[A-Za-z_]\w*$', item[i + 2]):
+            out.append(item[i + 2])
+            i += 3
+        else:
+            out.append(item[i])
+            i += 1
+    return out
+
+
 def _collect_attribute(item, out):
     """Append an attribute item, expanding only unconditional `cfg_attr(...)`.
 
@@ -161,6 +180,7 @@ def _collect_attribute(item, out):
     not trivially true is dropped (the census-safe direction). Nested
     `cfg_attr` is reached only through a trivially-true outer condition.
     """
+    item = _normalize_raw_idents(item)
     if item[:2] == ['cfg_attr', '('] and item[-1:] == [')'] \
             and _skip_group(item, 1, '(', ')') == len(item):
         parts = _split_top_level(item[2:-1])
@@ -201,10 +221,12 @@ def _fields_public(body):
         elif t in pairs.values():
             if stack and pairs[stack[-1]] == t:
                 stack.pop()
-        elif t in ('<', '>') and not any(open_ in '[{' for open_ in stack):
-            # Inside [...] or {...} a `<`/`>` is a comparison or shift in an
-            # array length / const expression (`[u8; 1 << 4]`, `Foo<{1 < 2}>`),
-            # not generic nesting; the bracket itself already shields commas.
+        elif t in ('<', '>') and not stack:
+            # Inside any delimiter group a `<`/`>` is a comparison or shift in
+            # an array length / const or macro expression (`[u8; 1 << 4]`,
+            # `Foo<{1 < 2}>`, `m!(1 < 2)`), not generic nesting; the group
+            # itself already shields commas. Only top-level angles (a field
+            # type's generics, `HashMap<u8, u8>`) need tracking.
             angles = max(0, angles + (1 if t == '<' else -1))
         elif top and t == ',':
             expect_field = True
