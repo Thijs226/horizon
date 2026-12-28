@@ -1918,7 +1918,9 @@ class OracleReuseTests(unittest.TestCase):
             def execute(self, *args):
                 raise sqlite3.OperationalError("database is locked")
 
-        with tempfile.TemporaryDirectory() as temp, mock.patch.object(parity_shim, "CACHE", Path(temp) / "cache"):
+        # Past the racily-recent ctime window, so the database is asked for the shim's hash right after a checkout too.
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(parity_shim, "CACHE", Path(temp) / "cache"), \
+                mock.patch.object(time, "time_ns", return_value=time.time_ns() + 10_000_000_000):
             path = parity_shim.CACHE / "hashes.sqlite"
             hashes = parity_shim.Hashes()
             hashes.db.execute("insert into hashes (path, size, mtime, sha) values ('marker', 0, 0, 'x')")
