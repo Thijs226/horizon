@@ -181,6 +181,10 @@ def load_runs(results: Path):
                    for key, values in metric_samples.items()}
         hashes = {}
         for key, values in hash_samples.items():
+            # Joining repeated samples must not hide a missing identity.
+            if not all(value.strip() for value in values):
+                hashes[key] = ""
+                continue
             distinct = sorted(set(values))
             hashes[key] = distinct[0] if len(distinct) == 1 else "|".join(distinct)
         for field in ("maxrss_kib", "wall_s"):
@@ -222,7 +226,8 @@ def compare(results: Path, higher_better=()):
     # A win needs identity evidence from EVERY run: matching, nonempty
     # hash maps on all runs. Hashless/incomplete runs stay comparable as
     # no-signal, but can never produce a WIN or satisfy --require-win.
-    hash_complete = bool(runs) and all(r["hashes"] for r in runs) and len(hash_sigs) == 1
+    hash_complete = len(hash_sigs) == 1 and all(
+        r["hashes"] and all(r["hashes"].values()) for r in runs)
     if hash_sigs and not hash_ok:
         print("HASH MISMATCH: hash/checksum fields differ between runs:")
         for sig in sorted(hash_sigs, key=str):
