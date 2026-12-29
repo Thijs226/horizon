@@ -74,15 +74,27 @@ def _spelling(name):
     """`name` as written in a path, with or without a turbofish on any segment.
 
     A generic-argument group may follow any path segment (`Game::<T>::new`), as well as the function itself
-    (`Game::new::<T>`), so a turbofish on the type cannot hide a fixture from the guard."""
+    (`Game::new::<T>`), so a turbofish on the type cannot hide a fixture from the guard. A `Type::function`
+    fixture may also be written as a qualified path (`<Game>::new`, `<crate::Game>::new`), where the closing
+    `>` of the bracketed type stands before the `::` the plain spelling expects; the bracket must open the
+    path (not a type's generic arguments, as in `Vec<Game>::new`, nor a turbofish, as in `f::<Game>::new`)."""
     args = r"<[^(){};]*>"
     # Between segments: `::`, optionally followed by a turbofish and another `::` (`Game::<T>::new`).
     separator = r"\s*::\s*(?:" + args + r"\s*::\s*)?"
     # On the final segment: an optional `::<...>`.
     function_turbofish = r"(?:::\s*" + args + r")?"
-    segments = ((r"r#" if part.removeprefix("r#") in RAW_KEYWORDS else r"(?:r#)?")
-                + re.escape(part.removeprefix("r#")) for part in name.split("::"))
-    return separator.join(segments) + r"\s*" + function_turbofish
+    segments = [(r"r#" if part.removeprefix("r#") in RAW_KEYWORDS else r"(?:r#)?")
+                + re.escape(part.removeprefix("r#")) for part in name.split("::")]
+    plain = separator.join(segments) + r"\s*" + function_turbofish
+    if len(segments) < 2:
+        return plain
+    # Inside `<...>`, the type's own generic arguments are a plain `<...>` (`<Game<T>>::new`), and the
+    # type may carry a path prefix of its own (`<crate::Game>::new`).
+    type_path = separator.join(segments[:-1]) + r"(?:\s*" + args + r")?"
+    prefix = r"(?:(?:r#)?[^\W\d]\w*\s*::\s*)*"
+    qualified = (r"(?<![\w$#:<])<\s*" + prefix + type_path + r"\s*>\s*::\s*" + segments[-1]
+                 + r"\s*" + function_turbofish)
+    return r"(?:" + plain + r"|" + qualified + r")"
 
 
 def call(name):
@@ -685,6 +697,15 @@ def _uses(body, name, pattern, bindings, method_call):
         # A local binding shadows only the unqualified name: `crate::fixtures::with_game` and
         # `crate::Game::new` still reach the fixture however the local names read.
         qualified = body[:start].rstrip().endswith("::")
+        if not qualified and body[start:start + 1] == "<":
+            # A qualified path whose bracketed type is itself qualified (`<crate::Game>::new`)
+            # reaches the crate's type, not a local one; a plain `<Game>::new` does not.
+            matched = body[start:end]
+            bracket_close = matched.rfind(">::")
+            inner = matched[1:bracket_close] if bracket_close >= 0 else ""
+            first_separator = inner.find("::")
+            first_generic = inner.find("<")
+            qualified = first_separator >= 0 and (first_generic < 0 or first_separator < first_generic)
         if not qualified and any(first <= start < last for first, last in shadowed):
             continue
         before = _before(body, start)

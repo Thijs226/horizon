@@ -154,6 +154,36 @@ class GameBootCheck(unittest.TestCase):
             fn moved() { Game::<'a, T>::new(1); }
             """), [("boots", "Game::new")])
 
+    def test_a_qualified_path_spelling_does_not_hide_the_fixture(self):
+        pattern = check.call("Game::new")
+        for snippet in ("<Game>::new()", "<crate::Game>::new()", "<Game<T>>::new()"):
+            with self.subTest(snippet=snippet):
+                self.assertIsNotNone(pattern.search(snippet), snippet)
+        for snippet in ("Vec<Game>::new()", "Vec::<Game>::new()", "something::<Game>::new()"):
+            with self.subTest(snippet=snippet):
+                self.assertIsNone(pattern.search(snippet), snippet)
+        self.assertEqual(self.offenders("""\
+            #[test]
+            fn qualified_value() { let make = <Game>::new; let _ = make(); }
+            #[test]
+            fn crate_qualified_value() { let make = <crate::Game>::new; let _ = make(); }
+            #[test]
+            fn qualified_call() { <Game>::new(1); }
+            #[test]
+            fn generic_qualified_value() { let make = <Game<T>>::new; }
+            #[test]
+            fn non_fixture_type() { let make = <Other>::new; let _ = make(); }
+            #[test]
+            fn non_fixture_crate_type() { let make = <crate::Other>::new; let _ = make(); }
+            #[test]
+            fn generic_argument_type() { let v = Vec::<Game>::new(); }
+            """), [
+                ("qualified_value", "Game::new"),
+                ("crate_qualified_value", "Game::new"),
+                ("qualified_call", "Game::new"),
+                ("generic_qualified_value", "Game::new"),
+            ])
+
     def test_a_fixture_taken_as_a_value_boots_the_game(self):
         self.assertEqual(self.offenders("""\
             use crate::fixtures::{with_game as with_base_game, Game as LoadedGame};
@@ -284,8 +314,13 @@ class GameBootCheck(unittest.TestCase):
             #[test]
             fn qualified_type() { struct Game; crate::Game::new(); }
             #[test]
+            fn bracketed_type() { struct Game; impl Game { fn new() {} } <Game>::new(); }
+            #[test]
+            fn bracketed_crate_type() { struct Game; <crate::Game>::new(); }
+            #[test]
             fn unqualified() { let with_game = 1; run(with_game); }
-            """), [("qualified", "with_game"), ("qualified_type", "Game::new")])
+            """), [("qualified", "with_game"), ("qualified_type", "Game::new"),
+                    ("bracketed_crate_type", "Game::new")])
 
     def test_a_plain_gen_alias_is_the_fixture_in_rust_2021(self):
         source = "use crate::with_game_at as gen;\n#[test]\nfn t() { gen(); }\n"
