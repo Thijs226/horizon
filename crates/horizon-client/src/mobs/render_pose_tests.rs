@@ -493,17 +493,21 @@ fn armour_covers_the_extruded_outer_layer_but_not_the_flat_one() {
     mob.skin_3d = Some(std::sync::Arc::new(Part::parse("root", &model)));
     // A worn piece per slot (`equipment::ARMOR`'s order); the kind has no
     // armour models, so the armour itself draws nothing here and only the
-    // body's change is measured.
-    let no_layers: &[(String, Option<u32>)] = &[];
-    let worn = |slots: [bool; 4]| WornArmor {
+    // body's change is measured. Each piece carries one non-dyeable layer:
+    // a piece covers only through a base layer that would be drawn, and a
+    // non-dyeable layer is never tinted away (`armor_tint(None, _)` is
+    // white), so it always survives.
+    let one_layer: &[(String, Option<u32>)] = &[("texture".to_string(), None)];
+    let worn_with = |layers: &[(String, Option<u32>)], slots: [bool; 4]| WornArmor {
         armor: std::array::from_fn(|i| {
             slots[i].then_some(WornPiece {
-                layers: no_layers,
+                layers,
                 trim: None,
             })
         }),
         body: None,
     };
+    let worn = |slots: [bool; 4]| worn_with(one_layer, slots);
     let draw = |mob: &Mob, worn: &WornArmor| {
         let mut out = Vec::new();
         render_with_hidden(
@@ -577,9 +581,41 @@ fn armour_covers_the_extruded_outer_layer_but_not_the_flat_one() {
         [false; 6],
         "a full set covers every outer part"
     );
+    // A piece whose only layer is dyeable with no fallback colour, on an
+    // undyed stack (this mob wears no stack in the slot, so there is no dye
+    // colour either), is skipped at draw time: it covers nothing.
+    let dyeable_no_colour: &[(String, Option<u32>)] = &[("texture".to_string(), Some(0))];
+    assert_eq!(
+        shown(&mob, &worn_with(dyeable_no_colour, [true, false, false, false])),
+        all_shown,
+        "a dyeable helmet layer with no colour when undyed covers nothing"
+    );
+    // A spectator draws no armour at all, so a worn helmet covers nothing
+    // and the hat stays.
+    let mut spectator_kind = (*mob.kind).clone();
+    spectator_kind.id = "minecraft:player".into();
+    let mut spectator = Mob::new(
+        1,
+        std::sync::Arc::new(spectator_kind),
+        horizon_core::geometry::Vec3::ZERO,
+        0.0,
+    );
+    spectator.age = mob.age;
+    spectator.skin_3d = mob.skin_3d.clone();
+    spectator.extra.spectator = true;
+    assert_eq!(
+        shown(&spectator, &worn([true, false, false, false])),
+        all_shown,
+        "a spectator's helmet covers nothing, so its hat stays"
+    );
     let face = 4;
     let whole = draw(&mob, &worn([false; 4]));
     assert_eq!(whole, 12 * face, "six base parts and six outer parts");
+    assert_eq!(
+        draw(&mob, &worn_with(dyeable_no_colour, [true, false, false, false])),
+        whole,
+        "the undyed dyeable helmet leaves the whole outer layer drawn"
+    );
     assert_eq!(
         draw(&mob, &worn([true, false, false, false])),
         whole - face,

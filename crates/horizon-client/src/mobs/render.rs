@@ -3398,10 +3398,15 @@ fn render_visible_with_packs(
     // has an armour layer for it (an elytra or a carved pumpkin has none and covers
     // nothing), and a slot whose base armour is not drawn — a mod hid it, through
     // `render_worn_equipment` or the stock layer mask, as the armour layers below check —
-    // covers nothing either.
+    // covers nothing either. A piece covers only when at least one of its base layers
+    // survives the draw filtering in `humanoid_armor`: a base layer is drawn iff
+    // `armor_tint` of its undyed colour on the worn stack is not 0, so a piece whose
+    // layers are all dyeable with no fallback colour, worn undyed, draws nothing and
+    // covers nothing. A spectator draws no layers at all (`layers_shown`), armour
+    // included, so its worn pieces cover nothing either.
     let mut covered: [&str; 6] = [""; 6];
     let mut covered_len = 0;
-    if custom_body.is_none() && m.skin_3d.is_some() {
+    if custom_body.is_none() && m.skin_3d.is_some() && layers_shown(m) {
         let stock = super::stock_layer_mask::hidden_stock_layers();
         let shown = shown_equipment();
         let slots = [
@@ -3423,8 +3428,13 @@ fn render_visible_with_packs(
             ),
         ];
         for (i, (slot, worn_slot)) in slots.into_iter().enumerate() {
-            if worn.armor[i].is_some()
-                && stock.armor_visibility(slot).0
+            let stack = m.extra.slot_stack(horizon_items::equipment::ARMOR[i]);
+            if worn.armor[i].as_ref().is_some_and(|piece| {
+                piece
+                    .layers
+                    .iter()
+                    .any(|(_, undyed)| armor_tint(*undyed, stack) != 0)
+            }) && stock.armor_visibility(slot).0
                 && !shown.hides(worn_slot, mod_api::EquipmentRenderPart::Base)
             {
                 for part in super::skin_layers::ARMOUR_COVER[i] {
