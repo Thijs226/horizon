@@ -524,7 +524,11 @@ fn armour_covers_the_extruded_outer_layer_but_not_the_flat_one() {
     let face = 4;
     let whole = draw(&mob, &worn([false; 4]));
     assert_eq!(whole, 12 * face, "six base parts and six outer parts");
-    assert_eq!(draw(&mob, &worn([true, false, false, false])), whole - face, "the helmet covers the hat");
+    assert_eq!(
+        draw(&mob, &worn([true, false, false, false])),
+        whole - face,
+        "the helmet covers the hat"
+    );
     assert_eq!(
         draw(&mob, &worn([false, true, false, false])),
         whole - 3 * face,
@@ -535,8 +539,16 @@ fn armour_covers_the_extruded_outer_layer_but_not_the_flat_one() {
         whole - 2 * face,
         "the leggings cover both pants"
     );
-    assert_eq!(draw(&mob, &worn([false, false, false, true])), whole, "boots cover no outer part");
-    assert_eq!(draw(&mob, &worn([true; 4])), whole - 6 * face, "a full set leaves the base parts");
+    assert_eq!(
+        draw(&mob, &worn([false, false, false, true])),
+        whole,
+        "boots cover no outer part"
+    );
+    assert_eq!(
+        draw(&mob, &worn([true; 4])),
+        whole - 6 * face,
+        "a full set leaves the base parts"
+    );
 
     // The flat body under the same armour: the layer sits under the armour
     // on its own, so nothing is left out.
