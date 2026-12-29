@@ -192,6 +192,8 @@ class ProcessTests(unittest.TestCase):
             use std::process::Command;
             fn make() -> Command { Command::new("x") }
             #[test] fn let_bound() { let mut c = make(); c.output().unwrap(); }
+            #[test] fn self_path_builder() { let mut c = self::make(); let _ = c.output(); }
+            #[test] fn self_path_despite_shadow() { let make = effect(); let mut c = self::make(); c.output().unwrap(); }
             #[test] fn let_bound_status() { let mut c = make(); c.status().unwrap(); }
             #[test] fn moved() { let mut c = make(); let mut d = c; d.output().unwrap(); }
             #[test] fn assigned() { let mut c; c = make(); c.output().unwrap(); }
@@ -201,7 +203,9 @@ class ProcessTests(unittest.TestCase):
             #[test] fn unrelated_local() { let mut c = effect(); c.output(); }
             #[test] fn module_builder() { let mut c = other::make(); c.output(); }
             """
-        self.assertEqual(names(source), [("let_bound", "runs a Command"), ("let_bound_status", "runs a Command"),
+        self.assertEqual(names(source), [("let_bound", "runs a Command"), ("self_path_builder", "runs a Command"),
+                                         ("self_path_despite_shadow", "runs a Command"),
+                                         ("let_bound_status", "runs a Command"),
                                          ("moved", "runs a Command"), ("assigned", "runs a Command"),
                                          ("annotated", "runs a Command"), ("raw_identifier", "runs a Command")])
 

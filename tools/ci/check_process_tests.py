@@ -503,9 +503,9 @@ def runs_command(body, builders, non_builders, parameters, aliases=(), resolves=
                     and chain(close + 1, finish=False))
         if (end := command_path_end(index)) is not None:
             return chain(end, finish=False)
-        # A same-file builder: bare, or through Self::/super::/Type:: (never a module path).
+        # A same-file builder: bare, or through self::/Self::/super::/Type:: (never a module path).
         cursor = index
-        if (name_at(cursor) in ("Self", "super") or (name_at(cursor) or "")[:1].isupper()) \
+        if (name_at(cursor) in ("self", "Self", "super") or (name_at(cursor) or "")[:1].isupper()) \
                 and cursor + 1 < len(texts) and texts[cursor + 1] == "::":
             cursor += 2
         if name_at(cursor) in builders and (end := call_end(cursor + 1)) is not None:
