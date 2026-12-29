@@ -92,10 +92,10 @@ fn traced<'a>(
         if let Some(&(op, args)) = defs.get(&id) {
             found.push((op, args));
             stack.extend_from_slice(&args[2..]);
-            if op == Op::Load {
-                if let Some(objects) = stores.get(&args[2]) {
-                    stack.extend_from_slice(objects);
-                }
+            if op == Op::Load
+                && let Some(objects) = stores.get(&args[2])
+            {
+                stack.extend_from_slice(objects);
             }
         }
     }
