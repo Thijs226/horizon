@@ -497,7 +497,7 @@ fn armour_covers_the_extruded_outer_layer_but_not_the_flat_one() {
     let no_layers: &[(String, Option<u32>)] = &[];
     let worn = |slots: [bool; 4]| WornArmor {
         armor: std::array::from_fn(|i| {
-            slots[i].then(|| WornPiece {
+            slots[i].then_some(WornPiece {
                 layers: no_layers,
                 trim: None,
             })
