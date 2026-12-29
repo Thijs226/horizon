@@ -46,8 +46,10 @@ struct Mock {
     native_comparisons: HashMap<String, (StatusCode, Value)>,
     native_checks: usize,
     native_dispatches: Vec<Value>,
-    /// GitHub refuses to dispatch a native build.
+    /// GitHub refuses to dispatch a native build (a definite 422).
     native_dispatch_fails: bool,
+    /// A gateway answers 504 for a dispatch GitHub has already taken.
+    native_dispatch_gateway_fails: bool,
     /// GitHub takes this long to answer a dispatch it has taken.
     native_dispatch_slow: Option<std::time::Duration>,
     native_release: Option<(String, String)>,
@@ -194,9 +196,12 @@ async fn mock_github() -> (String, Shared) {
                 let slow = {
                     let mut s = s.lock().unwrap();
                     if s.native_dispatch_fails {
-                        return StatusCode::INTERNAL_SERVER_ERROR;
+                        return StatusCode::UNPROCESSABLE_ENTITY;
                     }
                     s.native_dispatches.push(body);
+                    if s.native_dispatch_gateway_fails {
+                        return StatusCode::GATEWAY_TIMEOUT;
+                    }
                     s.native_dispatch_slow
                 };
                 if let Some(slow) = slow {
@@ -1784,6 +1789,36 @@ async fn a_native_builds_check_is_bounded_by_its_own_budget() {
         .filter(|r| r.contains("/contents/mods/"))
         .count();
     assert_eq!(entries, 12, "{:?}", s.requests);
+}
+
+/// A dispatch a gateway answers 504 for may still have started the build
+/// (the gateway can time out after GitHub accepted the workflow), so it
+/// keeps its count in the windows, exactly like a timed-out dispatch:
+/// twelve such dispatches, all recorded by GitHub, use up the address's
+/// builds for the hour.
+#[tokio::test]
+async fn a_native_build_dispatch_answered_504_keeps_its_count() {
+    let (mut client, mock) = setup().await;
+    native_example(&mock);
+    native_base_on_main(&mock, BUILD_BASE);
+    mock.lock().unwrap().native_dispatch_gateway_fails = true;
+    for _ in 0..12 {
+        let (status, body) = client.request_native_build(BUILD_BASE).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    }
+    // GitHub took every dispatch; only the gateway's answer was a failure.
+    assert_eq!(mock.lock().unwrap().native_dispatches.len(), 12);
+    mock.lock().unwrap().native_dispatch_gateway_fails = false;
+    let (status, body) = client.request_native_build(BUILD_BASE).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("too many native build requests"),
+        "{body}"
+    );
+    assert_eq!(mock.lock().unwrap().native_dispatches.len(), 12);
 }
 
 /// A dispatch GitHub never answers may still have started the build, so

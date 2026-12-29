@@ -1738,11 +1738,13 @@ async fn verify_native_build(inner: &Inner, request: &BuildRequest) -> Result<()
 }
 
 /// Whether a failed dispatch is known not to have started the build:
-/// GitHub answered with a status and refused it. No answer (status 0: a
-/// timeout, a dropped connection) proves nothing — the dispatch may have
-/// landed — so only a confirmed refusal earns its build count back.
+/// GitHub itself answered with a client error (4xx), which is a definite
+/// rejection. No answer (status 0: a timeout, a dropped connection) proves
+/// nothing, and neither does a server error (5xx): a gateway can return
+/// 502/504 after GitHub already accepted the workflow. Only a definite
+/// rejection earns its build count back; every ambiguous failure keeps it.
 fn dispatch_refused(e: &github::Failure) -> bool {
-    e.status != 0
+    (400..500).contains(&e.status)
 }
 
 /// A checked native build request's build, dispatched. A failure carries
@@ -2122,8 +2124,10 @@ mod tests {
         assert_eq!(VERIFY_FETCHES_PER_HOUR, 120 * 66);
     }
 
-    /// Only an answer from GitHub proves a dispatch was refused: a
-    /// timeout or a dropped connection may still have started the build.
+    /// Only a client error from GitHub proves a dispatch was refused: a
+    /// server error, a timeout or a dropped connection may still have
+    /// started the build (a gateway can answer 502/504 after GitHub
+    /// accepted the workflow).
     #[test]
     fn only_an_answered_dispatch_is_a_refusal() {
         let failure = |status, timed_out| github::Failure {
@@ -2131,8 +2135,13 @@ mod tests {
             message: String::new(),
             timed_out,
         };
-        assert!(dispatch_refused(&failure(500, false)));
+        assert!(dispatch_refused(&failure(401, false)));
+        assert!(dispatch_refused(&failure(403, false)));
+        assert!(dispatch_refused(&failure(404, false)));
         assert!(dispatch_refused(&failure(422, false)));
+        assert!(!dispatch_refused(&failure(500, false)));
+        assert!(!dispatch_refused(&failure(502, false)));
+        assert!(!dispatch_refused(&failure(504, false)));
         assert!(!dispatch_refused(&failure(0, true)));
         assert!(!dispatch_refused(&failure(0, false)));
     }
