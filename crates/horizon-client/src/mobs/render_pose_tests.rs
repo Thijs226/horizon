@@ -494,10 +494,18 @@ fn armour_draws_the_covered_outer_layer_flat_instead_of_extruded() {
         part["children"] = serde_json::json!({ child: child_part });
         part
     };
-    // A flat outer part: its face's vertices at the origin, posed at a
-    // marker offset, so its drawn vertices land at the marker (plus its
-    // parent's -5..5), clear of every base and extruded vertex.
-    let flat_cube = |x: f32| serde_json::json!({ "pose": [x, 0.0, 0.0], "polygons": [[[0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 1.0, 0.0], [1.0, 1.0, 0.0, 1.0, 1.0], [0.0, 1.0, 0.0, 0.0, 1.0]]] });
+    // A flat outer part: its face's vertices at a marker offset. The marker
+    // lives in the vertices, not the pose: the flat draw reuses the extruded
+    // body's poses (`flat_fallback_poses` copies them, keyed by part name),
+    // exactly as in real data, where the flat model and its extrusion share
+    // every part's pose and differ only in polygons (`skin_layers::extrude`
+    // replaces polygons and keeps poses). A marker carried by the flat
+    // part's own pose would be overwritten by the extruded part's pose, so
+    // the drawn vertices land at the marker plus the parent's pose and the
+    // shared outer part's pose (the sleeves' and pants' poses repeat their
+    // parent's -5..5 / -2..2, the hat's and jacket's are 0), clear of every
+    // base and extruded vertex.
+    let flat_cube = |x: f32| serde_json::json!({ "pose": [0.0, 0.0, 0.0], "polygons": [[[x, 0.0, 0.0, 0.0, 0.0], [x + 1.0, 0.0, 0.0, 1.0, 0.0], [x + 1.0, 1.0, 0.0, 1.0, 1.0], [x, 1.0, 0.0, 0.0, 1.0]]] });
     // Every base part carrying its outer part. The flat model's outer parts
     // sit at marker offsets (100..600, clear of every base and extruded
     // part at -5..5), so a vertex drawn flat is told from an extruded one
