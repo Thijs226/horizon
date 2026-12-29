@@ -3396,20 +3396,37 @@ fn render_visible_with_packs(
     // vanilla, so on the extruded body a part an armour piece is drawn over is left out too
     // (`skin_layers::ARMOUR_COVER`, #30811). A slot holds a piece only when the worn stack
     // has an armour layer for it (an elytra or a carved pumpkin has none and covers
-    // nothing), and a slot whose base armour a mod hid covers nothing either, as in
-    // `humanoid_armor`.
+    // nothing), and a slot whose base armour is not drawn — a mod hid it, through
+    // `render_worn_equipment` or the stock layer mask, as the armour layers below check —
+    // covers nothing either.
     let mut covered: [&str; 6] = [""; 6];
     let mut covered_len = 0;
     if custom_body.is_none() && m.skin_3d.is_some() {
         let stock = super::stock_layer_mask::hidden_stock_layers();
+        let shown = shown_equipment();
         let slots = [
-            mod_api::ArmorLayerSlot::Head,
-            mod_api::ArmorLayerSlot::Chest,
-            mod_api::ArmorLayerSlot::Legs,
-            mod_api::ArmorLayerSlot::Feet,
+            (
+                mod_api::ArmorLayerSlot::Head,
+                mod_api::EquipmentRenderSlot::Head,
+            ),
+            (
+                mod_api::ArmorLayerSlot::Chest,
+                mod_api::EquipmentRenderSlot::Chest,
+            ),
+            (
+                mod_api::ArmorLayerSlot::Legs,
+                mod_api::EquipmentRenderSlot::Legs,
+            ),
+            (
+                mod_api::ArmorLayerSlot::Feet,
+                mod_api::EquipmentRenderSlot::Feet,
+            ),
         ];
-        for (i, slot) in slots.into_iter().enumerate() {
-            if worn.armor[i].is_some() && stock.armor_visibility(slot).0 {
+        for (i, (slot, worn_slot)) in slots.into_iter().enumerate() {
+            if worn.armor[i].is_some()
+                && stock.armor_visibility(slot).0
+                && !shown.hides(worn_slot, mod_api::EquipmentRenderPart::Base)
+            {
                 for part in super::skin_layers::ARMOUR_COVER[i] {
                     covered[covered_len] = part;
                     covered_len += 1;

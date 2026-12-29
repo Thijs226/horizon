@@ -521,6 +521,62 @@ fn armour_covers_the_extruded_outer_layer_but_not_the_flat_one() {
         );
         out.len()
     };
+    // Which outer parts a draw kept, by name: the counts alone would pass a
+    // slot map that covers the wrong parts with the right totals.
+    let shown = |mob: &Mob, worn: &WornArmor| {
+        let (mut out, mut parts) = (Vec::new(), None);
+        render_with_hidden(
+            mob,
+            0.5,
+            glam::DVec3::ZERO,
+            &atlas,
+            0xf0f0,
+            &data,
+            worn,
+            &[],
+            Default::default(),
+            Some(&mut parts),
+            &mut out,
+        );
+        let parts = parts.expect("a humanoid");
+        use mod_api::HumanoidPart as P;
+        [
+            P::Hat,
+            P::Jacket,
+            P::LeftSleeve,
+            P::RightSleeve,
+            P::LeftPants,
+            P::RightPants,
+        ]
+        .map(|part| parts.get(part).is_some_and(|p| p.visible))
+    };
+    let all_shown = [true; 6];
+    assert_eq!(shown(&mob, &worn([false; 4])), all_shown);
+    assert_eq!(
+        shown(&mob, &worn([true, false, false, false])),
+        [false, true, true, true, true, true],
+        "the helmet covers the hat only"
+    );
+    assert_eq!(
+        shown(&mob, &worn([false, true, false, false])),
+        [true, false, false, false, true, true],
+        "the chestplate covers the jacket and both sleeves only"
+    );
+    assert_eq!(
+        shown(&mob, &worn([false, false, true, false])),
+        [true, true, true, true, false, false],
+        "the leggings cover both pants only"
+    );
+    assert_eq!(
+        shown(&mob, &worn([false, false, false, true])),
+        all_shown,
+        "boots cover nothing"
+    );
+    assert_eq!(
+        shown(&mob, &worn([true; 4])),
+        [false; 6],
+        "a full set covers every outer part"
+    );
     let face = 4;
     let whole = draw(&mob, &worn([false; 4]));
     assert_eq!(whole, 12 * face, "six base parts and six outer parts");
