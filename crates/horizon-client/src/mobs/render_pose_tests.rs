@@ -498,15 +498,19 @@ fn armour_covers_the_extruded_outer_layer_but_not_the_flat_one() {
     // non-dyeable layer is never tinted away (`armor_tint(None, _)` is
     // white), so it always survives.
     let one_layer: &[(String, Option<u32>)] = &[("texture".to_string(), None)];
-    let worn_with = |layers: &[(String, Option<u32>)], slots: [bool; 4]| WornArmor {
-        armor: std::array::from_fn(|i| {
-            slots[i].then_some(WornPiece {
-                layers,
-                trim: None,
-            })
-        }),
-        body: None,
-    };
+    // A fn, not a closure: the returned `WornArmor` borrows `layers`, and a
+    // closure cannot name that lifetime tie.
+    fn worn_with<'a>(layers: &'a [(String, Option<u32>)], slots: [bool; 4]) -> WornArmor<'a> {
+        WornArmor {
+            armor: std::array::from_fn(|i| {
+                slots[i].then_some(WornPiece {
+                    layers,
+                    trim: None,
+                })
+            }),
+            body: None,
+        }
+    }
     let worn = |slots: [bool; 4]| worn_with(one_layer, slots);
     let draw = |mob: &Mob, worn: &WornArmor| {
         let mut out = Vec::new();
