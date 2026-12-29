@@ -37,10 +37,26 @@ jobs:
           # the loop cannot be masked by the later pipeline stages.
           run_ids="$(mktemp)"
           trap 'rm -f "$run_ids"' EXIT
+          # The head-SHA fallback below is only safe when this SHA names exactly one pull request.
+          # Two pull requests from the same fork branch can share a SHA while targeting different
+          # bases; a run with no pull-request associations then cannot be attributed to either one,
+          # so ambiguous SHA matches are skipped even when the SHA is the closed pull request's.
+          head_owner="${HEAD_REPO%%/*}"
+          sha_pr_count="$(
+            gh api --paginate -X GET "repos/$REPO/pulls" -f state=all -f head="$head_owner:$BRANCH" \
+              -f per_page=100 \
+              | jq -r --arg sha "$HEAD_SHA" '[.[] | select(.head.sha == $sha)] | length' \
+              | awk '{count += $1} END {print count + 0}'
+          )"
+          if [ "$sha_pr_count" -eq 1 ]; then
+            sha_fallback=true
+          else
+            sha_fallback=false
+          fi
           for status in queued in_progress waiting pending requested; do
             gh api --paginate -X GET "repos/$REPO/actions/runs" -f branch="$BRANCH" -f event=pull_request -f status="$status" \
               -f per_page=100 \
-              | jq -r --arg repo "$HEAD_REPO" --arg sha "$HEAD_SHA" --arg closed "$CLOSED_AT" --argjson num "$PR_NUMBER" '
+              | jq -r --arg repo "$HEAD_REPO" --arg sha "$HEAD_SHA" --arg closed "$CLOSED_AT" --argjson num "$PR_NUMBER" --argjson sha_fallback "$sha_fallback" '
                 .workflow_runs[]
                 | select(.head_repository.full_name == $repo)
                 | select(.created_at <= $closed)
@@ -48,7 +64,7 @@ jobs:
                     if (.pull_requests | length) > 0 then
                       any(.pull_requests[]; .number == $num)
                     else
-                      .head_sha == $sha
+                      $sha_fallback and .head_sha == $sha
                     end
                   )
                 | .id
