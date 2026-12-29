@@ -210,10 +210,9 @@ def _generated_dir(relative, name):
         name == "out" or name.endswith((".world", ".world.new", ".world.old")))
 
 
-# Everything a run writes directly under its report (--out) folder. When that
-# folder is nested inside a hashed tree the whole folder is excluded from the
-# fingerprint; when it IS a hashed tree (or contains one, the repo root
-# included) only these outputs are, so the inputs beside them stay hashed.
+# Everything a run writes directly under its report (--out) folder.
+# Exclude only the generated entries. A report directory can also hold
+# source files or fixtures, even inside a hashed tree.
 _REPORT_OUTPUTS = ("summary.json", "summary.txt", "report.xml", "merged.exec",
                    "nightly-latest.json", "exec", "harness", "harness-home",
                    "logs", "shim", "tmp", "nightly")
@@ -222,14 +221,10 @@ _REPORT_OUTPUTS = ("summary.json", "summary.txt", "report.xml", "merged.exec",
 def _excluded_paths(root, exclude):
     """Resolved paths fingerprint_paths() must skip for the report folder
     `exclude` (None: nothing). Resolving both sides makes a symlinked --out
-    exclude the folder it points at, wherever it sits."""
+    exclude the outputs it points at, wherever it sits."""
     if exclude is None:
         return ()
     root, exclude = root.resolve(), Path(exclude).resolve()
-    hashed = (root, root / "tools", root / "crates", root / ".cargo",
-              root / "mods" / "horizon" / "src" / "test" / "java")
-    if not any(tree.is_relative_to(exclude) for tree in hashed):
-        return (exclude,)
     # An output name that contains the repo itself (an --out above a repo
     # folder called e.g. "exec") is the repo, not a report output.
     return tuple(entry for entry in (exclude / name for name in _REPORT_OUTPUTS)

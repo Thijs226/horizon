@@ -144,6 +144,17 @@ class FingerprintInputs(unittest.TestCase):
             write(root, "tools/sibling.txt", "sibling v2")
             self.assertNotEqual(before, coverage.fingerprint({}, root=root, exclude=out))
 
+    def test_report_beside_crate_sources_still_tracks_edits(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.tree(root)
+            out = root / "crates/horizon-world"
+            before = coverage.fingerprint({}, root=root, exclude=out)
+            write(out, "summary.json", "generated")
+            self.assertEqual(before, coverage.fingerprint({}, root=root, exclude=out))
+            write(out, "src/lib.rs", "rust v2")
+            self.assertNotEqual(before, coverage.fingerprint({}, root=root, exclude=out))
+
     def test_a_report_folder_that_is_a_hashed_tree_keeps_its_inputs(self):
         # --out == tools/ (or the root, or above it): only the report outputs
         # directly under it are skipped, never the inputs beside them.
