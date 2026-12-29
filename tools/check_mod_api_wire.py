@@ -333,14 +333,22 @@ def production_source(source):
             i = j
             continue
         # Identify the attributed item's kind, skipping any further
-        # attributes, visibility and modifiers, so a const/static
-        # initializer is not mistaken for an item body below. A 'const'
-        # directly before 'fn' is a fn modifier, not a const item.
+        # attributes, visibility, line comments and modifiers, so a
+        # const/static initializer is not mistaken for an item body
+        # below. 'const' is a fn modifier, not a const item, when the
+        # full fn qualifier sequence follows it (const / async /
+        # unsafe / extern "ABI", in any combination, possibly with
+        # line comments between qualifiers) and ends in 'fn'; only a
+        # 'const' whose next non-qualifier token is not 'fn' starts a
+        # const item.
         kind = None
+        saw_const = False
         k = end + 1
         while k < len(ts):
             value = ts[k][0]
-            if value == '#' and k + 1 < len(ts) and ts[k + 1][0] == '[':
+            if value.startswith('//'):
+                k += 1
+            elif value == '#' and k + 1 < len(ts) and ts[k + 1][0] == '[':
                 depth = 1
                 k += 2
                 while k < len(ts) and depth:
@@ -354,18 +362,22 @@ def production_source(source):
                     while k < len(ts) and depth:
                         depth += (ts[k][0] == '(') - (ts[k][0] == ')')
                         k += 1
-            elif value in ('unsafe', 'async', 'extern'):
+            elif value in ('unsafe', 'async', 'default'):
                 k += 1
-                if value == 'extern' and k < len(ts) and ts[k][0].startswith('"'):
+            elif value == 'extern':
+                k += 1
+                while k < len(ts) and ts[k][0].startswith('//'):
+                    k += 1
+                if k < len(ts) and ts[k][0].startswith('"'):
                     k += 1
             elif value == 'const':
-                if k + 1 < len(ts) and ts[k + 1][0] in ('fn', 'async', 'unsafe'):
-                    k += 1  # 'const fn' modifier: keep looking for 'fn'.
-                else:
-                    kind = 'const'
-                    break
-            else:
+                saw_const = True
+                k += 1
+            elif value in ('fn', 'static'):
                 kind = value
+                break
+            else:
+                kind = 'const' if saw_const else value
                 break
         if kind in ('const', 'static'):
             # A const/static item ends at its terminating ';' at depth 0.

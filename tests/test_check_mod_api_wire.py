@@ -127,6 +127,23 @@ const After: &str = "pub struct After;";
         names = [name for _, _, name in template_violations(production)]
         self.assertEqual(names, ['After'])
 
+    def test_cfg_test_const_fn_with_line_comment_does_not_blank_following_item(self):
+        source = '''#[cfg(test)] const // fixture
+fn helper() {}
+const REAL: &str = "pub struct Real;";
+'''
+        production = production_source(source)
+        self.assertIn('Real', production)
+        self.assertEqual(template_violations(production), [(3, 1, 'Real')])
+
+    def test_cfg_test_const_extern_fn_does_not_blank_following_item(self):
+        source = '''#[cfg(test)] const extern "C" fn helper() {}
+const REAL: &str = "pub struct Real;";
+'''
+        production = production_source(source)
+        self.assertIn('Real', production)
+        self.assertEqual(template_violations(production), [(2, 1, 'Real')])
+
     def test_cfg_test_const_initializer_spans_multiple_blocks(self):
         source = '''#[cfg(test)] const EX: &str = if true { "pub struct Fixture;" } else { "pub struct OtherFixture;" };
 const After: &str = "pub struct After;";
