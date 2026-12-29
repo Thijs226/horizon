@@ -3239,12 +3239,11 @@ fn render_visible(
 /// drawn flat here it would double the extruded draw of the same texels.
 fn flat_fallback_poses(model: &Part, covered: &[&str], from: &Poses, out: &mut Poses) {
     fn walk(part: &Part, covered: &[&str], outer_covered: Option<bool>, out: &mut Poses) {
-        let outer_covered =
-            if super::skin_layers::OUTER_PARTS.contains(&part.name.as_str()) {
-                Some(covered.contains(&part.name.as_str()))
-            } else {
-                outer_covered
-            };
+        let outer_covered = if super::skin_layers::OUTER_PARTS.contains(&part.name.as_str()) {
+            Some(covered.contains(&part.name.as_str()))
+        } else {
+            outer_covered
+        };
         if outer_covered != Some(true) {
             out.skip_draw(&part.name);
         }
@@ -3516,12 +3515,7 @@ fn render_visible_with_packs(
     {
         None
     } else {
-        Some(
-            m.kind
-                .layer(&model_key)
-                .unwrap_or(&m.kind.model)
-                .clone(),
-        )
+        Some(m.kind.layer(&model_key).unwrap_or(&m.kind.model).clone())
     };
     let mut flat_poses = Option::<anim::PooledPoses>::None;
     let flat_poses: Option<&Poses> = match &flat_model {
