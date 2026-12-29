@@ -1117,6 +1117,12 @@ fn a_filtered_prepared_placed_tag_stays_hidden_in_replay() {
         "placed_feature_tags",
         ["zinc:ores".to_owned()].iter(),
     );
+    // The filter alone already changes the outcome: with no pack layer at
+    // all, the baked-in zinc ore stays hidden.
+    assert_eq!(
+        replayed_features(&out, &packs, "minecraft:plains")[6],
+        serde_json::json!(["minecraft:ore_coal"])
+    );
     packs.add_tag(
         "placed_feature_tags",
         "zinc:ores",

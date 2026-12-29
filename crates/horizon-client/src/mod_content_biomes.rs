@@ -1392,6 +1392,7 @@ pub(super) fn saved_bytes(
         && packs.entries("carvers").next().is_none()
         && packs.tags("carver_tags").next().is_none()
         && packs.tags("placed_feature_tags").next().is_none()
+        && !packs.changes("placed_feature_tags")
     {
         return None;
     }
