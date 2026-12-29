@@ -3229,6 +3229,33 @@ fn render_visible(
     );
 }
 
+/// `from` refilled for the flat armour fallback draw of `model` (the model
+/// the 3D skin layers' extrusion was built from): every part is skipped —
+/// its own cubes are not drawn, its children still are — except the covered
+/// outer parts in `covered`, which draw normally with everything under
+/// them (a split outer part's turning half and bend band are its children).
+/// A part under an outer part that is not covered — the half and band of an
+/// extruded sleeve or trouser leg that stays extruded — is skipped with it:
+/// drawn flat here it would double the extruded draw of the same texels.
+fn flat_fallback_poses(model: &Part, covered: &[&str], from: &Poses, out: &mut Poses) {
+    fn walk(part: &Part, covered: &[&str], outer_covered: Option<bool>, out: &mut Poses) {
+        let outer_covered =
+            if super::skin_layers::OUTER_PARTS.contains(&part.name.as_str()) {
+                Some(covered.contains(&part.name.as_str()))
+            } else {
+                outer_covered
+            };
+        if outer_covered != Some(true) {
+            out.skip_draw(&part.name);
+        }
+        for child in &part.children {
+            walk(child, covered, outer_covered, out);
+        }
+    }
+    out.copy_from(from);
+    walk(model, covered, None, out);
+}
+
 fn render_visible_with_packs(
     m: &Mob,
     alpha: f32,
@@ -3393,8 +3420,10 @@ fn render_visible_with_packs(
     // layers over its own model (`getParentModel`) draw without them, the armour and the other
     // layers below with every part.
     // The 3D skin layers' slabs reach past the armour that covers the flat outer layer in
-    // vanilla, so on the extruded body a part an armour piece is drawn over is left out too
-    // (`skin_layers::ARMOUR_COVER`, #30811). A slot holds a piece only when the worn stack
+    // vanilla, so on the extruded body a part an armour piece is drawn over is drawn flat
+    // instead — from the model the extrusion was built from, under the armour, whose depth
+    // and cutouts then decide whether it shows (`skin_layers::ARMOUR_FLAT_FALLBACK`,
+    // #30811). A slot holds a piece only when the worn stack
     // has an armour layer for it (an elytra or a carved pumpkin has none and covers
     // nothing), and a slot whose base armour is not drawn — a mod hid it, through
     // `render_worn_equipment` or the stock layer mask, as the armour layers below check —
@@ -3402,8 +3431,10 @@ fn render_visible_with_packs(
     // survives the draw filtering in `humanoid_armor`: a base layer is drawn iff
     // `armor_tint` of its undyed colour on the worn stack is not 0, so a piece whose
     // layers are all dyeable with no fallback colour, worn undyed, draws nothing and
-    // covers nothing. A spectator draws no layers at all (`layers_shown`), armour
-    // included, so its worn pieces cover nothing either.
+    // covers nothing, so its parts stay extruded. A spectator draws no layers at all
+    // (`layers_shown`), armour included, so its worn pieces cover nothing either.
+    // At most the six outer parts, listed once each: the legs and feet slots
+    // name the same pants parts, so a part already listed is not listed again.
     let mut covered: [&str; 6] = [""; 6];
     let mut covered_len = 0;
     if custom_body.is_none() && m.skin_3d.is_some() && layers_shown(m) {
@@ -3437,38 +3468,76 @@ fn render_visible_with_packs(
             }) && stock.armor_visibility(slot).0
                 && !shown.hides(worn_slot, mod_api::EquipmentRenderPart::Base)
             {
-                for part in super::skin_layers::ARMOUR_COVER[i] {
-                    covered[covered_len] = part;
-                    covered_len += 1;
+                for part in super::skin_layers::ARMOUR_FLAT_FALLBACK[i] {
+                    if !covered[..covered_len].contains(part) {
+                        covered[covered_len] = part;
+                        covered_len += 1;
+                    }
                 }
             }
         }
     }
     let covered = &covered[..covered_len];
+    // The body's poses with only the mod-hidden parts left out: the flat
+    // fallback below starts from these, and so does the post hooks'
+    // snapshot, since a covered part is still drawn (flat).
     let mut hidden_poses = Option::<anim::PooledPoses>::None;
-    let body_poses: &Poses = if hidden.is_empty() && covered.is_empty() {
+    let base_poses: &Poses = if hidden.is_empty() {
         &poses
     } else {
         let hp = hidden_poses.get_or_insert_with(Poses::pooled);
         hp.copy_from(&poses);
-        if !hidden.is_empty() {
-            let has_cape = m.kind.layer("player#cape").is_some();
-            if let Err(name) = hide_parts(hp, &hidden, has_cape) {
-                report_unknown_hidden_part(&m.kind.id, name);
-                return;
-            }
-        }
-        for part in covered {
-            hp.visible(part, false);
+        let has_cape = m.kind.layer("player#cape").is_some();
+        if let Err(name) = hide_parts(hp, &hidden, has_cape) {
+            report_unknown_hidden_part(&m.kind.id, name);
+            return;
         }
         &*hp
+    };
+    // The extruded body's poses: the covered parts are left out of it, to be
+    // drawn flat from the flat model instead.
+    let mut covered_poses = Option::<anim::PooledPoses>::None;
+    let body_poses: &Poses = if covered.is_empty() {
+        base_poses
+    } else {
+        let cp = covered_poses.get_or_insert_with(Poses::pooled);
+        cp.copy_from(base_poses);
+        for part in covered {
+            cp.visible(part, false);
+        }
+        &*cp
+    };
+    // The flat model the extrusion was built from (`skin_3d_model`: the
+    // body's own layer, else its model), and the poses that draw only its
+    // covered outer parts from it. A dynamic-texture avatar's draw rewrites
+    // its vertices after drawing, which this plain extra draw does not
+    // follow, so its covered parts stay left out as before.
+    let flat_model: Option<std::sync::Arc<Part>> = if covered.is_empty() || dynamic_handle.is_some()
+    {
+        None
+    } else {
+        Some(
+            m.kind
+                .layer(&model_key)
+                .unwrap_or(&m.kind.model)
+                .clone(),
+        )
+    };
+    let mut flat_poses = Option::<anim::PooledPoses>::None;
+    let flat_poses: Option<&Poses> = match &flat_model {
+        Some(flat) => {
+            let fp = flat_poses.get_or_insert_with(Poses::pooled);
+            flat_fallback_poses(flat, covered, base_poses, fp);
+            Some(&**fp)
+        }
+        None => None,
     };
     // The mods' post hooks' snapshot: the body's parts as drawn, for `HumanoidMobRenderer`'s families
     // (`anim::extracts_humanoid`) only.
     if let Some(parts) = parts
         && anim::extracts_humanoid(m)
     {
-        *parts = posed_parts(body_poses);
+        *parts = posed_parts(base_poses);
     }
     // A `.jem`'s bones with a texture of their own (Fresh Animations Details' sheep wool) draw
     // in it, after the rest of the body in the body's.
@@ -3551,6 +3620,29 @@ fn render_visible_with_packs(
                     v.layer = (v.layer & !0xffff) | dynamic_layer;
                     v.glint_uv = glint_uv;
                 }
+            }
+            // The covered outer parts, flat, under the armour (above): one
+            // plain draw of the flat model with only those parts not
+            // skipped, at this draw's tint, light and UV. It goes through
+            // the CPU path only: the GPU skin path is keyed to the extruded
+            // model this draw poses, and a stored-model miss there would
+            // mark the whole batched body missed. The emissive overlay
+            // below stays the extruded body's, so a covered part gets no
+            // glow draw of its own.
+            if let (Some(flat), Some(flat_poses)) = (&flat_model, flat_poses) {
+                let mut cpu: Option<&mut super::skin::Skin> = None;
+                put(
+                    &mut cpu,
+                    flat,
+                    base,
+                    flat_poses,
+                    uv,
+                    0.0,
+                    tint,
+                    light,
+                    body_overlay(m, alpha),
+                    out,
+                );
             }
             if let Some(glow) = drawn.and_then(|(name, _)| emissive_uv(name)) {
                 put(

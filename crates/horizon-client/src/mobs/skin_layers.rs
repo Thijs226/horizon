@@ -15,8 +15,10 @@
 //! the CPU and the GPU (`super::skin`) pose paths draw it unchanged.
 //!
 //! The slabs reach a full texel past the flat layer — further than the
-//! armour vanilla covers that layer with — so the draw leaves a covered
-//! part out instead of letting it poke through the armour (`ARMOUR_COVER`).
+//! armour vanilla covers that layer with — so a part an armour piece is
+//! drawn over is drawn flat (its vanilla inflated box) instead of extruded,
+//! and the armour's own depth and cutouts decide whether it shows
+//! (`ARMOUR_FLAT_FALLBACK`).
 use super::{Part, Polygon};
 
 /// The parts of `PlayerModel` that make up the outer layer, as the prepared
@@ -30,23 +32,27 @@ pub const OUTER_PARTS: [&str; 6] = [
     "right_pants",
 ];
 
-/// The outer-layer parts a worn armour piece covers, per armour slot in
-/// `horizon_items::equipment::ARMOR`'s order (head, chest, legs, feet).
+/// The outer-layer parts a worn armour piece makes draw flat instead of
+/// extruded, per armour slot in `horizon_items::equipment::ARMOR`'s order
+/// (head, chest, legs, feet).
 ///
 /// Vanilla's flat outer layer sits under the armour, which is inflated past
-/// it, so a covered part is simply never seen. The extruded slabs reach a
-/// full texel past the flat layer — further than the armour — so a covered
-/// part has to be left out of the draw instead (`super::render`), or its
-/// slabs poke through the armour (#30811). The mapping follows the armour
-/// models: a helmet covers the whole head, a chestplate the torso and both
-/// arms, leggings both legs. Boots cover only the feet and the leg's lower
-/// end, where the pants layer has no part of its own, so they cover nothing
-/// here and the pants stay drawn over them, as in vanilla.
-pub const ARMOUR_COVER: [&[&str]; 4] = [
+/// it, so the armour decides whether a covered part shows. The extruded
+/// slabs reach a full texel past the flat layer — further than the armour —
+/// so an extruded covered part pokes through the armour (#30811); drawing
+/// it flat instead (`super::render`) restores the vanilla arrangement,
+/// including skin texels showing through an armour piece's transparent
+/// pixels (a chainmail chestplate over the jacket). The mapping follows
+/// the armour models: a helmet covers the whole head, a chestplate the
+/// torso and both arms, leggings both legs. Boots cover only the feet and
+/// the leg's lower end, but the extruded trousers reach a full texel past
+/// the flat layer all the way down, so boots make both pants parts draw
+/// flat too and the armour's depth decides how much of them shows.
+pub const ARMOUR_FLAT_FALLBACK: [&[&str]; 4] = [
     &["hat"],
     &["jacket", "left_sleeve", "right_sleeve"],
     &["left_pants", "right_pants"],
-    &[],
+    &["left_pants", "right_pants"],
 ];
 
 /// The size of a prepared skin image: `resample_64` always hands out this
@@ -302,10 +308,10 @@ mod tests {
     }
 
     #[test]
-    fn armour_covers_the_outer_parts_it_is_worn_over() {
-        // Every covered part is one the extrusion replaces, and together the
-        // slots cover the whole outer layer.
-        let mut all: Vec<&str> = ARMOUR_COVER.concat();
+    fn armour_draws_flat_the_outer_parts_it_is_worn_over() {
+        // Every part drawn flat is one the extrusion replaces, and together
+        // the slots put the whole outer layer under some armour piece.
+        let mut all: Vec<&str> = ARMOUR_FLAT_FALLBACK.concat();
         for part in &all {
             assert!(OUTER_PARTS.contains(part), "{part}");
         }
@@ -314,8 +320,12 @@ mod tests {
         let mut outer: Vec<&str> = OUTER_PARTS.to_vec();
         outer.sort_unstable();
         assert_eq!(all, outer);
-        // Boots cover no outer part: the pants layer stays over them.
-        assert!(ARMOUR_COVER[3].is_empty());
+        // Boots are worn over the trousers' lower end, and the extruded
+        // trousers poke past them, so boots alone already draw both pants
+        // parts flat — the same parts the leggings list.
+        assert_eq!(ARMOUR_FLAT_FALLBACK[3], ARMOUR_FLAT_FALLBACK[2]);
+        assert!(ARMOUR_FLAT_FALLBACK[3].contains(&"left_pants"));
+        assert!(ARMOUR_FLAT_FALLBACK[3].contains(&"right_pants"));
     }
 
     #[test]
