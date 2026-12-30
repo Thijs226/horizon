@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from tests.symlinks import symlink_or_skip
 from tools.mod_port_readiness import (
     PART_KINDS,
     check,
@@ -315,7 +316,7 @@ class ScanSymbols(unittest.TestCase):
                 "class E { NoSuchEvent e; }", encoding="utf-8")
             root = Path(tmp) / "mod"
             root.mkdir()
-            (root / "src").symlink_to(real, target_is_directory=True)
+            symlink_or_skip(root / "src", real, target_is_directory=True)
             symbols, skipped = scan_symbols(root)
         self.assertIn("NoSuchEvent", symbols)
         self.assertEqual(skipped, [])
@@ -325,9 +326,8 @@ class ScanSymbols(unittest.TestCase):
             root = Path(tmp)
             (root / "a.java").write_text(
                 "class A { AnimalTameEvent e; }", encoding="utf-8")
-            (root / "loop").symlink_to(root, target_is_directory=True)
-            (root / "gone").symlink_to(root / "missing",
-                                        target_is_directory=True)
+            symlink_or_skip(root / "loop", root, target_is_directory=True)
+            symlink_or_skip(root / "gone", root / "missing", target_is_directory=True)
             symbols, skipped = scan_symbols(root)
         self.assertIn("AnimalTameEvent", symbols)
         self.assertEqual(skipped, [str(root / "gone")])
