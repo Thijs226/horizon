@@ -7,6 +7,7 @@ on:
     types: [closed]
 permissions:
   actions: write
+  pull-requests: read
 jobs:
   cancel:
     # One of our small runners (horizon-light), out of GitHub's pool: no checkout, no code of the pull request
@@ -22,6 +23,7 @@ jobs:
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          OPENED_AT: ${{ github.event.pull_request.created_at }}
           CLOSED_AT: ${{ github.event.pull_request.closed_at }}
         run: |
           # Fail loudly if the lookup fails: without pipefail a failed `gh api` feeds empty input to jq,
@@ -37,26 +39,42 @@ jobs:
           # the loop cannot be masked by the later pipeline stages.
           run_ids="$(mktemp)"
           trap 'rm -f "$run_ids"' EXIT
-          # The head-SHA fallback below is only safe when this SHA names exactly one pull request.
-          # Two pull requests from the same fork branch can share a SHA while targeting different
-          # bases; a run with no pull-request associations then cannot be attributed to either one,
-          # so ambiguous SHA matches are skipped even when the SHA is the closed pull request's.
+          # An unassociated parity run may predate the last push. Include earlier commits
+          # still in the PR's history, but exclude SHAs shared with another PR on this branch.
           head_owner="${HEAD_REPO%%/*}"
-          sha_pr_count="$(
+          branch_prs="$(
             gh api --paginate -X GET "repos/$REPO/pulls" -f state=all -f head="$head_owner:$BRANCH" \
               -f per_page=100 \
-              | jq -r --arg sha "$HEAD_SHA" '[.[] | select(.head.sha == $sha)] | length' \
-              | awk '{count += $1} END {print count + 0}'
+              | jq -r --arg closed "$CLOSED_AT" '.[] | select(.created_at <= $closed) | [.number, .head.sha] | @tsv'
           )"
-          if [ "$sha_pr_count" -eq 1 ]; then
-            sha_fallback=true
-          else
-            sha_fallback=false
-          fi
+          sha_fallback="$(
+            while IFS=$'\t' read -r number head; do
+              [ -n "$number" ] || continue
+              commits="$(
+                gh api --paginate -X GET "repos/$REPO/pulls/$number/commits" -f per_page=100 \
+                  | jq -r '.[].sha'
+              )" || exit 1
+              # GitHub caps this endpoint at 250 commits. Missing history can hide shared SHAs.
+              if [ "$(wc -w <<< "$commits")" -ge 250 ]; then
+                printf '%s\n' '[]'
+                exit
+              fi
+              jq -n --arg num "$number" --arg head "$head" --arg commits "$commits" \
+                '{num: $num, shas: ([$head] + ($commits | split("\n") | map(select(length > 0))) | unique)}' || exit 1
+            done <<< "$branch_prs" | jq -sc --arg num "$PR_NUMBER" --arg head "$HEAD_SHA" '
+              (if any(.[]; type == "array") then []
+               else
+                 [.[] | .num as $owner | .shas[] | {sha: ., owner: $owner}]
+                 + [{sha: $head, owner: $num}]
+                 | group_by(.sha)
+                 | map(select(map(.owner) | unique == [$num]) | .[0].sha)
+               end)
+            '
+          )"
           for status in queued in_progress waiting pending requested; do
             gh api --paginate -X GET "repos/$REPO/actions/runs" -f branch="$BRANCH" -f event=pull_request -f status="$status" \
               -f per_page=100 \
-              | jq -r --arg repo "$HEAD_REPO" --arg sha "$HEAD_SHA" --arg closed "$CLOSED_AT" --argjson num "$PR_NUMBER" --argjson sha_fallback "$sha_fallback" '
+              | jq -r --arg repo "$HEAD_REPO" --arg opened "$OPENED_AT" --arg closed "$CLOSED_AT" --argjson num "$PR_NUMBER" --argjson sha_fallback "$sha_fallback" '
                 .workflow_runs[]
                 | select(.head_repository.full_name == $repo)
                 | select(.created_at <= $closed)
@@ -64,7 +82,7 @@ jobs:
                     if (.pull_requests | length) > 0 then
                       any(.pull_requests[]; .number == $num)
                     else
-                      $sha_fallback and .head_sha == $sha
+                      .created_at >= $opened and (.head_sha as $sha | $sha_fallback | index($sha) != null)
                     end
                   )
                 | .id
