@@ -387,6 +387,7 @@ impl fmt::Debug for AdapterShared {
 #[derive(Debug)]
 pub struct Adapter {
     shared: Arc<AdapterShared>,
+    core_multi_draw: bool,
 }
 
 #[derive(Debug)]
@@ -440,6 +441,8 @@ impl Drop for Queue {
 #[derive(Clone, Debug)]
 pub struct Buffer {
     raw: Option<glow::Buffer>,
+    #[cfg(all(windows, not(webgl), not(windows_angle)))]
+    persistent_upload: Option<wgl::PersistentUpload>,
     target: BindTarget,
     /// Flags to use within calls to [`Device::map_buffer`](crate::Device::map_buffer).
     map_flags: u32,

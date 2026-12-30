@@ -1,10 +1,10 @@
-use super::{Job, Msg, RuntimeGuard};
+use super::{Job, Msg, RuntimeGuard, Told};
 use crate::refusals::ExitError;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Child;
 #[cfg(test)]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -437,9 +437,9 @@ struct OpenCapture {
 /// Best-effort live tail reader for a holder-captured `stdout.log` or `stderr.log` file.
 ///
 /// Follows rotation (`stdout.log` -> `stdout.log.1`) and truncation, handles delayed file
-/// creation (the file only appears once `Capture::install` runs inside the game), stops
-/// cleanly on unexpected open/read errors without failing the child, and performs one final
-/// drain pass after `stop.finish()` before returning EOF.
+/// creation (the file only appears once `Capture::install` runs inside the game), and performs
+/// one final drain pass after `stop.finish()` before returning EOF. Unexpected open, seek and
+/// read errors are returned: they leave the log incomplete but never fail the child.
 struct CaptureTail {
     path: PathBuf,
     open: Option<OpenCapture>,
@@ -466,9 +466,7 @@ impl Read for CaptureTail {
             let Some(cur) = self.open.as_mut() else {
                 match open_regular_nofollow(&self.path) {
                     Ok(file) => {
-                        let Ok(meta) = file.metadata() else {
-                            return Ok(0);
-                        };
+                        let meta = file.metadata()?;
                         self.open = Some(OpenCapture {
                             id: file_id(&meta),
                             file,
@@ -485,7 +483,7 @@ impl Read for CaptureTail {
                         }
                         continue;
                     }
-                    Err(_) => return Ok(0),
+                    Err(e) => return Err(e),
                 }
             };
 
@@ -499,16 +497,15 @@ impl Read for CaptureTail {
                                     cur.offset += n as u64;
                                     return Ok(n);
                                 }
-                                Ok(_) | Err(_) => {
+                                Ok(_) => {
                                     self.open = None;
                                     continue;
                                 }
+                                Err(e) => return Err(e),
                             }
                         }
                         Ok(meta) if meta.is_file() && meta.len() < cur.offset => {
-                            if cur.file.seek(SeekFrom::Start(0)).is_err() {
-                                return Ok(0);
-                            }
+                            cur.file.seek(SeekFrom::Start(0))?;
                             cur.offset = 0;
                             continue;
                         }
@@ -526,7 +523,7 @@ impl Read for CaptureTail {
                     return Ok(n);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => return Ok(0),
+                Err(e) => return Err(e),
             }
         }
     }
@@ -543,6 +540,8 @@ pub(crate) struct MonitorConfig {
     pub(crate) kill_reap_grace: Duration,
     /// Holder capture directory whose `stdout.log` and `stderr.log` should be tailed live.
     pub(crate) capture_dir: Option<PathBuf>,
+    /// Shared with the window's `Running`.
+    pub(crate) told: Arc<Mutex<Told>>,
 }
 
 impl MonitorConfig {
@@ -561,6 +560,7 @@ impl MonitorConfig {
             reader_drain_grace: READER_DRAIN_GRACE,
             kill_reap_grace: KILL_REAP_GRACE,
             capture_dir: None,
+            told: Arc::default(),
         }
     }
 }
@@ -582,6 +582,7 @@ pub(crate) fn monitor_process(
         reader_drain_grace,
         kill_reap_grace,
         capture_dir,
+        told,
     } = config;
     let capture_files: Vec<PathBuf> = capture_dir
         .into_iter()
@@ -594,7 +595,7 @@ pub(crate) fn monitor_process(
     // under the lock and sends `Msg::Exit`, no reader may send further lines, so a late
     // line from a drained/blocked reader can never land after `Exit` and be mistaken
     // for the next run's output.
-    let published = Arc::new(Mutex::new(false));
+    let published = told;
     for stream in streams {
         let tx = tx.clone();
         let reader_tx = reader_tx.clone();
@@ -606,7 +607,7 @@ pub(crate) fn monitor_process(
                 match read_capped_line(&mut reader, MAX_LINE_BYTES, &mut buf) {
                     Ok(Some(line)) => {
                         let published = published.lock().unwrap_or_else(|e| e.into_inner());
-                        if !*published {
+                        if *published == Told::All {
                             let _ = tx.send(Msg::Line(job, line));
                         }
                     }
@@ -622,7 +623,10 @@ pub(crate) fn monitor_process(
             }
         });
     }
+    // Captures not yet read to a clean end. Any left at exit means the log is incomplete.
+    let captures_left = Arc::new(AtomicUsize::new(capture_files.len()));
     for path in capture_files {
+        let captures_left = captures_left.clone();
         let tx = tx.clone();
         let reader_tx = reader_tx.clone();
         let published = published.clone();
@@ -635,11 +639,14 @@ pub(crate) fn monitor_process(
                 match read_capped_line(&mut reader, MAX_LINE_BYTES, &mut buf) {
                     Ok(Some(line)) => {
                         let published = published.lock().unwrap_or_else(|e| e.into_inner());
-                        if !*published {
+                        if *published == Told::All {
                             let _ = tx.send(Msg::Line(job, line));
                         }
                     }
-                    Ok(None) | Err(_) => {
+                    end @ (Ok(None) | Err(_)) => {
+                        if end.is_ok() {
+                            captures_left.fetch_sub(1, Ordering::SeqCst);
+                        }
                         let _ = reader_tx.send(ReaderEvent::Done);
                         break;
                     }
@@ -750,8 +757,16 @@ pub(crate) fn monitor_process(
         };
         drop(runtime);
         let mut published = published.lock().unwrap_or_else(|e| e.into_inner());
-        *published = true;
-        let _ = tx.send(Msg::Exit(job, result));
+        if *published == Told::All && captures_left.load(Ordering::SeqCst) > 0 {
+            let _ = tx.send(Msg::LogIncomplete(job));
+        }
+        let end = match std::mem::replace(&mut *published, Told::Ended) {
+            Told::Behind => {
+                Msg::BehindExit(child.lock().unwrap_or_else(|e| e.into_inner()).id(), result)
+            }
+            _ => Msg::Exit(job, result),
+        };
+        let _ = tx.send(end);
     });
 }
 
@@ -927,6 +942,7 @@ mod tests {
                 reader_drain_grace: Duration::from_millis(100),
                 kill_reap_grace: Duration::from_secs(2),
                 capture_dir: None,
+                told: Arc::default(),
             },
         );
 
@@ -1134,13 +1150,19 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner())
             .kill()
             .unwrap();
+        let mut incomplete = false;
         loop {
             match rx.recv_timeout(Duration::from_secs(5)) {
                 Ok(Msg::Exit(Job::Client, _)) => break,
+                Ok(Msg::LogIncomplete(Job::Client)) => incomplete = true,
                 Ok(_) => {}
                 Err(e) => panic!("timed out waiting for Msg::Exit: {e}"),
             }
         }
+        assert!(
+            incomplete,
+            "an unreadable capture must not read as a clean end"
+        );
     }
 
     #[cfg(unix)]
@@ -1250,6 +1272,7 @@ mod tests {
                 reader_drain_grace: Duration::from_millis(80),
                 kill_reap_grace: Duration::from_secs(1),
                 capture_dir: None,
+                told: Arc::default(),
             },
         );
 
@@ -1321,6 +1344,7 @@ mod tests {
                 reader_drain_grace: Duration::from_secs(2),
                 kill_reap_grace: Duration::from_secs(1),
                 capture_dir: None,
+                told: Arc::default(),
             },
         );
 

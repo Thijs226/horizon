@@ -1,12 +1,20 @@
 import json
 import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
 from datetime import datetime, timedelta, timezone
 
 from tools.ci import stale_prs as sp
-from tests.environment import patched_environment
+from tests.environment import patched_environment, workflow_bash
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"))
+import yaml
 
 NOW = datetime(2026, 11, 21, 12, 0, tzinfo=timezone.utc)
 DAYS = {sp.CONFLICT: 4, sp.CHANGES: 7, sp.DRAFT: 7, "grace": 3}
@@ -67,6 +75,51 @@ def decide(p):
     return sp.decide(p, NOW, DAYS)
 
 
+@unittest.skipUnless(workflow_bash() and shutil.which("jq"), "needs bash and jq")
+class CancellationTests(unittest.TestCase):
+    def cancel(self, *pages, fail=False):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/stale-prs.yml").read_text(encoding="utf-8"))
+        script = workflow["jobs"]["cancel"]["steps"][0]["run"]
+        # Exercise the actual pipeline, including jq's argument parsing, without touching any GitHub runs.
+        stub = r'''
+        gh() {
+          if [[ $1 == api ]]; then
+            [[ "$*" != *"--arg"* ]] || return 1
+            [[ "$FAIL" != yes ]] || return 2
+            if [[ "$*" == *"status=queued"* ]]; then
+              printf '%s\n' "$PAGES"
+            fi
+          elif [[ "$1 $2" == "run cancel" ]]; then
+            printf '%s\n' "${@: -1}"
+          else
+            return 1
+          fi
+        }
+        '''
+        if os.name == "nt":
+            stub += 'jq() { command jq -b "$@"; }\n'
+        closed = [{"number": 123, "repo": "fork/r", "head": HEAD, "branch": "topic", "closed_at": ago(0)}]
+        data = "\n".join(json.dumps({"workflow_runs": page}) for page in pages)
+        return subprocess.run([workflow_bash(), "-e", "-c", stub + script], text=True, capture_output=True,
+                              env={**os.environ, "REPO": "o/r", "CLOSED": json.dumps(closed), "PAGES": data,
+                                   "FAIL": "yes" if fail else "no"}, timeout=30)
+
+    def test_only_owned_runs_through_close_are_cancelled_once_across_pages(self):
+        run = {"id": 11, "head_repository": {"full_name": "fork/r"}, "head_sha": HEAD,
+               "created_at": ago(0), "pull_requests": []}
+        result = self.cancel([run, dict(run, id=12, head_sha=OTHER, pull_requests=[{"number": 123}]),
+                              dict(run, id=13, pull_requests=[{"number": 456}])],
+                             [run, dict(run, id=14, created_at=ago(-1)), dict(run, id=15, head_sha=OTHER),
+                              dict(run, id=16, head_repository={"full_name": "other/r"}), dict(run, id=17)])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertCountEqual(result.stdout.splitlines(), ["11", "12", "17"])
+
+    def test_failed_run_listing_fails_the_job(self):
+        result = self.cancel(fail=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+
+
 class TriggerTests(unittest.TestCase):
     def test_conflicting_four_idle_days_warns(self):
         self.assertEqual(decide(pr(idle=4.1)), "warn")
@@ -119,6 +172,9 @@ class TriggerTests(unittest.TestCase):
     def test_changes_requested_seven_days_on_the_same_head_warns(self):
         self.assertEqual(decide(pr(mergeable="MERGEABLE", idle=20, review=(7.1, HEAD))), "warn")
         self.assertEqual(decide(pr(mergeable="MERGEABLE", idle=20, review=(6.9, HEAD))), "skip")
+
+    def test_a_ci_rerun_does_not_reset_the_changes_requested_clock(self):
+        self.assertEqual(decide(pr(mergeable="MERGEABLE", idle=20, review=(10, HEAD), suite_updated=1)), "warn")
 
     def test_a_push_after_the_review_waits_for_the_reviewer(self):
         # reviewDecision stays CHANGES_REQUESTED until the reviewer looks again: that's not on the author.
@@ -293,6 +349,9 @@ class NoticeTests(unittest.TestCase):
     def test_bot_comments_after_the_notice_dont_stop_the_close(self):
         p = pr(labels=["stale"], comments=[notice(ago(4)), comment(ago(1), login="coderabbitai", bot=True)])
         self.assertEqual(decide(p), "close")
+
+    def test_a_ci_rerun_after_the_notice_doesnt_stop_the_close(self):
+        self.assertEqual(decide(pr(labels=["stale"], comments=[notice(ago(4))], suite_updated=1)), "close")
 
     def test_only_the_reason_named_closes(self):
         # Warned for the conflict, which went away; the review clock never had its own notice.

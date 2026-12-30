@@ -696,34 +696,15 @@ fn player_hurt(player: Option<&PlayerView>, e: &MobEvent) -> bool {
     let Some(p) = player.filter(|p| !p.creative) else {
         return false;
     };
-    match e {
-        MobEvent::AttackPlayer(amount, ..)
-        | MobEvent::CubeHurtPlayer { amount, .. }
-        | MobEvent::Sting {
-            target: Who::Player,
-            amount,
-            ..
-        }
-        | MobEvent::AttackPlayerWithEffect { amount, .. }
-        | MobEvent::DamagePlayer { amount, .. }
-        | MobEvent::IronGolemHit {
-            target: Who::Player,
-            amount,
-            ..
-        } => *amount > 0.0,
-        MobEvent::SonicBoom {
-            target: Who::Player,
-            ..
-        } => true,
-        // ServerExplosion.hurtEntities: within twice the radius every hit does damage.
-        MobEvent::Explode(at, radius, _, _) => {
-            let d = Vec3::new(at[0], at[1], at[2])
-                .distance_squared(p.position)
-                .sqrt();
-            let r = 2.0 * f64::from(*radius);
-            d / r <= 1.0 && d != 0.0
-        }
-        _ => false,
+    // ServerExplosion.hurtEntities: within twice the radius every hit does damage.
+    if let MobEvent::Explode(at, radius, _, _) = e {
+        let d = Vec3::new(at[0], at[1], at[2])
+            .distance_squared(p.position)
+            .sqrt();
+        let r = 2.0 * f64::from(*radius);
+        d / r <= 1.0 && d != 0.0
+    } else {
+        player_damage(e) > 0.0
     }
 }
 
@@ -987,7 +968,7 @@ pub fn main() -> horizon_client::Result<()> {
     }
     let root = Path::new(&args[0]);
     let assets = Assets::load(root)?;
-    let registry = assets.registry;
+    let registry = &assets.registry;
     let facts = BlockFacts::load(root, registry)?;
     let motion = horizon_client::motion::MotionResources::load(root, &assets)?;
     let data = MobData::load(
@@ -1345,6 +1326,7 @@ pub fn main() -> horizon_client::Result<()> {
                     player_selection: None,
                     controlling_player_movement: None,
                     nearest_player: player.as_ref().filter(|p| !p.spectator).map(|p| p.position),
+                    fake_despawn_distance_sqr: None,
                     others: $snapshot,
                     live_mobs: None,
                     dragons: Vec::new(),
@@ -1360,6 +1342,7 @@ pub fn main() -> horizon_client::Result<()> {
                     species_slots: None,
                     others_solid: None,
                     solid_entities: &[],
+                    vehicles: None,
                     daylight: (world.day_time.rem_euclid(24000)) < 12000,
                     monsters_burn: !(12542..23460).contains(&world.day_time.rem_euclid(24000)),
                     entity_tags: None,

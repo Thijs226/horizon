@@ -27,7 +27,7 @@ pub(super) fn forget_stale_modifiers(list: &mut [Tag], attr: Attr, sulfur_cube: 
 /// bases): each lands under its id, replacing one it already holds. A malformed
 /// entry is skipped; vanilla drops the whole list for one.
 pub(super) fn read_attribute_modifiers(m: &mut Mob, tag: &Tag) {
-    use crate::mobs::finalize::{Op, add_modifier};
+    use crate::mobs::finalize::{Op, apply_modifier};
     let Some(Tag::List(attrs)) = tag.get("attributes") else {
         return;
     };
@@ -61,15 +61,26 @@ pub(super) fn read_attribute_modifiers(m: &mut Mob, tag: &Tag) {
             } else {
                 format!("minecraft:{id}")
             };
-            add_modifier(m, attr, id, amount, op);
+            apply_modifier(m, attr, id, amount, op);
         }
     }
 }
 /// On a mob's tag: an earlier build saved it, with its effects and without their modifiers.
 pub const EFFECTS_WITHOUT_MODIFIERS: &str = "horizon:effects_without_modifiers";
+/// Version 1 of the record marker already covered all other modifiers.
+const ABSORPTION_ONLY: i8 = 2;
+
+pub(crate) fn mark_legacy_absorption(tag: &mut Tag) {
+    mark_missing_modifiers(tag, true);
+}
+
 /// Marks the mobs with effects in `tag` and riding it, read from an entity record
 /// of an earlier build. Armor stands and mannequins keep their effects in another store.
 pub fn mark_effects_without_modifiers(tag: &mut Tag) {
+    mark_missing_modifiers(tag, false);
+}
+
+fn mark_missing_modifiers(tag: &mut Tag, absorption_only: bool) {
     let other = matches!(
         text(tag.get("id")).as_deref(),
         Some("minecraft:armor_stand" | "minecraft:mannequin")
@@ -77,15 +88,26 @@ pub fn mark_effects_without_modifiers(tag: &mut Tag) {
     let Tag::Compound(map) = tag else {
         return;
     };
-    if !other && map.get(&"active_effects".into()).is_some() {
-        map.insert(EFFECTS_WITHOUT_MODIFIERS.into(), Tag::Byte(1));
+    if !other && let Some(Tag::List(effects)) = map.get(&"active_effects".into()) {
+        if !absorption_only {
+            map.insert(EFFECTS_WITHOUT_MODIFIERS.into(), Tag::Byte(1));
+        } else if effects.iter().any(|effect| {
+            matches!(
+                text(effect.get("id")).as_deref(),
+                Some("minecraft:absorption" | "absorption")
+            )
+        }) && !map.contains_key(&EFFECTS_WITHOUT_MODIFIERS.into())
+        {
+            // A previous record edit might already have marked all effects.
+            map.insert(EFFECTS_WITHOUT_MODIFIERS.into(), Tag::Byte(ABSORPTION_ONLY));
+        }
     }
-    super::for_each_rider(tag, mark_effects_without_modifiers);
+    super::for_each_rider(tag, |rider| mark_missing_modifiers(rider, absorption_only));
 }
 /// Gives a marked mob the modifiers of its saved effects that have none.
 pub(super) fn restore_effect_modifiers(m: &mut Mob, tag: &Tag) {
     use crate::mobs::finalize::{add_effect_modifiers, has_effect_modifier};
-    let (Some(_), Some(Tag::List(effects))) = (
+    let (Some(marker), Some(Tag::List(effects))) = (
         tag.get(EFFECTS_WITHOUT_MODIFIERS),
         tag.get("active_effects"),
     ) else {
@@ -97,6 +119,9 @@ pub(super) fn restore_effect_modifiers(m: &mut Mob, tag: &Tag) {
             continue;
         };
         let effect = crate::brewing::namespaced(def.id);
+        if matches!(marker, Tag::Byte(ABSORPTION_ONLY)) && effect != "minecraft:absorption" {
+            continue;
+        }
         if !has_effect_modifier(m, effect) {
             add_effect_modifiers(m, effect, super::saved_amplifier(e));
         }

@@ -156,7 +156,8 @@ fn shape_on_disk(settings: &horizon_client::settings::Settings, picked: &str) ->
         && path
             .file_name()
             .is_none_or(|f| !active_pack(&f.to_string_lossy(), &settings.mods).is_empty());
-    let active = owned && path.exists() && outcome(&path) != Some(false);
+    let off = horizon_client::shader_pack_list::switched_off(&path);
+    let active = owned && path.exists() && !off && outcome(&path) != Some(false);
     // One whose manifest doesn't read is about to be refused: it asks as no pack does.
     let own = horizon_shader_api::package::is_pack(&path);
     // Read once, for the frame and ray tracing alike; a pack refused before is neither.
@@ -549,6 +550,10 @@ mod tag_source_tests {
         assert_eq!(ids.entities.id("minecraft:cow"), Some(4));
     }
 }
+#[cfg(test)]
+#[path = "tests/joined_bodies_tests.rs"]
+mod joined_bodies_tests;
+
 #[test]
 #[ignore = "daily"]
 fn entity_bodies_reach_the_pack_in_level_insertion_order() {
@@ -789,6 +794,35 @@ impl Game<'_> {
         let _ = self.tick_shader_pack();
     }
 
+    /// The picked pack's name and path, and the path again where it may run, else nothing. A pick
+    /// that changed drops the pack that ran, and with it its video memory.
+    pub(in crate::game) fn follow_pick(&mut self) -> (String, std::path::PathBuf, String) {
+        let selected = picked_pack(&self.settings).to_owned();
+        let path = self.native_shaders.resolve_path(
+            Self::shader_packs_dir,
+            &selected,
+            dev_pack().is_some(),
+        );
+        let file = path.file_name().unwrap_or_default().to_string_lossy();
+        let picked = if selected.is_empty()
+            || active_pack(&file, &self.settings.mods).is_empty()
+            || self.native_shaders.switched_off()
+        {
+            String::new()
+        } else {
+            path.to_string_lossy().into_owned()
+        };
+        if self.native_shaders.picked != picked {
+            self.native_shaders.select(&picked);
+            self.set_translucent_layers(Vec::new());
+            self.pack_ids = None;
+            if let Some(renderer) = &mut self.renderer {
+                renderer.drop_shader_packs();
+            }
+        }
+        (selected, path, picked)
+    }
+
     /// Loads or polls the pack for the current dimension when it changed, returning whether a
     /// pack is picked and its inputs should be collected this frame.
     fn tick_shader_pack(&mut self) -> bool {
@@ -807,26 +841,7 @@ impl Game<'_> {
             self.streaming.free(self.pending_uploads.take_all());
             self.streaming.reload_sections(&mut self.world);
         }
-        let selected = picked_pack(&self.settings).to_owned();
-        let path = self.native_shaders.resolve_path(
-            Self::shader_packs_dir,
-            &selected,
-            dev_pack().is_some(),
-        );
-        let file = path.file_name().unwrap_or_default().to_string_lossy();
-        let picked = if selected.is_empty() || active_pack(&file, &self.settings.mods).is_empty() {
-            String::new()
-        } else {
-            path.to_string_lossy().into_owned()
-        };
-        if self.native_shaders.picked != picked {
-            self.native_shaders.select(&picked);
-            self.set_translucent_layers(Vec::new());
-            self.pack_ids = None;
-            if let Some(renderer) = &mut self.renderer {
-                renderer.drop_shader_packs();
-            }
-        }
+        let (selected, path, picked) = self.follow_pick();
         self.drop_retagged_ids();
         // A pack whose pipelines were building runs once they are built, or is turned off.
         if let Some((dimension, name, started, report)) =
@@ -873,8 +888,7 @@ impl Game<'_> {
         if picked.is_empty() {
             if horizon_client::sprites::labpbr_maps()
                 && self.rest_loader.is_none()
-                && self.pack_reload.is_none()
-                && !self.pending_pack_reload
+                && !self.pack_reload_busy()
             {
                 horizon_client::sprites::set_labpbr_maps(false);
                 self.reload_packs();
@@ -984,7 +998,7 @@ impl Game<'_> {
                             log::warn!("shader pack {name}: block.properties: {note}");
                         }
                         let layers = horizon_client::mesher::BlockLayerTable::resolve(
-                            self.pack.assets.registry,
+                            &self.pack.assets.registry,
                             &layers.with_block_tags(&block_tags),
                         )
                         .with_lava_layers(
@@ -1008,7 +1022,7 @@ impl Game<'_> {
                             "item",
                         );
                         let block_items =
-                            block_item_ids(self.res.facts(), self.pack.assets.registry, &ids);
+                            block_item_ids(self.res.facts(), &self.pack.assets.registry, &ids);
                         let mut pack_ids = PackIds {
                             layers,
                             tagged,
@@ -1040,7 +1054,7 @@ impl Game<'_> {
                         pack_ids.bind_plain_tags(world, synced);
                         self.pack_ids = Some(pack_ids);
                         let started_ids = std::time::Instant::now();
-                        let table = terrain_state_ids(self.pack.assets.registry, &ids);
+                        let table = terrain_state_ids(&self.pack.assets.registry, &ids);
                         log::info!(
                             "shader pack {name}: mc_Entity for {} of {} block states in {} ms",
                             table.chunks(2).filter(|p| p[0] != -1).count(),
@@ -1078,8 +1092,7 @@ impl Game<'_> {
         // This also releases maps after synchronous pack-open errors, which never poll.
         if !native
             && self.rest_loader.is_none()
-            && self.pack_reload.is_none()
-            && !self.pending_pack_reload
+            && !self.pack_reload_busy()
             && let Some(renderer) = &mut self.renderer
             && !renderer.shader_pack_loading()
             && renderer.shader_pack_dimension() == Some(dimension)
@@ -1119,6 +1132,19 @@ impl Game<'_> {
             .map(|c| c.biome(at.x, at.y, at.z));
         let (held_items, held_light) = self.held_for_pack();
         let held_item = self.held_material_for_pack();
+        let native_held_light = if self
+            .renderer
+            .as_ref()
+            .is_some_and(|r| r.native_pack_name().is_some())
+        {
+            let lum = self.luminance();
+            [self.selected, super::shield::OFFHAND_SLOT].map(|slot| {
+                self.stack_in(slot)
+                    .map_or(0, |s| u32::from(lum.of(&s.item)))
+            })
+        } else {
+            [0; 2]
+        };
         let bolts = self.bolt_instances(camera);
         let status = self.pack_player_status();
         let (end_flash, end_flash_direction) = self.end_flash_for_pack(partial);
@@ -1192,6 +1218,7 @@ impl Game<'_> {
             mood: self.ambience.moodiness,
             boss_battle: self.boss_overlay.boss_battle(),
             held_item,
+            native_held_light,
             lightning_bolt_position: horizon_client::gfx::pack_uniforms::lightning_bolt_position(
                 camera, &bolts,
             ),
@@ -1482,7 +1509,7 @@ impl Game<'_> {
             .borrow_mut()
             .entry(state)
             .or_insert_with(|| {
-                let registry = self.pack.assets.registry;
+                let registry = &self.pack.assets.registry;
                 registry
                     .state(horizon_world::registry::BlockStateId(state))
                     .and_then(|s| {
@@ -1813,7 +1840,7 @@ pub(super) fn block_id_table_from(
     if ids.is_empty() {
         return table;
     }
-    let registry = assets.registry;
+    let registry = &assets.registry;
     let catalog = &render.model_catalog;
     // (layer, id) -> (a block named like the sprite, the blocks).
     let mut votes = BlockIdVotes::default();

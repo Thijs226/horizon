@@ -11,7 +11,7 @@ use selector_metadata::hurt_sound_for;
 mod attack_target;
 mod break_prediction;
 mod fall_sound;
-mod general;
+pub(super) mod general;
 mod interaction_actions;
 mod interaction_prediction;
 mod level_format;
@@ -456,12 +456,15 @@ fn interpolation_pace(version: horizon_protocol::adapter::ServerVersion) -> Pace
 /// `SteppedInterpolationHandler.doInterpolate`: `setPos` and finite `setRot`.
 fn place_interpolated(m: &mut Mob, at: PosRot) {
     m.position = Vec3::new(at.position[0], at.position[1], at.position[2]);
-    let (y, p) = (
-        m.yaw + wrap_degrees(at.yaw - m.yaw),
-        (at.pitch % 360.0).clamp(-90.0, 90.0),
-    );
+    let y = m.yaw + wrap_degrees(at.yaw - m.yaw);
     m.yaw = if y.is_finite() { y } else { m.yaw };
-    m.head_pitch = if p.is_finite() { p } else { m.head_pitch };
+    m.head_pitch = interpolated_pitch(m.head_pitch, at.pitch);
+}
+
+/// `Entity.setXRot`: a pitch that is not finite leaves `current`.
+fn interpolated_pitch(current: f32, pitch: f32) -> f32 {
+    let pitch = (pitch % 360.0).clamp(-90.0, 90.0);
+    if pitch.is_finite() { pitch } else { current }
 }
 
 /// The packet a living entity's move came in.
@@ -643,7 +646,7 @@ pub(super) struct Remote {
     local_entity_silent: bool,
     /// `Minecraft.cameraEntity` when the server put the view on another
     /// entity (ClientboundSetCameraPacket); None while it is the player.
-    pub(super) camera: Option<i32>,
+    pub(super) camera: Option<super::remote_camera::ServerCamera>,
     /// The stack the player's use began with (`LivingEntity.useItem`).
     pub(super) use_item: Option<ItemStack>,
     pub(super) dimension: DimensionType,
@@ -676,6 +679,9 @@ pub(super) struct Remote {
     /// `ClientPlayerNetworkEvent.LoggingOut` was fired for this connection: every way out
     /// of a world reports it once.
     logged_out: bool,
+    /// The mods heard that every entity of the level left (`client_entity_leave`): the ones
+    /// still tracked are not told again.
+    pub(super) entities_left: bool,
     /// The other levels' worlds the server opened on `horizon:levels` (`viewed_worlds`).
     pub(in crate::game) viewed: super::viewed_worlds::ViewedWorlds,
     /// The level's hashed seed (login, respawn): the folder of its kept chunks
@@ -711,6 +717,9 @@ pub(super) struct Remote {
     pub(in crate::game) local_position_base: Option<Vec3>,
     last_input: u8,
     was_sprinting: bool,
+    /// The movement packets that left, for `client_sent_movement`: a cell, as `send`
+    /// records them.
+    pub(in crate::game) sent_movement: std::cell::Cell<wire::SentPose>,
     /// The slot the server last heard (`MultiPlayerGameMode.carriedIndex`): a cell, so `send` can
     /// send a new one first (`ensureHasSentCarriedItem`).
     carried: std::cell::Cell<Option<usize>>,
@@ -736,6 +745,8 @@ pub(super) struct Remote {
     /// sequence its block updates only replace the remembered state; then the block
     /// takes it.
     predictions: HashMap<[i32; 3], Prediction>,
+    /// Meals waiting on the same acknowledgement as the predicted cake blocks.
+    cake_prediction: Option<CakePrediction>,
     /// The entities the level held when its `LocalPlayer` was added
     /// (`ClientLevel.addEntity` on login or respawn): `ClientLevel.tickEntities`
     /// ticks in the order entities were added, so these tick before the
@@ -876,11 +887,11 @@ pub(super) struct Remote {
     pub(super) level_players: HashMap<i32, u128>,
     /// The profile name each player entity was created with (`RemotePlayer.getGameProfile`): it outlives the
     /// player-list entry, which servers remove to hide their NPCs from the list.
-    level_player_names: HashMap<i32, String>,
+    pub(super) level_player_names: HashMap<i32, String>,
     /// The `textures` each player entity found in the player list first
     /// (`AbstractClientPlayer.getPlayerInfo` keeps that `PlayerInfo`): its skin
     /// outlives the entry, which NPC plugins remove a moment after spawning.
-    level_player_textures: HashMap<i32, StoredTextures>,
+    pub(super) level_player_textures: HashMap<i32, StoredTextures>,
     /// `ClientPacketListener.seenPlayers`: the player-info entries of the
     /// players whose entity this connection has added. It outlives an entity's
     /// removal and a dimension change, as vanilla's does.
@@ -1043,6 +1054,7 @@ mod tick_entities;
 mod use_prediction;
 mod vehicle_interpolation;
 mod wire;
+pub(in crate::game) use wire::SentPose;
 
 // The `Game` methods moved into the files above stay here as the mod points they were, by name, module path and
 // signature; each forwards to its body in its file.
@@ -1115,7 +1127,7 @@ impl Game<'_> {
         self.hud_disconnected_body()
     }
     pub(super) fn send(&self, packet: S) {
-        self.send_body(packet)
+        self.send_body(packet);
     }
     pub(super) fn send_play(&self, packet: S) -> bool {
         self.send_play_body(packet)
@@ -1746,8 +1758,8 @@ impl Game<'_> {
     pub(super) fn remote_send_carried(&self) {
         self.remote_send_carried_body()
     }
-    fn remote_sweep_event(&mut self, target: &str, living: bool) {
-        self.remote_sweep_event_body(target, living)
+    fn remote_sweep_event(&mut self, target: &str, living: bool, sent: bool) {
+        self.remote_sweep_event_body(target, living, sent)
     }
     fn remote_attacked_object(&self, id: i32) -> Option<(String, bool)> {
         self.remote_attacked_object_body(id)
@@ -1798,6 +1810,9 @@ impl Game<'_> {
     }
     pub(super) fn remote_menu_ops(&mut self, ops: &[(Option<usize>, i32, Input)]) -> bool {
         self.remote_menu_ops_body(ops)
+    }
+    pub(super) fn remote_clone_unpredicted(&mut self, internal: usize) -> bool {
+        self.remote_clone_unpredicted_body(internal)
     }
     pub(super) fn remote_quick_move_unpredicted(&mut self, internal: usize) -> bool {
         self.remote_quick_move_unpredicted_body(internal)
@@ -2877,6 +2892,13 @@ fn hold_server_fire(fire_ticks: i32, server_on_fire: bool) -> i32 {
     }
 }
 
+/// The food before outstanding cake clicks and their expected states in click
+/// order at each position. The server may acknowledge several bites together.
+struct CakePrediction {
+    confirmed: horizon_world::food::FoodData,
+    bites: HashMap<[i32; 3], Vec<BlockStateId>>,
+}
+
 /// `BlockStatePredictionHandler.ServerVerifiedState`: the sequence of the action
 /// that last changed the block, the state the server last said it has, and where
 /// the player stood when this client first predicted a change there.
@@ -2973,6 +2995,8 @@ mod border_use_tests;
 mod cooldown_use_tests;
 #[cfg(test)]
 mod ghost_block_tests;
+#[cfg(test)]
+mod ghost_target_tests;
 #[cfg(test)]
 mod item_menu_screen_tests;
 #[cfg(test)]

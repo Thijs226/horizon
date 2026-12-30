@@ -34,7 +34,6 @@ impl Launcher {
     /// The launcher's default resolution for screens that need a Horizon build without an instance.
     pub(crate) fn launcher_version(&self) -> Option<&String> {
         let version = horizon_launcher::nightly::latest_for(
-            instances::Channel::Nightly,
             &self.installed,
             self.settings.selected.as_deref(),
         )?;
@@ -102,8 +101,6 @@ impl Launcher {
                         if !self.installed.contains(&release.tag) {
                             self.refresh_installed();
                         }
-                        self.stable_install
-                            .take_if(|stable| stable.tag == release.tag);
                         continue;
                     }
                     self.instance_install = Some(release.tag.clone());
@@ -123,42 +120,11 @@ impl Launcher {
         self.install_started = Some(Instant::now());
         self.bar = (0., 0.);
         clear_install_error_for(&mut self.install_error, &tag);
-        let generation = self.stable_generation;
-        let stable = self
-            .stable_install
-            .as_ref()
-            .is_some_and(|r| r.tag == release.tag);
         std::thread::spawn(move || {
-            let install = |r: &Release| {
-                backend::install(r, |p| {
-                    let _ = tx.send(Msg::Progress(r.tag.clone(), p));
-                })
-            };
-            if !stable {
-                let result = install(&release);
-                let _ = tx.send(Msg::Installed(tag, result));
-                return;
-            }
-            // Home's Stable update: one press, even when `nightly` moved on since the offer.
-            let (done, result) = horizon_launcher::nightly::install_stable(
-                release,
-                backend::releases_from_network,
-                |builds, next| {
-                    let _ = tx.send(Msg::Releases(
-                        generation,
-                        Ok(backend::ReleaseCatalog {
-                            builds,
-                            source: backend::ReleaseSource::Network,
-                        }),
-                    ));
-                    if let Some(next) = next {
-                        let _ = tx.send(Msg::StableRetry(next.clone()));
-                    }
-                },
-                |tag| backend::installed().iter().any(|t| t == tag),
-                install,
-            );
-            let _ = tx.send(Msg::Installed(done.tag, result));
+            let result = backend::install(&release, |p| {
+                let _ = tx.send(Msg::Progress(tag.clone(), p));
+            });
+            let _ = tx.send(Msg::Installed(tag, result));
         });
     }
 
@@ -179,6 +145,7 @@ impl Launcher {
         self.install_error = None;
         self.removing.push(tag.to_string());
         self.installed.retain(|t| t != tag);
+        self.disk.invalidate();
         self.settings.keep_installed_selection(&self.installed);
         let (tag, tx) = (tag.to_string(), self.tx.clone());
         std::thread::spawn(move || {
@@ -275,10 +242,14 @@ impl Launcher {
         let Some((wanted, built)) = self.deferred_play_after_build.take() else {
             return;
         };
-        if self
+        if let Some(i) = self
             .selected_instance()
-            .is_some_and(|i| i.id == wanted && i.version.as_deref() == Some(built.as_str()))
+            .filter(|i| i.id == wanted && i.version.as_deref() == Some(built.as_str()))
         {
+            if !horizon_launcher::native_status::trial_current(&i.home, &built) {
+                self.native_error = Some(horizon_launcher::held_update::changed().into());
+                return;
+            }
             self.play();
         }
     }
@@ -338,7 +309,8 @@ impl Launcher {
                 .items_center()
                 .justify_center()
                 .bg(crate::glass_ui::scrim())
-                .child(
+                .child(crate::a11y::dialog(
+                    "build-import-card",
                     if t.glass {
                         crate::glass_ui::dialog_plate(horizon_theme::glass::radius::MODAL)
                     } else {
@@ -347,6 +319,7 @@ impl Launcher {
                             .rounded(px(16.))
                             .shadow_lg()
                     }
+                    .id("build-import-card")
                     .w(px(520.))
                     .p(px(28.))
                     .flex()
@@ -403,7 +376,8 @@ impl Launcher {
                                     })),
                                 ),
                         ),
-                ),
+                    tr("Import an unsigned build?"),
+                )),
         )
     }
 
@@ -425,6 +399,7 @@ impl Launcher {
             return true;
         };
         self.installed = installed;
+        self.disk.invalidate();
         if self.settings_save_error.is_none() {
             self.use_saved_selection(&Settings::load());
         }
@@ -443,6 +418,7 @@ impl Launcher {
         match backend::installed_again(&release.tag) {
             Some(installed) => {
                 self.installed = installed;
+                self.disk.invalidate();
                 self.settings.keep_installed_selection(&self.installed);
                 backend::forget_prepared();
             }
@@ -567,7 +543,7 @@ impl Launcher {
             }
         };
         if instance.java.is_some() {
-            // Mojang's game: no Horizon version or preparation, only no game already running.
+            // Mojang's game: no Horizon version or preparation, only no game in its way.
             // It joins a server; a friend's code and opening a world are Horizon's.
             self.joining = None;
             let server = self
@@ -575,7 +551,7 @@ impl Launcher {
                 .take()
                 .filter(|(flag, _)| *flag == "--server")
                 .map(|(_, ip)| ip);
-            if self.client.is_some() || self.starting_client.is_some() {
+            if self.selected_game_busy() {
                 return;
             }
             self.starting_pack = None;
@@ -596,7 +572,7 @@ impl Launcher {
             return;
         }
         if !self.can_start(&tag) {
-            if !self.preparing && self.client.is_none() && self.starting_client.is_none() {
+            if !self.preparing && !self.selected_game_busy() {
                 self.client_error =
                     Some(tr("This version needs to be prepared before it can play.").into());
             }
@@ -613,10 +589,18 @@ impl Launcher {
         if self.pending_build_import.is_some() {
             return;
         }
+        if self.plays_in(&instance.home) {
+            self.client_error = Some(folder_in_use());
+            return;
+        }
+        if !self.put_game_behind() {
+            return;
+        }
         self.client_error = None;
         self.crash = None;
         self.client_stop_pressed = false;
         self.prepare_log.clear();
+        self.client_log_incomplete = false;
         self.client_started =
             Some(std::time::SystemTime::now() - std::time::Duration::from_secs(2));
         self.starting_client = Some(instance.id.clone());
@@ -689,22 +673,24 @@ impl Launcher {
 
     /// How the running or starting game relates to the currently selected instance.
     pub(crate) fn selected_game_state(&self) -> SelectedGameState<'_> {
-        selected_game_state(
-            self.selected_instance().map(|i| i.id.as_str()),
-            self.client.is_some(),
-            self.client_run.as_ref(),
-            self.starting_client.is_some(),
-            self.starting_instance.as_deref(),
-        )
+        self.game_state_of(self.selected_instance().map(|i| i.id.as_str()))
+    }
+
+    /// Whether a running or starting game keeps the selected instance from starting.
+    pub(crate) fn selected_game_busy(&self) -> bool {
+        self.selected_game_state() != SelectedGameState::Idle
     }
 
     /// Whether `tag` can start now ([`starts_now`]): prepared, no preparation under way, no game
-    /// running or starting.
+    /// in the selected instance's way.
     pub(crate) fn can_start(&self, tag: &str) -> bool {
-        let running = self.client.is_some() || self.starting_client.is_some();
         self.settings.instance_versions_migrated
             && self.pending_build_import.is_none()
-            && starts_now(backend::is_prepared(tag), self.preparing, running)
+            && starts_now(
+                backend::is_prepared(tag),
+                self.preparing,
+                self.selected_game_busy(),
+            )
     }
 
     /// Whether the selected instance's version can start now, from a shortcut (a server's Join,
@@ -723,8 +709,8 @@ impl Launcher {
         }
         let start_busy = self.preparing
             || self.pre_launch_stoppable()
-            || self.starting_client.is_some()
-            || self.client.is_some();
+            || (self.play_when_prepared.as_ref())
+                .is_some_and(|(_, id)| self.game_state_of(Some(id)) != SelectedGameState::Idle);
         let install_overlaps = |tag: &str| {
             let base = backend::prepared_in(tag);
             self.installing
@@ -760,13 +746,13 @@ impl Launcher {
     }
 
     /// Whether a server's Join starts the selected instance now: a Java instance too, as Play
-    /// would (no game running or starting).
+    /// would (no game in its way).
     pub(crate) fn can_join_selected(&self) -> bool {
         if self.pending_build_import.is_some() {
             return false;
         }
         match self.selected_instance() {
-            Some(i) if i.java.is_some() => self.client.is_none() && self.starting_client.is_none(),
+            Some(i) if i.java.is_some() => !self.selected_game_busy(),
             _ => self.can_start_selected(),
         }
     }
@@ -782,10 +768,12 @@ impl Launcher {
         true
     }
 
-    /// Stops the running game process on user request.
+    /// Stops the game in front on user request.
     pub(crate) fn stop_client(&mut self) {
         if let Some(client) = &self.client {
             self.client_stop_pressed = true;
+            #[cfg(target_os = "android")]
+            horizon_launcher::android::stop_game();
             client.kill();
         }
     }
@@ -803,18 +791,29 @@ impl Launcher {
             return;
         }
         // The folder this start reads, a pack's carried mods among it: never one being ported.
-        let work = self.starting_pack.clone().or_else(|| {
-            self.instances
-                .list
-                .iter()
-                .find(|i| Some(&i.id) == instance_id.as_ref())
-                .map(|i| i.work.clone())
-        });
-        if let Some(why) = work.as_deref().and_then(|w| self.pack_folder_busy(w)) {
-            self.client_error = Some(tr(why).into());
+        let instance = (instance_id.as_deref())
+            .and_then(|id| self.instances.list.iter().find(|i| i.matches_home_id(id)));
+        let work = (self.starting_pack.clone()).or_else(|| instance.map(|i| i.work.clone()));
+        let refused = match work.as_deref().and_then(|w| self.pack_folder_busy(w)) {
+            Some(why) => Some(tr(why).into()),
+            None => instance
+                .is_some_and(|i| self.plays_in(&i.home))
+                .then(folder_in_use),
+        };
+        if let Some(why) = refused {
+            self.client_error = Some(why);
             self.starting_pack = None;
             self.joining = None;
             self.quick_play = None;
+            return;
+        }
+        // Last: a refused start leaves the running game in front.
+        if !self.put_game_behind() {
+            // It just ended, and its end is read before this start is tried again. One without an
+            // instance can't go behind: that start is dropped.
+            if self.client_run.is_some() {
+                self.play_when_prepared = instance_id.map(|id| (tag, id));
+            }
             return;
         }
         self.starting_work = work;
@@ -823,6 +822,7 @@ impl Launcher {
         self.client_stop_pressed = false;
         self.prepare_log.clear();
         // A little earlier than the spawn: file times can be coarse.
+        self.client_log_incomplete = false;
         self.client_started =
             Some(std::time::SystemTime::now() - std::time::Duration::from_secs(2));
         // What the resources lack (built-in packs, panorama, sounds), the registry's updates,
@@ -838,7 +838,11 @@ impl Launcher {
             .instances
             .list
             .iter()
-            .find(|i| Some(&i.id) == instance_id.as_ref())
+            .find(|i| {
+                instance_id
+                    .as_deref()
+                    .is_some_and(|id| i.matches_home_id(id))
+            })
             .filter(|_| self.starting_pack.is_none());
         let auto = selected.map(|i| mods_page::AutoTarget {
             instance: i.clone(),
@@ -1010,7 +1014,7 @@ impl Launcher {
     pub(crate) fn reconcile_accounts(&mut self) {
         let saved = Accounts::load();
         if saved != self.accounts {
-            self.accounts = saved;
+            self.replace_accounts(saved);
             self.load_profile_heads();
         }
     }
@@ -1378,6 +1382,10 @@ fn take_next_install(
 enum QueuedPlay {
     Start(String, String),
     MissingFiles(String),
+}
+
+fn folder_in_use() -> String {
+    tr("A running game uses the same folder. Close it before you play this instance.").into()
 }
 
 /// Keep the request while another start or an install owns the files it needs.

@@ -531,6 +531,27 @@ pub trait PlayersClientHost {
     #[access(WorldOnly)]
     fn set_local_head_yaw_previous(&mut self, yaw: f32) -> Result<(), LocalRotationError>;
     /// Side: client.
+    /// Sets the head pitch the local player's model is drawn with, in degrees, positive down
+    /// (`Entity.setXRot`, so `% 360` and clamped to -90..90): the head, and the arms that follow
+    /// it (a drawn bow, a spyglass). The player's look is not changed: the camera, the
+    /// first-person hands, the reach and what the server is told stay as they are
+    /// ([`ClientViewClientHost::set_local_rotation`](super::ClientViewClientHost::set_local_rotation)
+    /// is what turns those). The previous shown pitch is left alone. As the head yaw of
+    /// [`Self::set_local_head_yaw`], it lasts until the next client tick, which eases back to
+    /// the look from it: set it every tick, from `client_tick_post`, to hold it. `NotFinite`,
+    /// changing nothing, for a NaN or infinite value; `NoWorld` outside a logged-in client world
+    /// or without a local player. Sends nothing.
+    #[access(WorldOnly)]
+    fn set_local_head_pitch(&mut self, pitch: f32) -> Result<(), LocalRotationError>;
+    /// Side: client.
+    /// Sets the previous-frame pitch the model is drawn from (`Entity.xRotO`), as given, leaving
+    /// the current shown pitch and the look alone. Lasts until the next client tick, as
+    /// [`Self::set_local_head_pitch`] does. `NotFinite`, changing nothing, for a NaN or infinite
+    /// value; `NoWorld` outside a logged-in client world or without a local player. Sends
+    /// nothing.
+    #[access(WorldOnly)]
+    fn set_local_head_pitch_previous(&mut self, pitch: f32) -> Result<(), LocalRotationError>;
+    /// Side: client.
     /// Sets the local player's body yaw (`LivingEntity.setYBodyRot`) without wrapping, leaving
     /// the previous body yaw untouched. The local body model is built first if it has not been.
     /// `NotFinite`, changing nothing, for a NaN or infinite value; `NoWorld` outside a logged-in
@@ -726,6 +747,14 @@ pub trait PlayersBackend {
     /// (a fake player, the single-player owner) and a client that typed nothing.
     #[access(WorldOnly)]
     fn player_connect_address(&self, player: PlayerRef) -> Option<ConnectAddress>;
+    /// Side: server.
+    /// The network protocol number of the release the player's client is on: 769 for a 1.21.4
+    /// client on a server that accepts older ones, `game_protocol_version` for a client on this
+    /// build's own release and for the player running the server. Behind a Horizon proxy that
+    /// translates, it is still the client's own number, where `player_handshake` hears the
+    /// proxy's. None for a stale or unavailable player and one with no client (a fake player).
+    #[access(WorldOnly)]
+    fn player_protocol_version(&self, player: PlayerRef) -> Option<i32>;
     /// Side: server.
     /// The stable name of a connected or acting player. None for a stale or
     /// unavailable player; displaced online players retain their identity.
@@ -929,6 +958,12 @@ pub trait PlayersBackend {
     /// for a stale or unavailable player.
     #[access(WorldOnly)]
     fn player_text_filtering(&self, player: PlayerRef) -> Option<bool>;
+    /// Side: server.
+    /// The connected player's latest language code from `ClientInformation.language`,
+    /// such as `en_us`. The client supplies this string. None for a stale or unavailable
+    /// player or one without a client, including a fake player.
+    #[access(WorldOnly)]
+    fn player_locale(&self, player: PlayerRef) -> Option<String>;
     /// Side: server.
     /// Whether `player_set_sleep_ignored` left the player out of the night's sleep count. False
     /// for a player never ignored. None for a stale handle or a player who isn't online.
@@ -1472,6 +1507,19 @@ pub trait PlayersBackendMut {
         name: Option<Text>,
     ) -> Result<bool, TextFormError>;
     /// Side: server.
+    /// Give this viewer alone a styled Tab list name for `target`. The viewer must be
+    /// in the current server region and allowed to see the target's existing entry.
+    /// `Some` overrides global list names, nicknames and formatting until that entry
+    /// is removed or this viewer disconnects. `None` restores its current formatted name.
+    /// Profiles, name tags, chat and other viewers' lists are unchanged.
+    #[access(WorldOnly)]
+    fn player_set_list_name_for(
+        &mut self,
+        viewer: PlayerRef,
+        target: PlayerRef,
+        name: Option<Text>,
+    ) -> Result<(), TabListNameRefusal>;
+    /// Side: server.
     /// Shows `score` under the name of `target` in `viewer`'s client only: in the Tab list next to
     /// the name or under the name in the world, as `slot` says. Only that client holds the objective
     /// (`ClientboundSetObjectivePacket`, `SetDisplayObjective`, `SetScore`): the scoreboard,
@@ -1655,7 +1703,9 @@ pub trait PlayersBackendMut {
     /// `StackCopySlot` and `ResourceHandlerSlot`): `places[n]` is what slot `n` shows. From then
     /// on a click or shift-click on those slots, and an `ItemPlace::MenuSlot` write, go through
     /// that storage's own handler, journalled; the client sees ordinary synced slots, mirrored
-    /// after each click and each write through an `ItemPlace` of that storage, never each tick.
+    /// after each click and each write through an `ItemPlace` of that storage, never each tick;
+    /// an entity's items also after each committed transaction, so what a hopper or another
+    /// player moves through its handler shows too.
     /// A slot past `places` stays the mods' own (`native_menu_clicked`). [`MenuSlotPlace::Result`]
     /// marks a take-only result slot; input changes fire `MenuPart::menu_slot_changed`. The menu
     /// closes once a place stops resolving or a held/mod place's bound stack changes, checked
@@ -1852,6 +1902,58 @@ pub trait PlayersBackendMut {
         player: PlayerRef,
         stack: &ItemStack,
     ) -> Result<(), TriggerCriterionError>;
+    /// Side: server. Fires only `minecraft:placed_block` after a mod places a block.
+    /// Pass the placed position and the tool before it shrinks. The game tests the
+    /// current block and block entity at that position, with the supplied tool.
+    /// Returns `UnloadedChunk` for an unloaded position or `Stack` for an invalid tool.
+    /// As with the other typed triggers, the game tests the player's criteria and
+    /// grants rewards in their own level. `Ok(())` includes no matches. A remote
+    /// client returns `NotServer`, an unavailable player `PlayerUnavailable`.
+    #[access(WorldOnly)]
+    fn player_trigger_placed_block(
+        &mut self,
+        player: PlayerRef,
+        pos: [i32; 3],
+        tool: &ItemStack,
+    ) -> Result<(), TriggerCriterionError>;
+    /// Side: server. Fires `minecraft:filled_bucket` with the resulting filled stack.
+    /// Tests the supplied item and the player without reading or changing the hand.
+    /// Returns `Stack` for an invalid stack and `Ok(())` even if nothing matched.
+    #[access(WorldOnly)]
+    fn player_trigger_filled_bucket(
+        &mut self,
+        player: PlayerRef,
+        filled: &ItemStack,
+    ) -> Result<(), TriggerCriterionError>;
+    /// Side: server. Fires `minecraft:used_totem` with the item that protected the
+    /// player, as it was before consumption. Does not consume it or prevent death.
+    /// Returns `Stack` for an invalid stack and `Ok(())` even if nothing matched.
+    #[access(WorldOnly)]
+    fn player_trigger_used_totem(
+        &mut self,
+        player: PlayerRef,
+        protector: &ItemStack,
+    ) -> Result<(), TriggerCriterionError>;
+    /// Side: server. Fires `minecraft:summoned_entity` for this player alone.
+    /// Tests the live entity from the player's position. A stale entity or one
+    /// outside the player's level returns `EntityUnavailable`. Does not spawn
+    /// anything. `Ok(())` includes no matches.
+    #[access(WorldOnly)]
+    fn player_trigger_summoned_entity(
+        &mut self,
+        player: PlayerRef,
+        entity: EntityRef,
+    ) -> Result<(), TriggerCriterionError>;
+    /// Side: server. Fires `minecraft:tame_animal` after a mod tames an animal.
+    /// Tests the live animal from the player's position without changing its owner.
+    /// A stale mob or one outside the player's level returns `EntityUnavailable`,
+    /// a mob outside vanilla's `Animal` class `NotAnimal`. `Ok(())` includes no matches.
+    #[access(WorldOnly)]
+    fn player_trigger_tame_animal(
+        &mut self,
+        player: PlayerRef,
+        animal: MobRef,
+    ) -> Result<(), TriggerCriterionError>;
     /// Side: server.
     /// `Player.setLastDeathLocation`: stores where the player died, or
     /// forgets it for None. The client hears of it with the player's next
@@ -1972,6 +2074,20 @@ pub trait PlayersBackendMut {
     #[access(WorldOnly)]
     fn player_remove_fake(&mut self, player: PlayerRef) -> bool;
     /// Side: server.
+    /// Replace a fake player's participation in level simulation, returning the previous
+    /// choices. A new fake starts with all four off. Retrieving it again keeps the choices.
+    /// The server uses the change on its next simulation pass. Each region reads the
+    /// latest published choices at the start of its tick. Use `FakePlayerPresence::default()` to
+    /// opt out. Refuses real players (`NotFake`), stale, departing or out-of-level
+    /// players (`Stale`) and calls during a guest turn, action or transaction (`Busy`).
+    /// Call from `server_tick` after placing the fake.
+    #[access(WorldOnly)]
+    fn player_set_fake_presence(
+        &mut self,
+        player: PlayerRef,
+        presence: FakePlayerPresence,
+    ) -> Result<FakePlayerPresence, ActionRefused>;
+    /// Side: server.
     /// `Player.awardStat(stat, amount)`: adds `amount`, as the game does
     /// for its own counts, so `player_stat_award` hears it and may rewrite or cancel
     /// it, and scoreboard criteria follow. False for a player it can't
@@ -2042,6 +2158,23 @@ pub trait PlayersBackendMut {
         volume: f32,
         pitch: f32,
     ) -> bool;
+    /// Side: server.
+    /// Play a sound at a fixed position in this player's world for this player alone.
+    /// The server sends it even at a distance. Client volume, range and resource packs
+    /// still determine whether it can be heard. Coordinates must fit the sound packet's
+    /// signed eighth-block units. Volume and pitch must be finite and nonnegative.
+    /// Uses [`PlayerRef::play_sound`]'s event checks and seed draw. A transaction
+    /// publishes the sound at root commit, provided the player is still available.
+    #[access(WorldOnly)]
+    fn player_play_sound_at(
+        &mut self,
+        player: PlayerRef,
+        sound: &str,
+        source: SoundSource,
+        at: [f64; 3],
+        volume: f32,
+        pitch: f32,
+    ) -> Result<(), PlayerSoundRefusal>;
     /// Side: server.
     /// Applies the profile properties a mod set (`player_set_profile_property`) the way
     /// SkinsRestorer's `applySkin` does: the other players get the player again as

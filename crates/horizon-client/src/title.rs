@@ -575,6 +575,9 @@ pub struct Title {
     pub last_server: String,
     /// `skipMultiplayerWarning`, synchronized with `options.txt` the same way.
     pub skip_multiplayer_warning: bool,
+    /// The saved servers' latest pings, from the title screen or the last server list.
+    /// None until either has asked.
+    pub(crate) known_pings: Option<crate::multiplayer::Pings>,
     pub saves: PathBuf,
     /// The prepared resource root: the flat preset list and block registry.
     resources: PathBuf,
@@ -1165,6 +1168,14 @@ impl Title {
             }
             self.clear_removed_children();
         }
+        if let Mode::Multiplayer(screen) = &mode {
+            // A list replacing a list is Refresh: it shows its pings from the start.
+            let refresh = matches!(
+                self.mode,
+                Mode::Multiplayer(crate::multiplayer::Screen::List { .. })
+            );
+            screen.keep_pings(&mut self.known_pings, !refresh);
+        }
         self.mode = mode;
     }
     /// The child id of the main title screen's bottom notice (`PlainTextButton`).
@@ -1315,6 +1326,7 @@ impl Title {
             pending_realms_create: None,
             last_server: String::new(),
             skip_multiplayer_warning: false,
+            known_pings: None,
             saves,
             resources: resources.to_owned(),
             additional_data_packs: std::sync::Arc::from([]),
@@ -1666,9 +1678,10 @@ impl Title {
             return;
         }
         let selected = folder.and_then(|folder| {
+            let filter = self.search.to_lowercase();
             worlds
                 .iter()
-                .position(|w| w.folder == folder && self.matches_search(w))
+                .position(|w| w.folder == folder && Self::matches_search(w, &filter))
         });
         self.set_mode(Mode::Select { worlds, selected });
     }
@@ -1722,6 +1735,12 @@ impl Title {
         } else {
             self.return_to_list(None);
         }
+    }
+    /// `CreateWorldScreen.createWorldAndCleanup` when the data packs could not be copied into
+    /// `folder`: the toast, and back to the screen Create World was opened from.
+    pub fn pack_copy_failed(&mut self, folder: &str) {
+        self.pending_toast = Some(WorldToast::PackCopyFailure(folder.to_owned()));
+        self.cancel_create();
     }
     /// A press on the superflat screens: their list, share box or buttons.
     fn flat_click(&mut self, x: f32, y: f32, size: (f32, f32), hit: Option<u8>) {
@@ -1911,23 +1930,28 @@ impl Title {
             options.refresh_presets(&self.resources, self.preset_data.as_deref());
         }
     }
-    fn matches_search(&self, world: &WorldEntry) -> bool {
-        let filter = self.search.to_lowercase();
-        world.name.to_lowercase().contains(&filter) || world.folder.to_lowercase().contains(&filter)
+    fn matches_search(world: &WorldEntry, filter: &str) -> bool {
+        filter.is_empty()
+            || world.name.to_lowercase().contains(filter)
+            || world.folder.to_lowercase().contains(filter)
     }
     fn visible_worlds<'a>(
         &self,
         worlds: &'a [WorldEntry],
     ) -> impl Iterator<Item = (usize, &'a WorldEntry)> {
+        let filter = self.search.to_lowercase();
         worlds
             .iter()
             .enumerate()
-            .filter(|(_, w)| self.matches_search(w))
+            .filter(move |(_, w)| Self::matches_search(w, &filter))
+    }
+    fn world_list(&self, worlds: &[WorldEntry], size: (f32, f32)) -> (f32, f32, f32, f32) {
+        Self::world_list_layout(self.visible_worlds(worlds).count(), size)
     }
     /// The world list's top, bottom, rows' left edge and content height.
-    fn world_list(&self, worlds: &[WorldEntry], (w, h): (f32, f32)) -> (f32, f32, f32, f32) {
+    fn world_list_layout(count: usize, (w, h): (f32, f32)) -> (f32, f32, f32, f32) {
         let (w, h) = (w.ceil(), h.ceil());
-        let content = self.visible_worlds(worlds).count() as f32 * ROW_HEIGHT + 4.0;
+        let content = count as f32 * ROW_HEIGHT + 4.0;
         let left = (w / 2.0).floor() - ROW_WIDTH / 2.0;
         (LIST_TOP, h - LIST_BOTTOM, left, content)
     }
@@ -1936,16 +1960,24 @@ impl Title {
     fn world_row_at(
         &self,
         worlds: &[WorldEntry],
-        (x, y): (f32, f32),
+        cursor: (f32, f32),
         size: (f32, f32),
     ) -> Option<(usize, (f32, f32))> {
-        let (top, bottom, left, _) = self.world_list(worlds, size);
+        let count = self.visible_worlds(worlds).count();
+        self.world_row_in(count, cursor, Self::world_list_layout(count, size))
+    }
+    fn world_row_in(
+        &self,
+        count: usize,
+        (x, y): (f32, f32),
+        (top, bottom, left, _): (f32, f32, f32, f32),
+    ) -> Option<(usize, (f32, f32))> {
         if y < top || y >= bottom || x < left || x >= left + ROW_WIDTH {
             return None;
         }
         let offset = self.scroll.get().amount.trunc();
         let row = ((y - top - 2.0 + offset) / ROW_HEIGHT).floor();
-        if row < 0.0 || row as usize >= self.visible_worlds(worlds).count() {
+        if row < 0.0 || row as usize >= count {
             return None;
         }
         let content_y = top + 4.0 + row * ROW_HEIGHT - offset;
@@ -2134,6 +2166,22 @@ impl Title {
             _ => Vec::new(),
         }
     }
+    /// Asks the saved servers for their status once the main screen shows, ahead of
+    /// Multiplayer. An `online` session waits for an account `status` that allows it:
+    /// `allows_multiplayer` is true until the fetch lands.
+    pub(crate) fn prefetch_server_pings(
+        &mut self,
+        online: bool,
+        status: Option<crate::ban_notice::AccountStatus>,
+    ) {
+        if online && !status.is_some_and(|status| status.allows_multiplayer()) {
+            return;
+        }
+        if self.known_pings.is_none() && self.allows_multiplayer && matches!(self.mode, Mode::Main)
+        {
+            self.known_pings = Some(crate::multiplayer::prefetch_pings(&self.saves));
+        }
+    }
     /// Whether the system toast holds the `ToastManager`'s first slot.
     pub fn has_toast(&self) -> bool {
         self.toast.is_some()
@@ -2278,9 +2326,10 @@ impl Title {
             Ok(links) if links.is_empty() => {}
             Ok(_) => {
                 self.set_mode(Mode::Error {
-                    message: lang::get_or(
+                    message: translate(
                         "symlink_warning.message.world",
-                        "You are trying to open a world whose folder holds links to other files. That can be a risk to the rest of your files, so the world stays closed.",
+                        "You are trying to open a world whose folder holds links to other files. That can be a risk to the rest of your files, so the world stays closed. Learn more at %s.",
+                        &[&crate::options_ui::SYMLINK_HELP],
                     ),
                     return_to: Box::new(return_to.clone()),
                     alert: Some(Alert::Symlink),
@@ -3116,15 +3165,11 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         batch: &mut HudBatch,
         cursor: (f32, f32),
         size: (f32, f32),
-        worlds: &[WorldEntry],
-        selected: Option<usize>,
+        hovered_icon: Option<&WorldEntry>,
+        selected: Option<&WorldEntry>,
     ) {
         let red = |key: &str| Text::translate(key, &[]).with_color(crate::text::RED);
-        if let Some((row, (rx, ry))) = self.world_row_at(worlds, cursor, size)
-            && (0.0..32.0).contains(&rx)
-            && (0.0..32.0).contains(&ry)
-            && let Some((_, world)) = self.visible_worlds(worlds).nth(row)
-        {
+        if let Some(world) = hovered_icon {
             let lines = if world.corrupted {
                 Vec::new()
             } else if world.locked {
@@ -3148,10 +3193,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             crate::ui::tooltip(batch, atlas, &lines, cursor);
             return;
         }
-        if !selected
-            .and_then(|i| worlds.get(i))
-            .is_some_and(|w| w.file_fixing)
-        {
+        if !selected.is_some_and(|w| w.file_fixing) {
             return;
         }
         let (x, y) = cursor;
@@ -4949,6 +4991,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         if let Mode::Multiplayer(screen @ crate::multiplayer::Screen::List { .. }) = &mut self.mode
         {
             *screen = crate::multiplayer::Screen::list(&self.saves);
+            screen.keep_pings(&mut self.known_pings, false);
         }
     }
 }

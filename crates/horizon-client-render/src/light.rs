@@ -17,7 +17,7 @@
 use crate::fast_hash::{FxHashMap, FxHashSet};
 use crate::{
     blocks::BlockFacts,
-    chunk::{Chunk, ColumnLayout, Light, Section, index},
+    chunk::{Chunk, ColumnLayout, FullLight, Light, NibbleRows, Section, index},
 };
 use horizon_core::geometry::{Direction, ShapeOp, VoxelShape};
 use horizon_world::registry::{BlockRegistry, BlockStateId};
@@ -161,7 +161,7 @@ impl LightTables {
     /// ([`crate::models::load_occlusion`]): the face visibility loaded beside
     /// these tables reads the same `occlusion.nbt`.
     pub fn load_with_occlusion(
-        occlusion: &horizon_world::collision::CachedCollisionRegistry<'_>,
+        occlusion: &horizon_world::collision::CachedCollisionRegistry,
         facts: &BlockFacts,
     ) -> crate::Result<Self> {
         let mut tables = Self::new(facts);
@@ -462,34 +462,83 @@ impl SectionScratch {
 }
 
 /// Lighting scratch (about 3 MiB at 384 blocks) shared by every thread that lights: a job takes one
-/// (or makes one) and gives it back, and at most [`kept_scratch`] stay allocated between jobs. One per
-/// thread kept that much on every generation worker for good.
-static SCRATCH_POOL: std::sync::Mutex<Vec<LightScratch>> = std::sync::Mutex::new(Vec::new());
+/// (or makes one) and gives it back. One per thread kept that much on every generation worker for
+/// good, though light is a small part of what they do and rarely two of them light at once.
+struct ScratchPool {
+    kept: Vec<LightScratch>,
+    /// The fewest that lay unused at any time since the last trim.
+    unused: usize,
+    /// Jobs left until the next trim.
+    until_trim: u32,
+}
 
-/// How many scratches the pool keeps: one per worker thread (at least 4), so a chunk-load burst
-/// that lights on every streaming worker at once reuses them instead of building and freeing a
-/// scratch per job. `worker_count` is read once and cached.
+static SCRATCH_POOL: std::sync::Mutex<ScratchPool> = std::sync::Mutex::new(ScratchPool::new());
+
+/// After this many jobs the pool frees the scratches that none of them needed: a burst that lights
+/// on every worker at once keeps reusing one for each, and the pool shrinks again after it.
+const SCRATCH_TRIM_JOBS: u32 = 32;
+
+/// How many scratches the pool keeps at most: one per worker thread (at least 4). `worker_count` is
+/// read once and cached.
 fn kept_scratch() -> usize {
     horizon_threads::worker_count().max(4)
 }
 
-/// A scratch from the pool, or a new one.
-fn take_scratch() -> LightScratch {
-    let taken = SCRATCH_POOL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .pop();
-    taken.unwrap_or_else(LightScratch::new)
+impl ScratchPool {
+    const fn new() -> Self {
+        Self {
+            kept: Vec::new(),
+            unused: 0,
+            until_trim: SCRATCH_TRIM_JOBS,
+        }
+    }
+
+    /// Empties the pool and starts its trim count again: the count is of the scratches taken out
+    /// here. Returns them, for the caller to drop once the pool is unlocked.
+    fn release(&mut self) -> Self {
+        std::mem::replace(self, Self::new())
+    }
+
+    /// The scratch given back last, whose memory is the likeliest to be in the CPU's cache.
+    fn take(&mut self) -> Option<LightScratch> {
+        let taken = self.kept.pop();
+        self.unused = self.unused.min(self.kept.len());
+        taken
+    }
+
+    /// Takes a scratch back, unless the pool already keeps [`kept_scratch`]. Returns the ones to
+    /// free, for the caller to drop once the pool is unlocked.
+    fn give(&mut self, scratch: LightScratch) -> Vec<LightScratch> {
+        if self.kept.len() >= kept_scratch() {
+            return vec![scratch];
+        }
+        self.kept.push(scratch);
+        self.until_trim -= 1;
+        if self.until_trim > 0 {
+            return Vec::new();
+        }
+        // The oldest are at the front: `take` never reached them.
+        let spare = self.kept.drain(..self.unused).collect();
+        self.unused = self.kept.len();
+        self.until_trim = SCRATCH_TRIM_JOBS;
+        spare
+    }
 }
 
-/// Gives a scratch back to the pool, unless it already keeps [`kept_scratch`].
-fn give_scratch(scratch: LightScratch) {
-    let mut pool = SCRATCH_POOL
+fn scratch_pool() -> std::sync::MutexGuard<'static, ScratchPool> {
+    SCRATCH_POOL
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if pool.len() < kept_scratch() {
-        pool.push(scratch);
-    }
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Runs `light` with a scratch from the pool, or a new one.
+pub(crate) fn with_scratch<T>(light: impl FnOnce(&mut LightScratch) -> T) -> T {
+    let taken = scratch_pool().take();
+    let mut scratch = taken.unwrap_or_else(LightScratch::new);
+    let lit = light(&mut scratch);
+    let spare = scratch_pool().give(scratch);
+    drop(spare);
+    lit
 }
 
 /// Frees the pooled scratch, once the streaming workers have had nothing to
@@ -497,11 +546,7 @@ fn give_scratch(scratch: LightScratch) {
 /// twelve threads, and a loaded view lights nothing new until the player
 /// moves on. The next job builds one again.
 pub fn release_scratch() {
-    let pool = std::mem::take(
-        &mut *SCRATCH_POOL
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    );
+    let pool = scratch_pool().release();
     drop(pool);
     let _ = RELIGHT_SCRATCH.try_with(|cell| {
         if let Ok(mut scratch) = cell.try_borrow_mut() {
@@ -866,16 +911,15 @@ pub fn light_chunk(
     tables: &LightTables,
     sky_light: bool,
 ) -> Vec<Light> {
-    let mut scratch = take_scratch();
-    let lit = light_chunk_with_scratch(
-        region,
-        tables,
-        sky_light,
-        &mut scratch,
-        horizon_simd::Isa::detect(),
-    );
-    give_scratch(scratch);
-    lit
+    with_scratch(|scratch| {
+        light_chunk_with_scratch(
+            region,
+            tables,
+            sky_light,
+            scratch,
+            horizon_simd::Isa::detect(),
+        )
+    })
 }
 
 pub(crate) fn light_chunk_with_scratch(
@@ -1543,56 +1587,108 @@ pub fn update_light_layers<L: AsRef<[u8]>>(
     sky_light: bool,
 ) -> Vec<usize> {
     let mut changed = Vec::new();
-    let sections = chunk.sections.len();
-    for (si, (sky, block)) in layers.iter().enumerate().take(sections) {
+    for (si, ((sky, block), section)) in layers.iter().zip(&mut chunk.sections).enumerate() {
         let sky = sky.as_ref().filter(|_| sky_light);
+        let sky = changed_layer(&section.light, sky, true);
+        let block = changed_layer(&section.light, block.as_ref(), false);
         if sky.is_none() && block.is_none() {
             continue;
         }
-        let old = &chunk.sections[si].light;
-        let mut data = [0u8; 4096];
-        let sky_arr: Option<&[u8; 2048]> = sky.and_then(|s| s.as_ref().try_into().ok());
-        let blk_arr: Option<&[u8; 2048]> = block.as_ref().and_then(|b| b.as_ref().try_into().ok());
-        match (sky_arr, blk_arr) {
-            (Some(s), Some(b)) => {
-                horizon_simd::nibble::merge_nibble_layers(s, b, &mut data);
-            }
-            (Some(s), None) if block.is_none() => {
-                let mut old_block = [0u8; 2048];
-                old.write_layer(false, &mut old_block);
-                horizon_simd::nibble::merge_nibble_layers(s, &old_block, &mut data);
-            }
-            (None, Some(b)) if sky.is_none() => {
-                let mut old_sky = [0u8; 2048];
-                old.write_layer(true, &mut old_sky);
-                horizon_simd::nibble::merge_nibble_layers(&old_sky, b, &mut data);
-            }
-            _ => {
-                for (i, packed) in data.iter_mut().enumerate() {
-                    let was = old.get(i);
-                    let s = sky.map_or(was >> 4, |a| nibble(a.as_ref(), i));
-                    let b = block.as_ref().map_or(was & 15, |a| nibble(a.as_ref(), i));
-                    *packed = s << 4 | b;
-                }
-            }
-        }
-        let unchanged = match old {
-            Light::Uniform(v) => data.iter().all(|&b| b == *v),
-            _ => {
-                let mut prev = [0u8; 4096];
-                old.copy_run(0, &mut prev);
-                prev == data
-            }
-        };
-        if unchanged {
-            continue;
-        }
-        let section = Arc::make_mut(&mut chunk.sections[si]);
-        section.light = Light::from_slice(&data);
+        let section = Arc::make_mut(section);
+        let old = std::mem::replace(&mut section.light, Light::Uniform(0));
+        section.light = replace_layers(old, sky, block);
         section.compact();
         changed.push(si);
     }
     changed
+}
+
+enum LightLayer {
+    Uniform(u8),
+    Rows(NibbleRows),
+}
+
+impl LightLayer {
+    fn compact(self) -> Self {
+        if let Self::Rows(rows) = &self
+            && let Some(v) = rows.uniform()
+        {
+            return Self::Uniform(v);
+        }
+        self
+    }
+}
+
+fn layer_is_uniform(layer: &[u8; 2048], value: u8) -> bool {
+    let pattern = [value | (value << 4); 32];
+    layer.as_chunks::<32>().0.iter().all(|row| *row == pattern)
+}
+
+fn changed_layer<L: AsRef<[u8]>>(
+    light: &Light,
+    layer: Option<&L>,
+    sky: bool,
+) -> Option<LightLayer> {
+    // Padded layers historically use the first 2048 bytes. Short layers fail
+    // before installing the section.
+    let layer = layer?
+        .as_ref()
+        .first_chunk::<2048>()
+        .expect("light layer is shorter than 2048 bytes");
+    let rows = match (light, sky) {
+        (Light::Uniform(v), true) => return changed_uniform_layer(layer, v >> 4),
+        (Light::Uniform(v), false) => return changed_uniform_layer(layer, v & 15),
+        (Light::Sky(_, v), false) | (Light::Block(_, v), true) => {
+            return changed_uniform_layer(layer, *v);
+        }
+        (Light::Sky(rows, _), true) | (Light::Block(rows, _), false) => rows,
+        (Light::Full(full), true) => &full.sky,
+        (Light::Full(full), false) => &full.block,
+    };
+    if layer
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .enumerate()
+        .all(|(i, row)| u64::from_le_bytes(*row) == rows.row(i))
+    {
+        None
+    } else {
+        Some(packet_light_layer(layer))
+    }
+}
+
+fn changed_uniform_layer(layer: &[u8; 2048], old: u8) -> Option<LightLayer> {
+    let next = packet_light_layer(layer);
+    (!matches!(next, LightLayer::Uniform(v) if v == old)).then_some(next)
+}
+
+fn packet_light_layer(layer: &[u8; 2048]) -> LightLayer {
+    let first = layer[0] & 15;
+    if layer_is_uniform(layer, first) {
+        LightLayer::Uniform(first)
+    } else {
+        LightLayer::Rows(NibbleRows::from_layer(layer))
+    }
+}
+
+fn replace_layers(old: Light, sky: Option<LightLayer>, block: Option<LightLayer>) -> Light {
+    use LightLayer::{Rows, Uniform};
+    let (old_sky, old_block) = match old {
+        Light::Uniform(v) => (Uniform(v >> 4), Uniform(v & 15)),
+        Light::Sky(rows, v) => (Rows(rows), Uniform(v)),
+        Light::Block(rows, v) => (Uniform(v), Rows(rows)),
+        Light::Full(full) => (Rows(full.sky), Rows(full.block)),
+    };
+    match (
+        sky.unwrap_or_else(|| old_sky.compact()),
+        block.unwrap_or_else(|| old_block.compact()),
+    ) {
+        (Uniform(s), Uniform(b)) => Light::Uniform(s << 4 | b),
+        (Rows(s), Uniform(b)) => Light::Sky(s, b),
+        (Uniform(s), Rows(b)) => Light::Block(b, s),
+        (Rows(sky), Rows(block)) => Light::Full(Box::new(FullLight { sky, block })),
+    }
 }
 
 /// Resident chunks the incremental relighter reads and writes.
@@ -3599,13 +3695,22 @@ pub(crate) mod tests {
                 Light::from_slice(&sky_only_arr),
                 Light::from_slice(&blk_only_arr),
                 Light::full(&full_arr),
+                Light::full(&sky_only_arr),
+                Light::full(&blk_only_arr),
             ];
-            let seed_arrays = [uniform_arr, sky_only_arr, blk_only_arr, full_arr];
+            let seed_arrays = [
+                uniform_arr,
+                sky_only_arr,
+                blk_only_arr,
+                full_arr,
+                sky_only_arr,
+                blk_only_arr,
+            ];
 
             for (v_idx, (seed_light, seed_arr)) in seed_lights.iter().zip(&seed_arrays).enumerate()
             {
                 let mut c = Chunk::empty(0, 0);
-                for si in 0..8 {
+                for si in 0..10 {
                     Arc::make_mut(&mut c.sections[si]).light = seed_light.clone();
                 }
                 // Extract exact layers of `seed_light` for unchanged no-op cases.
@@ -3622,11 +3727,13 @@ pub(crate) mod tests {
                 updates[3] = (Some(same_sky.to_vec()), Some(same_blk.to_vec())); // unchanged both
                 updates[4] = (Some(same_sky.to_vec()), None); // unchanged sky
                 updates[5] = (None, Some(same_blk.to_vec())); // unchanged block
-                updates[6] = (Some(rand_layer(2050)), None); // non-2048 fallback arm
+                updates[6] = (Some(rand_layer(2050)), None); // padded sky
+                updates[8] = (None, Some([same_blk.as_slice(), &[0xFF]].concat()));
+                updates[9] = (Some(vec![0x11; 2048]), Some(vec![0x37; 2048]));
 
                 let mut want_changed = Vec::new();
-                let mut want_after = vec![*seed_arr; 8];
-                for si in 0..8 {
+                let mut want_after = vec![*seed_arr; 10];
+                for si in 0..10 {
                     let s_opt = updates[si].0.as_ref().filter(|_| sky_light);
                     let b_opt = updates[si].1.as_ref();
                     if s_opt.is_none() && b_opt.is_none() {
@@ -3650,7 +3757,7 @@ pub(crate) mod tests {
                     got_changed, want_changed,
                     "update_light_layers changed mismatch sky_light={sky_light} variant={v_idx}"
                 );
-                for si in 0..8 {
+                for si in 0..10 {
                     assert_eq!(
                         *c.sections[si].light.to_array(),
                         want_after[si],
@@ -4427,7 +4534,47 @@ pub(crate) mod tests {
                 });
             }
         });
-        assert!(SCRATCH_POOL.lock().unwrap().len() <= kept_scratch());
+        assert!(scratch_pool().kept.len() <= kept_scratch());
+    }
+
+    /// Lighting on several threads at once keeps a scratch for each, and once fewer light at a time
+    /// the ones none of them takes are freed.
+    #[test]
+    fn the_scratch_pool_shrinks_to_what_is_lit_at_once() {
+        let mut pool = ScratchPool::new();
+        let light_at_once = |pool: &mut ScratchPool, threads: usize, rounds: u32| {
+            for _ in 0..rounds {
+                let held: Vec<_> = (0..threads)
+                    .map(|_| pool.take().unwrap_or_else(LightScratch::new))
+                    .collect();
+                for scratch in held {
+                    pool.give(scratch);
+                }
+            }
+        };
+        light_at_once(&mut pool, 4, 40);
+        assert_eq!(pool.kept.len(), 4);
+        light_at_once(&mut pool, 1, 2 * SCRATCH_TRIM_JOBS);
+        assert_eq!(pool.kept.len(), 1);
+        light_at_once(&mut pool, 2, 2 * SCRATCH_TRIM_JOBS);
+        assert_eq!(pool.kept.len(), 2);
+    }
+
+    /// One level's streamer releases the pool while another's job is lighting: the job gives its
+    /// scratch back to the emptied pool as the old count of jobs runs out.
+    #[test]
+    fn a_scratch_comes_back_to_a_released_pool() {
+        let mut pool = ScratchPool::new();
+        let held: Vec<_> = (0..4).map(|_| LightScratch::new()).collect();
+        for scratch in held {
+            pool.give(scratch);
+        }
+        pool.unused = 3;
+        pool.until_trim = 1;
+        let lighting = pool.take().unwrap();
+        assert_eq!(pool.release().kept.len(), 3);
+        assert!(pool.give(lighting).is_empty());
+        assert_eq!(pool.kept.len(), 1);
     }
 
     #[test]
@@ -5322,7 +5469,7 @@ pub(crate) mod tests {
         });
 
         release_scratch();
-        assert!(SCRATCH_POOL.lock().unwrap().len() <= kept_scratch());
+        assert!(scratch_pool().kept.len() <= kept_scratch());
         RELIGHT_SCRATCH.with_borrow(|scratch| {
             assert_eq!(scratch.region.slots.capacity(), 0);
             assert_eq!(scratch.region.index.capacity(), 0);

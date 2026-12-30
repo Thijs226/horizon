@@ -1,4 +1,79 @@
 use super::*;
+use std::sync::{Arc, Weak};
+
+/// Only the name of a plain block whose full tooltip had no detail lines.
+/// Weak references distinguish reloads without keeping old packs alive.
+pub(in crate::game) struct HoveredTooltip {
+    item: Arc<str>,
+    names: Weak<horizon_client::creative::Names>,
+    language: Weak<horizon_client::lang::Language>,
+    name: Text,
+}
+
+impl Game<'_> {
+    /// Ordinary inventory slots only. Creative tabs, ghosts and special slot
+    /// tooltips use their own paths. Recheck live inputs even on a hit.
+    pub(super) fn hovered_slot_lines(&mut self, stack: &ItemStack) -> Vec<(Text, u32)> {
+        use mod_api::{__private as hooks, HookId};
+        if stack.extra.is_some()
+            || stack.damage != 0
+            || !stack.item.starts_with("minecraft:")
+            || self.options_advanced_tooltips()
+            || self.tooltip_text_hooks_listened()
+            || hooks::listened(HookId::RenderTooltipPre)
+            || hooks::listened(HookId::RenderTooltipTransform)
+            || hooks::listened(HookId::RenderTooltipTexture)
+            || hooks::item_listens(HookId::TooltipComponent, &stack.item)
+            || hooks::item_listens(HookId::TooltipComponentDraw, &stack.item)
+            || hooks::listened(HookId::ItemAttributeModifier)
+            || hooks::listened(HookId::GetEnchantmentLevel)
+            || hooks::item_listens(HookId::ItemName, &stack.item)
+            || hooks::item_listens(HookId::Tooltip, &stack.item)
+            || !hooks::tooltip_appenders().is_empty()
+            || !self.items().get(&stack.item).is_some_and(|info| {
+                info.block.is_some()
+                    && info.modifiers.is_empty()
+                    && info.entity_data.is_none()
+                    && info.jukebox_song.is_none()
+                    && !stack.carries_component(Some(info), "minecraft:container_loot")
+            })
+            || stack.item_name_text().is_some()
+        {
+            return self.stack_tooltip(stack);
+        }
+        let features = self
+            .remote
+            .as_ref()
+            .map_or(&self.level.enabled_features, |r| &r.features);
+        if horizon_client::item_tooltip::disabled_line(features, &|_| None).is_some() {
+            return self.stack_tooltip(stack);
+        }
+        let Some(language) =
+            horizon_client::lang::current().or_else(|| self.pack.names.fallback_language())
+        else {
+            return self.stack_tooltip(stack);
+        };
+        let names = Arc::downgrade(&self.pack.names);
+        let language = Arc::downgrade(&language);
+        if let Some(last) = &self.hovered_tooltip
+            && last.item == stack.item
+            && last.names.ptr_eq(&names)
+            && last.language.ptr_eq(&language)
+        {
+            return vec![(last.name.clone(), self.rarity_color(stack))];
+        }
+        let lines = self.stack_tooltip(stack);
+        if let [(name, _)] = lines.as_slice() {
+            self.hovered_tooltip = Some(Box::new(HoveredTooltip {
+                item: stack.item.clone(),
+                names,
+                language,
+                name: name.clone(),
+            }));
+        }
+        lines
+    }
+}
 
 /// `Tooltip.MAX_WIDTH`.
 const MAX_WIDTH: f32 = 170.0;
@@ -70,6 +145,42 @@ impl Game<'_> {
         } else {
             (place.x as f32, place.y as f32)
         })
+    }
+
+    /// The scale and offset `render_tooltip_transform` answers for a tooltip of content box
+    /// `[x, y, w, h]`, to draw it with [`HudBatch::draw_transformed`].
+    pub(in crate::game) fn tooltip_transform(
+        &self,
+        stack: Option<&ItemStack>,
+        [x, y, w, h]: [f32; 4],
+        screen: (f32, f32),
+    ) -> (f32, [f32; 2]) {
+        let none = (1.0, [0.0; 2]);
+        if !mod_api::__private::listened(mod_api::HookId::RenderTooltipTransform) {
+            return none;
+        }
+        let Ok(stack) = stack.try_into_api() else {
+            return none;
+        };
+        let (mut scale, mut offset) = none;
+        self.native_render_tooltip_transform(mod_api::__private::RenderTooltipTransformCall {
+            stack: stack.as_ref(),
+            screen_width: screen.0 as i32,
+            screen_height: screen.1 as i32,
+            x: x as i32,
+            y: y as i32,
+            width: w as i32,
+            height: h as i32,
+            scale: &mut scale,
+            offset: &mut offset,
+        });
+        if !(scale.is_finite() && scale > 0.0) {
+            scale = 1.0;
+        }
+        if !offset.iter().all(|v| v.is_finite()) {
+            offset = [0.0; 2];
+        }
+        (scale, offset)
     }
 
     /// A stack's tooltip: its ordered lines and a bundle's contents
@@ -179,22 +290,32 @@ impl Game<'_> {
         let (size, offsets) = layout(&sizes, title_lines);
         let (w, h) = (size[0].ceil(), size[1].ceil());
         let (x, y) = tooltip_position(at, screen, (w, h));
-        self.tooltip_box(batch, Some(stack), x, y, w, h);
-        passes(
-            &elements,
-            &offsets,
-            [x, y],
-            [w, h],
-            |element, image_pass, origin, size| match (element, image_pass) {
-                (Element::Text(text, color), false) => {
-                    batch.text_styled(&self.gui.atlas, text, origin[0], origin[1], *color, true);
-                }
-                (Element::Image(image), true) => {
-                    self.draw_tooltip_image(batch, image, origin, size);
-                }
-                _ => {}
-            },
-        );
+        let (scale, offset) = self.tooltip_transform(Some(stack), [x, y, w, h], screen);
+        batch.draw_transformed([x, y], scale, offset, |batch| {
+            self.tooltip_box(batch, Some(stack), x, y, w, h);
+            passes(
+                &elements,
+                &offsets,
+                [x, y],
+                [w, h],
+                |element, image_pass, origin, size| match (element, image_pass) {
+                    (Element::Text(text, color), false) => {
+                        batch.text_styled(
+                            &self.gui.atlas,
+                            text,
+                            origin[0],
+                            origin[1],
+                            *color,
+                            true,
+                        );
+                    }
+                    (Element::Image(image), true) => {
+                        self.draw_tooltip_image(batch, image, origin, size);
+                    }
+                    _ => {}
+                },
+            );
+        });
     }
 
     fn draw_tooltip_image(
@@ -309,23 +430,31 @@ impl Game<'_> {
             return None;
         }
         let font = &self.gui.atlas.font;
-        let split_width = if max_width < 0 {
-            split.then_some(MAX_WIDTH)
-        } else {
-            Some(max_width as f32)
-        };
         let mut result = Vec::new();
         let mut title_lines = None;
-        for element in elements {
+        let mut elements = elements.into_iter().peekable();
+        while let Some(element) = elements.next() {
             match element {
                 TooltipElement::Text(text, color) => {
                     let text = text.try_into_engine(&()).ok()?.resolve_legacy();
-                    if let Some(split_width) = split_width {
+                    if max_width >= 0 {
                         result.extend(
-                            font.split(&text, split_width)
+                            font.split(&text, max_width as f32)
                                 .into_iter()
                                 .map(|line| Element::Text(line, color)),
                         );
+                    } else if split && !text.is_empty() {
+                        // Tooltip.toCharSequence joins messages with newlines after the title.
+                        // A trailing space can wrap just before that newline, leaving a blank row.
+                        let separator = title_lines.is_some()
+                            && matches!(elements.peek(), Some(TooltipElement::Text(..)))
+                            && text.chars().last().is_some_and(|(c, _)| c == ' ');
+                        let text = if separator { text.append("\n") } else { text };
+                        let mut rows = font.split_lines(&text, MAX_WIDTH);
+                        if separator {
+                            rows.pop(); // The next message supplies the row after the newline.
+                        }
+                        result.extend(rows.into_iter().map(|(line, _)| Element::Text(line, color)));
                     } else {
                         result.push(Element::Text(text, color));
                     }
@@ -606,6 +735,10 @@ pub(super) fn draw_tooltip_box(
 #[cfg(test)]
 #[path = "tooltip_bundle_tests.rs"]
 mod bundle_tests;
+
+#[cfg(test)]
+#[path = "tooltip_transform_tests.rs"]
+mod transform_tests;
 
 #[cfg(test)]
 #[path = "tooltip_wrap_tests.rs"]

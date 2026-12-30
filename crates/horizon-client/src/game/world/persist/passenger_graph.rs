@@ -267,6 +267,15 @@ impl Game<'_> {
     }
 
     pub(super) fn load_passengers(&mut self, vehicle: u32, passengers: Tag) {
+        self.load_ordered_passengers(vehicle, passengers, Default::default());
+    }
+
+    pub(super) fn load_ordered_passengers(
+        &mut self,
+        vehicle: u32,
+        passengers: Tag,
+        data: entity_nbt::EntityData,
+    ) {
         let Tag::List(list) = passengers else { return };
         let kind = if let Some(mob) = self.mob_object(vehicle) {
             mob.kind.id.to_string()
@@ -285,32 +294,39 @@ impl Game<'_> {
             return;
         }
         self.load_entity_types();
+        let mut cursor = 0;
         for mut tag in list {
+            // Reserve this entire source subtree before any filter. A skipped
+            // rider must not lend its history to the next equal compound.
+            let mut child_data = data.for_pending(&tag, &mut cursor);
             let Some(kind) = entity_nbt::kind(&tag) else {
                 continue;
             };
             // A missing mod does not supply a factory. As for chunk roots,
             // keep its entire record opaque, subject to the quarantine bounds.
             if !self.passenger_creatable(&tag) {
+                let payload = child_data.take_anonymous(&tag);
                 if crate::game::general::quarantined_kind(&kind)
                     && let Some(at) = entity_nbt::position(&tag)
                     && !self.uuid_admission_refused(entity_nbt::uuid(&tag))
                     && self.general_quarantine_admits(&tag, &kind, at)
                     && let Some(id) = self.load_other(tag, &kind)
                 {
+                    self.attach_anonymous_data(id, payload);
                     self.link_loaded_passenger(id, vehicle);
                 }
                 continue;
             }
             // Whoever rode one that is in the level already rides `vehicle` itself.
-            if let Some(rest) = self.rest_of_general_tree(&tag) {
-                log::warn!("loading the saved {kind} on a vehicle without those of it that are live");
-                self.load_passengers(vehicle, Tag::List(rest));
+            if let Some(rest) = self.rest_of_general_tree(&tag, &mut child_data) {
+                log::warn!(
+                    "loading the saved {kind} on a vehicle without those of it that are live"
+                );
+                self.load_ordered_passengers(vehicle, Tag::List(rest), child_data);
                 continue;
             }
             let is_mob = self.res.mob_types().contains_key(&kind);
-            if !is_mob
-                && entity_nbt::uuid(&tag).is_some_and(|u| self.target_with_uuid(u).is_some())
+            if !is_mob && entity_nbt::uuid(&tag).is_some_and(|u| self.target_with_uuid(u).is_some())
             {
                 // Non-mob disk duplicates retain their saved slot, not a new resident.
                 self.persist
@@ -328,6 +344,10 @@ impl Game<'_> {
             let Some(at) = entity_nbt::position(&tag) else {
                 continue;
             };
+            horizon_items::saved_items::drop_undecodable(
+                &mut tag,
+                &self.items().component_registry,
+            );
             // The general codec validates and joins the entire subtree atomically.
             let children = if crate::game::general::general_type_catalog()
                 .slot(&kind)
@@ -337,6 +357,7 @@ impl Game<'_> {
             } else {
                 take_passengers(&mut tag)
             };
+            let payload = child_data.take_anonymous(&tag);
             let before = self.next_entity;
             let key = self.world.chunks.canonical(super::chunk_of(at));
             let uuid = entity_nbt::uuid(&tag);
@@ -358,9 +379,10 @@ impl Game<'_> {
                 }
                 continue;
             };
+            self.attach_anonymous_data(id, payload);
             self.link_loaded_passenger(id, vehicle);
             if let Some(children) = children {
-                self.load_passengers(id, children);
+                self.load_ordered_passengers(id, children, child_data);
             }
         }
     }
@@ -436,6 +458,7 @@ impl Game<'_> {
                     || self
                         .mob_object(parent)
                         .is_some_and(|mob| self.mob_vehicle_is_lazy(mob, &lazy, &entity_ticking))
+                    || !self.passenger_vehicle_ticked(parent)
                 {
                     return false;
                 }
@@ -483,6 +506,24 @@ impl Game<'_> {
                 moved.insert(id);
             }
         }
+    }
+
+    /// `ServerLevel.tickPassenger` seats a passenger only after its vehicle
+    /// has had its own tick. Loading or retaining a tree must leave the saved
+    /// position alone until that boundary, including for boats and minecarts.
+    fn passenger_vehicle_ticked(&self, id: u32) -> bool {
+        if self.mob_object(id).is_some() {
+            return self.creatures.ticked.contains(&id);
+        }
+        if let Some(boat) = self.boat_object(id) {
+            return boat.last_tick == Some(self.ticks);
+        }
+        if let Some(cart) = self.cart_object(id) {
+            return cart.last_tick == Some(self.ticks);
+        }
+        // General entities and the local player have their own tick paths.
+        // Their existing seating path remains authoritative.
+        true
     }
 
     /// Entity.positionRider's MoveFunction is setPos, not a teleport: no

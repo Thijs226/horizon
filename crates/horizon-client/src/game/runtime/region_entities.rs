@@ -141,6 +141,7 @@ struct Memory {
     attachments: Vec<(u32, horizon_mod_runtime::attachments::Attachments)>,
     uuids: Vec<(u32, [i32; 4])>,
     raw: Vec<(u32, horizon_core::nbt::Tag)>,
+    custom: Vec<(u32, std::sync::Arc<horizon_core::nbt::SavedTag>)>,
     passenger_slots: Vec<(u32, Vec<super::persist::PassengerSlot>)>,
     unsaved: Vec<u32>,
     no_physics: Vec<(u32, bool)>,
@@ -1182,6 +1183,7 @@ impl Game<'_> {
         self.follow_remote_owners(owner);
         let gateway_waiting: FxHashSet<u32> = self
             .end
+            .travel
             .arrivals
             .iter()
             .filter(|a| owner(a.target_chunk()).is_none())
@@ -1460,6 +1462,9 @@ impl Game<'_> {
             if let Some(t) = self.persist.raw.remove(&id) {
                 m.raw.push((id, t));
             }
+            if let Some(t) = self.persist.custom.remove(&id) {
+                m.custom.push((id, t));
+            }
             if let Some(s) = self.persist.passenger_slots.remove(&id) {
                 m.passenger_slots.push((id, s));
             }
@@ -1485,10 +1490,10 @@ impl Game<'_> {
             if let Some(v) = self.lead_killers.remove(&id) {
                 m.lead_killers.push((id, v));
             }
-            if let Some(s) = self.portals.entities.remove(&id) {
+            if let Some(s) = self.portals.level.entities.remove(&id) {
                 m.portal.push((id, s));
             }
-            if let Some(g) = self.end.gateways.remove(&id) {
+            if let Some(g) = self.end.travel.travellers.remove(&id) {
                 m.gateway.push((id, g));
             }
             if let Ok(i) = self.persist.live.binary_search_by_key(&id, |entry| entry.0) {
@@ -1602,6 +1607,7 @@ impl Game<'_> {
             attachments,
             uuids,
             raw,
+            custom,
             passenger_slots,
             unsaved,
             no_physics,
@@ -1638,6 +1644,7 @@ impl Game<'_> {
             self.persist.uuids.insert(id, u);
         }
         self.persist.raw.extend(raw);
+        self.persist.custom.extend(custom);
         self.persist.passenger_slots.extend(passenger_slots);
         self.persist.stored_items.crossed(&mut stored_items);
         self.persist.unsaved.extend(unsaved);
@@ -1648,9 +1655,9 @@ impl Game<'_> {
         self.love_cause.extend(love_cause);
         self.last_hurt_by_player.extend(last_hurt_by_player);
         self.lead_killers.extend(lead_killers);
-        self.portals.entities.extend(portal);
-        self.end.gateways.extend(gateway);
-        self.end.arrivals.extend(gateway_arrivals);
+        self.portals.level.entities.extend(portal);
+        self.end.travel.travellers.extend(gateway);
+        self.end.travel.arrivals.extend(gateway_arrivals);
         let dim = self.dim;
         if let Some(host) = self.lan.as_mut() {
             host.mob_players.extend(mob_players);
@@ -1989,8 +1996,9 @@ impl Game<'_> {
             .map(|e| e.uuid)
     }
 
-    /// The UUID of the player who threw pearl `p` when another region's game holds them and the pearl has no
-    /// connection to go by (it joined this game from a chunk or a file, with its thrower elsewhere).
+    /// The UUID of the player who threw pearl `p` when another region's game holds them, whatever connection the
+    /// pearl is linked to: none (it joined this game from a chunk or a file, with its thrower elsewhere) or one
+    /// they have left since.
     pub(super) fn far_pearl_owner_by_uuid(
         &self,
         p: &horizon_client::projectiles::Projectile,
@@ -2189,6 +2197,10 @@ impl Game<'_> {
             else {
                 continue;
             };
+            // The hook would leave this ground with its owner, and no region could end it there.
+            if let Some(play) = self.lan.as_mut().and_then(|h| h.play.get_mut(&conn)) {
+                play.hook.discard();
+            }
             let Some(kit) = self.take_player_kit(conn, dim) else {
                 continue;
             };
@@ -2259,7 +2271,7 @@ impl Game<'_> {
         &mut self,
         shared: Option<&super::regions::SetShared>,
     ) {
-        if self.end.arrivals.is_empty() {
+        if self.end.travel.arrivals.is_empty() {
             return;
         }
         use super::region_tasks::SERVER;
@@ -2289,7 +2301,7 @@ impl Game<'_> {
         let mut parcels: Vec<Parcel> = Vec::new();
         let mut live_dest: FxHashMap<u32, usize> = FxHashMap::default();
         let saved = self.save_round_written();
-        for arrival in std::mem::take(&mut self.end.arrivals) {
+        for arrival in std::mem::take(&mut self.end.travel.arrivals) {
             let Some(dest) = dest_for(arrival.target_chunk()) else {
                 kept.push(arrival);
                 continue;
@@ -2310,7 +2322,7 @@ impl Game<'_> {
             }
             parcels[idx].memory.gateway_arrivals.push(arrival);
         }
-        self.end.arrivals = kept;
+        self.end.travel.arrivals = kept;
         if dests.is_empty() {
             return;
         }

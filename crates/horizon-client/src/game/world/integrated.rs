@@ -174,7 +174,11 @@ impl Flags {
             .lock()
             .ok()
             .and_then(|want| want.map(|(dim, feet, _)| (dim, feet)));
-        let lines = self.debug.lock().map(|debug| debug.clone()).unwrap_or_default();
+        let lines = self
+            .debug
+            .lock()
+            .map(|debug| debug.clone())
+            .unwrap_or_default();
         if lines.at == wanted {
             lines
         } else {
@@ -780,6 +784,8 @@ impl Game<'_> {
         horizon_client::command::vanilla::set_horizon_commands(
             self.options.pregen || horizon_hooks::engine::pregen_command(),
         );
+        // `IntegratedServer.forceSynchronousWrites`.
+        horizon_world::region::set_sync_chunk_writes(self.settings.file.bool("syncChunkWrites"));
         let auth = horizon_client::auth::current();
         let player = auth
             .as_ref()
@@ -1033,6 +1039,7 @@ impl Game<'_> {
             last_attempt: None,
         });
         self.integrated = Some(handle);
+        self.release_after_join = Some(Instant::now());
         Ok(())
     }
 
@@ -1209,6 +1216,14 @@ impl Game<'_> {
         self.integrated_tick_loop(&flags)
     }
 
+    /// Whether the window asked this server to stop: the player quit, or a crash wants the world
+    /// saved. The startup wait ends and the tick loop's ordinary teardown follows.
+    pub(super) fn integrated_stop_requested(&self) -> bool {
+        self.serving
+            .as_ref()
+            .is_some_and(|serving| serving.flags.stop.load(Ordering::Acquire))
+    }
+
     fn integrated_tick_loop(&mut self, flags: &Flags) -> Result<()> {
         let mut next = Instant::now();
         let mut was_paused = false;
@@ -1250,7 +1265,7 @@ impl Game<'_> {
                     // everything (saveEverything, without flushing), as an
                     // autosave does.
                     log::info!("Saving and pausing game...");
-                    self.save_game_if_storage_healthy(false)?;
+                    self.save_on_pause();
                 }
                 was_paused = paused;
                 if paused {
@@ -1426,7 +1441,7 @@ impl Game<'_> {
             view_distance,
             simulation_distance: self.settings.simulation_distance.max(2),
             dimension: self.dim.id().to_owned(),
-            levels: self.level_shapes,
+            levels: self.level_shapes.clone(),
             level_seeds: self.levels.runtime.seeds(),
             seed: self.level.seed,
             max_players: MAX_PLAYERS,
@@ -1471,7 +1486,7 @@ impl Game<'_> {
                 )
                 .then(|| translatable("multiplayer.disconnect.not_whitelisted", &[]))
             })),
-            levels: self.level_shapes,
+            levels: self.level_shapes.clone(),
             owner_profile: launch.owner_profile.clone(),
             // `IntegratedServer.getSingleplayerProfile`: the window's own player logs in
             // through memory as the account's profile, whatever the hello says.
@@ -1764,7 +1779,7 @@ impl Game<'_> {
     /// one) and announce the world. The socket is bound at once so a busy
     /// port fails here; the hub starts listening once it is at hand.
     pub(super) fn publish(&mut self, settings: LanSettings) -> std::result::Result<u16, String> {
-        if self.options.developer_single_player {
+        if self.options.developer_single_player || self.options.agent_session.is_some() {
             return Err(horizon_client::lang::get(
                 "horizon.developer_offline.single_player",
             ));
@@ -1816,9 +1831,11 @@ impl Game<'_> {
             // The server's own view shrank: once it settles, give the peak's
             // memory back as the window does (`update_world`, #19332).
             if view < old {
-                self.release_when_settled = true;
-                // Armed afresh: only the unloads this shrink causes count (`update_world`).
-                self.release_last_unload = None;
+                crate::game::world_update::set_release_pending(
+                    &mut self.release_when_settled,
+                    &mut self.release_last_unload,
+                    true,
+                );
             }
         }
         let simulation = flags.simulation_distance.load(Ordering::Relaxed).max(2);
@@ -2155,7 +2172,6 @@ impl Game<'_> {
             .as_ref()
             .is_some_and(|flags| flags.debug.lock().is_ok_and(|d| d.heights.is_some()))
     }
-
 }
 
 #[cfg(test)]
@@ -2723,6 +2739,49 @@ pub(super) mod tests {
             assert_eq!(flags.published.load(Ordering::Relaxed), 0);
             assert!(game.session_lock.is_none());
             std::fs::remove_dir_all(&root).ok();
+        });
+    }
+
+    /// A spawn area that never loads (this fixture streams no terrain) holds the open until the
+    /// player quits or a crash asks for the last save; either ends the wait.
+    #[test]
+    #[ignore = "daily"]
+    fn a_stop_ends_the_wait_for_the_spawn_area() {
+        type Stop = fn(&Flags);
+        let stops: [(&str, Stop); 2] = [
+            ("the player quits", Flags::request_stop),
+            ("a worker crashes", |flags| {
+                let server = std::thread::spawn(|| {});
+                let id = server.thread().id();
+                server.join().unwrap();
+                flags.emergency_save(id, Duration::ZERO);
+            }),
+        ];
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            for (why, stop) in stops {
+                let flags = Arc::new(Flags::default());
+                let (_sender, tasks) = channel();
+                game.serving = Some(Serving {
+                    flags: flags.clone(),
+                    tasks,
+                    owner: 1,
+                    pending: None,
+                    load: LoadPhase::default(),
+                });
+                game.player = None;
+                let asked = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(300));
+                    let asked = Instant::now();
+                    stop(&flags);
+                    asked
+                });
+                game.settle_spawn().unwrap();
+                let returned = Instant::now();
+                let asked = asked.join().unwrap();
+                assert!(returned >= asked, "{why}: the wait ended on its own");
+                assert!(returned - asked < Duration::from_secs(5), "{why}");
+                game.serving = None;
+            }
         });
     }
 

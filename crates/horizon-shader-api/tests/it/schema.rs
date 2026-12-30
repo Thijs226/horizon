@@ -35,6 +35,20 @@ fn engine_antialiasing_is_asked_for_under_a_post_chain() {
     assert!(refused(sky).contains("frame.antialiasing needs [[post]]"));
 }
 
+/// `[frame] option` names the option that switches the pack off at 0.
+#[test]
+fn a_pack_names_the_option_it_runs_by() {
+    let text = |id: &str| {
+        format!(
+            "{SMALLEST}[frame]\noption = \"{id}\"\n[[options]]\nid = \"on\"\nname = \"On\"\n\
+             type = \"bool\"\ndefault = true\n"
+        )
+    };
+    assert_eq!(Manifest::parse(&text("on")).unwrap().runs_while, Some(0));
+    assert_eq!(Manifest::parse(SMALLEST).unwrap().runs_while, None);
+    assert!(refused(&text("off")).contains("frame.option: `off` is no option"));
+}
+
 #[test]
 fn reads_every_key_of_schema_1() {
     let m = Manifest::parse(&sample_text()).unwrap();
@@ -499,7 +513,12 @@ fn a_sky_can_keep_or_replace_minecrafts_clouds_sun_moon_and_stars() {
     let m = manifest("[sky]\nfile = \"s.wgsl\"\n").unwrap();
     let sky = m.sky.unwrap();
     assert_eq!((sky.clouds, sky.sun, sky.moon), (None, None, None));
-    for key in ["clouds", "sun", "moon", "stars"] {
+    assert_eq!(sky.end_sky, None);
+    for value in [true, false] {
+        let text = format!("[sky]\nfile = \"sky.wgsl\"\nend_sky = {value}\n");
+        assert_eq!(manifest(&text).unwrap().sky.unwrap().end_sky, Some(value));
+    }
+    for key in ["clouds", "sun", "moon", "stars", "end_sky"] {
         for stages in [
             format!("[material]\nfile = \"m.wgsl\"\n{key} = false\n"),
             format!("[weather]\nfile = \"w.wgsl\"\n{key} = false\n"),
@@ -727,6 +746,33 @@ fn reads_settings_pages_and_refuses_broken_links() {
         let e = refused(&format!("{}{pages}", sample_text()));
         assert!(e.contains(needle), "{needle:?} not in {e:?}");
     }
+}
+
+#[test]
+fn settings_page_and_item_limits_are_independent() {
+    use std::fmt::Write;
+
+    // A chain reaches the last page with only one link per intermediate page.
+    let mut text = sample_text();
+    for i in 0..255 {
+        writeln!(
+            text,
+            "\n[[pages]]\nid = \"p{i}\"\nname = \"Page {i}\"\nitems = [\"page:p{}\"]",
+            i + 1
+        )
+        .unwrap();
+    }
+    text.push_str("\n[[pages]]\nid = \"p255\"\nname = \"Last\"\nitems = [");
+    let options = r#""saturation", "tonemap", "samples", "vignette", "reflections"]"#;
+    text.push_str(&"\"\", ".repeat(59));
+    let full = format!("{text}{options}");
+    let m = Manifest::parse(&full).unwrap();
+    assert_eq!(m.pages.len(), 256);
+    assert_eq!(m.pages[254].items, [PageItem::Page(255)]);
+    assert_eq!(m.pages[255].items.len(), 64);
+    assert!(refused(&format!("{text}\"\", {options}")).contains("65 items"));
+    let extra = "\n[[pages]]\nid = \"p256\"\nname = \"Extra\"\nitems = [\"saturation\"]";
+    assert!(refused(&format!("{full}{extra}")).contains("257 pages; a pack may declare 256"));
 }
 
 #[test]
@@ -978,6 +1024,23 @@ fn reads_entity_materials_and_refuses_bad_ones() {
         sample_text()
     );
     assert!(refused(&sky).contains("give it an [entity]"));
+}
+
+#[test]
+fn held_items_do_not_require_an_entity_stage() {
+    let post = "schema = 1\nid = \"t\"\nname = \"t\"\nversion = \"1\"\napi = \"0.2\"\n\
+                [[post]]\nfile = \"post.wgsl\"\n";
+    let held = format!("{post}[[entity_materials]]\nid = 7\nitems = [\"torch\"]\n");
+    let m = Manifest::parse(&held).unwrap();
+    assert!(m.entity.is_none());
+    assert_eq!(m.entity_materials[0].items, ["torch"]);
+    for extra in [
+        "entities = [\"pig\"]",
+        "block_entities = [\"*_sign\"]",
+        "[[entity_materials]]\nid = 8\nentities = [\"pig\"]",
+    ] {
+        assert!(refused(&format!("{held}{extra}\n")).contains("give it an [entity]"));
+    }
 }
 
 #[test]

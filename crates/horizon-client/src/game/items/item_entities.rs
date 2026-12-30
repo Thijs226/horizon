@@ -2,6 +2,10 @@
 //! `tick_experience`), the stacks a destroyed container lets fall, and spawning and merging orbs.
 use super::*;
 
+#[path = "item_entities/ordered.rs"]
+mod ordered;
+pub(super) use ordered::ItemTurns;
+
 /// `saved_refuses_damage` for `$damage` on item `$id`, cached in `$saved[$idx]`:
 /// the cache entry is filled on first use, so an untried damage costs nothing.
 macro_rules! saved_refusal {
@@ -50,7 +54,7 @@ macro_rules! item_refuses {
         };
         horizon_client::health::DamageLevel::of(
             $world,
-            $s.pack.assets.registry,
+            &$s.pack.assets.registry,
             Some(world_items!($s)),
             Some(&$s.pack.block_registries),
             &$s.damage_hooks,
@@ -73,6 +77,14 @@ pub(super) fn bob_offset(position: Vec3, drawn: f32, still: bool) -> f32 {
         drawn
     };
     drawn * std::f32::consts::PI * 2.0
+}
+
+/// `Entity.<init>` takes the orb's UUID from its own random before
+/// `ExperienceOrb` draws a launch direction or `Entity.load` restores a UUID.
+pub(super) fn orb_random() -> (horizon_core::random::LegacyRandom, [i32; 4]) {
+    let mut random = random_source::entity();
+    let uuid = horizon_client::save::insecure_uuid(&mut random);
+    (random, uuid)
 }
 
 /// `Player.aiStep` sees sections in traversal order and each section's orbs
@@ -204,19 +216,30 @@ fn provenance_spill_snapshot(active: bool, stack: &ItemStack) -> Option<ItemStac
     }
 }
 
+/// Whether the stack's patch neither sets nor removes `minecraft:damage_resistant`, which is
+/// all [`horizon_client::item_damage::stack_can_be_hurt_by`] reads of it.
+fn resists_as_its_item(stack: &ItemStack) -> bool {
+    stack.data().is_none_or(|data| {
+        !data
+            .other
+            .iter()
+            .any(|(key, _)| key.strip_prefix('!').unwrap_or(key) == "minecraft:damage_resistant")
+    })
+}
+
 // Each pass may replace the stack. Only reuse this pass's answer for the
-// same unpatched item and the in-fire damage type.
+// same item, a resistance its patch leaves alone and the in-fire damage type.
 fn with_fire_answer<F: Fn(&ItemStack, &str) -> bool>(
     original: &ItemStack,
     in_fire: bool,
     resolver: F,
 ) -> impl Fn(&ItemStack, &str) -> bool + use<F> {
     let in_fire_item = original.item.clone();
-    let in_fire_unpatched = original.data().is_none();
+    let in_fire_by_item = resists_as_its_item(original);
     move |stack, damage| {
         if damage == "minecraft:in_fire"
-            && in_fire_unpatched
-            && stack.data().is_none()
+            && in_fire_by_item
+            && resists_as_its_item(stack)
             && (std::sync::Arc::ptr_eq(&in_fire_item, &stack.item) || *in_fire_item == *stack.item)
         {
             in_fire
@@ -255,14 +278,53 @@ impl Game<'_> {
         }
     }
 
+    /// Item `i` of the lifted `items` merges with its neighbours, each merge first put to
+    /// the mods (`item_entity_merge`).
+    pub(in crate::game) fn merge_dropped<I>(
+        &mut self,
+        items: &mut I,
+        removed: &mut [bool],
+        cells: &mut horizon_client::entities::ItemCells,
+        i: usize,
+        age_is_ticked: bool,
+    ) where
+        I: AsRef<[horizon_client::entities::ItemEntity]>
+            + std::ops::IndexMut<usize, Output = horizon_client::entities::ItemEntity>
+            + ?Sized,
+    {
+        let dimension = self.dim.id();
+        // The stack limit and the hook both ask the game, never at once.
+        let game = std::cell::RefCell::new(self);
+        horizon_client::entities::merge_with_neighbours_if(
+            items,
+            removed,
+            cells,
+            i,
+            age_is_ticked,
+            &|stack| game.borrow().item_merge_limit(stack),
+            &|into, from| {
+                let mut canceled = false;
+                game.borrow_mut().native_item_entity_merge(
+                    dimension,
+                    into.id,
+                    &into.stack,
+                    from.id,
+                    &from.stack,
+                    &mut canceled,
+                );
+                !canceled
+            },
+        );
+    }
+
     /// Whether `stack` can be hurt by fire (`minecraft:in_fire`), which every
     /// item tick asks at least twice (the burning and the environment pass).
-    /// A stack with no component patch answers from its item's prototype
-    /// alone, so the last such item's answer is kept in `cache` and reused:
-    /// farms drop long runs of one item, and the resolver's two tree lookups
-    /// per ask dwarf the name comparison. A patched stack always asks the
-    /// resolver, and never fills the cache.
-    fn item_hurt_by_in_fire(
+    /// A stack whose patch leaves `damage_resistant` alone answers from its
+    /// item's prototype, so the last such item's answer is kept in `cache` and
+    /// reused: farms drop long runs of one item, and the resolver's two tree
+    /// lookups per ask dwarf the name comparison. A stack that patches the
+    /// component always asks the resolver, and never fills the cache.
+    pub(in crate::game) fn item_hurt_by_in_fire(
         &self,
         stack: &ItemStack,
         cache: &mut Option<(std::sync::Arc<str>, bool)>,
@@ -276,7 +338,7 @@ impl Game<'_> {
             )
             .unwrap_or(true)
         };
-        if stack.data().is_some() {
+        if !resists_as_its_item(stack) {
             return ask(stack);
         }
         if let Some((item, hurt)) = cache.as_ref()
@@ -305,6 +367,18 @@ impl Game<'_> {
             self.item_damage_event(at, None);
         }
     }
+    /// `Entity.doWaterSplashEffect` posts SPLASH once per entry. Only the
+    /// sound is played on the server, alongside the game event.
+    fn dropped_item_splash(
+        &mut self,
+        item: &ItemEntity,
+        splash: horizon_client::entities::ItemSplash,
+    ) {
+        self.apply_item_splash(splash);
+        if let horizon_client::entities::ItemSplash::Sound { at, .. } = splash {
+            self.post_non_living_move_event(item.id, Some(item), "minecraft:splash", at, None);
+        }
+    }
     /// Whether `id` was allocated by this game during the current entity pass, so it
     /// must wait until the next tick (`EntityTickList`).
     ///
@@ -323,53 +397,98 @@ impl Game<'_> {
     pub(super) fn joined_during_entity_pass(&self, id: u32) -> bool {
         self.entity_joined_this_pass(id) || self.contact_drops.contains(&id)
     }
-    /// Return, for the hopper pass after the item tick, every item that ran its tick, with its
-    /// original physics displacement when it moved.
+
+    /// Standalone item pass for fixtures and the tick benchmark. It uses
+    /// the very same movement, merge, discard and pickup paths as the world.
     pub(super) fn tick_dropped_items(
         &mut self,
         round: &mut native_ticks::TickRound,
     ) -> FxHashMap<u32, Option<Vec3>> {
+        use horizon_client::join_seq::JoinSeq;
+        let mut items = ItemTurns::default();
+        items.start(self, JoinSeq::MAX, JoinSeq::MAX);
+        let mut work = ordered::ItemWork::default();
+        self.tick_item_run(&items.turns, round, &mut work, &mut None);
+        self.compact_item_removals(&mut work);
+        self.finish_item_moves(&mut work);
+        work.moves
+    }
+
+    /// One contiguous run in the join-order walk. Merges still see all
+    /// dropped items, including those whose own turn is in a later run.
+    fn tick_item_run(
+        &mut self,
+        turns: &[ordered::Turn],
+        round: &mut native_ticks::TickRound,
+        work: &mut ordered::ItemWork,
+        obstacles: &mut Option<horizon_client::entities::ObstacleGrid>,
+    ) {
+        let reuse_cells = work.cells_at == Some(self.dropped.stamp());
         let mut items = self.dropped.lift();
-        let mut original_moves = FxHashMap::default();
         // ServerLevel.tick: only entities in entity-ticking chunks tick.
         let ticking = self.entity_ticking_area();
-        let mut removed = vec![false; items.len()];
+        let mut removed = std::mem::take(&mut work.removed);
+        removed.resize(items.len(), false);
+        let mut may_remove = work.may_remove;
         let mut cells = std::mem::take(&mut self.item_cells_scratch);
-        cells.reset(&items);
+        if !reuse_cells {
+            cells.reset(&items);
+        }
         // A LAN or server guest only shows the host's items.
         let merging = self.remote.is_none();
         // `Entity.checkBelowWorld`: below `Level.getMinY() - 64`.
         let void = f64::from(self.level_min_y() - 64);
-        let mut obstacles =
-            horizon_client::entities::ObstacleGrid::new(self.item_entity_collisions());
+        let obstacles = obstacles.get_or_insert_with(|| {
+            horizon_client::entities::ObstacleGrid::new(self.item_entity_collisions())
+        });
         let mut nearby = Vec::new();
         let mut bubble_tops = Vec::new();
         let each_item = round.each("minecraft:item");
         let update_hook = each_item
             && merging
             && mod_api::__private::has_part_hook(mod_api::HookId::OnEntityItemUpdate);
-        let mut moves = ahead::Moves::work_out(self, &items, &obstacles, round, |item| {
-            !each_item
-                && !self.joined_during_entity_pass(item.id)
-                && ticking(
-                    item.position.x.floor() as i32,
-                    item.position.z.floor() as i32,
-                )
-        });
+        // Never speculate past an intervening entity's turn. A later
+        // explosion or a mod can change the world or the item in between.
+        let mut moves = if turns.len() == items.len() {
+            ahead::Moves::work_out(self, &items, obstacles, round, |item| {
+                !each_item
+                    && !self.joined_during_entity_pass(item.id)
+                    && ticking(
+                        item.position.x.floor() as i32,
+                        item.position.z.floor() as i32,
+                    )
+            })
+        } else {
+            ahead::Moves::default()
+        };
         // `ItemUtils.onContainerDestroyed`: what a destroyed item held, and
         // where it lay, for adding to the level once its own tick is done.
-        let mut destroyed: Vec<(ItemStack, Vec3)> = Vec::new();
+        let destroyed = &mut work.destroyed;
         use horizon_core::provenance::Destroy;
         let provenance = self.lan.as_ref().is_some_and(|lan| lan.hub.provenance_on());
-        let mut gone = Vec::new();
+        let gone = &mut work.gone;
         let item_type = horizon_threads::work::entity_id("minecraft:item");
-        // The last unpatched stack's fire answer, for `item_hurt_by_in_fire`.
+        // The last prototype fire answer, for `item_hurt_by_in_fire`.
         let mut hurt_cache: Option<(std::sync::Arc<str>, bool)> = None;
-        let original_len = items.len();
-        for i in 0..original_len {
-            if removed[i] {
-                // Merged into an earlier item before its own tick: it never ticked.
-                round.not_ticked(items[i].id);
+        let mut hint = if reuse_cells { work.next_slot } else { 0 };
+        for turn in turns {
+            // An item part that ended its own turn already ran, even if it
+            // discarded the entity. Keep the batch Post queued for it.
+            if round.halted(turn.id) {
+                continue;
+            }
+            // A previous turn may have merged or removed a row. A new
+            // item at its index never inherits the vanished item's turn.
+            let Some(i) = items.locate_hinted(turn.join, hint) else {
+                round.not_ticked(turn.id);
+                continue;
+            };
+            hint = i + 1;
+            if removed[i]
+                || items[i].id != turn.id
+                || self.target_removed(&super::commands::Target::Item(turn.id))
+            {
+                round.not_ticked(turn.id);
                 continue;
             }
             // `addFreshEntity` during the entity pass: the item ticks from the
@@ -381,7 +500,12 @@ impl Game<'_> {
                 horizon_core::jmath::floor_i32(items[i].position.x),
                 horizon_core::jmath::floor_i32(items[i].position.z),
             );
-            if !ticking(bx, bz) || round.canceled(items[i].id) || round.halted(items[i].id) {
+            if !ticking(bx, bz) {
+                self.went_idle(turn.join);
+                round.not_ticked(turn.id);
+                continue;
+            }
+            if round.canceled(turn.id) {
                 continue;
             }
             horizon_threads::work::set_chunk(bx >> 4, bz >> 4);
@@ -423,13 +547,21 @@ impl Game<'_> {
                 if items.len() > removed.len() {
                     removed.resize(items.len(), false);
                 }
-                if canceled || halted || i >= items.len() || items[i].id != tick_item_id {
+                if canceled
+                    || halted
+                    || self.target_removed(&super::commands::Target::Item(tick_item_id))
+                    || i >= items.len()
+                    || items[i].id != tick_item_id
+                {
                     continue;
                 }
             }
+            #[cfg(feature = "state-digest")]
+            self.trace_dispatch(&items[i], false);
             // `ItemEntity.tick` first discards an entity whose stack has gone
             // empty, before it moves, ages or merges.
             if items[i].stack.is_empty() {
+                may_remove = true;
                 removed[i] = true;
                 cells.remove(i, items[i].position);
                 finish_each_item!();
@@ -490,13 +622,30 @@ impl Game<'_> {
             let before_landing = landed.map_or(entered.len(), |l| l.3);
             let mut entered = entered.into_iter();
             for splash in entered.by_ref().take(before_landing) {
-                self.apply_item_splash(splash);
+                self.dropped_item_splash(item, splash);
             }
             if let Some((fall, at, bounds, _)) = landed {
-                self.non_living_fall_on(item.id, at, bounds, item.support.supporting_block, fall);
+                let support = item.support.supporting_block;
+                self.non_living_fall_on(item.id, at, bounds, support, fall);
+                self.post_non_living_landing(item.id, at, support, Some(item));
             }
             for splash in entered {
-                self.apply_item_splash(splash);
+                self.dropped_item_splash(item, splash);
+            }
+            if discarded && item.destroyed {
+                // A mod block destroyed the moving item: its step or its inside walk.
+                may_remove = true;
+                removed[i] = true;
+                if provenance && !fake_item {
+                    gone.push((Destroy::Damage, item.id, item.stack.clone()));
+                }
+                cells.remove(i, item.previous);
+                let at = item.position;
+                if let Some(spilled) = item.hurt(0) {
+                    destroyed.extend(spilled.into_iter().map(|stack| (stack, at)));
+                }
+                finish_each_item!();
+                continue;
             }
             // `Entity.baseTick`'s burning, heard where the tick started.
             let item_id = item.id;
@@ -517,7 +666,8 @@ impl Game<'_> {
                 })
             };
             self.post_item_hits(merging, burning.events, start);
-            if item.health <= 0 {
+            if item.destroyed {
+                may_remove = true;
                 removed[i] = true;
                 if provenance && !fake_item {
                     gone.push((
@@ -532,13 +682,13 @@ impl Game<'_> {
                 continue;
             }
             if discarded {
+                may_remove = true;
                 removed[i] = true;
                 cells.remove(i, item.previous);
                 finish_each_item!();
                 continue;
             }
             if merging && !no_physics {
-                self.item_landing_event(item);
                 self.entity_powder_snow_particles(
                     item.previous,
                     item.position,
@@ -560,7 +710,7 @@ impl Game<'_> {
             } else if merging {
                 bubble_tops.extend(horizon_client::motion::bubble_column_surfaces(
                     &self.world,
-                    self.pack.assets.registry,
+                    &self.pack.assets.registry,
                     self.res.facts(),
                     self.collision,
                     item.bounds(),
@@ -579,6 +729,7 @@ impl Game<'_> {
                     [to.x, to.y, to.z],
                 );
                 if !live {
+                    may_remove = true;
                     removed[i] = true;
                     cells.remove(i, to);
                     finish_each_item!();
@@ -663,6 +814,7 @@ impl Game<'_> {
                     );
                 }
                 if !environment.alive {
+                    may_remove = true;
                     removed[i] = true;
                     if provenance && !fake_item {
                         gone.push((
@@ -689,21 +841,26 @@ impl Game<'_> {
                 && (alive || item.age == 6000 && item.position.y >= void)
                 && item.ticks.is_multiple_of(rate)
             {
-                let max_stack = |stack: &ItemStack| self.item_merge_limit(stack);
-                horizon_client::entities::merge_with_neighbours(
-                    &mut items,
-                    &mut removed,
-                    &mut cells,
-                    i,
-                    true,
-                    &max_stack,
-                );
+                may_remove = true;
+                self.merge_dropped(&mut items, &mut removed, &mut cells, i, true);
             }
             let item = &mut items[i];
             let mut alive = alive || (!item.expired(merging) && item.position.y >= void);
             if merging && !removed[i] && item.age >= 6000 && item.position.y >= void {
                 let mut extra_life = 0;
                 self.native_item_expire(item.id, &item.stack, &mut extra_life);
+                let pos = [item.position.x, item.position.y, item.position.z];
+                if extra_life <= 0
+                    && mod_api::__private::listened(mod_api::HookId::ItemDespawnPre)
+                    && let Some(handle) = self.native_item_handle(item.id)
+                    && let Some(level) = self.level(self.dim.id())
+                {
+                    let mut canceled = false;
+                    self.native_item_despawn_pre(handle, level, pos, &item.stack, &mut canceled);
+                    if canceled {
+                        extra_life = 6000;
+                    }
+                }
                 if extra_life > 0 {
                     item.age = 6000 - extra_life.min(32766);
                     alive = true;
@@ -712,7 +869,7 @@ impl Game<'_> {
                         item.id,
                         &item.stack.item,
                         item.stack.count as i32,
-                        [item.position.x, item.position.y, item.position.z],
+                        pos,
                     );
                 }
             }
@@ -725,13 +882,14 @@ impl Game<'_> {
                     };
                     gone.push((reason, item.id, item.stack.clone()));
                 }
+                may_remove = true;
                 removed[i] = true;
                 cells.remove(i, item.position);
                 finish_each_item!();
                 continue;
             }
             if merging {
-                original_moves.insert(item.id, original);
+                work.moves.insert(item.id, original);
             }
             finish_each_item!();
         }
@@ -740,34 +898,51 @@ impl Game<'_> {
         for pos in bubble_tops {
             self.bubble_column_particles(pos);
         }
-        // `ItemEntity.tick` ends an item with `discard()`: its stack and that
-        // reason are what `entity_leave_level` hears for it.
-        for (item, gone) in items.iter().zip(&removed) {
+        work.removed = removed;
+        work.may_remove = may_remove;
+        work.next_slot = hint;
+        let unchanged_slots = !each_item && self.dropped.is_empty();
+        self.put_back_dropped(items);
+        work.cells_at = unchanged_slots.then(|| self.dropped.stamp());
+    }
+
+    /// Before another turn can observe or rearrange the list, retire the
+    /// discarded rows in list order and invalidate the old slot numbers.
+    fn compact_item_removals(&mut self, work: &mut ordered::ItemWork) {
+        if !std::mem::take(&mut work.may_remove) || !work.removed.contains(&true) {
+            return;
+        }
+        let mut items = self.dropped.lift();
+        for (item, gone) in items.iter().zip(&work.removed) {
             if *gone {
                 self.note_leave(item.id, mod_api::LeaveReason::Discarded, Some(&item.stack));
             }
         }
-        let mut removed = removed.into_iter();
-        items.retain(|_| !removed.next().unwrap_or(false));
-        let Some(p) = self.player.as_ref() else {
-            self.put_back_dropped(items);
-            self.spawn_destroyed_contents_observed(destroyed, gone);
-            return original_moves;
-        };
-        if p.health.dead_or_dying() || self.spectator() {
-            self.put_back_dropped(items);
-            self.spawn_destroyed_contents_observed(destroyed, gone);
-            return original_moves;
-        }
-        let area = self.pickup_area(p);
-        let (lo, hi) = (area.min_position(), area.max_position());
-        let (min, max) = ([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z]);
-        let feet = [p.position.x, p.position.y, p.position.z];
-        let own = self.level.ensure_player_uuid();
-        self.native_player_pickups(&mut items, (min, max), feet, own);
+        let mut mask = work.removed.iter();
+        items.retain(|_| !mask.next().copied().unwrap_or(false));
         self.put_back_dropped(items);
-        self.spawn_destroyed_contents_observed(destroyed, gone);
-        original_moves
+        work.removed.clear();
+        work.cells_at = None;
+    }
+
+    fn finish_item_moves(&mut self, work: &mut ordered::ItemWork) {
+        if let Some(p) = self.player.as_ref()
+            && !p.health.dead_or_dying()
+            && !self.spectator()
+        {
+            let area = self.pickup_area(p);
+            let (lo, hi) = (area.min_position(), area.max_position());
+            let (min, max) = ([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z]);
+            let feet = [p.position.x, p.position.y, p.position.z];
+            let own = self.level.ensure_player_uuid();
+            let mut items = self.dropped.lift();
+            self.native_player_pickups(&mut items, (min, max), feet, own);
+            self.put_back_dropped(items);
+        }
+        self.spawn_destroyed_contents_observed(
+            std::mem::take(&mut work.destroyed),
+            std::mem::take(&mut work.gone),
+        );
     }
     pub(super) fn spawn_destroyed_contents_observed(
         &mut self,
@@ -1078,7 +1253,7 @@ impl Game<'_> {
             roughly.map(|v| v / len)
         };
         let at = self.unstuck_orb([0, 1, 2].map(|a| at[a] + unit[a] * 0.25));
-        let mut r = random_source::entity();
+        let (mut r, uuid) = orb_random();
         let yaw = r.next_float() * 360.0;
         let p = Vec3::new(at[0], at[1], at[2]);
         let mut velocity = Vec3::new(
@@ -1091,6 +1266,7 @@ impl Game<'_> {
             velocity = Vec3::new(-velocity.x, -velocity.y, -velocity.z);
         }
         self.next_entity += 1;
+        self.persist.uuids.insert(self.next_entity, uuid);
         self.orbs.push(ExperienceOrb {
             attachment_lifetime: Default::default(),
             fall_distance: 0.0,
@@ -1229,7 +1405,11 @@ impl Game<'_> {
         i: usize,
         reason: mod_api::LeaveReason,
     ) -> ItemEntity {
-        let e = self.dropped.remove(i);
+        let known = self.pass_stamps.as_mut().map(|s| &mut s.dropped);
+        let e =
+            crate::game::block_entity_ticks::write_in_place(&mut self.dropped, known, |items| {
+                items.remove(i)
+            });
         self.note_leave(e.id, reason, Some(&e.stack));
         self.native_entity_left(e.id, reason);
         e
@@ -1799,6 +1979,9 @@ mod give_fake_item_tests;
 #[path = "tests/item_cactus_damage_tests.rs"]
 mod item_cactus_damage_tests;
 #[cfg(test)]
+#[path = "tests/item_despawn_tests.rs"]
+mod item_despawn_tests;
+#[cfg(test)]
 #[path = "tests/item_rain_fire_tests.rs"]
 mod item_rain_fire_tests;
 #[cfg(test)]
@@ -1936,5 +2119,32 @@ mod pickup_area_tests {
         assert!(!game.pickup_area(&player).contains(beside));
         game.riding = Some(horse);
         assert!(game.pickup_area(&player).contains(beside));
+    }
+}
+
+#[cfg(test)]
+mod saved_health_tests {
+    use horizon_client::items::ItemStack;
+
+    /// `ItemEntity.tick` discards nothing over a loaded `Health` of 0; a burn does.
+    #[test]
+    #[ignore = "daily"]
+    fn a_dropped_item_saved_without_health_stays_until_burnt() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.world = horizon_client::world::World::new(game.res.facts().air, 1);
+            let column = std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0));
+            game.world.chunks.insert((0, 0), column);
+            let book = ItemStack::new("minecraft:written_book", 1);
+            game.spawn_item(book, [8.5, 64.0, 8.5], [0.0; 3], 10);
+            game.dropped[0].health = 0;
+            game.ticked_entities_through = game.next_entity;
+            for _ in 0..3 {
+                game.tick_items();
+            }
+            assert_eq!(game.dropped.len(), 1);
+            game.dropped[0].fire_ticks = 20;
+            game.tick_items();
+            assert!(game.dropped.is_empty());
+        });
     }
 }

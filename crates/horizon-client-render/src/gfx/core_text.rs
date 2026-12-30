@@ -1,6 +1,7 @@
 //! A resource pack's `core/text` on world text, as vanilla's `RenderPipelines.text` draws text
 //! displays, name tags and their backgrounds.
 
+use super::core_uniforms::{BLOCK_OFFSETS, BLOCK_SIZES};
 use super::oit::Stage;
 use crate::core_shader::{CoreProgram, Glue};
 use crate::font::{FontPages, PageKind, nearest_repeat};
@@ -12,6 +13,7 @@ pub(crate) mod uniforms;
 // would also light the pixels the pack discarded. Finish the live fragment instead.
 // `hdr_look.wgsl`: glow ink is the low tier, with an 8-bit mark and 1.6 peak gain.
 pub(crate) const WORLD_COLOR: crate::core_shader::FragmentGlue = crate::core_shader::FragmentGlue {
+    bottom_up: false,
     prelude: concat!(
         "layout(std140,set=0,binding=10) uniform HorizonTextFrame { vec4 hz_reserved[3]; vec4 hz_text; };
 vec4 hz_text_color(vec4 color) {
@@ -224,9 +226,6 @@ fn write_frame(data: &mut [u8], [linear, look, debug]: [f32; 3]) {
             .copy_from_slice(bytemuck::bytes_of(&[linear, look, debug, glow]));
     }
 }
-
-const BLOCK_OFFSETS: [u64; 4] = [0, 256, 512, 768];
-const BLOCK_SIZES: [u64; 4] = [48, 64, 160, 48];
 
 pub(super) struct CoreText {
     normal: [Option<TextPipeline>; 2],

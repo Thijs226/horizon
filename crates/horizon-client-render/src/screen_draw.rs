@@ -1013,13 +1013,27 @@ impl TextField {
                 };
                 self.move_cursor_to(m, to, shift);
             }
-            K::KeyA if ctrl && !shift => {
-                self.move_cursor_to(m, len, false);
-                self.set_highlight(m, 0);
-            }
             _ => return None,
         }
         Some(false)
+    }
+    /// `key`, else the `text` the key types (`charTyped`): `Some(changed)` when the box used it.
+    /// Select all is `shortcut`'s, by the layout's letter: here A may come with AltGr's Ctrl.
+    pub(crate) fn key_or_text(
+        &mut self,
+        m: &Measure,
+        key: winit::keyboard::KeyCode,
+        text: Option<&str>,
+        shift: bool,
+        ctrl: bool,
+    ) -> Option<bool> {
+        if key != winit::keyboard::KeyCode::KeyA
+            && let Some(changed) = self.key(m, key, shift, ctrl)
+        {
+            return Some(changed);
+        }
+        let typed: String = text?.chars().filter(|c| !c.is_control()).collect();
+        (!typed.is_empty()).then(|| self.insert_text(m, &typed))
     }
     /// Ctrl+A/C/V/X (`EditBox.keyPressed`). True when the value changed.
     pub fn shortcut(
@@ -1112,7 +1126,7 @@ impl TextField {
             self.width as f32,
             self.height as f32,
         ];
-        crate::widgets::target_as(rect, crate::widgets::Kind::Field);
+        crate::widgets::target_with_focus(rect, crate::widgets::Kind::Field, self.focused);
         crate::widgets::narratable(|| {
             let value = match format {
                 Some(f) => f(&self.value, 0).plain(),

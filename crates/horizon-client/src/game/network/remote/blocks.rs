@@ -101,6 +101,27 @@ impl Game<'_> {
         for (pos, prediction) in settled {
             if let Some(r) = self.remote.as_mut() {
                 r.predictions.remove(&pos);
+                // A refused bite leaves server vitals unchanged, so there may be
+                // no SetHealth. Confirm only the bites through the state the
+                // server kept, then reapply still-pending clicks on other cakes.
+                if let Some(cake) = r.cake_prediction.as_mut()
+                    && let Some(bites) = cake.bites.remove(&pos)
+                {
+                    if let Some(last) = bites.iter().rposition(|s| s.0 as i32 == prediction.state) {
+                        for _ in 0..=last {
+                            Self::eat_cake_slice(&mut cake.confirmed);
+                        }
+                    }
+                    let mut food = cake.confirmed;
+                    for _ in cake.bites.values().flatten() {
+                        Self::eat_cake_slice(&mut food);
+                    }
+                    (r.health.1, r.health.2) = (food.food, food.saturation);
+                    if cake.bites.is_empty() {
+                        r.cake_prediction = None;
+                    }
+                    self.apply_remote_health();
+                }
             }
             if self.world.block(pos[0], pos[1], pos[2]).0 as i32 == prediction.state {
                 continue;
@@ -177,14 +198,56 @@ impl Game<'_> {
         {
             return false;
         }
+        let marked = self.world.targeted_ghost_at(pos);
         let light = &self.pack.context.light;
-        self.world
-            .set_ghost(pos, state, |state| light.dampening(state.0))
+        let done = self
+            .world
+            .set_ghost(pos, state, |state| light.dampening(state.0));
+        if marked != self.world.targeted_ghost_at(pos) {
+            self.pick_again();
+        }
+        done
     }
 
     /// `ClientHost::client_reset_block`: the server's block drawn again at a ghost block.
     pub(in crate::game) fn client_reset_block(&mut self, pos: [i32; 3]) -> bool {
-        self.world.end_ghost(pos)
+        let marked = self.world.targeted_ghost_at(pos).is_some();
+        let done = self.world.end_ghost(pos);
+        if marked {
+            self.pick_again();
+        }
+        done
+    }
+
+    /// A mod changed what the crosshair reads: a click later this tick picks again, the mob in
+    /// view too, which a block may hide.
+    fn pick_again(&mut self) {
+        self.crosshair.invalidate_block();
+        if matches!(
+            std::mem::take(&mut self.crosshair.mob),
+            crate::game::client_targeting::Pick::Live
+        ) {
+            return;
+        }
+        // As the tick picked: with the item held before its number keys.
+        let selected = std::mem::replace(&mut self.selected, self.tick_selected);
+        self.cache_tick_targets();
+        self.selected = selected;
+    }
+
+    /// `ClientHost::client_set_block_targeting`: has the local player's crosshair read the
+    /// ghost block at `pos`, or no longer.
+    pub(in crate::game) fn client_set_block_targeting(
+        &mut self,
+        pos: [i32; 3],
+        targeting: bool,
+    ) -> bool {
+        let was = self.world.targeted_ghost_at(pos).is_some();
+        let done = self.world.set_ghost_targeting(pos, targeting);
+        if done && was != targeting {
+            self.pick_again();
+        }
+        done
     }
 
     pub(super) fn set_block_body(&mut self, pos: [i32; 3], state: i32, predicted: bool) {

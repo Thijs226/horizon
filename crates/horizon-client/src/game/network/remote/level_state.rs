@@ -92,7 +92,7 @@ impl Game<'_> {
         let transformers = has("minecraft:block_transformer")
             .then(|| {
                 horizon_client::block_transform::Transformers::from_entries(
-                    self.pack.assets.registry,
+                    &self.pack.assets.registry,
                     files.entries("block_transformer"),
                     files.entries("worldgen/block_state_provider"),
                 )
@@ -155,6 +155,33 @@ impl Game<'_> {
                 files.entries("decorated_pot_pattern"),
             );
         }
+        // The chat's `/locate biome` completions read the command registries,
+        // which otherwise hold only this game's own biomes: the server's
+        // (sent in configuration, datapack entries included) replace them.
+        if let Some(list) = registries.registries.get(BIOME_REGISTRY) {
+            self.ui.registries.biomes = list.iter().map(|(name, _)| name.clone()).collect();
+            // Keep any biome tags already known (command exports, a local
+            // reload): the snapshot carries ids, not tags.
+            let tags = self
+                .ui
+                .registries
+                .by_registry
+                .get(BIOME_REGISTRY)
+                .map_or_else(Vec::new, |r| r.tags.clone());
+            self.ui.registries.by_registry.insert(
+                BIOME_REGISTRY.to_owned(),
+                horizon_client::command::RegistryIds {
+                    ids: self.ui.registries.biomes.clone(),
+                    tags,
+                },
+            );
+        } else {
+            // A replacement snapshot without the biome registry retires the
+            // previous snapshot's biomes: both command views must follow, or
+            // `/locate biome` keeps validating against a retired snapshot.
+            self.ui.registries.biomes.clear();
+            self.ui.registries.by_registry.remove(BIOME_REGISTRY);
+        }
         if let Some(r) = self.remote.as_mut() {
             if let Some(table) = &sulfur {
                 table.publish_client();
@@ -189,6 +216,11 @@ impl Game<'_> {
         keep_world: bool,
         reason: horizon_client::level_loading::Reason,
     ) {
+        let external_session = self
+            .remote
+            .as_ref()
+            .is_some_and(|remote| remote.external_server);
+        horizon_world::level::set_external_client_session(external_session);
         self.world.end_all_ghosts();
         // Every level has the sea level its server says (`CommonPlayerSpawnInfo.seaLevel`): the
         // table may still hold a local world's (a superflat Overworld's).
@@ -269,8 +301,10 @@ impl Game<'_> {
         r.creative_drops = 0;
         self.ambience.moodiness = 0.0;
         r.position_sender = Default::default();
+        r.sent_movement.set(r.sent_movement.get().replaced());
         r.local_position_base = None;
         r.predictions.clear();
+        r.cake_prediction = None;
         self.set_mode_id(spawn.game_type);
         // handleLogin / handleRespawn: `MultiPlayerGameMode.setLocalMode(gameType,
         // previousGameType.orElse(null))` takes the server's previous mode as it is,
@@ -432,6 +466,8 @@ impl Game<'_> {
     /// Every column goes with the client level. Returns the positions it
     /// freed (`forget_remote_columns`).
     pub(super) fn forget_all_remote_columns_body(&mut self) -> Vec<(i32, i32)> {
+        // The level is closing, so its entities go before the chunks under them.
+        self.tell_client_level_entities_leave();
         let mut gone = self.world.chunks.keys().copied().collect();
         let freed = self.forget_remote_columns(&mut gone, false);
         if let Some(r) = self.remote.as_mut() {
@@ -466,9 +502,7 @@ impl Game<'_> {
         // A window's columns leave only when the server says so (`SetChunkCacheRadius`,
         // `ForgetLevelChunk`): a render distance shrink's release waits for these unloads and a
         // quiet spell after them (`update_world`, #19332).
-        if self.release_when_settled && !freed_at.is_empty() {
-            self.release_last_unload = Some(std::time::Instant::now());
-        }
+        self.record_column_unload(!freed_at.is_empty());
         self.streaming
             .light_backlog_first(&mut self.world, gone.iter().copied());
         let freed =

@@ -12,6 +12,10 @@ pub(super) enum MenuOpen {
 pub(in crate::game) struct GuestPlay {
     mining: Option<Mining>,
     destroy_delay: u32,
+    /// The last server tick a firework was attached to the guest, for the movement replay's excuse.
+    pub(in crate::game) boosted: Option<u64>,
+    /// The last ping the guest had answered at that replay's turn before.
+    pub(in crate::game) answered: Option<u64>,
     using: Option<(usize, u32)>,
     use_duration: i32,
     use_start: super::using_item::UseStart,
@@ -161,6 +165,22 @@ pub(in crate::game) struct OuterPlayer {
     pub(in crate::game) attachments: horizon_mod_runtime::attachments::ResidentAttachments,
 }
 
+/// Feedback suspended while a nested guest acts. Events for the whole level stay on the level.
+struct GuestFeedback {
+    /// The packets queued for that guest.
+    packets: Vec<play::Clientbound>,
+    /// The entity events queued for that guest.
+    entity_events: Vec<i8>,
+    /// The equipment breaks queued for that guest.
+    equipment_breaks: Vec<i8>,
+    /// The cooldown packets queued for that guest.
+    cooldown_events: Vec<(std::sync::Arc<str>, i32)>,
+    /// The player-source sounds queued for that guest.
+    player_sounds: Vec<(String, [f64; 3], f32, f32)>,
+    /// The `Level.playSound(player, …)` sounds queued for that guest, with their source.
+    level_sounds: Vec<(String, [f64; 3], f32, f32, mod_api::SoundSource)>,
+}
+
 /// The game's own state while a guest's is swapped in (`enter_guest`), and
 /// the guest's records that live outside `Guest`.
 pub(super) struct GuestSwap {
@@ -253,18 +273,7 @@ pub(super) struct GuestSwap {
     building_boxes: BuildingPlayers,
     /// That turn's `known_movement`.
     known_movement: Vec3,
-    /// The packets queued for that guest.
-    packets: Vec<play::Clientbound>,
-    /// The entity events queued for that guest.
-    entity_events: Vec<i8>,
-    /// The equipment breaks queued for that guest.
-    equipment_breaks: Vec<i8>,
-    /// The cooldown packets queued for that guest.
-    cooldown_events: Vec<(std::sync::Arc<str>, i32)>,
-    /// The player-source sounds queued for that guest.
-    player_sounds: Vec<(String, [f64; 3], f32, f32)>,
-    /// The `Level.playSound(player, …)` sounds queued for that guest, with their source.
-    level_sounds: Vec<(String, [f64; 3], f32, f32, mod_api::SoundSource)>,
+    feedback: GuestFeedback,
     /// The host's count of swings started, kept while the guest acts.
     swings: u32,
     /// How many projectiles there were: those added since are the guest's.
@@ -1764,7 +1773,7 @@ mod tests {
                     seed: 0,
                     max_players: 2,
                     integrated: true,
-                    levels: game.level_shapes,
+                    levels: game.level_shapes.clone(),
                     level_seeds: game.levels.runtime.seeds(),
                 };
                 game.lan_host(settings, net, config).unwrap();
@@ -2389,7 +2398,7 @@ mod tests {
                 game.world
                     .chunks
                     .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-                let registry = game.pack.assets.registry;
+                let registry = &game.pack.assets.registry;
                 let stone = registry.default_state("minecraft:stone").unwrap();
                 let lever = game
                     .with_props(
@@ -2960,8 +2969,23 @@ mod pickup_xp_tests {
 }
 
 #[cfg(test)]
+fn host_action_test(game: &mut Game<'_>, motd: &str, max_players: usize) {
+    use horizon_client::lan::NetConfig;
+
+    super::lan::host_test_lan(
+        game,
+        NetConfig {
+            announce: false,
+            ..NetConfig::loopback(0, motd.into(), max_players)
+        },
+        max_players,
+        false,
+    );
+}
+
+#[cfg(test)]
 mod respawn_world_point_tests {
-    use horizon_client::lan::{Joined, NetConfig, Out, PlayerSender, guest::Guest, hub::HubConfig};
+    use horizon_client::lan::{Joined, Out, PlayerSender, guest::Guest};
     use horizon_core::geometry::Vec3;
     use horizon_protocol::packets::{configuration::ClientInformation, play::Clientbound};
     use std::sync::{Arc, atomic::AtomicI32, mpsc};
@@ -2991,33 +3015,7 @@ mod respawn_world_point_tests {
         let personal = [5.5, 101.0, 5.5];
         game.level.world_spawn = Some(world);
         game.spawn = Some(Vec3::new(0.5, 100.0, 0.5));
-        game.lan_host(
-            super::super::lan::LanSettings {
-                port: 0,
-                guest_commands: true,
-                force_game_mode: false,
-            },
-            NetConfig {
-                announce: false,
-                ..NetConfig::loopback(0, "respawn-test".into(), 2)
-            },
-            HubConfig {
-                default_game_mode: 0,
-                guest_commands: true,
-                force_game_mode: false,
-                hardcore: false,
-                view_distance: 2,
-                simulation_distance: 2,
-                dimension: "minecraft:overworld".into(),
-                allow_flight: false,
-                seed: 0,
-                max_players: 2,
-                integrated: false,
-                levels: Default::default(),
-                level_seeds: Default::default(),
-            },
-        )
-        .unwrap();
+        super::host_action_test(&mut game, "respawn-test", 2);
         let (tx, rx) = mpsc::channel();
         let mut guest = Guest::new(
             Joined {
@@ -3088,7 +3086,7 @@ mod swing_echo_tests {
     use super::ItemStack;
     use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
     use horizon_client::chunk::Chunk;
-    use horizon_client::lan::{Joined, NetConfig, Out, PlayerSender, guest::Guest, hub::HubConfig};
+    use horizon_client::lan::{Joined, Out, PlayerSender, guest::Guest};
     use horizon_core::position::ChunkPos;
     use horizon_protocol::packets::{
         configuration::ClientInformation,
@@ -3158,33 +3156,7 @@ mod swing_echo_tests {
         assert!(game.run_command("forceload add 0 0"));
         assert!(game.run_command("setblock 6 200 4 red_bed[facing=north,part=foot]"));
         assert!(game.run_command("setblock 6 200 3 red_bed[facing=north,part=head]"));
-        game.lan_host(
-            super::super::lan::LanSettings {
-                port: 0,
-                guest_commands: true,
-                force_game_mode: false,
-            },
-            NetConfig {
-                announce: false,
-                ..NetConfig::loopback(0, "swing-echo-test".into(), 2)
-            },
-            HubConfig {
-                default_game_mode: 0,
-                guest_commands: true,
-                force_game_mode: false,
-                hardcore: false,
-                view_distance: 2,
-                simulation_distance: 2,
-                dimension: "minecraft:overworld".into(),
-                allow_flight: false,
-                seed: 0,
-                max_players: 2,
-                integrated: false,
-                levels: Default::default(),
-                level_seeds: Default::default(),
-            },
-        )
-        .unwrap();
+        super::host_action_test(&mut game, "swing-echo-test", 2);
         let (tx, rx) = mpsc::channel();
         let mut guest = Guest::new(
             Joined {
@@ -3291,7 +3263,7 @@ mod guest_close_listener_tests {
     use horizon_client::{
         chunk::Chunk,
         containers::BlockEntity,
-        lan::{Joined, NetConfig, PlayerSender, guest::Guest, hub::HubConfig},
+        lan::{Joined, PlayerSender, guest::Guest},
         sculk::Info,
     };
     use horizon_core::position::ChunkPos;
@@ -3370,33 +3342,7 @@ mod guest_close_listener_tests {
         game.sculk_prepare();
         game.sculk_sync_index();
         assert!(selected(&game).is_none());
-        game.lan_host(
-            super::super::lan::LanSettings {
-                port: 0,
-                guest_commands: true,
-                force_game_mode: false,
-            },
-            NetConfig {
-                announce: false,
-                ..NetConfig::loopback(0, "guest-close-test".into(), 4)
-            },
-            HubConfig {
-                default_game_mode: 0,
-                guest_commands: true,
-                force_game_mode: false,
-                hardcore: false,
-                view_distance: 2,
-                simulation_distance: 2,
-                dimension: "minecraft:overworld".into(),
-                allow_flight: false,
-                seed: 0,
-                max_players: 4,
-                integrated: false,
-                levels: Default::default(),
-                level_seeds: Default::default(),
-            },
-        )
-        .unwrap();
+        super::host_action_test(&mut game, "guest-close-test", 4);
 
         let mut receivers = Vec::new();
         for conn in 1..=3 {
@@ -3577,7 +3523,7 @@ mod item_on_block_cooldown_tests {
     use super::ItemStack;
     use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
     use horizon_client::chunk::Chunk;
-    use horizon_client::lan::{Joined, NetConfig, Out, PlayerSender, guest::Guest, hub::HubConfig};
+    use horizon_client::lan::{Joined, Out, PlayerSender, guest::Guest};
     use horizon_core::position::ChunkPos;
     use horizon_protocol::packets::{
         configuration::ClientInformation,
@@ -3640,33 +3586,7 @@ mod item_on_block_cooldown_tests {
             .add_empty_chunk(ChunkPos::new(0, 0))
             .unwrap();
         assert!(game.run_command("forceload add 0 0"));
-        game.lan_host(
-            super::super::lan::LanSettings {
-                port: 0,
-                guest_commands: true,
-                force_game_mode: false,
-            },
-            NetConfig {
-                announce: false,
-                ..NetConfig::loopback(0, "use-cooldown-test".into(), 2)
-            },
-            HubConfig {
-                default_game_mode: 0,
-                guest_commands: true,
-                force_game_mode: false,
-                hardcore: false,
-                view_distance: 2,
-                simulation_distance: 2,
-                dimension: "minecraft:overworld".into(),
-                allow_flight: false,
-                seed: 0,
-                max_players: 2,
-                integrated: false,
-                levels: Default::default(),
-                level_seeds: Default::default(),
-            },
-        )
-        .unwrap();
+        super::host_action_test(&mut game, "use-cooldown-test", 2);
         let (tx, rx) = mpsc::channel();
         let mut guest = Guest::new(
             Joined {

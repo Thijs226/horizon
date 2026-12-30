@@ -630,8 +630,7 @@ impl Game<'_> {
         }
         // Seed the shutdown player-save ledger so `save_leaving_guests` retries failed writes once
         // and records any remaining `StopSave::Failed` entries for the server's stop summary.
-        self.stop_players.get_or_insert_default();
-        self.stop_pearls_taken.clear();
+        self.stop_ledger().begin_region();
         self.native_players_leaving();
         horizon_client::spans::startup::quiet_time("stop.regions.players", || {
             self.save_leaving_guests()
@@ -682,9 +681,7 @@ impl Game<'_> {
         if self.region_write_allowed() {
             self.save_region_level_data();
         }
-        let failed = (self.stop_players.iter().flatten())
-            .filter(|(_, state)| matches!(state, super::lan::StopSave::Failed { .. }))
-            .count();
+        let failed = self.failed_stop_saves();
         if failed > 0 {
             return Err(format!("region player files not saved: {failed}").into());
         }
@@ -785,6 +782,7 @@ mod tests {
                 game.lan_guest_joined(12, &[], [3.0, 64.0, 5.0]);
                 let refused = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
                 assert!(refused.disconnect_pending && !refused.placed);
+                game.regions.worker = true;
                 game.take_save_ask((1, 1));
                 game.save_region_if_due();
                 assert_eq!(game.regions.saves.saved, 1);
@@ -1137,10 +1135,8 @@ mod tests {
             assert!(!game.regions.saves.resave);
 
             // A standalone server-game `write_crossed_entities` failure keeps `resave = true`
-            // and succeeds once the write obstruction is removed.
-            let entities_path = root.path().join("entities");
-            std::fs::write(&entities_path, b"not-a-directory").unwrap();
-            let item = horizon_client::entities::ItemEntity {
+            // and succeeds once the record that could not be encoded is replaced.
+            let mut item = horizon_client::entities::ItemEntity {
                 attachment_lifetime: Default::default(),
                 fall_distance: 0.0,
                 random: horizon_core::random::EntityRandom::own(
@@ -1155,6 +1151,7 @@ mod tests {
                 target: None,
                 stack: horizon_client::items::ItemStack::new("minecraft:diamond", 1),
                 health: 5,
+                destroyed: false,
                 fire_ticks: 0,
                 position: crate::game::Vec3::new(2.0, 64.0, 2.0),
                 previous: crate::game::Vec3::new(2.0, 64.0, 2.0),
@@ -1172,12 +1169,15 @@ mod tests {
                 support: Default::default(),
                 size_answer: None,
             };
+            item.stack
+                .data_mut()
+                .set_other("minecraft:custom_data", Some(Tag::End));
             game.dropped.push(item);
             game.regions.saves.resave = true;
             game.write_crossed_entities();
             assert!(game.regions.saves.resave);
 
-            std::fs::remove_file(&entities_path).unwrap();
+            game.dropped[0].stack.extra = None;
             game.write_crossed_entities();
             assert!(!game.regions.saves.resave);
             game.save.flush_durable().unwrap();

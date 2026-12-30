@@ -367,6 +367,7 @@ pub(crate) fn spawn_captured(
 
 /// What the player reads of a failed launch: in their language when the game ended before it
 /// answered.
+#[cfg(not(target_os = "android"))]
 fn said(error: &std::io::Error) -> String {
     use horizon_platform::mod_package::holder::Ended;
     match error.get_ref().and_then(|error| error.downcast_ref()) {
@@ -376,6 +377,12 @@ fn said(error: &std::io::Error) -> String {
         ),
         None => error.to_string(),
     }
+}
+
+/// Android's launcher starts no game itself: the app opens it as an activity.
+#[cfg(target_os = "android")]
+fn said(error: &std::io::Error) -> String {
+    error.to_string()
 }
 
 fn write_launch_failure(
@@ -483,9 +490,11 @@ fn spawn_inner(
     piped: bool,
     stop: Option<&AtomicBool>,
 ) -> std::io::Result<(std::process::Child, Option<std::path::PathBuf>)> {
-    #[cfg(not(unix))]
+    #[cfg(any(not(unix), target_os = "android"))]
     let _ = (piped, stop);
-    #[cfg(unix)]
+    #[cfg(target_os = "android")]
+    crate::android::open(command)?;
+    #[cfg(all(unix, not(target_os = "android")))]
     {
         use horizon_platform::mod_package::{holder, selection::LaunchArguments};
         let encoded = override_value(command, GAME)

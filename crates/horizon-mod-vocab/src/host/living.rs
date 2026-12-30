@@ -70,11 +70,11 @@ pub trait LivingBackend {
     #[access(WorldOnly)]
     fn living_sleeping_pos(&self, living: LivingRef) -> Option<[i32; 3]>;
     /// Side: both.
-    /// Whether the entity jumps (`LivingEntity.isJumping`; Paper's
-    /// `LivingEntity#isJumping`): the player in place answers from their
-    /// own jump state. The guests' jump is their client's, and a mob has no
-    /// jump controller in the game's own AI, so both read false. None for
-    /// an armor stand or the dragon.
+    /// The current jump flag (`LivingEntity.isJumping`, Paper's
+    /// `LivingEntity#isJumping`) of the player in place or a server mob.
+    /// A mob's jump request takes effect when its jump control ticks.
+    /// Guests outside their turn read false. None for an armor stand or
+    /// the dragon.
     #[access(WorldOnly)]
     fn living_is_jumping(&self, living: LivingRef) -> Option<bool>;
     /// Side: both.
@@ -630,6 +630,33 @@ pub trait LivingBackendMut {
         living: LivingRef,
         hand: Hand,
         stack: Option<ItemStack>,
+    ) -> Result<bool, StackWriteError>;
+    /// Side: server.
+    /// Runs the enchantment effects that follow a hit on `victim`, after damage the mod dealt
+    /// itself (`EnchantmentHelper.doPostAttackEffects`): Thorns on what the victim wears, then
+    /// the weapon's (Fire Aspect, Bane of Arthropods and a data pack's `post_attack`). It deals
+    /// no damage or knockback of its own. Call it when `entity_hurt` answered true, with the
+    /// same `damage_type`, `direct` and `causing`.
+    ///
+    /// With `weapon` None the weapon is what `causing` holds in its main hand; with a stack it
+    /// is that one (`doPostAttackEffectsWithItemSource`). With no `causing` only the victim's
+    /// own effects run. Stale `direct` and `causing` handles count as absent. A mod's own effect
+    /// kinds (`enchant_effect_v2`) are asked only when `causing` is a player.
+    ///
+    /// The hit is direct when `direct` and `causing` are the same entity (`DamageSource.isDirect`);
+    /// vanilla's Fire Aspect asks for that.
+    ///
+    /// The victim must be a mob: false for a player, an armor stand and the dragon, whose
+    /// effects run only with a real hit, and for a stale handle or an unknown damage type. False
+    /// too when `causing` is an armor stand or a player in another level.
+    #[access(WorldOnly)]
+    fn living_post_attack_effects(
+        &mut self,
+        victim: LivingRef,
+        damage_type: &str,
+        direct: Option<EntityRef>,
+        causing: Option<EntityRef>,
+        weapon: Option<ItemStack>,
     ) -> Result<bool, StackWriteError>;
     /// Side: server.
     /// Damage an equipped stack without an equip/unequip notification.

@@ -112,7 +112,7 @@ impl Game<'_> {
                     "Minecraft {v} ({v}/horizon)",
                     v = horizon_client::save::VERSION_NAME
                 )),
-                "gpu_utilization" => overlay::gpu_utilization(d, self.gpu_utilization),
+                "gpu_utilization" => overlay::gpu_utilization(d, self.gpu_utilization.percent()),
                 "heightmap" => self.debug_heightmap_lines(d, server.as_ref()),
                 "light_levels" => {
                     if let Some(feet) = self.debug_feet() {
@@ -544,7 +544,7 @@ impl Game<'_> {
 
     /// `Entity.pick(20, 0, false)` from the camera: the block outline hit.
     fn debug_block_hit(&self) -> Option<[i32; 3]> {
-        let (origin, dir) = self.aim()?;
+        let (origin, dir) = self.view_aim()?;
         Some(self.clip_ray(origin, dir, LOOKING_AT_RANGE)?.pos)
     }
 
@@ -574,7 +574,7 @@ impl Game<'_> {
     /// `Entity.pick(20, 0, true)` (`ClipContext.Fluid.ANY`): the first fluid
     /// along the view, under its surface, before the block outline hit.
     fn debug_fluid_hit(&self) -> Option<[i32; 3]> {
-        let (origin, dir) = self.aim()?;
+        let (origin, dir) = self.view_aim()?;
         let block = self.clip_ray(origin, dir, LOOKING_AT_RANGE);
         let reach = block.map_or(LOOKING_AT_RANGE, |h| {
             (0..3)

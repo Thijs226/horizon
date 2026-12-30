@@ -36,6 +36,19 @@ enum ScreenDecision {
     Vanilla(mod_api::ScreenTarget, &'static str),
 }
 
+/// What the mods said to a block about to be placed (`entity_place`).
+#[derive(Debug)]
+pub(in crate::game) enum PlacementReview {
+    /// No mod listens.
+    Unasked,
+    /// A mod listens, and there was no placement to show it.
+    Nothing,
+    /// A mod canceled it.
+    Canceled,
+    /// The mods let this one be placed.
+    Reviewed(horizon_world::level::ReviewedPlacement),
+}
+
 fn observed_overlay_id(overlays: &[(bool, &'static str)]) -> Option<&'static str> {
     overlays.iter().find_map(|(open, id)| open.then_some(*id))
 }
@@ -150,8 +163,19 @@ impl Game<'_> {
     /// again, a game with no mod listening to either, and a server's or a guest's `Game`
     /// are a plain assignment.
     pub(super) fn set_screen(&mut self, screen: Screen) {
+        self.set_screen_with_menu(screen, |_| true);
+    }
+
+    /// Prepare a menu only after Opening admits its screen, before building
+    /// the widgets. A mod replacing this screen still uses the menu. A veto or
+    /// a redirect to a different vanilla screen leaves it unopened.
+    pub(super) fn set_screen_with_menu(
+        &mut self,
+        screen: Screen,
+        prepare: impl FnOnce(&mut Self) -> bool,
+    ) -> bool {
         if self.screen == screen {
-            return;
+            return prepare(self);
         }
         let requested = screen;
         let mut screen = screen;
@@ -170,7 +194,7 @@ impl Game<'_> {
             let closing_title_replacement =
                 screen == Screen::Playing && self.title_replacement_up();
             match decision {
-                ScreenDecision::Keep => return,
+                ScreenDecision::Keep => return false,
                 ScreenDecision::ModScreen(mod_id) if !closing_title_replacement => {
                     replaced = if screen != Screen::Playing && screen != Screen::Mod {
                         Some(ReplacedScreen::Stock(screen))
@@ -188,7 +212,7 @@ impl Game<'_> {
                 }
                 ScreenDecision::Vanilla(target, mod_id) => {
                     if self.apply_vanilla_target(target, mod_id) {
-                        return;
+                        return false;
                     }
                 }
                 // Closing a title replacement: fall through to the stock mode.
@@ -208,8 +232,11 @@ impl Game<'_> {
                 self.screen_state.observed = None;
             }
         }
+        if !prepare(self) {
+            return false;
+        }
         if self.screen == screen && owner.is_none() {
-            return;
+            return true;
         }
         if self.screen == Screen::Options {
             self.ui.options.discard_draw();
@@ -234,7 +261,9 @@ impl Game<'_> {
                 self.run_screen_init_post(&title.view());
             }
         }
+        true
     }
+
     /// Whether a change of screen asks the screen hooks: a mod listens to
     /// `screen_opening` or `screen_closing`, on a client's own `Game` (not a
     /// server's, not on a guest's behalf). Otherwise it is a plain assignment.
@@ -243,7 +272,8 @@ impl Game<'_> {
             || mod_api::__private::listened(mod_api::HookId::ScreenClosing)
             || mod_api::__private::listened(mod_api::HookId::ScreenInitPre)
             || mod_api::__private::listened(mod_api::HookId::ScreenInitPost)
-            || mod_api::__private::listened(mod_api::HookId::ScreenInitPostV2))
+            || mod_api::__private::listened(mod_api::HookId::ScreenInitPostV2)
+            || mod_api::__private::listened(mod_api::HookId::ScreenControls))
             && self.options.execution_role.is_client()
             && self.lan_acting.is_none()
     }
@@ -406,9 +436,17 @@ impl Game<'_> {
     /// and the mod `owner`'s own screen when one answered `ModScreen`.
     fn apply_screen(&mut self, screen: Screen, owner: Option<&str>) {
         self.screen_state.build.clear_drawn_widgets();
+        self.screen_state.build.presentations.get_mut().close();
         let leaving_mod_screen = self.screen == Screen::Mod && screen != Screen::Mod;
         let abandoning_menu =
             leaving_mod_screen && screen != Screen::Inventory && self.mod_screen_menu().is_some();
+        // An overlay can close from its own opened hook, before the next touch poll.
+        if self.screen == Screen::Playing && screen != Screen::Playing {
+            self.touch_cancel_jump();
+        }
+        if self.options.agent_rendered() && self.screen != screen {
+            self.ui_wait.clicked();
+        }
         self.screen = screen;
         if leaving_mod_screen {
             self.native_mod_screen = None;
@@ -746,6 +784,7 @@ impl Game<'_> {
             }
             ScreenDecision::Open => {}
         }
+        self.screen_state.build.presentations.get_mut().close();
         if let Some(title) = self.title.as_mut() {
             title.apply_requested(mode, pending);
             title.clear_removed_children();
@@ -867,6 +906,7 @@ impl Game<'_> {
         };
         if changed {
             self.screen_state.build.clear_drawn_widgets();
+            self.screen_state.build.presentations.get_mut().close();
             let old = self
                 .screen_state
                 .observed
@@ -1317,8 +1357,8 @@ impl Game<'_> {
             self.native_panel_key(name);
         }
     }
-    /// Whether a mod listens to one of the four screen render hooks; nothing
-    /// is built to fire them otherwise.
+    /// Whether a mod listens to screen rendering, widget addition or inspection;
+    /// otherwise the render path doesn't need a view.
     pub(super) fn screen_render_listened(&self) -> bool {
         use mod_api::HookId;
         [
@@ -1327,12 +1367,21 @@ impl Game<'_> {
             HookId::ScreenRenderForeground,
             HookId::ScreenRenderPost,
             HookId::ScreenWidgets,
+            HookId::ScreenControls,
         ]
         .into_iter()
         .any(mod_api::__private::listened)
     }
     /// `Render.Pre`: whether the screen draws. The screen owns its later phases.
     pub(super) fn screen_render_begin(&self, draw: &mut HudBatch, screen: &ScreenView<'_>) -> bool {
+        if screen.id == "mod" {
+            horizon_client::widgets::begin_screen(|| {
+                horizon_client::widgets::ScreenInfo::new(
+                    self.native_mod_screen.as_deref().unwrap_or(screen.id),
+                    "",
+                )
+            });
+        }
         let mut canceled = false;
         self.native_screen_render_pre(draw, screen, &mut canceled);
         self.screen_state.build.widget_render_canceled.set(canceled);
@@ -1340,17 +1389,18 @@ impl Game<'_> {
     }
     /// `Render.Post`, including when Pre cancelled the screen's drawing.
     pub(super) fn screen_render_end(&self, draw: &mut HudBatch, screen: &ScreenView<'_>) {
-        if self
+        let canceled = self
             .screen_state
             .build
             .widget_render_canceled
-            .replace(false)
-        {
+            .replace(false);
+        if canceled {
             self.screen_state.build.clear_drawn_widgets();
         } else {
             self.draw_screen_widgets(draw, screen);
         }
         self.native_screen_render_post(draw, screen);
+        self.present_screen_controls(draw, screen, canceled);
     }
     /// The open screen as a native mod sees it (`ScreenView`): its id,
     /// the open menu's type and title, its slot count, and its panel's
@@ -1752,13 +1802,22 @@ impl Game<'_> {
         if !heard && !body {
             return;
         }
-        let view = client_packet_view(packet);
-        if heard {
-            self.native_client_packet(&view);
+        let view = heard.then(|| client_packet_view(packet));
+        if let Some(view) = &view {
+            self.native_client_packet(view);
         }
         if body {
-            let mut bytes = body_after_id(&packet.encode());
-            self.native_client_packet_body(&view, &mut bytes);
+            // A metadata listener can disable a body listener. Check after it ran,
+            // before cloning even a custom payload if nobody needs the view.
+            let id = view.as_ref().map_or_else(
+                || packet_type(clientbound_packet_types(), packet.id()),
+                |view| &view.id,
+            );
+            if mod_api::__private::client_packet_body_listened(id) {
+                let view = view.unwrap_or_else(|| client_packet_view(packet));
+                let mut bytes = body_after_id(&packet.encode());
+                self.native_client_packet_body(&view, &mut bytes);
+            }
         }
     }
     /// Whether a mod cancelled `packet` on its way to the server (`client_packet_send`).
@@ -2232,6 +2291,32 @@ pub(super) const BLOCK_CONTACT_HOOKS: horizon_client::block_contact::Hooks =
                 c.state,
                 [c.position.x, c.position.y, c.position.z],
             );
+        },
+        step_listens: |state| {
+            crate::game::api_values::block_state::block_listens(mod_api::HookId::StepOn, state)
+        },
+        step_parts: |dimension, client_side, contact, epoch, body, stuck| {
+            use horizon_core::geometry::Vec3;
+            let mut velocity = body.velocity;
+            let mut stuck = [stuck.x, stuck.y, stuck.z];
+            let mut damage = 0.0;
+            Game::native_step_on(fire::StepOnCall {
+                dimension,
+                client_side,
+                entity: EntityRef::new(epoch, contact.entity as u32),
+                kind: contact.kind,
+                state: contact.state,
+                pos: contact.position,
+                body,
+                velocity: &mut velocity,
+                stuck: &mut stuck,
+                damage: &mut damage,
+            });
+            horizon_client::block_contact::StepEffects {
+                velocity: Vec3::new(velocity[0], velocity[1], velocity[2]),
+                stuck: Vec3::new(stuck[0], stuck[1], stuck[2]),
+                damage,
+            }
         },
         any_inside: || mod_api::__private::has_scoped_hook(mod_api::HookId::EntityInside),
         inside_listens: |state| {
@@ -3335,29 +3420,55 @@ impl Game<'_> {
         self.native_entity_place(placer, pos, state, placed_against, placement, &mut canceled);
         canceled
     }
-    /// Whether a mod canceled the block the player's `ctx` would place
-    /// (`entity_place`): nothing is previewed unless a mod listens.
-    pub(super) fn player_placement_canceled(&mut self, ctx: &PlaceContext) -> bool {
+    /// Asks the mods about the block the player's `ctx` would place (`entity_place`): nothing is
+    /// previewed unless a mod listens.
+    pub(super) fn review_player_placement(
+        &mut self,
+        ctx: &PlaceContext,
+        stack: &ItemStack,
+    ) -> PlacementReview {
         if !mod_api::__private::listened(mod_api::HookId::EntityPlace) {
-            return false;
+            return PlacementReview::Unasked;
         }
-        let Some(preview) =
-            self.with_level(|b, level, ticks| b.placement_preview(level, ticks, ctx))
-        else {
-            return false;
+        let Some(reviewed) = self.with_placed_stack(stack, |b, level, ticks| {
+            b.review_placement(level, ticks, ctx)
+        }) else {
+            return PlacementReview::Nothing;
         };
+        let preview = reviewed.plan;
         let against_pos = ctx.placed_against_pos(preview.pos);
         let against = self
             .world
             .block(against_pos.x, against_pos.y, against_pos.z);
         let (_, entity) = self.native_clicker();
-        self.place_canceled(
+        if self.place_canceled(
             entity.cast_unsigned(),
             preview.pos,
             preview.state,
             against,
             preview.companion,
-        )
+        ) {
+            PlacementReview::Canceled
+        } else {
+            PlacementReview::Reviewed(reviewed)
+        }
+    }
+    /// Places what `review` let through: a listener that changes what the placement rules read
+    /// must not send the block to a position or state no listener was shown.
+    pub(super) fn place_reviewed(
+        &mut self,
+        ctx: &PlaceContext,
+        stack: &ItemStack,
+        review: &PlacementReview,
+    ) -> horizon_world::level::PlaceOutcome {
+        self.with_placed_stack(stack, |b, level, ticks| match review {
+            PlacementReview::Unasked => b.place_block(level, ticks, ctx),
+            PlacementReview::Nothing => b.place_block_reviewed(level, ticks, ctx, None),
+            PlacementReview::Canceled => horizon_world::level::PlaceOutcome::Failed,
+            PlacementReview::Reviewed(reviewed) => {
+                b.place_block_reviewed(level, ticks, ctx, Some(reviewed))
+            }
+        })
     }
     /// `MobEvent::PlaceBlock`: a mob sets `state` at `pos` unless a mod
     /// cancels `entity_place`. Enderman attempts use `enderman_place_block`.
@@ -3591,6 +3702,7 @@ impl Game<'_> {
         if self.remote.is_some() {
             return;
         }
+        self.unload_fishing_hooks(unloaded);
         let dimension = self.dim.id();
         if let Some(host) = self.lan.as_mut() {
             host.hub
@@ -3719,7 +3831,7 @@ impl Game<'_> {
     pub(super) fn new_block_entity(&mut self, name: &str) -> Option<BlockEntity> {
         if horizon_client::block_entity_types::type_for(name).is_none() {
             return block_entity_for_block(
-                self.pack.assets.registry,
+                &self.pack.assets.registry,
                 self.res.facts(),
                 name,
                 Compound::default(),
@@ -3732,7 +3844,7 @@ impl Game<'_> {
         if self.world.block_entities.has_stateful_entity_table() {
             return;
         }
-        let registry = self.pack.assets.registry;
+        let registry = &self.pack.assets.registry;
         use horizon_client::block_entity_types::{WATER_CAULDRON, type_for};
         let water_cauldron = type_for(WATER_CAULDRON).is_some();
         let mut blocks = FxHashMap::default();
@@ -3767,8 +3879,13 @@ impl Game<'_> {
         }
         // Only a mod's block entity needs the level. Its view lists every player,
         // cart, arrow and open menu, and this runs for every block a packet writes.
-        let info = self.pack.assets.registry.state(state)?;
-        let mut entity = self.new_block_entity(&info.name)?;
+        let registry = &self.pack.assets.registry;
+        let info = registry.state(state)?;
+        if horizon_client::block_entity_types::type_for(&info.name).is_some() {
+            return self.with_level(|_, level, _| level.new_block_entity_for_state(state));
+        }
+        let mut entity =
+            block_entity_for_block(registry, self.res.facts(), &info.name, Compound::default())?;
         entity.apply_state_mode(info.properties.get("mode").map(String::as_str));
         Some(entity)
     }
@@ -3785,7 +3902,7 @@ impl Game<'_> {
         turn: impl Fn(&T, Direction) -> T,
     ) -> FxHashMap<u32, Arc<T>> {
         use crate::game::machines::dir_from_name;
-        let registry = self.pack.assets.registry;
+        let registry = &self.pack.assets.registry;
         let mut states: FxHashMap<&str, Vec<(u32, &horizon_world::chunk::BlockProperties)>> =
             FxHashMap::default();
         for i in 0..registry.len() as u32 {
@@ -4353,10 +4470,9 @@ impl Game<'_> {
     }
     /// Options > Mods' rows for loaded code mods, after the content-only rows.
     pub(super) fn list_native_mods(&mut self) {
-        let registered = super::mods::collect_key_mappings(
-            self.options.execution_role,
-            mod_api::__private::key_mappings(),
-        );
+        let declarations = mod_api::__private::key_mappings();
+        let registered =
+            super::mods::collect_key_mappings(self.options.execution_role, &declarations);
         let native = self.mods.native.clone();
         // Wasm proxies are installed in the same dispatch table as native mods. Their rows
         // need the same live switch and settings page, not a frozen content-only toggle.
@@ -4376,10 +4492,7 @@ impl Game<'_> {
             if !m.default_enabled {
                 self.settings.mods.default_off.insert(m.id.clone());
             }
-            self.settings.mods.info.insert(
-                m.id.clone(),
-                horizon_client::mod_list::ModInfo::of(m, package.icon.as_ref()),
-            );
+            super::mods::list_package_info(&mut self.settings.mods.info, m, package.icon.as_ref());
             Installed {
                 id: m.id.clone(),
                 title: [m.name.as_str(), " ", m.version.as_str()].concat(),
@@ -4392,9 +4505,10 @@ impl Game<'_> {
         let refused: Vec<_> = (native.refused().iter())
             .map(|package| {
                 let m = &package.manifest;
-                self.settings.mods.info.insert(
-                    m.id.clone(),
-                    horizon_client::mod_list::ModInfo::of(m, package.icon.as_ref()),
+                super::mods::list_package_info(
+                    &mut self.settings.mods.info,
+                    m,
+                    package.icon.as_ref(),
                 );
                 Installed {
                     id: m.id.clone(),
@@ -4485,11 +4599,10 @@ impl Game<'_> {
                     label: spec.label.clone(),
                     tooltip: spec.tooltip.clone(),
                     value,
-                    category: mod_api::__private::setting_category(mod_id, &spec.key)
-                        .map(str::to_owned),
+                    category: mod_api::__private::setting_category(mod_id, &spec.key),
                     show_when: mod_api::__private::setting_visibility(mod_id, &spec.key).map(
                         |(when_key, value)| NativeSettingVisibility {
-                            key: when_key.to_owned(),
+                            key: when_key,
                             value,
                         },
                     ),
@@ -4931,18 +5044,22 @@ pub(in crate::game) fn body_after_id(encoded: &[u8]) -> Vec<u8> {
     reader.rest().to_vec()
 }
 
-fn client_packet_view(packet: &horizon_protocol::packets::play::Clientbound) -> ClientPacket {
-    use horizon_protocol::packets::play::Clientbound;
+fn clientbound_packet_types() -> &'static [mod_api::Identifier] {
     use mod_api::Identifier;
     use std::sync::LazyLock;
 
     static TYPES: LazyLock<Vec<Identifier>> =
         LazyLock::new(|| packet_types(horizon_protocol::ids::play::clientbound::NAMES));
+    &TYPES
+}
+
+fn client_packet_view(packet: &horizon_protocol::packets::play::Clientbound) -> ClientPacket {
+    use horizon_protocol::packets::play::Clientbound;
     let payload = match packet {
         Clientbound::CustomPayload(payload) => Some(payload),
         _ => None,
     };
-    packet_view(&TYPES, packet.id(), payload)
+    packet_view(clientbound_packet_types(), packet.id(), payload)
 }
 
 /// `server_packet`'s view of a clientbound play packet already encoded: its type by `id`, and for a
@@ -4950,11 +5067,7 @@ fn client_packet_view(packet: &horizon_protocol::packets::play::Clientbound) -> 
 /// channel does not read is shown as a plain packet.
 pub(in crate::game) fn clientbound_body_view(id: i32, payload: &[u8]) -> ClientPacket {
     use horizon_protocol::packets::configuration::CustomPayload;
-    use mod_api::Identifier;
-    use std::sync::LazyLock;
 
-    static TYPES: LazyLock<Vec<Identifier>> =
-        LazyLock::new(|| packet_types(horizon_protocol::ids::play::clientbound::NAMES));
     let custom = (id == horizon_protocol::ids::play::clientbound::CUSTOM_PAYLOAD)
         .then(|| {
             let mut reader = horizon_protocol::buf::Reader::new(payload);
@@ -4966,7 +5079,7 @@ pub(in crate::game) fn clientbound_body_view(id: i32, payload: &[u8]) -> ClientP
             })
         })
         .flatten();
-    packet_view(&TYPES, id, custom.as_ref())
+    packet_view(clientbound_packet_types(), id, custom.as_ref())
 }
 
 /// `client_packet_send`'s view of a packet the game sends, and `serverbound_packet`'s of one a player
@@ -4995,22 +5108,25 @@ fn packet_types(names: &[&str]) -> Vec<mod_api::Identifier> {
         .collect()
 }
 
-/// A packet's type, `horizon:unknown` outside the protocol's table, and its custom payload.
-fn packet_view(
-    types: &[mod_api::Identifier],
-    id: i32,
-    payload: Option<&horizon_protocol::packets::configuration::CustomPayload>,
-) -> ClientPacket {
+/// A packet's type or `horizon:unknown` outside the protocol's table.
+fn packet_type(types: &[mod_api::Identifier], id: i32) -> &mod_api::Identifier {
     use mod_api::Identifier;
     use std::sync::LazyLock;
 
     static UNKNOWN: LazyLock<Identifier> =
         LazyLock::new(|| Identifier::parse("horizon:unknown").unwrap());
-    let id = usize::try_from(id)
+    usize::try_from(id)
         .ok()
         .and_then(|id| types.get(id))
         .unwrap_or(&UNKNOWN)
-        .clone();
+}
+
+fn packet_view(
+    types: &[mod_api::Identifier],
+    id: i32,
+    payload: Option<&horizon_protocol::packets::configuration::CustomPayload>,
+) -> ClientPacket {
+    let id = packet_type(types, id).clone();
     let payload = payload.map(|p| ClientPayload::new(p.channel.clone(), p.data.clone()));
     ClientPacket::new(id, payload)
 }

@@ -5,7 +5,6 @@ use crate::download_retry::Failure as DownloadFailure;
 use crate::i18n::trf;
 use crate::{account, mojang, sources};
 use horizon_platform::{prepare, prepared_files};
-pub use horizon_release_sign::dist_store::ReleaseSource;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -17,7 +16,7 @@ pub mod prepare_job;
 mod prepare_store;
 use prepare_store::{prepare_minecraft_dir, OwnerDownload, PrepareMinecraft};
 
-/// Authority for game, launcher and native SDK release reads on this fork.
+/// Authority for game, launcher and native SDK release reads.
 pub const REPO: &str = "horizon-rust/horizon";
 
 /// Where a crash is reported.
@@ -25,7 +24,7 @@ pub fn issues_url() -> String {
     horizon_addresses::ISSUES.to_owned()
 }
 pub const README_URL: &str = horizon_addresses::LAUNCHER_README;
-/// The players' page on connecting an AI agent (the website's docs/agents.md).
+/// The players' page on connecting an AI agent (https://playhorizon.dev/docs/agents).
 pub const AGENT_DOCS_URL: &str = "https://playhorizon.dev/docs/agents";
 /// This launcher's version: the release workflow sets `HORIZON_LAUNCHER_VERSION` from the
 /// tag it builds (no version-bump commits); other builds say Cargo.toml's.
@@ -730,70 +729,30 @@ const FRESH: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 /// The signed lists for one operation ([`crate::dist::snapshot`]), refreshed first when the last
 /// refresh is older than [`FRESH`] (`fresh`: always). A refresh that fails keeps the record, so
 /// offline still works; without a record its error is said.
-fn release_list_with(fresh: bool) -> Result<(crate::dist::Snapshot, ReleaseSource), String> {
+fn release_list_with(fresh: bool) -> Result<crate::dist::Snapshot, String> {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let due = fresh || {
         let last = *LAST.lock().unwrap_or_else(|e| e.into_inner());
         last.is_none_or(|t| t.elapsed() >= FRESH)
     };
     if !due {
-        return crate::dist::snapshot().map(|s| (s, ReleaseSource::Stored));
+        return crate::dist::snapshot();
     }
-    let mut confirmed = horizon_release_sign::dist_store::ReleaseConfirmation::default();
-    let refreshed = crate::dist::refresh_with_confirmation(&mut confirmed);
+    let refreshed = crate::dist::refresh();
     *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
     match refreshed {
         // Keep the snapshot that was checked, not a later read of a possibly different record.
-        Ok(r) => Ok((r.snapshot, r.release_source)),
+        Ok(r) => Ok(r.snapshot),
         // An invalid `HORIZON_DIST` fails both the same way: said once.
         Err(why) => {
             crate::launcher_log::outcome("Refresh signed lists", false);
-            let snapshot = crate::dist::snapshot().map_err(|e| {
-                if why == e {
-                    e
-                } else {
-                    format!("{e} ({why})")
-                }
-            })?;
-            let source = confirmed.source(&snapshot);
-            Ok((snapshot, source))
+            crate::dist::snapshot().map_err(|e| if why == e { e } else { format!("{e} ({why})") })
         }
     }
 }
 
 pub(crate) fn release_list() -> Result<crate::dist::Snapshot, String> {
-    release_list_with(false).map(|(snapshot, _)| snapshot)
-}
-
-/// A window may display a stored list, but only a confirmed one clears a failed Stable offer.
-pub struct ReleaseCatalog {
-    pub builds: Vec<Release>,
-    pub source: ReleaseSource,
-}
-
-impl ReleaseCatalog {
-    /// Only a network read started after the most recent failure permits another offer.
-    pub fn clears_stable_failure(&self, requested: u64, current: u64) -> bool {
-        self.source == ReleaseSource::Network && requested == current
-    }
-}
-
-pub fn release_catalog() -> Result<ReleaseCatalog, String> {
-    let (snapshot, source) = release_list_with(false)?;
-    Ok(ReleaseCatalog {
-        builds: game_releases(snapshot.releases()?),
-        source,
-    })
-}
-
-/// The game's builds as the bases list them now, never only the record.
-pub fn releases_from_network() -> Result<Vec<Release>, String> {
-    let (snapshot, source) = release_list_with(true)?;
-    let list = snapshot.releases()?;
-    if source == ReleaseSource::Stored {
-        return Err("No host confirmed the saved releases list.".into());
-    }
-    Ok(game_releases(list))
+    release_list_with(false)
 }
 
 /// The tags in `list` that pass `keep`, newest first, with the file named `asset`.
@@ -842,12 +801,16 @@ fn is_launcher_tag(tag: &str) -> bool {
 /// The newest Nightly with a build for this platform is current. Launcher, SDK and tool tags
 /// are left out.
 pub fn releases() -> Result<Vec<Release>, String> {
-    Ok(release_catalog()?.builds)
+    Ok(game_releases(release_list()?.releases()?))
 }
 
 /// The game's builds in `list`, newest first. A Nightly is listed under the version it installs as
 /// ([`crate::nightly::version_of`]). Only the newest Nightly with a build here is an update.
 pub(crate) fn game_releases(list: &horizon_release_sign::dist::Releases) -> Vec<Release> {
+    // The app brings its own game, and Android runs no other.
+    if cfg!(target_os = "android") {
+        return Vec::new();
+    }
     let settings = Settings::load();
     let assets = game_assets_for(
         std::env::consts::OS,
@@ -934,8 +897,6 @@ pub struct Links {
     pub discord: String,
     pub sponsor: String,
     pub website: String,
-    /// A roadmap page (empty: no button).
-    pub roadmap: String,
     /// The modding book.
     pub docs: String,
     /// The official server's address, as servers.dat lists it (`server_list::add_official`).
@@ -975,7 +936,6 @@ impl Links {
                 ("discord", &mut links.discord),
                 ("sponsor", &mut links.sponsor),
                 ("website", &mut links.website),
-                ("roadmap", &mut links.roadmap),
                 ("docs", &mut links.docs),
                 ("official_server", &mut links.official_server),
             ] {
@@ -1031,9 +991,19 @@ fn min_launcher_in(value: Option<&serde_json::Value>) -> Option<String> {
 pub fn links() -> Links {
     release_list()
         .ok()
-        .and_then(|snapshot| snapshot.releases().ok().map(|r| r.links.clone()))
-        .filter(serde_json::Value::is_object)
-        .map_or_else(Links::default, |links| Links::parse(&links.to_string()))
+        .and_then(|s| s.releases().ok().map(list_links))
+        .unwrap_or_default()
+}
+
+fn list_links(list: &horizon_release_sign::dist::Releases) -> Links {
+    Links::parse(&list.links.to_string())
+}
+
+/// A retry on the Versions page also updates the links and minimum launcher version.
+pub fn releases_with_links() -> Result<(Vec<Release>, Links), String> {
+    let snapshot = release_list()?;
+    let list = snapshot.releases()?;
+    Ok((game_releases(list), list_links(list)))
 }
 
 /// The launcher's data folder; `HORIZON_LAUNCHER_HOME` overrides it (for tests and scripts).
@@ -1462,14 +1432,30 @@ fn listed_asset<'a>(
 }
 
 mod developer_play;
-pub use developer_play::{
-    client_as, client_as_with_recheck, client_leaving_unsaved, client_with_refusal,
-};
+pub use developer_play::{client_as, client_as_with_recheck, client_leaving_unsaved};
 
 /// Downloads `release`'s archive for this platform, checks it against `sha256` (its signed
 /// checksum), and unpacks it as the installed version `tag`.
 pub(crate) mod installation;
 pub(crate) use installation::{install_as, version_lock, version_lock_in};
+
+/// Keep the approved executable, controller and staged dependencies on one
+/// install through the launch handshake, even for a same-tag reinstall.
+pub struct AgentBuildGuard {
+    _version: installation::VersionLock,
+    _publication: horizon_platform::mod_package::runtime_leases::Publication,
+}
+
+pub fn hold_agent_build(tag: &str) -> Result<AgentBuildGuard, String> {
+    let publication = crate::run_leases::installation().map_err(crate::native_mods::cache_error)?;
+    let installed = resolve_version(Some(tag))?;
+    let version = installation::try_version_lock_in(&versions_dir(), &installed)
+        .ok_or_else(|| crate::native_mods::cache_error(crate::native_cache::Error::Busy))?;
+    Ok(AgentBuildGuard {
+        _version: version,
+        _publication: publication,
+    })
+}
 
 /// Removes `tag` unless an instance or program uses it, or a native build takes its resources.
 /// A build that predates runtime leases takes none, so no lease can ever prove its
@@ -1502,6 +1488,19 @@ pub(crate) fn remove(tag: &str) -> Result<(), String> {
         .map_err(crate::native_mods::cache_error)?;
     forget_prepared();
     Ok(())
+}
+
+// A worker can finish changing files under an installed tag after the window gets
+// the install or reuse result. Each window observes these completions on its next drain.
+static VERSION_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Latest completion of a background write to an installed version in this launcher.
+pub fn version_writes() -> u64 {
+    VERSION_WRITES.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn version_files_changed() {
+    VERSION_WRITES.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 /// The bytes each installed version takes on disk, and what they take together: a file several
@@ -1956,10 +1955,18 @@ const SHARED_RESOURCES: [&str; 2] = ["assets", "data"];
 /// from before `REPLACES_SHARED_FILES` writes into them, which would change every version that
 /// has the file.
 fn replaces_shared_files(dir: &Path) -> bool {
-    fs::read_to_string(dir.join(PREPARER_CRATE).join("src/lib.rs")).is_ok_and(|lib| {
-        lib.lines()
-            .any(|line| line == "pub const REPLACES_SHARED_FILES: bool = true;")
-    })
+    preparer_says(dir, "pub const REPLACES_SHARED_FILES: bool = true;")
+}
+
+/// Whether the game in version folder `dir` can use another version's data file
+/// (`prepared_files::adopt`). One that can't would have to write its own at its first start.
+fn adopts_data_file(dir: &Path) -> bool {
+    preparer_says(dir, "pub const ADOPTS_DATA_FILE: bool = true;")
+}
+
+fn preparer_says(dir: &Path, declaration: &str) -> bool {
+    fs::read_to_string(dir.join(PREPARER_CRATE).join("src/lib.rs"))
+        .is_ok_and(|lib| lib.lines().any(|line| line == declaration))
 }
 
 /// Puts the prepared resources at `from` into the new folder `to`, leaving out `skip`. With
@@ -2099,7 +2106,7 @@ fn reuse_prepared(versions: &Path, tag: &str) -> Option<String> {
             held: Some(held),
         };
         let _ = fs::remove_dir_all(&partial);
-        // Without the data file: it names its own root, so the copy could not use it.
+        // Without the data file: it names its own root, so the copy has to adopt it (below).
         let data_file = from.join(prepared_files::FILE_NAME);
         // Either version may prepare again later, with its own preparer.
         let link = replaces_shared_files(&source) && replaces_shared_files(&target);
@@ -2110,6 +2117,14 @@ fn reuse_prepared(versions: &Path, tag: &str) -> Option<String> {
             // The copy too: a preparation may have been writing the donor's meanwhile.
             if has_cut_off_report(&partial) {
                 return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            // Before the rename: Play may add to the new version's files as soon as they are
+            // there (`complete_assets_in`). Without one, `write_data_file` writes it.
+            if link && adopts_data_file(&target) {
+                let place = prepare::clone_link_or_copy;
+                if let Err(e) = prepared_files::adopt(&partial, &to, &from, readers(), place) {
+                    eprintln!("{tag}: the data file of {other} was not shared: {e}");
+                }
             }
             let _ = fs::remove_dir_all(&to);
             fs::rename(&partial, &to).map(|_| true)
@@ -2191,7 +2206,9 @@ fn sweep_copy_partials(parent: &Path, version: &str, alive: impl Fn(u32) -> bool
 pub(crate) fn reuse_prepared_for(tag: &str) {
     let about = crate::native_mods::about(tag);
     let tag = about.as_ref().map_or(tag, |about| about.base.as_str());
-    reuse_prepared(&versions_dir(), tag);
+    if reuse_prepared(&versions_dir(), tag).is_some() {
+        version_files_changed();
+    }
     complete_reports_for(tag);
     complete_assets(tag);
     forget_prepared();
@@ -2227,8 +2244,15 @@ fn write_data_file(resources: &Path) -> std::io::Result<()> {
     if !prepared_at(resources) || resources.join(prepared_files::FILE_NAME).exists() {
         return Ok(());
     }
-    let readers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
-    prepared_files::write_with_readers(resources, readers)
+    let written = prepared_files::write_with_readers(resources, readers());
+    // Even on failure a scan could have counted the now-removed temporary file.
+    version_files_changed();
+    written
+}
+
+/// How many threads read a version's prepared files, for its data file.
+fn readers() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
 }
 
 /// Runs the game once without a window (`--warm-cache`) so the snapshots it keeps in the game
@@ -2406,12 +2430,13 @@ fn complete_reports(versions: &Path, tag: &str) -> bool {
         }
     }
     let mut complete = true;
+    let mut changed = false;
     // Looked at again, now that no preparation can be writing them.
     for name in wanting() {
         let Some(from) = sources.iter().map(|s| s.join(name)).find(|p| parses(p)) else {
             complete = false;
             if damaged(&to.join(name)) {
-                remove_damaged_report(&to, &reports(&target), name);
+                changed |= remove_damaged_report(&to, &reports(&target), name);
             }
             continue;
         };
@@ -2424,7 +2449,9 @@ fn complete_reports(versions: &Path, tag: &str) -> bool {
             }
             fs::rename(&partial, to.join(name))
         });
-        if copied.is_err() {
+        if copied.is_ok() {
+            changed = true;
+        } else {
             let _ = fs::remove_file(&partial);
             if damaged(&to.join(name)) {
                 let _ = fs::write(to.join(REPORT_DAMAGED), "");
@@ -2432,24 +2459,28 @@ fn complete_reports(versions: &Path, tag: &str) -> bool {
             complete = false;
         }
     }
+    if changed {
+        version_files_changed();
+    }
     complete
 }
 
 /// Removes the damaged report `name`, so the preparer writes it again: preparers before #26499
 /// keep any file that is there.
-fn remove_damaged_report(resources: &Path, scratch: &Path, name: &str) {
+fn remove_damaged_report(resources: &Path, scratch: &Path, name: &str) -> bool {
     // The marker first: without it the version would still count as prepared.
     if fs::write(resources.join(REPORT_DAMAGED), "").is_err() {
-        return;
+        return false;
     }
-    let _ = fs::remove_file(resources.join(name));
+    let mut changed = fs::remove_file(resources.join(name)).is_ok();
     if damaged(&scratch.join(name)) {
-        let _ = fs::remove_file(scratch.join(name));
+        changed |= fs::remove_file(scratch.join(name)).is_ok();
     }
     // Vanilla's generator skips what its cache says this Minecraft version already wrote.
     if let Some(out) = scratch.parent() {
-        let _ = fs::remove_dir_all(out.join(".cache"));
+        changed |= fs::remove_dir_all(out.join(".cache")).is_ok();
     }
+    changed
 }
 
 /// What a prepared version may lack that the launcher adds without preparing again, each copied
@@ -2574,6 +2605,7 @@ fn complete_assets_in(
                 log(format!("{}: not removed: {e}", data_file.display()));
             }
         }
+        version_files_changed();
     }
 }
 
@@ -3611,8 +3643,8 @@ fn start_crash_action_with_env<S: AsRef<str>>(
 /// Whether a game's exit can be a native crash in a graphics driver. On Windows, an NTSTATUS error
 /// code such as 0xC0000005; Stop's `TerminateProcess` leaves exit code 1. On Unix, a signal other
 /// than the SIGKILL Stop sends to the game's group or the SIGTERM and SIGINT of a shutdown; or
-/// exit code 1, which the run holder reports for a game that died by a signal
-/// (`horizon_mod_package::holder::enter`).
+/// a fault reported by the run holder (`horizon_mod_package::holder::enter`). Older games
+/// report every signal as 1, so retain their fallback when the renderer log also matches.
 pub fn native_crash_exit(status: std::process::ExitStatus) -> bool {
     #[cfg(windows)]
     {
@@ -3625,7 +3657,19 @@ pub fn native_crash_exit(status: std::process::ExitStatus) -> bool {
         use std::os::unix::process::ExitStatusExt;
         match status.signal() {
             Some(signal) => ![libc::SIGKILL, libc::SIGTERM, libc::SIGINT].contains(&signal),
-            None => status.code() == Some(1),
+            // Wrappers can also return ordinary high exit codes. Recognize only native faults.
+            None => status.code().is_some_and(|code| {
+                code == 1
+                    || matches!(
+                        code - 128,
+                        libc::SIGSEGV
+                            | libc::SIGBUS
+                            | libc::SIGILL
+                            | libc::SIGABRT
+                            | libc::SIGFPE
+                            | libc::SIGTRAP
+                    )
+            }),
         }
     }
 }
@@ -3757,51 +3801,7 @@ pub fn read_logs(lines: usize, crash: bool) -> Result<(PathBuf, String), String>
     Ok((path, text))
 }
 
-/// Splits the player's extra game arguments (Settings' one line) into words, the way a shell
-/// would: spaces separate them, single or double quotes group a word with spaces in it, and a
-/// backslash escapes the next character (outside quotes, or inside double quotes).
-pub fn split_args(line: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut started = false;
-    let mut quote: Option<char> = None;
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        match quote {
-            Some(q) => {
-                if c == q {
-                    quote = None;
-                } else if c == '\\' && q == '"' && chars.peek() == Some(&'"') {
-                    // Inside double quotes only `\"` escapes a quote so Windows and UNC paths stay intact.
-                    chars.next();
-                    word.push('"');
-                } else {
-                    word.push(c);
-                }
-            }
-            None => match c {
-                '\'' | '"' if !started || matches!(word.chars().last(), Some('=' | ':')) => {
-                    quote = Some(c);
-                    started = true;
-                }
-                c if c.is_whitespace() => {
-                    if started {
-                        words.push(std::mem::take(&mut word));
-                        started = false;
-                    }
-                }
-                _ => {
-                    word.push(c);
-                    started = true;
-                }
-            },
-        }
-    }
-    if started {
-        words.push(word);
-    }
-    words
-}
+pub use horizon_server_launch::launch::split_args;
 
 /// The extra game arguments the player set in Settings, split into words.
 pub fn game_args() -> Vec<String> {
@@ -3831,8 +3831,16 @@ fn strip_launcher_render_env(cmd: &mut Command) {
 }
 
 pub fn client_command(tag: &str) -> Command {
-    let home = game_home();
+    client_command_in(tag, game_home())
+}
+
+/// A supervised launch leases a separate runtime slot and never uses the
+/// player's game folder for that slot.
+pub fn client_command_in(tag: &str, home: PathBuf) -> Command {
     let _ = fs::create_dir_all(&home);
+    #[cfg(target_os = "android")]
+    let mut cmd = crate::android::client(tag);
+    #[cfg(not(target_os = "android"))]
     let mut cmd = Command::new(client_program(tag));
     if crate::developer_install::uses_developer(tag) {
         cmd.env("HORIZON_TELEMETRY_URL", "off");
@@ -4075,12 +4083,8 @@ pub fn resolve_version(requested: Option<&str>) -> Result<String, String> {
             .ok_or_else(|| format!("{tag} is not installed."));
     }
     let settings = Settings::load();
-    crate::nightly::latest_for(
-        crate::instances::Channel::Nightly,
-        &installed,
-        settings.selected.as_deref(),
-    )
-    .ok_or_else(no_version_installed)
+    crate::nightly::latest_for(&installed, settings.selected.as_deref())
+        .ok_or_else(no_version_installed)
 }
 
 /// What a command that needs an installed version says when there is none: the way to get one.
@@ -4108,15 +4112,15 @@ pub fn remove_version(tag: &str) -> Result<(), String> {
 }
 
 fn refresh_selection_after_removal(tag: &str) -> Result<(), String> {
-    let mut settings = Settings::load_checked()?;
-    if [settings.selected.as_deref(), settings.following.as_deref()].contains(&Some(tag)) {
-        let newest =
-            crate::nightly::latest_for(crate::instances::Channel::Nightly, &installed(), None);
+    Settings::edit_selection(None, |settings| {
+        if ![settings.selected.as_deref(), settings.following.as_deref()].contains(&Some(tag)) {
+            return false;
+        }
+        let newest = crate::nightly::latest_for(&installed(), None);
         settings.selected = newest.clone();
         settings.following = newest;
-        settings.save()?;
-    }
-    Ok(())
+        true
+    })
 }
 
 /// How many of the newest managed versions of each kind stay installed by default.
@@ -4200,7 +4204,9 @@ pub(crate) fn in_use(_tag: &str) -> bool {
 /// turned that off, keeping the just-installed version, the newest few, and the builds in use.
 /// Failed removals are logged. Returns the versions deleted.
 pub fn prune_old_versions(just_installed: &str) -> Vec<String> {
-    let settings = Settings::load();
+    let Ok(settings) = Settings::load_checked() else {
+        return Vec::new();
+    };
     if !settings.auto_prune() {
         return Vec::new();
     }
@@ -4379,28 +4385,57 @@ pub fn release_notes(tag: Option<&str>) -> Result<Release, String> {
 /// A process whose output is kept: the last `LOG_KEEP` lines, and its result once it ends.
 pub struct Logged {
     pub running: Running,
-    pub log: Arc<Mutex<std::collections::VecDeque<String>>>,
+    pub log: Arc<Mutex<KeptLog>>,
     pub exit: Arc<Mutex<Option<Result<(), String>>>>,
 }
 
 pub const LOG_KEEP: usize = 2000;
 
+/// The last `LOG_KEEP` lines, and how many there have been.
+#[derive(Default)]
+pub struct KeptLog {
+    lines: std::collections::VecDeque<String>,
+    seen: usize,
+}
+
+impl KeptLog {
+    fn push(&mut self, line: String) {
+        self.lines.push_back(line);
+        self.seen += 1;
+        if self.lines.len() > LOG_KEEP {
+            self.lines.pop_front();
+        }
+    }
+
+    /// How many lines there have been: what [`Self::since`] takes to give the later ones.
+    pub fn seen(&self) -> usize {
+        self.seen
+    }
+
+    pub fn tail(&self, lines: usize) -> Vec<String> {
+        let skip = self.lines.len().saturating_sub(lines);
+        self.lines.iter().skip(skip).cloned().collect()
+    }
+
+    /// The lines after the `seen`th, as far as they are kept. The number of lines kept doesn't tell them
+    /// apart: it stays the same once older ones go.
+    pub fn since(&self, seen: usize) -> Vec<String> {
+        self.tail(self.seen.saturating_sub(seen))
+    }
+}
+
 impl Logged {
     pub fn start(job: Job, cmd: Command) -> Result<Self, String> {
         let (tx, rx) = std::sync::mpsc::channel();
         let running = spawn(job, cmd, tx)?;
-        let log = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        let log = Arc::new(Mutex::new(KeptLog::default()));
         let exit = Arc::new(Mutex::new(None));
         let (l, e) = (log.clone(), exit.clone());
         std::thread::spawn(move || {
             for msg in rx {
                 match msg {
                     Msg::Line(_, line) => {
-                        let mut log = l.lock().unwrap_or_else(|e| e.into_inner());
-                        log.push_back(line);
-                        if log.len() > LOG_KEEP {
-                            log.pop_front();
-                        }
+                        l.lock().unwrap_or_else(|e| e.into_inner()).push(line);
                     }
                     Msg::Exit(_, result) => {
                         *e.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -4418,11 +4453,10 @@ impl Logged {
     }
 
     pub fn tail(&self, lines: usize) -> Vec<String> {
-        let log = self.log.lock().unwrap_or_else(|e| e.into_inner());
-        log.iter()
-            .skip(log.len().saturating_sub(lines))
-            .cloned()
-            .collect()
+        self.log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tail(lines)
     }
 
     pub fn wait(&self) -> Result<(), String> {
@@ -4503,10 +4537,10 @@ fn launcher_update_from(releases: &[Release], own: &str) -> Option<Release> {
 /// Load the game's release list and both update kinds from the same snapshot. A list error
 /// reaches both.
 /// `fresh`: the bases are asked now, never the list read in the last [`FRESH`] (the Versions
-/// page's Refresh).
+/// page's Refresh). Links and the minimum version follow every verified list.
 pub fn releases_and_updates(
     fresh: bool,
-    on_releases: impl FnOnce(Result<ReleaseCatalog, String>),
+    on_releases: impl FnOnce(Result<(Vec<Release>, Links), String>),
 ) -> Result<Updates, String> {
     releases_and_updates_with(
         || release_list_with(fresh),
@@ -4517,16 +4551,16 @@ pub fn releases_and_updates(
 }
 
 fn releases_and_updates_with(
-    load: impl FnOnce() -> Result<(crate::dist::Snapshot, ReleaseSource), String>,
+    load: impl FnOnce() -> Result<crate::dist::Snapshot, String>,
     installed: impl FnOnce() -> Vec<String>,
     launchers: impl FnOnce(&horizon_release_sign::dist::Releases) -> Vec<Release>,
-    on_releases: impl FnOnce(Result<ReleaseCatalog, String>),
+    on_releases: impl FnOnce(Result<(Vec<Release>, Links), String>),
 ) -> Result<Updates, String> {
     let snapshot = load();
-    let (list, source) = match snapshot
+    let list = match snapshot
         .as_ref()
         .map_err(String::clone)
-        .and_then(|(s, source)| s.releases().map(|list| (list, *source)))
+        .and_then(|s| s.releases())
     {
         Ok(found) => found,
         Err(e) => {
@@ -4538,10 +4572,7 @@ fn releases_and_updates_with(
     let installed_versions = installed();
     let horizon = horizon_update(&releases, &installed_versions)
         .or_else(|| architecture_update(&releases, &installed_versions));
-    on_releases(Ok(ReleaseCatalog {
-        builds: releases,
-        source,
-    }));
+    on_releases(Ok((releases, list_links(list))));
     Ok(Updates {
         horizon,
         launcher: launcher_update(&launchers(list)),
@@ -4572,12 +4603,18 @@ pub fn check_updates() -> Result<Updates, String> {
 mod update_selection;
 pub use update_selection::{select_after_update, selection_after_install, InstallCause};
 
-/// Installs `tag` (or with "latest" the newest release, pre-releases left out). A manual install
-/// uses it for the instance Play starts. Updates maintain the old launcher's compatibility fields.
-pub fn install_tag(tag: &str, as_update: bool, progress: impl Fn(f32)) -> Result<String, String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum InstallMode {
+    Select,
+    Update,
+    DownloadOnly,
+}
+
+/// Installs `tag` (or with "latest" the newest release, pre-releases left out).
+pub fn install_tag(tag: &str, mode: InstallMode, progress: impl Fn(f32)) -> Result<String, String> {
     install_tag_with(
         tag,
-        as_update,
+        mode,
         || Ok([releases()?, release_selection::snapshot(tag)?].concat()),
         |release| install(release, progress),
     )
@@ -4585,11 +4622,12 @@ pub fn install_tag(tag: &str, as_update: bool, progress: impl Fn(f32)) -> Result
 
 fn install_tag_with(
     tag: &str,
-    as_update: bool,
+    mode: InstallMode,
     releases: impl FnOnce() -> Result<Vec<Release>, String>,
     download: impl FnOnce(&Release) -> Result<(), String>,
 ) -> Result<String, String> {
-    let target = if as_update {
+    let as_update = mode == InstallMode::Update;
+    let target = if mode != InstallMode::Select {
         None
     } else {
         let settings = Settings::load_checked()?;
@@ -4618,26 +4656,28 @@ fn install_tag_with(
         eprintln!("{warning}");
     }
     download(release)?;
+    if mode == InstallMode::DownloadOnly {
+        return Ok(release.tag.clone());
+    }
     if as_update && release.nightly.is_some() {
         if let Err(e) = mark_auto_installed(&release.tag) {
             eprintln!("Could not mark updated Nightly {}: {e}", release.tag);
         }
     }
     if as_update {
-        let mut settings = Settings::load_for_install(&before);
-        if downgrade.is_none()
-            && settings.apply_install(
-                &release.tag,
-                &before,
-                &installed(),
-                InstallCause {
-                    update: true,
-                    instance: None,
-                },
-            )
-        {
-            settings.save()?;
-        }
+        // A rollback keeps the selection, but still needs readable settings before cleanup.
+        Settings::edit_selection(Some(&before), |settings| {
+            downgrade.is_none()
+                && settings.apply_install(
+                    &release.tag,
+                    &before,
+                    &installed(),
+                    InstallCause {
+                        update: true,
+                        instance: None,
+                    },
+                )
+        })?;
     } else if let Some(target) = target {
         crate::instances::finish_manual_install(&target, &release.tag)?;
     }
@@ -4678,6 +4718,9 @@ pub fn exe_path() -> &'static Path {
 fn started_from() -> &'static (PathBuf, Option<(u64, u64)>) {
     static EXE: std::sync::OnceLock<(PathBuf, Option<(u64, u64)>)> = std::sync::OnceLock::new();
     EXE.get_or_init(|| {
+        #[cfg(target_os = "android")]
+        let exe = crate::android::program();
+        #[cfg(not(target_os = "android"))]
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(LAUNCHER_BINARY));
         let id = file_id(&exe);
         (exe, id)
@@ -4779,7 +4822,7 @@ fn parse_version_output(out: &str) -> Option<&str> {
 /// older one over it.
 pub(crate) fn installed_launcher_version(path: &Path) -> Option<String> {
     let mut cmd = crate::process::command(path);
-    crate::update_handoff::without_handoff_env(&mut cmd)
+    crate::update_handoff::handoff_env(&mut cmd, false)
         .arg("--version")
         .stdin(Stdio::null())
         .stderr(Stdio::null());
@@ -4799,7 +4842,7 @@ pub(crate) fn launcher_version_within(
 ) -> Option<String> {
     use std::time::{Duration, Instant};
     let mut cmd = crate::process::command(path);
-    crate::update_handoff::without_handoff_env(&mut cmd)
+    crate::update_handoff::handoff_env(&mut cmd, false)
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -5655,10 +5698,7 @@ fn restart_command(
     for_minimum: bool,
 ) -> Command {
     let mut cmd = Command::new(target);
-    crate::update_handoff::without_handoff_env(&mut cmd).args(args);
-    if for_minimum {
-        cmd.env(crate::update_handoff::MIN_RESTARTED_ENV, "1");
-    }
+    crate::update_handoff::handoff_env(&mut cmd, for_minimum).args(args);
     cmd
 }
 
@@ -5673,6 +5713,19 @@ pub enum Job {
 pub struct Running {
     pub child: Arc<Mutex<Child>>,
     pub stdin: Option<ChildStdin>,
+    pub told: Arc<Mutex<Told>>,
+}
+
+/// What of a process's output and end the window is told.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum Told {
+    /// Its lines, then its `Msg::Exit`.
+    #[default]
+    All,
+    /// Only its `Msg::BehindExit`: it runs behind another game.
+    Behind,
+    /// Nothing more: its end was sent.
+    Ended,
 }
 
 pub use crate::run_leases::control::startup_cleanup;
@@ -5816,7 +5869,27 @@ mod tests {
     }
 
     #[test]
-    fn offline_releases_stay_visible_but_only_a_host_can_confirm_the_same_build_again() {
+    fn refresh_returns_the_minimum_and_links_from_the_verified_list() {
+        let keys = crate::dist::tests::Keys::new();
+        let snapshot = keys.snapshot_of(serde_json::json!({
+            "tags": [], "bases": ["https://dl.example/{tag}/{file}"],
+            "links": {"website": "https://example.org", "min_launcher": "0.3.0"}
+        }));
+        let mut shown = None;
+        releases_and_updates_with(
+            || Ok(snapshot),
+            Vec::new,
+            launcher_releases_in,
+            |catalog| shown = Some(catalog.unwrap().1),
+        )
+        .unwrap();
+        let links = shown.unwrap();
+        assert_eq!(links.website, "https://example.org");
+        assert_eq!(links.min_launcher.as_deref(), Some("0.3.0"));
+    }
+
+    #[test]
+    fn offline_releases_stay_visible_after_an_online_refresh() {
         use horizon_release_sign::dist_store::{refresh, Anchor};
         let keys = crate::dist::tests::Keys::new();
         let roles = keys.roles(1);
@@ -5830,7 +5903,7 @@ mod tests {
             1,
             1,
             serde_json::json!([{
-                "tag": "v0.3.0", "title": "Stable", "sums": "0".repeat(64), "files": []
+                "tag": "v0.3.0", "title": "Historical release", "sums": "0".repeat(64), "files": []
             }]),
         );
         let check = |online: bool| {
@@ -5844,23 +5917,18 @@ mod tests {
             .unwrap();
             let mut shown = None;
             releases_and_updates_with(
-                || Ok((result.snapshot, result.release_source)),
+                || Ok(result.snapshot),
                 Vec::new,
                 launcher_releases_in,
                 |catalog| shown = Some(catalog.unwrap()),
             )
             .unwrap();
-            let catalog = shown.unwrap();
-            assert_eq!(catalog.builds[0].tag, "v0.3.0");
-            catalog
+            let (rows, links) = shown.unwrap();
+            assert_eq!(rows[0].tag, "v0.3.0");
+            assert_eq!(links, Links::default());
         };
-        let early = check(true);
-        assert!(early.clears_stable_failure(0, 0));
-        // A failure arrives while the first result is queued. A cached read
-        // can't clear it either, even when requested after that failure.
-        assert!(!early.clears_stable_failure(0, 1));
-        assert!(!check(false).clears_stable_failure(1, 1));
-        assert!(check(true).clears_stable_failure(1, 1));
+        check(true);
+        check(false);
     }
 
     /// A launcher installs only when its `SHA256SUMS` is the one the list pins and is signed for
@@ -7327,13 +7395,16 @@ pub fn {f}("
             use std::os::unix::process::ExitStatusExt;
             // Raw wait statuses: a signal number alone, or an exit code shifted by 8.
             let exit = |raw: i32| native_crash_exit(std::process::ExitStatus::from_raw(raw));
-            assert!(exit(libc::SIGSEGV), "the game itself");
-            assert!(
-                exit(1 << 8),
-                "the run holder's report of a game killed by a signal"
-            );
-            assert!(!exit(libc::SIGKILL), "Stop");
-            assert!(!exit(libc::SIGTERM));
+            for signal in [libc::SIGSEGV, libc::SIGABRT, libc::SIGBUS] {
+                assert!(exit(signal));
+                assert!(exit((128 + signal) << 8));
+            }
+            for signal in [libc::SIGKILL, libc::SIGTERM, libc::SIGINT] {
+                assert!(!exit(signal));
+                assert!(!exit((128 + signal) << 8));
+            }
+            assert!(exit(1 << 8), "older run holders");
+            assert!(!exit(101 << 8), "Rust panic");
             assert!(!exit(2 << 8));
         }
     }
@@ -8461,7 +8532,7 @@ pub fn {f}("
             selection_after_install(Some(n19), Some(n18), n20, &before, &now, update),
             Some(true)
         );
-        // Home's Stable update, or a Stable instance: never moves a selection the launcher has.
+        // An instance download without a matching pin leaves an existing selection alone.
         assert_eq!(
             selection_after_install(Some(n19), Some(n19), n20, &before, &now, pinned(false)),
             None
@@ -8572,16 +8643,16 @@ pub fn {f}("
         let file = dir.path().join("settings.json");
         let before = [n19, n18].map(String::from);
         let now = [n20, n19, n18].map(String::from);
-        let stable = InstallCause {
+        let unpinned = InstallCause {
             update: false,
             instance: Some(false),
         };
-        // A file from before `following` on f00125f, the newest; Home's Stable update installs
+        // A file from before `following` on f00125f, the newest; an unpinned instance installs
         // 0a875da and its completion reads the file. The selection stays and follows, and the
         // completion's save writes that.
         fs::write(&file, format!(r#"{{"selected": "{n19}"}}"#)).unwrap();
         let mut settings = Settings::load_for_install_from(&file, &before);
-        assert!(!settings.apply_install(n20, &before, &now, stable));
+        assert!(!settings.apply_install(n20, &before, &now, unpinned));
         assert_eq!(settings.selected.as_deref(), Some(n19));
         assert_eq!(settings.following.as_deref(), Some(n19));
         let saved = serde_json::to_string(&settings).unwrap();
@@ -8602,7 +8673,7 @@ pub fn {f}("
         // A legacy pick of an older build stays a pick through the same completion.
         fs::write(&file, format!(r#"{{"selected": "{n18}"}}"#)).unwrap();
         let mut picked = Settings::load_for_install_from(&file, &before);
-        assert!(!picked.apply_install(n20, &before, &now, stable));
+        assert!(!picked.apply_install(n20, &before, &now, unpinned));
         assert_eq!(
             (picked.selected.as_deref(), picked.following.as_deref()),
             (Some(n18), None)
@@ -8899,9 +8970,9 @@ pub fn {f}("
         assert_eq!(defaults.sponsor, "https://opencollective.com/horizonrust");
         assert_eq!(defaults.website, "https://playhorizon.dev");
         assert_eq!(
-            Links::parse(r#"{"roadmap":"https://example.org/tasks","docs":" "}"#),
+            Links::parse(r#"{"website":"https://example.org","docs":" "}"#),
             Links {
-                roadmap: "https://example.org/tasks".into(),
+                website: "https://example.org".into(),
                 docs: String::new(),
                 ..defaults.clone()
             }
@@ -8962,7 +9033,7 @@ pub fn {f}("
         ] {
             assert_eq!(
                 Links::parse(&format!(
-                    r#"{{"discord": "{bad}", "sponsor": "{bad}", "website": "{bad}", "roadmap": "{bad}", "docs": "{bad}"}}"#
+                    r#"{{"discord": "{bad}", "sponsor": "{bad}", "website": "{bad}", "docs": "{bad}"}}"#
                 )),
                 defaults
             );
@@ -9262,20 +9333,29 @@ pub fn {f}("
         fs::remove_dir_all(&resources).unwrap();
     }
 
+    fn fresh_versions(name: &str) -> PathBuf {
+        let versions =
+            std::env::temp_dir().join(format!("horizon-launcher-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&versions);
+        versions
+    }
+
+    fn version_writer(versions: &Path) -> impl Fn(&str, &str, &str) + '_ {
+        move |tag: &str, path: &str, text: &str| {
+            let path = versions.join(tag).join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+    }
+
     #[test]
     fn a_new_version_reuses_resources_prepared_by_a_compatible_one() {
-        let versions =
-            std::env::temp_dir().join(format!("horizon-launcher-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&versions);
+        let versions = fresh_versions("test");
         let oracle = "mods/horizon/src/test/java/dev/horizonlab/parity/VanillaHeightmapOracle.java";
         let camera = "mods/horizon/src/test/java/dev/horizonlab/parity/VanillaCameraOracle.java";
         let collision =
             "mods/horizon/src/test/java/dev/horizonlab/parity/VanillaCollisionOracle.java";
-        let write = |tag: &str, path: &str, text: &str| {
-            let path = versions.join(tag).join(path);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, text).unwrap();
-        };
+        let write = version_writer(&versions);
         let release = |tag: &str, minecraft: &str| {
             write(tag, COMPLETE, "");
             let lock = serde_json::json!({"minecraft": {"version": minecraft, "client_sha1": "c", "server_sha1": "s"}});
@@ -9391,16 +9471,8 @@ pub fn {f}("
 
     #[test]
     fn prepared_resources_follow_the_preparers_output_version() {
-        let versions = std::env::temp_dir().join(format!(
-            "horizon-launcher-output-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&versions);
-        let write = |tag: &str, path: &str, text: &str| {
-            let path = versions.join(tag).join(path);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, text).unwrap();
-        };
+        let versions = fresh_versions("output-test");
+        let write = version_writer(&versions);
         let lib = "crates/horizon-prepare/src/lib.rs";
         // A preparer with its sources (as releases ship them) and the exporters it runs.
         let release = |tag: &str, code: &str| {
@@ -9490,16 +9562,8 @@ pub fn {f}("
 
     #[test]
     fn an_interrupted_copy_is_swept_and_the_next_one_completes() {
-        let versions = std::env::temp_dir().join(format!(
-            "horizon-launcher-sweep-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&versions);
-        let write = |tag: &str, path: &str, text: &str| {
-            let path = versions.join(tag).join(path);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, text).unwrap();
-        };
+        let versions = fresh_versions("sweep-test");
+        let write = version_writer(&versions);
         let release = |tag: &str| {
             write(tag, COMPLETE, "");
             let lock = serde_json::json!({
@@ -9560,16 +9624,8 @@ pub fn {f}("
 
     #[test]
     fn a_native_build_never_copies_resources_into_its_own_folder() {
-        let versions = std::env::temp_dir().join(format!(
-            "horizon-launcher-native-copy-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&versions);
-        let write = |tag: &str, path: &str, text: &str| {
-            let path = versions.join(tag).join(path);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, text).unwrap();
-        };
+        let versions = fresh_versions("native-copy-test");
+        let write = version_writer(&versions);
         let lock = serde_json::json!({
             "minecraft": {"version": "26.3", "client_sha1": "c", "server_sha1": "s"}
         });
@@ -9624,11 +9680,7 @@ pub fn {f}("
 
     #[test]
     fn a_recycled_pid_does_not_block_resource_reuse() {
-        let versions = std::env::temp_dir().join(format!(
-            "horizon-launcher-copy-lock-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&versions);
+        let versions = fresh_versions("copy-lock-test");
         let parent = versions.join("v2/.local/horizon-client");
         fs::create_dir_all(&parent).unwrap();
         let lock_of = |partial: &Path| {
@@ -9675,16 +9727,8 @@ pub fn {f}("
 
     #[test]
     fn reuse_prepared_creates_missing_parent_before_locking() {
-        let versions = std::env::temp_dir().join(format!(
-            "horizon-launcher-missing-parent-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&versions);
-        let write = |tag: &str, path: &str, text: &str| {
-            let path = versions.join(tag).join(path);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, text).unwrap();
-        };
+        let versions = fresh_versions("missing-parent-test");
+        let write = version_writer(&versions);
         let lock = serde_json::json!({
             "minecraft": {"version": "26.3", "client_sha1": "c", "server_sha1": "s"}
         });
@@ -9777,7 +9821,11 @@ pub fn {f}("
         write("v1", &format!("{root}/worldgen/biomes.json"), b"{}");
         write("v1", &format!("{root}/{sound}"), &texture);
         write("v1", &format!("{root}/{tag_file}"), b"[1]");
+        let big = "assets/minecraft/textures/a.png";
+        write("v1", &format!("{root}/{big}"), &texture);
+        write_data_file(&versions.join("v1").join(root)).unwrap();
         assert_eq!(reuse_prepared(versions, "v2"), Some("v1".into()));
+        assert!(prepared_files::usable(&versions.join("v2").join(root)));
         let at = |tag: &str, name: &str| versions.join(tag).join(root).join(name);
         for name in [sound, tag_file, "worldgen/biomes.json", RESOURCES_MANIFEST] {
             assert_eq!(
@@ -9792,13 +9840,15 @@ pub fn {f}("
         let tags = ["v1".to_string(), "v2".to_string()];
         let (each, total) = disk_use_of(versions, &tags);
         let size = texture.len() as u64;
-        assert!(each.iter().all(|(_, bytes)| *bytes >= size), "{each:?}");
+        // The sound, the texture and the data file's copy of the texture.
+        assert!(each.iter().all(|(_, bytes)| *bytes >= 3 * size), "{each:?}");
         if cfg!(windows) {
-            assert!(total < 2 * size, "{total} for {each:?}");
+            assert!(total < 4 * size, "{total} for {each:?}");
         }
 
         // A version whose preparer writes into the files gets its own copies.
         assert!(reuse_prepared(versions, "old").is_some());
+        assert!(!at("old", prepared_files::FILE_NAME).exists());
         fs::write(at("old", sound), b"written in place").unwrap();
         for tag in ["v1", "v2"] {
             assert_eq!(fs::read(at(tag, sound)).unwrap(), texture, "{tag}");
@@ -9810,20 +9860,13 @@ pub fn {f}("
         fs::remove_dir_all(versions.join("v1")).unwrap();
         assert_eq!(fs::read(at("v2", sound)).unwrap(), texture);
         assert_eq!(fs::read(at("v2", tag_file)).unwrap(), b"[1]");
+        assert!(prepared_files::usable(&versions.join("v2").join(root)));
     }
 
     #[test]
     fn prepared_versions_get_the_run_time_reports_without_preparing_again() {
-        let versions = std::env::temp_dir().join(format!(
-            "horizon-launcher-reports-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&versions);
-        let write = |tag: &str, path: &str, text: &str| {
-            let path = versions.join(tag).join(path);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, text).unwrap();
-        };
+        let versions = fresh_versions("reports-test");
+        let write = version_writer(&versions);
         let release = |tag: &str, server: &str| {
             write(tag, COMPLETE, "");
             let lock = serde_json::json!({"minecraft": {"version": "26.3", "client_sha1": "c", "server_sha1": server}});
@@ -9877,16 +9920,8 @@ pub fn {f}("
 
     #[test]
     fn a_damaged_report_is_never_copied_and_is_repaired_or_asks_for_prepare() {
-        let versions = std::env::temp_dir().join(format!(
-            "horizon-launcher-damaged-report-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&versions);
-        let write = |tag: &str, path: &str, text: &str| {
-            let path = versions.join(tag).join(path);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, text).unwrap();
-        };
+        let versions = fresh_versions("damaged-report-test");
+        let write = version_writer(&versions);
         let lock = serde_json::json!({"minecraft": {"version": "26.3", "client_sha1": "c", "server_sha1": "s"}});
         let release = |tag: &str| {
             write(tag, COMPLETE, "");
@@ -10376,7 +10411,14 @@ pub fn {f}("
         let script = dir.join("horizon-launcher");
         let holds = dir.join("holds");
         let body = "#!/bin/sh\necho 'horizon-launcher 0.2.109-mirror.4'\nsleep $(cat \"${0%/*}/holds\") &\nexit 0\n";
-        fs::write(&script, body).unwrap();
+        // A parallel fork can inherit our writable descriptor until exec and
+        // leave the new script busy. Open it only in the writer child.
+        assert!(std::process::Command::new("sh")
+            .args(["-c", r#"printf %s "$1" > "$2""#, "write-probe", body])
+            .arg(&script)
+            .status()
+            .unwrap()
+            .success());
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         // Started once without a limit: macOS checks a new script before its first start, which
         // takes half a second, or many when other new programs start too.
@@ -10445,6 +10487,201 @@ pub fn {f}("
         assert!(stale_versions(&installed, 9, &[], |_| false).is_empty());
     }
 
+    fn in_cli_settings_home(test: &str) -> bool {
+        if std::env::var_os("HORIZON_TEST_CLI_SETTINGS").is_some() {
+            return true;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--include-ignored", "--exact", test])
+            .env("HORIZON_TEST_CLI_SETTINGS", "1")
+            .env("HORIZON_LAUNCHER_HOME", root.path().join("launcher"))
+            .env("HORIZON_HOME", root.path().join("game"))
+            .env(
+                "HORIZON_LAUNCHER_LOCATION_FILE",
+                root.path().join("location.json"),
+            )
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    fn cli_release(tag: &str) -> Release {
+        Release {
+            tag: tag.into(),
+            name: tag.into(),
+            body: String::new(),
+            date: String::new(),
+            time: String::new(),
+            asset: Some(("fixture".into(), 1)),
+            withdrawn: false,
+            prerelease: false,
+            nightly: crate::nightly::date_of(tag).map(|_| "nightly".into()),
+            minecraft: None,
+        }
+    }
+
+    #[test]
+    fn reinstalling_a_held_build_leaves_the_selected_instance_alone() {
+        use crate::instances;
+        if !in_cli_settings_home(
+            "backend::tests::reinstalling_a_held_build_leaves_the_selected_instance_alone",
+        ) {
+            return;
+        }
+        let old = "nightly-2026-11-21-aaaaaaa";
+        let latest = "nightly-2026-11-22-bbbbbbb";
+        let publish = |tag: &str| {
+            fs::create_dir_all(version_dir(tag)).unwrap();
+            fs::write(version_dir(tag).join(COMPLETE), "").unwrap();
+        };
+        publish(latest);
+        let held = instances::create("Modded", None).unwrap();
+        instances::edit_id(&held.id, |m| m.held.on = Some(old.into())).unwrap();
+        let other = instances::create("Other", None).unwrap();
+        instances::pin_installed_version(&other.id, Some(latest)).unwrap();
+        instances::select(&other.id).unwrap();
+        let install = |release: Release, fetch: fn(&Release) -> Result<(), String>| {
+            install_tag_with(old, InstallMode::DownloadOnly, || Ok(vec![release]), fetch)
+        };
+        let mut withdrawn = cli_release(old);
+        withdrawn.withdrawn = true;
+        withdrawn.asset = None;
+        assert!(install(withdrawn, |_| panic!("withdrawn")).is_err());
+        assert!(install(cli_release(old), |_| Err("offline".into())).is_err());
+        let target = || instances::find_id(&held.id).unwrap();
+        assert_eq!(target().missing_pin(&installed()), Some(old));
+        assert_eq!(instances::selected().version.as_deref(), Some(latest));
+        install_tag_with(
+            old,
+            InstallMode::DownloadOnly,
+            || Ok(vec![cli_release(old)]),
+            |_| {
+                publish(old);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(target().resolve_version(None).unwrap(), old);
+        assert!(target().follows_horizon());
+        assert_eq!(instances::selected().id, other.id);
+        assert_eq!(instances::selected().version.as_deref(), Some(latest));
+    }
+
+    fn update_with_settings(tag: &str, during: &[u8]) -> Result<String, String> {
+        let path = data_dir().join("settings.json");
+        let release = cli_release(tag);
+        install_tag_with(
+            tag,
+            InstallMode::Update,
+            || Ok(vec![release]),
+            |_| {
+                let dir = version_dir(tag);
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join(COMPLETE), "").unwrap();
+                fs::write(&path, during).unwrap();
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn cli_switches_preserve_unrelated_preferences() {
+        if !in_cli_settings_home("backend::tests::cli_switches_preserve_unrelated_preferences") {
+            return;
+        }
+        let path = data_dir().join("settings.json");
+        fs::create_dir_all(data_dir()).unwrap();
+        let mut expected = serde_json::json!({
+            "selected": "v0.2.96", "following": null, "game_args": "--keep",
+            "future_preference": {"enabled": true}, "cli_path": true
+        });
+        fs::write(&path, expected.to_string()).unwrap();
+        let read =
+            || serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).unwrap();
+
+        Settings::set_cli_path(false).unwrap();
+        expected["cli_path"] = false.into();
+        assert_eq!(read(), expected);
+
+        Settings::set_desktop_entry(true).unwrap();
+        expected["desktop_entry"] = true.into();
+        assert_eq!(read(), expected);
+    }
+
+    #[test]
+    fn cli_update_keeps_the_settings_saved_during_download() {
+        if !in_cli_settings_home(
+            "backend::tests::cli_update_keeps_the_settings_saved_during_download",
+        ) {
+            return;
+        }
+        let path = data_dir().join("settings.json");
+        let result = update_with_settings("v0.2.96", b"{");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{");
+        assert!(result.unwrap_err().contains("settings.json"));
+
+        let mut latest = serde_json::json!({
+            "selected": "v0.2.96", "prune_old_versions": false,
+            "game_args": "--changed", "future_preference": {"enabled": true}
+        });
+        update_with_settings("v0.2.97", latest.to_string().as_bytes()).unwrap();
+        latest["selected"] = "v0.2.97".into();
+        latest["following"] = "v0.2.97".into();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved, latest);
+
+        let pick = r#"{"selected":"v0.2.96","following":null,"prune_old_versions":false}"#;
+        update_with_settings("v0.2.98", pick.as_bytes()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), pick);
+    }
+
+    #[test]
+    fn cli_rollback_rejects_malformed_settings_before_pruning() {
+        if !in_cli_settings_home(
+            "backend::tests::cli_rollback_rejects_malformed_settings_before_pruning",
+        ) {
+            return;
+        }
+        let older = "nightly-2026-11-18-dd67b76";
+        let rollback = "nightly-2026-11-19-f00125f";
+        let newest = "nightly-2026-11-20-0a875da";
+        // The automatic Nightly is eligible for Nightly cleanup, the third release for pruning.
+        let previous = [older, newest, "v0.2.96", "v0.2.97", "v0.2.98"];
+        for tag in previous {
+            let dir = version_dir(tag);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(CLIENT), b"pre-holder game").unwrap();
+            fs::write(dir.join(COMPLETE), "").unwrap();
+        }
+        mark_auto_installed(older).unwrap();
+        let path = data_dir().join("settings.json");
+        let broken = br#"{"prune_old_versions":false,"#;
+        let result = update_with_settings(rollback, broken);
+        assert_eq!(fs::read(&path).unwrap(), broken);
+        for tag in previous {
+            assert!(is_installed(tag), "{tag} was removed after a failed read");
+            assert_eq!(
+                fs::read(version_dir(tag).join(CLIENT)).unwrap(),
+                b"pre-holder game"
+            );
+        }
+        assert!(result.unwrap_err().contains("settings.json"));
+
+        // The valid rollback still leaves a follower on the newer Nightly.
+        let pick = format!(
+            r#"{{"selected":"{newest}","following":"{newest}","prune_old_versions":false}}"#
+        );
+        update_with_settings(rollback, pick.as_bytes()).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), pick);
+    }
+
     #[test]
     fn manual_install_changes_only_the_instance_selected_when_it_started() {
         use crate::instances;
@@ -10487,7 +10724,7 @@ pub fn {f}("
             };
             install_tag_with(
                 tag,
-                false,
+                InstallMode::Select,
                 || Ok(vec![release]),
                 |release| {
                     instances::select(&second.id)?;
@@ -10800,6 +11037,27 @@ pub fn {f}("
     }
 
     #[test]
+    fn a_full_log_still_gives_the_lines_after_a_command() {
+        let mut log = KeptLog::default();
+        log.push("Starting".into());
+        let before = log.seen();
+        log.push("Done".into());
+        assert_eq!(log.since(before), ["Done"]);
+        for line in 0..LOG_KEEP * 2 {
+            log.push(line.to_string());
+        }
+        assert_eq!(log.tail(usize::MAX).len(), LOG_KEEP);
+        let before = log.seen();
+        assert!(log.since(before).is_empty());
+        log.push("There are 0 of a max of 20 players online:".into());
+        assert_eq!(
+            log.since(before),
+            ["There are 0 of a max of 20 players online:"]
+        );
+        assert_eq!(log.since(0).len(), LOG_KEEP);
+    }
+
+    #[test]
     fn a_poisoned_log_and_exit_slots_recover() {
         let child = Command::new(std::env::current_exe().unwrap())
             .arg("--list")
@@ -10811,10 +11069,12 @@ pub fn {f}("
             running: Running {
                 child: Arc::new(Mutex::new(child)),
                 stdin: None,
+                told: Arc::default(),
             },
-            log: Arc::new(Mutex::new(std::collections::VecDeque::from([
-                "one".to_owned()
-            ]))),
+            log: Arc::new(Mutex::new(KeptLog {
+                lines: ["one".to_owned()].into(),
+                seen: 1,
+            })),
             exit: Arc::new(Mutex::new(Some(Ok(())))),
         };
         poison_lock(&logged.log);

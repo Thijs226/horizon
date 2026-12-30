@@ -628,6 +628,28 @@ fn a_torch_toggled_eight_times_in_sixty_ticks_burns_out_and_relights_after_160()
         "true",
         "eight toggles spread over 96 ticks never burn it out"
     );
+
+    // A region returns older toggles behind a toggle exactly 60 ticks old.
+    // They still keep the torch dark until that first surviving entry expires.
+    let mut w = world!();
+    let (torch, _) = build(&mut w);
+    let dark = w.id("redstone_torch", &[("lit", "false")]);
+    w.put(torch, dark);
+    w.ticks.torch_toggles = vec![(torch, 1), (torch, 2), (torch, 40)];
+    let mut region = Ticks::new(0);
+    region.torch_toggles = vec![(torch, 3); 7];
+    w.ticks.take_back(region, &[]);
+    w.level.time = 100;
+    w.b()
+        .sim(&mut w.level, &mut w.ticks)
+        .torch_tick(torch, dark);
+    assert_eq!(w.prop(torch, "lit"), "false");
+    assert_eq!(w.ticks.torch_toggles.len(), 8);
+    w.level.time = 101;
+    w.b()
+        .sim(&mut w.level, &mut w.ticks)
+        .torch_tick(torch, dark);
+    assert_eq!(w.prop(torch, "lit"), "true");
 }
 /// `RepeaterBlock.isLocked` is `getAlternateSignal > 0` with `sideInputDiodesOnly`:
 /// only a diode beside it that is powered and outputs into it locks a repeater. An
@@ -1033,46 +1055,34 @@ fn best_own_or_neighbor_signal_reads_the_block_at_the_position() {
 #[test]
 #[ignore = "daily"]
 fn redstone_wire_climbs_and_descends_only_where_nothing_conductive_cuts_it() {
-    type Setup = fn(&mut World);
-    // (what stands, the wire's east side, whether it has a real connection)
-    let cases: [(&str, &str, bool, Setup); 4] = [
-        ("a wire on top of the block beside it", "up", true, |w| {
-            let (stone, wire) = (w.id("stone", &[]), w.id("redstone_wire", &[]));
-            w.set(BlockPos::new(1, 5, 0), stone);
-            w.set(BlockPos::new(1, 6, 0), wire);
-        }),
+    // Description, east side, real connection, support height and optional obstruction (x, y).
+    let cases = [
+        ("a wire on top of the block beside it", "up", true, 5, None),
         (
             "the same under a roof over the first wire",
             "side",
             false,
-            |w| {
-                let (stone, wire) = (w.id("stone", &[]), w.id("redstone_wire", &[]));
-                w.set(BlockPos::new(1, 5, 0), stone);
-                w.set(BlockPos::new(0, 6, 0), stone);
-                w.set(BlockPos::new(1, 6, 0), wire);
-            },
+            5,
+            Some((0, 6)),
         ),
-        ("a wire one step down across a gap", "side", true, |w| {
-            let (stone, wire) = (w.id("stone", &[]), w.id("redstone_wire", &[]));
-            w.set(BlockPos::new(1, 3, 0), stone);
-            w.set(BlockPos::new(1, 4, 0), wire);
-        }),
+        ("a wire one step down across a gap", "side", true, 3, None),
         (
             "a wire one step down under a solid block",
             "side",
             false,
-            |w| {
-                let (stone, wire) = (w.id("stone", &[]), w.id("redstone_wire", &[]));
-                w.set(BlockPos::new(1, 3, 0), stone);
-                w.set(BlockPos::new(1, 5, 0), stone);
-                w.set(BlockPos::new(1, 4, 0), wire);
-            },
+            3,
+            Some((1, 5)),
         ),
     ];
-    for (what, east, connected, build) in cases {
+    for (what, east, connected, support_y, obstruction) in cases {
         let mut w = world!();
         w.set(BlockPos::new(0, 4, 0), w.id("stone", &[]));
-        build(&mut w);
+        let (stone, wire) = (w.id("stone", &[]), w.id("redstone_wire", &[]));
+        w.set(BlockPos::new(1, support_y, 0), stone);
+        if let Some((x, y)) = obstruction {
+            w.set(BlockPos::new(x, y, 0), stone);
+        }
+        w.set(BlockPos::new(1, support_y + 1, 0), wire);
         let placed = w.place(
             "redstone",
             BlockPos::new(0, 4, 0),

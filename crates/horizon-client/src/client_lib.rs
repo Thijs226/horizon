@@ -9,7 +9,6 @@ static TEST_ALLOCATOR: horizon_threads::allocation_probe::Allocator =
 pub mod advancements;
 pub mod ambience;
 pub mod animate_tick;
-pub mod api_text;
 pub mod arrows;
 pub mod bed_geometry;
 pub mod block_contact;
@@ -37,6 +36,10 @@ mod test_cwd_isolation {
         );
     }
 }
+pub use horizon_client_debug::{
+    debug_chart, debug_entries, debug_keys, debug_layout, debug_overlay, debug_subscriber,
+    debug_widgets,
+};
 pub use horizon_client_perf::{client_perf, perf_net, perf_overlay, profiler_chart, server_perf};
 pub use horizon_client_render::{
     assets, atlas_sources, audio, auth, autotune, ban_notice, bidi, biome, block_edit,
@@ -59,6 +62,9 @@ pub use horizon_client_render::{
     test_instance_block, testgen, title_edition, trims, ui, vault, weather, widgets, world,
     worldborder, zip,
 };
+pub use horizon_client_services::{
+    api_text, chunk_ref_net, chunk_store, desktop, menu_extra_net, viewed_levels_net,
+};
 pub mod attack_strength;
 pub mod attribute_updates;
 pub mod auto_jump;
@@ -73,8 +79,6 @@ pub mod breathing;
 pub mod build_mismatch;
 pub mod cauldron;
 pub mod chunk_io;
-pub mod chunk_ref_net;
-pub mod chunk_store;
 pub mod clock;
 pub mod command_storage;
 pub mod confirm_screen;
@@ -87,15 +91,7 @@ pub mod cushion;
 pub mod data_cmd;
 pub mod data_maps_net;
 pub mod datapack_net;
-pub mod debug_chart;
-pub mod debug_entries;
-pub mod debug_keys;
-pub mod debug_layout;
-pub mod debug_overlay;
-pub mod debug_subscriber;
-pub mod debug_widgets;
 pub mod debugworld;
-pub mod desktop;
 pub mod dialog;
 pub mod dialog_screen;
 pub mod enchantment_levels;
@@ -140,7 +136,6 @@ pub mod locator_bar;
 pub mod lod_net;
 pub mod map_decoration_types;
 pub mod menu;
-pub mod menu_extra_net;
 pub mod merchant;
 pub mod mobs;
 pub mod mod_content;
@@ -213,7 +208,6 @@ pub mod title;
 pub mod toasts;
 pub mod ui_theme;
 pub mod vanillagen;
-pub mod viewed_levels_net;
 pub mod voxel_occlusion;
 // Keep the old path for native callers while giving the implementation a name
 // that does not collide with the gameplay adapter in `game/interface/entity_culling/mod.rs`.

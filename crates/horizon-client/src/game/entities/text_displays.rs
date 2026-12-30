@@ -1,5 +1,5 @@
 //! Server text displays: metadata, interpolation, billboard transforms and world text.
-use super::Game;
+use super::{Game, dragon::wrap64};
 use horizon_assets::item_model::DisplayContext;
 use horizon_client::gfx::native_entity::EntityKind;
 use horizon_client::{
@@ -132,6 +132,11 @@ impl RemoteTextDisplay {
             mount: None,
         }
     }
+    /// `DisplayRenderer` uses `Entity.getYRot(partial)` and `getXRot(partial)`. Only yaw wraps.
+    fn render_rotation(&self, partial: f32) -> [f32; 2] {
+        let view = self.camera_view();
+        [view.view_y_rot(partial), view.view_x_rot(partial)]
+    }
     /// Where a passenger of this display sits, this tick and the last
     /// (`Display`'s box is 0 by 0, so its passenger attachment is its feet).
     pub(super) fn seat(&self) -> (glam::DVec3, glam::DVec3) {
@@ -139,14 +144,19 @@ impl RemoteTextDisplay {
     }
     /// `Entity.positionRider` through `setPos`: where its vehicle seats it this
     /// tick. The previous position stays the last tick's, so it moves smoothly
-    /// with the vehicle; a teleport's interpolation no longer applies.
+    /// with the vehicle; a teleport's position no longer applies. Its turn does:
+    /// `ClientLevel.tickPassenger` runs the rider's `InterpolationHandler` as any
+    /// other entity's (`Entity.commonTick`), before `rideTick` seats it.
     pub(super) fn ride(&mut self, at: glam::DVec3) {
         self.position = at;
         self.target = at;
-        self.steps = 0;
     }
     pub(super) fn position(&self) -> glam::DVec3 {
         self.position
+    }
+    /// The pose of this tick, not of the frame between two.
+    pub(super) fn tick_rotation(&self) -> [f32; 2] {
+        self.rotation
     }
     fn progress(&self, partial: f32) -> f32 {
         if self.duration <= 0 {
@@ -206,11 +216,15 @@ impl RemoteTextDisplay {
         self.previous = self.position;
         self.old_rotation = self.rotation;
         if self.steps > 0 {
-            self.position += (self.target - self.position) / f64::from(self.steps);
-            for i in 0..2 {
-                self.rotation[i] +=
-                    angle(self.target_rotation[i] - self.rotation[i]) / self.steps as f32;
-            }
+            // `LinearInterpolationHandler.doInterpolate`.
+            let alpha = 1.0 / f64::from(self.steps);
+            self.position += (self.target - self.position) * alpha;
+            let [yaw, pitch] = self.rotation.map(f64::from);
+            let [to_yaw, to_pitch] = self.target_rotation.map(f64::from);
+            self.turn(
+                (yaw + alpha * wrap64(to_yaw - yaw)) as f32 % 360.0,
+                (pitch + alpha * (to_pitch - pitch)) as f32,
+            );
             self.steps -= 1;
         }
         if self.start_dirty {
@@ -232,29 +246,47 @@ impl RemoteTextDisplay {
         self.start_dirty = false;
         self.duration_dirty = false;
     }
-    fn move_to(&mut self, position: [f64; 3], rotation: Option<(f32, f32)>) {
-        self.target = position.into();
-        if let Some((yaw, pitch)) = rotation {
-            self.target_rotation = [yaw, pitch];
+    /// `AbstractInterpolationHandler.interpolateTo`, over `teleport_duration` ticks. What the
+    /// packet leaves out keeps its own target, and a target sent again does not start over.
+    fn move_to(&mut self, position: Option<[f64; 3]>, rotation: Option<(f32, f32)>) {
+        let moving = self.steps > 0;
+        let (at, turned) = if moving {
+            (self.target, self.target_rotation)
+        } else {
+            (self.position, self.rotation)
+        };
+        let target = position.map_or(at, glam::DVec3::from);
+        let target_rotation = rotation.map_or(turned, <[f32; 2]>::from);
+        let steps = self.data.teleport_duration;
+        if steps != 0 && moving && (target, target_rotation) == (at, turned) {
+            return;
         }
-        self.steps = self.data.teleport_duration.clamp(0, 59);
-        if self.steps == 0 {
-            self.position = self.target;
-            self.previous = self.target;
-            self.rotation = self.target_rotation;
+        self.target = target;
+        self.target_rotation = target_rotation;
+        self.steps = steps;
+        if steps == 0 {
+            self.position = target;
+            self.previous = target;
+            self.turn(target_rotation[0], target_rotation[1]);
             self.old_rotation = self.rotation;
         }
     }
-}
-fn angle(d: f32) -> f32 {
-    (d + 180.0).rem_euclid(360.0) - 180.0
+    /// `Entity.setYRot` and `setXRot`, which keeps a pitch within a quarter turn of level.
+    fn turn(&mut self, yaw: f32, pitch: f32) {
+        if yaw.is_finite() {
+            self.rotation[0] = yaw;
+        }
+        if pitch.is_finite() {
+            self.rotation[1] = (pitch % 360.0).clamp(-90.0, 90.0);
+        }
+    }
 }
 
 impl Game<'_> {
     pub(super) fn move_remote_text_display(
         &mut self,
         id: i32,
-        position: [f64; 3],
+        position: Option<[f64; 3]>,
         rotation: Option<(f32, f32)>,
     ) {
         if let Some(d) = self.text_displays.get_mut(&id) {
@@ -340,12 +372,18 @@ impl Game<'_> {
         let angles = self.display_camera_angles();
         let scale = self.view_scale();
         let mut displays = std::mem::take(&mut self.text_displays);
+        let renderer = &self.pack.item_renderer;
+        let mut items =
+            horizon_client::item_render::ItemDisplayFrame::new(renderer, &self.gui.atlas.sprites);
+        let lights = horizon_client::block_entity_render::diffuse_lights(self.nether_lighting());
+        let hdr_on = self.renderer.as_ref().is_some_and(|r| r.hdr_on());
         for shows in [Shows::Block, Shows::Item] {
-            let kind = if shows == Shows::Block {
-                "minecraft:block_display"
+            let (kind, span) = if shows == Shows::Block {
+                ("minecraft:block_display", "eg_block_displays")
             } else {
-                "minecraft:item_display"
+                ("minecraft:item_display", "eg_item_displays")
             };
+            let _span = horizon_client::spans::guard(span);
             self.mark_entity(out.len(), kind);
             for (id, display) in in_spawn_order(&mut displays, |d| d.shows == shows) {
                 display.last_progress = display.progress(partial as f32);
@@ -356,10 +394,7 @@ impl Game<'_> {
                 let Some(seen) = sight.filter(|s| s.camera || display.block.is_some()) else {
                     continue;
                 };
-                let rotation = std::array::from_fn(|i| {
-                    display.old_rotation[i]
-                        + angle(display.rotation[i] - display.old_rotation[i]) * partial as f32
-                });
+                let rotation = display.render_rotation(partial as f32);
                 let matrix = glam::Mat4::from_translation((position - camera).as_vec3())
                     * d.matrix(rotation, angles);
                 if !matrix.is_finite() {
@@ -391,7 +426,13 @@ impl Game<'_> {
                 let start = out.len();
                 if let Some(state) = display.block {
                     // BlockModelResolver.update: model seed 42.
-                    self.block_model_vertices(state, 42, matrix, light, true, out);
+                    if self.block_model_vertices(state, 42, matrix, light, true, out) {
+                        // `BlockModelRenderState.setupModel`: a model with a translucent face is
+                        // drawn whole from the translucent item sheet, after every opaque entity.
+                        for vertex in &mut out[start..] {
+                            vertex.layer |= horizon_client::gfx::TRANSLUCENT_ITEM_OVERLAY;
+                        }
+                    }
                     // CompositeBlockModel.update: the special model of a chest,
                     // head, banner and the like comes on top of the block model.
                     if self
@@ -427,12 +468,25 @@ impl Game<'_> {
                         9 => DisplayContext::OnShelf,
                         _ => DisplayContext::None,
                     };
-                    // updateForNonLiving: seeded by the entity id.
-                    let state = self.resolve_item(stack, context, None, *id);
                     let pose = matrix * glam::Mat4::from_rotation_y(std::f32::consts::PI);
                     let item_start = out.len();
                     self.mark_material(item_start, &stack.item, EntityKind::Item);
-                    self.submit_item_world(&state, pose, light, out);
+                    if let Some(model) = renderer.resolve_static_stack(stack, context) {
+                        let hdr = self.item_hdr(&stack.item, hdr_on);
+                        let mut sink = self.item_world_sink(hdr, light, lights, out);
+                        items.submit(model, &self.item_host(), pose, &mut sink);
+                    } else {
+                        // updateForNonLiving: seed a dynamic model by the entity id.
+                        let state = self.resolve_item_uncached_into(
+                            stack,
+                            context,
+                            None,
+                            *id,
+                            horizon_client::cit::Hand::Main,
+                            Vec::new(),
+                        );
+                        self.submit_item_world(&state, pose, light, out);
+                    }
                     self.lit_item(item_start..out.len(), self.posed_vertices());
                 }
                 if start != out.len()
@@ -483,6 +537,7 @@ impl Game<'_> {
         normal: &mut Vec<Vertex>,
         see_through: &mut Vec<Vertex>,
     ) {
+        let _span = horizon_client::spans::guard("eg_text_displays");
         self.text_display_vertices = 0;
         self.mark_translucent_entity(normal.len(), "minecraft:text_display");
         let angles = self.display_camera_angles();
@@ -509,25 +564,17 @@ impl Game<'_> {
                     continue;
                 }
             }
-            let cached = display.lines.take();
-            let rotation = std::array::from_fn(|i| {
-                display.old_rotation[i]
-                    + angle(display.rotation[i] - display.old_rotation[i]) * partial as f32
-            });
-            let mut cached = cached
-                .filter(|c| {
-                    c.matches(
-                        &d,
-                        background,
-                        self.gui.atlas.font.epoch(),
-                        self.gui.atlas.revision,
-                    )
-                })
-                .unwrap_or_else(|| CachedQuads::new(&self.gui.atlas, &d, background));
+            let rotation = display.render_rotation(partial as f32);
+            let cached = match &mut display.lines {
+                Some(cached) => {
+                    cached.refresh(&self.gui.atlas, &d, background);
+                    cached
+                }
+                empty @ None => empty.insert(CachedQuads::new(&self.gui.atlas, &d, background)),
+            };
             // A visited display keeps its geometry even when its transformed
             // bounds miss the frustum; rebuilding just to reject it costs more.
             self.map_patches.append(&mut cached.batch.patches);
-            let cached = display.lines.insert(cached);
             let matrix = glam::Mat4::from_translation((position - camera).as_vec3())
                 * d.matrix(rotation, angles)
                 * cached.lines.pose();
@@ -671,12 +718,8 @@ mod tests {
         let allocation = cache.batch.vertices.as_ptr();
         display.lines = Some(cache);
         for _ in 0..2 {
-            let cached = display
-                .lines
-                .take()
-                .filter(|c| c.matches(&d, 0, atlas.font.epoch(), atlas.revision))
-                .unwrap_or_else(|| panic!("culled display rebuilt its glyphs"));
-            let cached = display.lines.insert(cached);
+            let cached = display.lines.as_mut().unwrap();
+            cached.refresh(&atlas, &d, 0);
             let matrix = glam::Mat4::from_translation(glam::Vec3::Z * 5.0) * cached.lines.pose();
             let (lo, _) = cached.transformed_bounds(matrix);
             assert!(lo.z > 0.0, "the display is behind the camera");
@@ -733,6 +776,25 @@ mod tests {
     }
 
     #[test]
+    fn fading_text_repaints_and_changes_draw_order_with_opacity() {
+        let atlas = horizon_client::hud::HudAtlas::boot();
+        let mut d = TextDisplayData {
+            text: std::sync::Arc::new(horizon_client::text::Text::literal("Shop")),
+            ..Default::default()
+        };
+        let mut cache = CachedQuads::new(&atlas, &d, 0);
+        let solid = cache.blended_and_solid().1;
+        assert!(!solid.is_empty());
+        let count = cache.batch.vertices.len();
+        d.opacity = 70;
+        cache.refresh(&atlas, &d, 0);
+        let (blended, solid) = cache.blended_and_solid();
+        assert_eq!(blended.len(), count);
+        assert!(solid.is_empty());
+        assert_eq!(blended.last().unwrap().color >> 24, 70);
+    }
+
+    #[test]
     fn transformed_text_bounds_reach_into_view_but_not_from_behind() {
         let atlas = horizon_client::hud::HudAtlas::boot();
         let d = TextDisplayData {
@@ -757,6 +819,17 @@ mod tests {
     }
 
     #[test]
+    fn a_display_pitches_through_level_between_ticks() {
+        let mut d = RemoteTextDisplay::new(Shows::Item, [0.0; 3], 350.0);
+        d.move_to(None, Some((350.0, -90.0)));
+        d.metadata(&[(10, 1, Value::Int(1))]);
+        d.move_to(None, Some((10.0, 90.0)));
+        d.tick();
+        assert_eq!(d.render_rotation(0.5), [360.0, 0.0]);
+        assert_eq!(d.render_rotation(1.0), [10.0, 90.0]);
+    }
+
+    #[test]
     fn metadata_and_position_interpolation_keep_their_separate_clocks() {
         let mut d = RemoteTextDisplay::new(Shows::Text, [0.0; 3], 0.0);
         d.tick();
@@ -768,7 +841,7 @@ mod tests {
         ]);
         d.tick();
         assert_eq!(d.shown.blend(&d.from, d.progress(0.5)).translation[0], 0.5);
-        d.move_to([2.0, 0.0, 0.0], Some((90.0, 0.0)));
+        d.move_to(Some([2.0, 0.0, 0.0]), Some((90.0, 0.0)));
         d.tick();
         assert_eq!(d.position.x, 1.0);
         assert_eq!(d.rotation[0], 45.0);
@@ -807,7 +880,7 @@ mod tests {
                 horizon_client::text_display::display_data(&game.persist.raw[&12], false);
             let mut client = RemoteTextDisplay::new(Shows::Text, [0.0; 3], 0.0);
             client.metadata(&metadata);
-            client.move_to(entity.position(game).unwrap(), None);
+            client.move_to(entity.position(game), None);
             client.tick();
             assert_eq!(client.position.x, 2.0);
             for _ in 0..3 {
@@ -824,7 +897,7 @@ mod tests {
     fn a_ridden_display_moves_from_seat_to_seat() {
         let mut d = RemoteTextDisplay::new(Shows::Text, [0.0, 64.0, 0.0], 0.0);
         d.metadata(&[(10, 1, Value::Int(3))]);
-        d.move_to([9.0, 64.0, 9.0], None);
+        d.move_to(Some([9.0, 64.0, 9.0]), None);
         let seat = glam::DVec3::new(0.0, 65.8, 0.0);
         d.ride(seat);
         assert_eq!(d.position, seat);
@@ -833,6 +906,34 @@ mod tests {
         let next = glam::DVec3::new(1.0, 65.8, 0.0);
         d.ride(next);
         assert_eq!((d.previous, d.position), (seat, next));
+    }
+
+    /// The turn a rider is sent is eased over its `teleport_duration` like any other display's:
+    /// only its position is the vehicle's.
+    #[test]
+    fn a_ridden_display_keeps_turning() {
+        let seat = glam::DVec3::new(0.0, 65.8, 0.0);
+        let mut d = RemoteTextDisplay::new(Shows::Item, seat.to_array(), 0.0);
+        d.metadata(&[(10, 1, Value::Int(4))]);
+        d.move_to(None, Some((40.0, 0.0)));
+        for yaw in [10.0, 20.0, 30.0, 40.0, 40.0] {
+            d.tick();
+            d.ride(seat);
+            assert_eq!((d.rotation[0], d.position), (yaw, seat));
+        }
+    }
+
+    /// A server may send the same target every tick: the move still ends on time. A pitch past
+    /// straight up stops there.
+    #[test]
+    fn a_target_sent_again_does_not_start_over() {
+        let mut d = RemoteTextDisplay::new(Shows::Item, [0.0; 3], 0.0);
+        d.metadata(&[(10, 1, Value::Int(4))]);
+        for (x, pitch) in [(1.0, 30.0), (2.0, 60.0), (3.0, 90.0), (4.0, 90.0)] {
+            d.move_to(Some([4.0, 0.0, 0.0]), Some((0.0, 120.0)));
+            d.tick();
+            assert_eq!((d.position.x, d.rotation[1]), (x, pitch));
+        }
     }
 
     /// `DisplayRenderer.extractRenderState` reads `entityRenderDispatcher.camera`'s
@@ -991,6 +1092,51 @@ mod tests {
                 (posed.z + 4.0).abs() < 0.25 && posed.x.abs() < 0.5,
                 "display should sit 4 blocks along -Z for posed yaw 180, got {posed:?}"
             );
+        });
+    }
+
+    /// `BlockModelRenderState.setupModel`: a stained glass display is drawn with the translucent
+    /// items, after the opaque display behind it, whichever was added first.
+    #[test]
+    #[ignore = "daily"]
+    fn a_glass_block_display_does_not_hide_the_one_behind_it() {
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            for (id, name) in [
+                (1, "minecraft:blue_stained_glass"),
+                (2, "minecraft:gold_block"),
+            ] {
+                let state = game.pack.assets.registry.default_state(name).unwrap();
+                let mut d = RemoteTextDisplay::new(Shows::Block, [0.0, 64.0, -2.0], 0.0);
+                d.block = Some(state);
+                d.tick();
+                game.text_displays.insert(id, d);
+            }
+            let mut out = Vec::new();
+            game.block_item_display_geometry(glam::DVec3::new(0.0, 64.0, 0.0), 1.0, &mut out);
+            let overlays: Vec<u32> = out.iter().step_by(4).map(|v| v.layer & 0xffff).collect();
+            let glass = horizon_client::gfx::TRANSLUCENT_ITEM_OVERLAY;
+            assert_eq!(overlays, [[glass; 6], [0; 6]].concat());
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_display_redraws_obfuscated_glyphs_without_accumulating_earlier_frames() {
+        super::super::native_entity_refs::tests::with_client_game(|game| {
+            let mut display = RemoteTextDisplay::new(Shows::Text, [0.0, 0.0, -5.0], 0.0);
+            display.data.text =
+                std::sync::Arc::new(horizon_client::text::Text::literal("Shop\n§k0123456789"));
+            display.tick();
+            game.text_displays.insert(1, display);
+            let mut draw = |seed| {
+                game.gui.atlas.font.reseed(seed);
+                let mut out = Vec::new();
+                game.text_display_geometry(glam::DVec3::ZERO, 1.0, &mut out, &mut Vec::new());
+                out.into_iter().map(|v| (v.pos, v.uv)).collect::<Vec<_>>()
+            };
+            let first = draw(12);
+            assert_ne!(draw(34), first);
+            assert_eq!(draw(12), first);
         });
     }
 

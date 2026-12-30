@@ -68,29 +68,7 @@ fn write_packet(
 /// The Play login a recording starts with.
 fn login_packet() -> horizon_protocol::packets::play::Clientbound {
     use horizon_protocol::packets::play;
-    play::Clientbound::Login(play::Login {
-        player_id: 1,
-        hardcore: false,
-        levels: vec!["minecraft:overworld".into()],
-        max_players: 20,
-        chunk_radius: 8,
-        simulation_distance: 8,
-        reduced_debug_info: false,
-        show_death_screen: true,
-        limited_crafting: false,
-        spawn: play::SpawnInfo {
-            dimension_type: 0,
-            dimension: "minecraft:overworld".into(),
-            game_type: 0,
-            previous_game_type: None,
-            flat: false,
-            last_death: None,
-            portal_cooldown: 0,
-            sea_level: 63,
-        },
-        online_mode: false,
-        enforces_secure_chat: false,
-    })
+    play::Clientbound::Login(crate::game::login_fixture::overworld(1))
 }
 
 /// A system chat line saying `text`.
@@ -638,14 +616,10 @@ fn a_client_mod_drives_the_replay_and_hears_its_clock_once_a_move() {
 #[test]
 #[ignore = "daily"]
 fn a_replay_keeps_gameplay_input_off_and_leaves_mods_the_wheel() {
+    use crate::game::event_loop::NoEventLoop;
     use horizon_client::held::Source;
     use winit::event::{DeviceId, MouseScrollDelta, TouchPhase, WindowEvent};
     use winit::keyboard::KeyCode;
-    struct Loop;
-    impl crate::game::event_loop::EventLoopCtl for Loop {
-        fn exit(&self) {}
-        fn set_control_flow(&self, _: winit::event_loop::ControlFlow) {}
-    }
     let wheel = || WindowEvent::MouseWheel {
         device_id: DeviceId::dummy(),
         delta: MouseScrollDelta::LineDelta(0.0, -1.0),
@@ -671,7 +645,7 @@ fn a_replay_keeps_gameplay_input_off_and_leaves_mods_the_wheel() {
         game.mapped_key(KeyCode::KeyW, false, false, KeyCode::KeyW, Source::Keyboard)
             .unwrap();
         game.selected = 0;
-        game.handle_window_event_inner(&Loop, wheel());
+        game.handle_window_event_inner(&NoEventLoop, wheel());
         assert_eq!(
             game.selected, 1,
             "the wheel steps the hotbar without a replay"
@@ -683,15 +657,15 @@ fn a_replay_keeps_gameplay_input_off_and_leaves_mods_the_wheel() {
         assert!(!game.keys.raw(&KeyCode::KeyW), "no walking in a replay");
         game.pause_if_inactive();
         assert_eq!(game.screen, crate::game::Screen::Playing, "no focus pause");
-        game.handle_window_event_inner(&Loop, wheel());
+        game.handle_window_event_inner(&NoEventLoop, wheel());
         game.hotbar_step(true);
         assert_eq!(game.selected, 1, "neither the wheel nor a bumper steps it");
         game.screen = crate::game::Screen::Chat;
-        game.handle_window_event_inner(&Loop, wheel());
+        game.handle_window_event_inner(&NoEventLoop, wheel());
         assert_eq!(game.selected, 1, "a screen over the replay takes the wheel");
         game.screen = crate::game::Screen::Playing;
         game.link_prompt = Some("https://example.invalid".into());
-        game.handle_window_event_inner(&Loop, wheel());
+        game.handle_window_event_inner(&NoEventLoop, wheel());
         assert_eq!(game.selected, 1, "a prompt over the replay takes the wheel");
         game.link_prompt = None;
     });

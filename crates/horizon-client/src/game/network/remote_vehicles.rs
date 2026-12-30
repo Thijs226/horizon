@@ -163,10 +163,11 @@ impl Game<'_> {
         } else {
             // EndCrystal and EnderDragonPart are pickable for a use too; their interact
             // passes (`Entity.interact`), so the item is used after it.
+            let in_chain = self.camera_chain();
             for c in self
                 .crystals
                 .iter()
-                .filter(|c| c.id != 0 && !self.same_camera_vehicle_chain(c.id))
+                .filter(|c| c.id != 0 && !in_chain(c.id))
             {
                 let p = c.position;
                 let bounds = self.client_crystal_bounds(c);
@@ -217,7 +218,7 @@ impl Game<'_> {
     /// distance and position. Its box is wider than the post inside it, so the crosshair meets it
     /// first and LeashFenceKnotEntity.interact takes the click. The fence block behind only ties
     /// the player's own mobs (LeadItem.useOn), it never takes one back.
-    fn remote_knot_hit(&self) -> Option<(i32, f64, [f64; 3])> {
+    pub(super) fn remote_knot_hit(&self) -> Option<(i32, f64, [f64; 3])> {
         let in_chain = self.camera_chain();
         let (eye, dir) = self.aim()?;
         self.remote_knots
@@ -1094,6 +1095,7 @@ impl Game<'_> {
         self.native_client_mob_size_at(i);
         let steer = self.steers_mount(&self.mobs[i]);
         let (yaw, pitch) = (self.yaw, self.pitch);
+        let entity = self.remote.as_ref().map_or(0, |r| r.entity_id as u32);
         // The first ridden tick reads what the player's last walking tick applied.
         let walked = self.player.as_ref().map_or([0.0; 2], |p| p.applied_input);
         let m = &mut self.mobs[i];
@@ -1108,6 +1110,7 @@ impl Game<'_> {
             pitch,
             steer,
             client: false,
+            entity,
             ..last
         });
         let before = self.step_driven_mount(i);
@@ -1161,6 +1164,7 @@ impl Game<'_> {
             jumping: keys.jump,
             sneak: keys.shift,
             client: false,
+            entity,
         });
         // What the mount's tick shows on this client: its particles and its
         // local sounds. Its footsteps, gallops, breaths and splashes are the
@@ -1176,7 +1180,7 @@ impl Game<'_> {
     ) -> horizon_client::health::DamageLevel<'a> {
         horizon_client::health::DamageLevel::lent(
             &self.world,
-            self.pack.assets.registry,
+            &self.pack.assets.registry,
             lent,
             self.native_tag_items(),
             None,
@@ -1307,7 +1311,7 @@ fn generic_player_seat(at: glam::DVec3, before: glam::DVec3, scale: f32) -> (Vec
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Audio, Progress, Settings, execution_role::ExecutionRole, load_resources};
+    use super::super::{Audio, execution_role::ExecutionRole};
     use horizon_client::{items::ItemStack, motion::PlayerMotion};
     use horizon_protocol::connection::Pipe;
 
@@ -1328,10 +1332,33 @@ mod tests {
     use super::*;
     use horizon_client::mobs::MobTypes;
 
+    // Keep the loaded resources and the other end of the pipe alive through each ride.
+    macro_rules! connected_rider {
+        ($game:ident, $root:ident, $name:literal) => {
+            let (loaded, settings, mut options) =
+                crate::game::resource_load::test_server_setup(&$root);
+            options.execution_role = ExecutionRole::Client;
+            let mut $game = Game::new(
+                &loaded.resources,
+                loaded.pack,
+                loaded.gui.unwrap(),
+                options,
+                settings,
+                Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
+                    $root.clone(),
+                )),
+                None,
+            )
+            .unwrap();
+            let (client, _server) = Pipe::pair();
+            $game.connect_local(client, $name).unwrap();
+            $game.remote.as_mut().unwrap().joined = true;
+        };
+    }
+
     #[test]
     #[ignore = "requires prepared resources and the vanilla mount-control reference"]
     fn steering_mount_control_matches_vanilla() {
-        use super::super::Options;
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
         // The harness supplies a fresh oracle result; ordinary ignored-test runs use
         // the same 26.3 oracle's recorded cases.
@@ -1340,38 +1367,7 @@ mod tests {
             .unwrap_or_else(|| include_bytes!("mount_control_reference.json").to_vec());
         let rows: Vec<serde_json::Value> = serde_json::from_slice(&reference).unwrap();
         assert_eq!(rows.len(), 32, "missing vanilla control cases");
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
-            crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!("no menu handoff"),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = ExecutionRole::Client;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
-        let (client, _server) = Pipe::pair();
-        game.connect_local(client, "SteeringTest").unwrap();
-        game.remote.as_mut().unwrap().joined = true;
+        connected_rider!(game, root, "SteeringTest");
         game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 300.0, 0.5)).unwrap());
         let types = MobTypes::load(&root).unwrap();
         for row in rows {
@@ -1541,40 +1537,8 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_driven_horse_moves_on_the_riders_last_tick_input() {
-        use super::super::Options;
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
-            ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!("no menu handoff"),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = ExecutionRole::Client;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
-        let (client, _server) = Pipe::pair();
-        game.connect_local(client, "RiderTest").unwrap();
-        game.remote.as_mut().unwrap().joined = true;
+        connected_rider!(game, root, "RiderTest");
         game.remote.as_mut().unwrap().first_passenger = true;
         game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 300.0, 0.5)).unwrap());
         let types = MobTypes::load(&root).unwrap();
@@ -1612,40 +1576,8 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_driven_horse_leaves_its_steps_to_the_server() {
-        use super::super::Options;
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
-            ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!("no menu handoff"),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = ExecutionRole::Client;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
-        let (client, _server) = Pipe::pair();
-        game.connect_local(client, "StepTest").unwrap();
-        game.remote.as_mut().unwrap().joined = true;
+        connected_rider!(game, root, "StepTest");
         game.remote.as_mut().unwrap().first_passenger = true;
         let stone = game
             .pack

@@ -57,6 +57,9 @@ impl Host for PregenHost<'_, '_> {
                     .get(&(x, z))
                     .is_some_and(|c| c.postprocess.is_empty())
         });
+        if moved && let Some(passed) = self.plan.passed() {
+            streaming.forget_samples_of(&passed);
+        }
         // An aliased level's starts also reach the chunks across its edges. While regions hold part
         // of the level, their chunks are not seen here: a later pass names these starts again.
         if moved
@@ -244,14 +247,13 @@ impl Game<'_> {
             .is_some_and(|t| t.dim == self.dim && !t.task.paused())
     }
 
-    /// Whether a task runs with nobody on the server: no player can notice a tick that waits for
-    /// a core, so the workers may take every one ([`horizon_threads::jobs::Pool::lend_core`]).
-    pub(in crate::game) fn pregenerates_unwatched(&self) -> bool {
-        self.cmds.pregen.as_ref().is_some_and(|t| !t.task.paused())
-            && self
-                .lan
-                .as_ref()
-                .is_none_or(|host| host.hub.online_or_away_count() == 0)
+    /// Whether nobody plays on the server yet, there being no player or only ones still waiting for
+    /// their first view: none can notice a tick that waits for a core, so the workers may take every
+    /// one ([`horizon_threads::jobs::Pool::lend_core`]).
+    pub(in crate::game) fn nobody_plays_yet(&self) -> bool {
+        self.lan
+            .as_ref()
+            .is_none_or(|host| host.hub.only_first_views())
     }
 
     /// The level a running task needs ticked, whoever is in it.

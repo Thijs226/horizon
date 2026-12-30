@@ -97,6 +97,17 @@ fn shaders_translate_to_hlsl_for_directx_12_and_glsl_for_opengl() {
         } else if name == "oit_features.wgsl" {
             let base = super::entity_shader() + include_str!("../oit.wgsl");
             sources.push((path, base + &text));
+        } else if name == "native_end_sky.wgsl" {
+            // This fragment uses the prefixed sky globals and ray functions from terrain.wgsl.
+            let base = super::native_sky::vanilla_sky();
+            sources.push((
+                path,
+                format!(
+                    "{base}\n{text}\n@fragment fn end_color(in: horizon_sky_SkyOut) -> @location(0) vec4f {{
+                        return vec4f(horizon_sky_input_color(horizon_sky_view_ray(in.ndc)), 1.0);
+                    }}"
+                ),
+            ));
         } else if name == "static_entity.wgsl" {
             sources.push((path, static_entity_shader()));
         } else if name == "prepared_model.wgsl" {
@@ -108,8 +119,11 @@ fn shaders_translate_to_hlsl_for_directx_12_and_glsl_for_opengl() {
             sources.push((path, super::entity_shader() + &text));
         } else if name == "still_skull.wgsl" {
             sources.push((path, super::static_entity_shader() + &text));
-        } else if name == "visbuffer.wgsl" || name == "quad_cull.wgsl" {
-            // Appended to terrain.wgsl (gfx/visbuffer.rs, gfx/quad_cull.rs).
+        } else if matches!(
+            name,
+            "visbuffer.wgsl" | "quad_cull.wgsl" | "shadow_cull.wgsl"
+        ) {
+            // All three kernels use the terrain record decoder.
             sources.push((path, super::terrain_shader() + &text));
         } else if name == "oit_border.wgsl" {
             let base = super::border_shader() + include_str!("../oit.wgsl");
@@ -383,6 +397,48 @@ fn a_failed_renderer_puts_the_bound_arrays_back() {
     assert_eq!(count.into_inner(), MORE_SPRITE_ARRAYS);
 }
 
+/// OpenGL's terrain without emissive overlays compiles their loop out, which old Intel
+/// drivers run very slowly even with an empty table (#31760).
+#[test]
+fn terrain_without_emissive_overlays_translates_to_glsl() {
+    let source = super::without_emissive(&super::terrain_shader());
+    let module = naga::front::wgsl::parse_str(&source).unwrap();
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .unwrap();
+    let stage = naga::ShaderStage::Vertex;
+    let (module, info) = naga::back::pipeline_constants::process_overrides(
+        &module,
+        &info,
+        Some((stage, "vs_terrain")),
+        &Default::default(),
+    )
+    .unwrap();
+    let mut glsl = String::new();
+    naga::back::glsl::Writer::new(
+        &mut glsl,
+        &module,
+        &info,
+        &naga::back::glsl::Options {
+            version: naga::back::glsl::Version::Desktop(400),
+            ..Default::default()
+        },
+        &naga::back::glsl::PipelineOptions {
+            shader_stage: stage,
+            entry_point: "vs_terrain".into(),
+            multiview: None,
+        },
+        naga::proc::BoundsCheckPolicies::default(),
+    )
+    .unwrap()
+    .write()
+    .unwrap();
+    assert!(glsl.contains("const bool EMISSIVE_LAYERS = false;"));
+}
+
 #[test]
 fn plain_solid_shaders_translate_for_every_backend() {
     // `SolidPipeline::plain` builds terrain.wgsl's solid entries with `HDR_LIGHTING`
@@ -585,7 +641,7 @@ pub(super) fn section(
 #[test]
 fn a_fade_ends_by_its_deadline_and_never_comes_back() {
     use super::FadeInputs;
-    use crate::fast_hash::{FxHashMap, FxHashSet};
+    use crate::{fast_hash::FxHashSet, section_map::SectionMap};
     use std::time::{Duration, Instant};
     let ms = Duration::from_millis;
     // The steps start at `zero`; what began `t` ms before it began off the steps.
@@ -596,7 +652,7 @@ fn a_fade_ends_by_its_deadline_and_never_comes_back() {
     let states = [(false, false), (true, false), (false, true), (true, true)];
     for fading in [None, Some(0), Some(300), Some(590), Some(700)] {
         for up in [None, Some(0), Some(1), Some(740), Some(2_500)] {
-            let uploaded: FxHashMap<_, _> = up.map(|t| (key, ago(t))).into_iter().collect();
+            let uploaded: SectionMap<_> = up.map(|t| (key, ago(t))).into_iter().collect();
             for (leaving, held) in states {
                 let mut s = section(1, 0, fading.map(ago));
                 s.leaving = leaving.then(|| ago(250));
@@ -652,7 +708,7 @@ fn fading_sections_go_to_the_cpu_and_come_back() {
         FadeInputs, SectionGpu, SectionKey, decide_fade, forget_records, gpu_culling, hold_fading,
         mark_fades,
     };
-    use crate::fast_hash::{FxHashMap, FxHashSet};
+    use crate::{fast_hash::FxHashSet, section_map::SectionMap};
     use std::time::{Duration, Instant};
     /// The level's sections: those at y -1 and 14 have no record.
     const ROWS: usize = 14;
@@ -664,7 +720,7 @@ fn fading_sections_go_to_the_cpu_and_come_back() {
         sections: super::resident::Resident<SectionGpu>,
         records: gpu_culling::Records,
         fades: gpu_culling::Fades,
-        uploaded: FxHashMap<SectionKey, Instant>,
+        uploaded: SectionMap<Instant>,
         retiring: FxHashSet<SectionKey>,
     }
     impl Sim {
@@ -676,8 +732,8 @@ fn fading_sections_go_to_the_cpu_and_come_back() {
                 Some(old) => old.fading,
                 None => far.then_some(at),
             };
-            if fading.is_none() {
-                self.uploaded.entry(key).or_insert(at);
+            if fading.is_none() && !self.uploaded.contains_key(&key) {
+                self.uploaded.insert(key, at);
             }
             self.release(key);
             let mut s = section(quads.0, quads.1, fading);

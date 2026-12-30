@@ -4,7 +4,7 @@ use super::aquifer::{
     AquiferBlockStates, AquiferError, DisabledAquifer, FluidPicker, NoiseBasedAquifer,
 };
 use crate::{
-    chunk::BlockSection,
+    chunk::{BlockSection, replace::SectionRows},
     heightmap::{
         Heightmap, HeightmapChunk, HeightmapError, HeightmapState, HeightmapType, SectionIds,
     },
@@ -162,11 +162,11 @@ impl From<AquiferError> for TerrainError {
 
 /// Resident registry-backed sections, optional heightmaps and ordered per-section
 /// fluid postprocessing offsets for the noise and surface generation stages.
-pub struct TerrainChunk<'r, B: TerrainBlockStates> {
+pub struct TerrainChunk<B: TerrainBlockStates> {
     stage: PreLightChunkStage,
     below_zero_retrogen: Option<crate::retrogen::BelowZeroRetrogen>,
     position: ChunkPos,
-    blocks: TerrainBlocks<'r, B>,
+    blocks: TerrainBlocks<B>,
     heightmaps: [Option<Heightmap>; 6],
     postprocessing: Vec<Vec<u16>>,
     block_ticks: ProtoChunkTicks,
@@ -215,12 +215,12 @@ impl PreLightChunkStage {
         self.status().heightmaps()
     }
 }
-struct TerrainBlocks<'r, B: TerrainBlockStates> {
+struct TerrainBlocks<B: TerrainBlockStates> {
     min_y: i32,
     height: i32,
-    sections: Vec<BlockSection<'r>>,
+    sections: Vec<BlockSection>,
     non_air: Vec<u16>,
-    registry: &'r BlockRegistry,
+    registry: BlockRegistry,
     properties: B,
     air: BlockStateId,
     void_air: BlockStateId,
@@ -231,7 +231,7 @@ struct TerrainBlocks<'r, B: TerrainBlockStates> {
     /// `OldWorld`, and a raced store writes the same deterministic value.
     opaque_cache: AtomicU64,
 }
-impl<B: TerrainBlockStates> HeightmapChunk for TerrainBlocks<'_, B> {
+impl<B: TerrainBlockStates> HeightmapChunk for TerrainBlocks<B> {
     type State = B::State;
     fn min_y(&self) -> i32 {
         self.min_y
@@ -279,7 +279,7 @@ impl<B: TerrainBlockStates> HeightmapChunk for TerrainBlocks<'_, B> {
         Some(SectionIds::Packed { bits, words })
     }
 }
-impl<B: TerrainBlockStates> TerrainBlocks<'_, B> {
+impl<B: TerrainBlockStates> TerrainBlocks<B> {
     #[inline]
     fn section_index(&self, y: i32) -> Option<usize> {
         // `min_y` and `height` are validated by `Heightmap::new` (-2032..=2031,
@@ -335,7 +335,7 @@ pub enum PackedSection<'a> {
         states: &'a [BlockStateId],
     },
 }
-impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
+impl<B: TerrainBlockStates> TerrainChunk<B> {
     /// Its heap bytes by part (`horizon-ctl memory`; scheduled ticks not
     /// counted): packed block storage, the sections' palettes and lists,
     /// heightmaps, and the rest (post-processing marks, non-air counts).
@@ -343,7 +343,7 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
         let blocks = &self.blocks;
         let [mut storage, mut lists] = [
             0,
-            blocks.sections.capacity() * std::mem::size_of::<BlockSection<'_>>(),
+            blocks.sections.capacity() * std::mem::size_of::<BlockSection>(),
         ];
         for section in &blocks.sections {
             let [s, l] = section.heap_bytes();
@@ -380,7 +380,7 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
         position: ChunkPos,
         min_y: i32,
         height: i32,
-        registry: &'r BlockRegistry,
+        registry: &BlockRegistry,
         properties: B,
     ) -> Result<Self, TerrainError> {
         // Share the heightmap's supported range and fail before allocating sections.
@@ -404,7 +404,7 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
                 height,
                 sections,
                 non_air: vec![0; section_count],
-                registry,
+                registry: registry.clone(),
                 properties,
                 air,
                 void_air,
@@ -416,8 +416,35 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
             fluid_ticks: ProtoChunkTicks::default(),
         })
     }
+    /// The same chunk again, its blocks, heightmaps and ticks its own.
+    pub(crate) fn copy(&self) -> Self
+    where
+        B: Clone,
+    {
+        let blocks = &self.blocks;
+        Self {
+            stage: self.stage,
+            below_zero_retrogen: self.below_zero_retrogen.clone(),
+            position: self.position,
+            blocks: TerrainBlocks {
+                min_y: blocks.min_y,
+                height: blocks.height,
+                sections: blocks.sections.clone(),
+                non_air: blocks.non_air.clone(),
+                registry: blocks.registry.clone(),
+                properties: blocks.properties.clone(),
+                air: blocks.air,
+                void_air: blocks.void_air,
+                opaque_cache: AtomicU64::new(blocks.opaque_cache.load(Ordering::Relaxed)),
+            },
+            heightmaps: self.heightmaps.clone(),
+            postprocessing: self.postprocessing.clone(),
+            block_ticks: self.block_ticks.clone(),
+            fluid_ticks: self.fluid_ticks.clone(),
+        }
+    }
     pub(crate) fn registry(&self) -> &BlockRegistry {
-        self.blocks.registry
+        &self.blocks.registry
     }
     /// The indexes of the sections holding a block other than air
     /// (`LevelChunkSection.hasOnlyAir`, negated).
@@ -797,7 +824,7 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
         }
         true
     }
-    pub fn section(&self, index: usize) -> Option<&BlockSection<'r>> {
+    pub fn section(&self, index: usize) -> Option<&BlockSection> {
         self.blocks.sections.get(index)
     }
     pub fn heightmap(&self, kind: HeightmapType) -> Option<&Heightmap> {
@@ -858,6 +885,34 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
         }
         Ok(old)
     }
+    /// [`Self::set_block_raw`] for every block of the section starting at block `y`, in
+    /// [`Self::section_states`] order, when that section is still all air. False (and nothing
+    /// written) when it isn't, or when a state is outside the registry.
+    pub fn fill_air_section(&mut self, y: i32, states: &[u32; 4096]) -> bool {
+        let Some(index) = self.blocks.section_index(y).filter(|_| y & 15 == 0) else {
+            return false;
+        };
+        let air = self.blocks.air;
+        if self.blocks.sections[index].uniform_state() != Some(air) {
+            return false;
+        }
+        let Some(section) = BlockSection::from_states(states, air, &self.blocks.registry) else {
+            return false;
+        };
+        let non_air = match section.packed_palette() {
+            Some((_, _, palette, counts)) => palette
+                .iter()
+                .zip(counts)
+                .filter(|&(&state, _)| !self.block_properties(state).is_air())
+                .map(|(_, &count)| count)
+                .sum(),
+            None if self.block_properties(BlockStateId(states[0])).is_air() => 0,
+            None => 4096,
+        };
+        self.blocks.sections[index] = section;
+        self.blocks.non_air[index] = non_air;
+        true
+    }
     /// `set_block_raw` for `len` blocks from `y` up, which all hold `old`.
     pub(crate) fn replace_run(
         &mut self,
@@ -890,6 +945,36 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
         }
         Ok(())
     }
+    /// Gives each block `rows` marks in the section holding `y` the block `choose` answers for
+    /// it. Returns whether it answered for any. A section of air alone is left as it is: `choose`
+    /// must not answer for air.
+    pub(crate) fn replace_rows(
+        &mut self,
+        y: i32,
+        rows: &SectionRows,
+        mut choose: impl FnMut(BlockStateId) -> Option<BlockStateId>,
+    ) -> Result<bool, TerrainError> {
+        let blocks = &mut self.blocks;
+        let index = (blocks.section_index(y)).ok_or(TerrainError::OutsideBuildHeight)?;
+        if blocks.non_air[index] == 0 {
+            return Ok(false);
+        }
+        let is_air = |state| blocks.properties.heightmap_state(state).is_air();
+        let mut left = 0i32;
+        let replaced = blocks.sections[index].replace_rows(rows, |old| {
+            let new = choose(old)?;
+            left += i32::from(is_air(old) != is_air(new));
+            Some(new)
+        })?;
+        if left != 0 {
+            let air = (blocks.sections[index].state_counts())
+                .filter(|&(state, _)| is_air(state))
+                .map(|(_, count)| count)
+                .sum::<u16>();
+            blocks.non_air[index] = 4096 - air;
+        }
+        Ok(replaced)
+    }
     /// `set_block_raw`, also resolving the new state's properties for
     /// callers that need them for the heightmaps anyway: after the section
     /// write validates `state`, the same lookup serves both instead of two.
@@ -913,51 +998,31 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
         }
         Ok((old, state_props))
     }
-    /// Fills the section at `y`, which holds blocks in the column (`x`, `z`) alone, with the
-    /// block most of that column is, so that the other columns only write what differs. None,
-    /// and nothing changed, when no block but air fills three quarters of it.
-    pub(crate) fn base_section(
+    /// Gives the blocks each of `rows` marks in the section holding `y` its state. No block is
+    /// marked twice. The caller owns the heightmaps.
+    pub(crate) fn write_rows(
         &mut self,
-        x: i32,
         y: i32,
-        z: i32,
-    ) -> Result<Option<BlockStateId>, TerrainError> {
-        let section = (self.blocks.section_index(y)).ok_or(TerrainError::OutsideBuildHeight)?;
-        let column: [BlockStateId; 16] =
-            std::array::from_fn(|i| self.blocks.block(x, y + i as i32, z));
-        let same = |state| column.iter().filter(|&&other| other == state).count();
-        let base = column[4];
-        let base = if same(base) >= 12 { base } else { column[11] };
-        if same(base) < 12 || self.blocks.properties.heightmap_state(base).is_air() {
-            return Ok(None);
-        }
-        self.blocks.sections[section] = BlockSection::uniform(base, self.blocks.registry)?;
-        self.blocks.non_air[section] = 4096;
-        for (state, y) in column.into_iter().zip(y..) {
-            if state != base {
-                self.set_block_raw(x, y, z, state)?;
-            }
-        }
-        Ok(Some(base))
-    }
-    /// [`Self::fill_solid_run`], leaving out the sections that were filled with `state` before
-    /// and hold it here still: `based` has each section's block, from the one at `min_y` up.
-    pub(crate) fn fill_run_over(
-        &mut self,
-        [x, y_top, z]: [i32; 3],
-        len: i32,
-        state: BlockStateId,
-        min_y: i32,
-        based: &[Option<BlockStateId>],
+        rows: &[(BlockStateId, SectionRows)],
     ) -> Result<(), TerrainError> {
-        let (mut top, mut left) = (y_top, len);
-        while left > 0 {
-            let take = (((top - min_y) & 15) + 1).min(left);
-            if based[((top - min_y) >> 4) as usize] != Some(state) {
-                self.fill_solid_run(x, top, z, take, state)?;
+        let blocks = &mut self.blocks;
+        let index = (blocks.section_index(y)).ok_or(TerrainError::OutsideBuildHeight)?;
+        if blocks.sections[index].uniform_state() == Some(blocks.air) {
+            let section = BlockSection::from_rows(blocks.air, rows, &blocks.registry)?;
+            let is_air = |state| blocks.properties.heightmap_state(state).is_air();
+            let solid = section.state_counts().filter(|&(state, _)| !is_air(state));
+            blocks.non_air[index] = solid.map(|(_, count)| count).sum();
+            blocks.sections[index] = section;
+            return Ok(());
+        }
+        for (state, rows) in rows {
+            for (y, layer) in (y & !15..).zip(rows) {
+                for (z, &row) in (0..).zip(layer) {
+                    for x in (0..16).filter(|x| row >> x & 1 != 0) {
+                        self.set_block_raw(x, y, z, *state)?;
+                    }
+                }
             }
-            top -= take;
-            left -= take;
         }
         Ok(())
     }
@@ -1098,6 +1163,20 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
     pub fn clear_postprocessing(&mut self) {
         self.postprocessing.iter_mut().for_each(Vec::clear);
     }
+    /// Whether the chunk's registry has `state`, which every write asks for.
+    pub(super) fn knows(&self, state: BlockStateId) -> bool {
+        self.blocks.registry.state(state).is_some()
+    }
+    /// How many entries each section has, for [`Self::truncate_postprocessing`].
+    pub(super) fn postprocessing_lens(&self) -> Vec<usize> {
+        self.postprocessing.iter().map(Vec::len).collect()
+    }
+    /// Drops the entries marked since `lens` was taken.
+    pub(super) fn truncate_postprocessing(&mut self, lens: &[usize]) {
+        for (entries, &len) in self.postprocessing.iter_mut().zip(lens) {
+            entries.truncate(len);
+        }
+    }
     /// Preserves duplicates and insertion order, as ProtoChunk does.
     pub fn mark_postprocessing(&mut self, x: i32, y: i32, z: i32) {
         if let Some(section) = self.blocks.section_index(y) {
@@ -1114,7 +1193,7 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
 /// Failures retain earlier writes and aquifer/cache state; there is no rollback.
 /// Regular gameplay only: developer preliminary-surface markers are not applied.
 pub fn fill_noise<B: TerrainBlockStates>(
-    chunk: &mut TerrainChunk<'_, B>,
+    chunk: &mut TerrainChunk<B>,
     volume: DensityVolume,
     final_density: &dyn DensitySampler,
     context: &mut SamplerContext,
@@ -1152,7 +1231,7 @@ pub fn fill_noise<B: TerrainBlockStates>(
 
 #[allow(clippy::too_many_arguments)]
 fn fill_noise_inner<B: TerrainBlockStates>(
-    chunk: &mut TerrainChunk<'_, B>,
+    chunk: &mut TerrainChunk<B>,
     volume: DensityVolume,
     final_density: &dyn DensitySampler,
     context: &mut SamplerContext,

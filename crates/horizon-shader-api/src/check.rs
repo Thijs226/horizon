@@ -23,6 +23,10 @@ use naga::valid::{Capabilities, ModuleInfo, ValidationFlags, Validator};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+mod budget;
+mod entity_shadow;
+mod shadow;
+
 /// naga expressions a stage may hold, over all its functions: a traced material stage holds
 /// about 21 000 with the `[ray_tracing]` prelude counted in.
 pub const MAX_EXPRESSIONS: usize = 24_000;
@@ -31,7 +35,7 @@ pub const MAX_TEXTURE_READS: usize = 64;
 
 /// What is wrong, and where: a file of the pack, with the line and column
 /// when known (0 when not).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct Problem {
     pub file: String,
     pub line: usize,
@@ -409,6 +413,12 @@ pub struct Report {
     pub reflection: Option<crate::manifest::Reflection>,
     /// The manifest's `[shadow]`.
     pub shadow: Option<crate::manifest::Shadow>,
+    /// Validated, self-contained terrain shadow function and input declaration.
+    pub shadow_source: Option<String>,
+    /// Validated entity caster function and input.
+    pub entity_shadow_source: Option<String>,
+    /// The caster may change coverage every frame.
+    pub shadow_animated: bool,
     /// Whether Horizon fogs the material's colour: not under `[frame] fog = "pack"`.
     pub material_fog: bool,
     /// The manifest's `[[textures]]`, and each PNG decoded, in that order: none for an entry
@@ -525,6 +535,21 @@ fn decode_png_within(
 /// its type in some stage, or is read by a manifest key that does not require a WGSL override.
 /// Returns every problem found.
 pub fn check(pack: &Pack) -> Result<Report, Vec<Problem>> {
+    check_pack(pack, None)
+}
+
+/// The SDK check also estimates the work done by pack functions. These hints do
+/// not change the stage limits or run when the game, launcher or registry calls [check].
+pub fn check_with_warnings(pack: &Pack) -> Result<(Report, Vec<Problem>), Vec<Problem>> {
+    let mut warnings = Vec::new();
+    let report = check_pack(pack, Some(&mut warnings))?;
+    Ok((report, warnings))
+}
+
+fn check_pack(
+    pack: &Pack,
+    mut warnings: Option<&mut Vec<Problem>>,
+) -> Result<Report, Vec<Problem>> {
     let m = &pack.manifest;
     let stages = m
         .sky
@@ -547,8 +572,43 @@ pub fn check(pack: &Pack) -> Result<Report, Vec<Problem>> {
         .chain(m.tonemap.iter().map(|s| (StageKind::Tonemap, s, None)))
         .chain(m.entity.iter().map(|s| (StageKind::Entity, s, None)));
     let (mut checked, mut problems) = (Vec::new(), Vec::new());
+    let mut caster_options = Vec::new();
+    let mut shadow_animated = false;
+    let shadow_source = m
+        .shadow
+        .as_ref()
+        .and_then(|s| s.file.as_deref().map(|file| (file, s.extra_outputs)))
+        .and_then(|(file, count)| {
+            match shadow::checked(pack.source(file).unwrap_or_default(), count, &m.options) {
+                Ok((source, ids)) => {
+                    caster_options = ids;
+                    // Check tokens in the pack alone, excluding the generated input declaration.
+                    shadow_animated = identifiers(pack.source(file).unwrap_or_default())
+                        .iter()
+                        .any(|&(_, name)| name == "time");
+                    Some(source)
+                }
+                Err(why) => {
+                    problems.push(problem(file, why));
+                    None
+                }
+            }
+        });
+    let entity_shadow_source = m
+        .shadow
+        .as_ref()
+        .and_then(|s| s.entity_file.as_deref())
+        .and_then(
+            |file| match entity_shadow::checked(pack.source(file).unwrap_or_default()) {
+                Ok(source) => Some(source),
+                Err(why) => {
+                    problems.push(problem(file, why));
+                    None
+                }
+            },
+        );
     for (kind, stage, at) in stages {
-        match check_entry(pack, kind, &stage.file, at) {
+        match check_entry(pack, kind, &stage.file, at, warnings.as_deref_mut()) {
             Ok(mut c) => {
                 c.label = stage.name.clone().unwrap_or_else(|| stage.file.clone());
                 checked.push(c);
@@ -583,12 +643,13 @@ pub fn check(pack: &Pack) -> Result<Report, Vec<Problem>> {
             .iter()
             .filter(|o| !renderer_options.contains(&&o.id) && cloud_option != Some(o.id.as_str()))
         {
-            let used = checked.iter().any(|c| {
-                c.module
-                    .overrides
-                    .iter()
-                    .any(|(_, o)| o.name.as_deref() == Some(&option.id))
-            });
+            let used = caster_options.contains(&option.id)
+                || checked.iter().any(|c| {
+                    c.module
+                        .overrides
+                        .iter()
+                        .any(|(_, o)| o.name.as_deref() == Some(&option.id))
+                });
             if !used {
                 problems.push(problem(
                     crate::MANIFEST,
@@ -654,6 +715,9 @@ pub fn check(pack: &Pack) -> Result<Report, Vec<Problem>> {
             textures,
             reflection: m.reflection.clone(),
             shadow: m.shadow.clone(),
+            shadow_source,
+            entity_shadow_source,
+            shadow_animated,
             material_fog: m.fog == crate::Fog::Engine,
             manifest,
         })
@@ -664,7 +728,7 @@ pub fn check(pack: &Pack) -> Result<Report, Vec<Problem>> {
 
 /// Builds and checks one stage of `pack` from its file.
 pub fn check_stage(pack: &Pack, kind: StageKind, file: &str) -> Result<CheckedStage, Vec<Problem>> {
-    check_entry(pack, kind, file, None)
+    check_entry(pack, kind, file, None, None)
 }
 
 /// `check_stage` of the entry `at` of the stage's list (`stages::entry`): two `[[post]]`
@@ -674,6 +738,7 @@ fn check_entry(
     kind: StageKind,
     file: &str,
     at: Option<usize>,
+    mut warnings: Option<&mut Vec<Problem>>,
 ) -> Result<CheckedStage, Vec<Problem>> {
     // First without the entry points, so a missing or mistyped stage function
     // is reported as such rather than as a call that doesn't resolve.
@@ -749,6 +814,16 @@ fn check_entry(
     let composed = compose_traced(pack, kind, file, at, Build::default());
     let module = parse(&composed)?;
     let info = validate(&module, &composed, Capabilities::default())?;
+    // One hint per stage, even when the same code is built for several devices.
+    let mut advise = |module: &naga::Module, source: &Composed| {
+        if let Some(out) = warnings.as_deref_mut()
+            && let Some(warning) = budget::warning(module, source)
+        {
+            out.push(warning);
+            warnings = None;
+        }
+    };
+    advise(&module, &composed);
     let mut problems = sampled_data(&module, &info, &composed, &pack.manifest);
     if kind == StageKind::Material {
         let what = "a kept resource: it runs in a vertex shader, which reads none, and casts the \
@@ -795,6 +870,7 @@ fn check_entry(
             }
             let capabilities = Capabilities::default() | Capabilities::RAY_QUERY;
             let info = validate(&module, &composed, capabilities)?;
+            advise(&module, &composed);
             if kind == StageKind::Material {
                 // The scene's bindings, the entity layer's last, and the light sources'.
                 let reached = [
@@ -824,7 +900,7 @@ fn check_entry(
         None => None,
     };
     // Only Horizon's functions differ from what is translated below, so it isn't translated again.
-    let float_atomics = |scene: bool| -> Result<Option<naga::Module>, Vec<Problem>> {
+    let mut float_atomics = |scene: bool| -> Result<Option<naga::Module>, Vec<Problem>> {
         let build = Build {
             scene,
             float_atomics: true,
@@ -839,6 +915,7 @@ fn check_entry(
         };
         let capabilities = Capabilities::default() | Capabilities::SHADER_FLOAT32_ATOMIC | rays;
         validate(&module, &composed, capabilities)?;
+        advise(&module, &composed);
         Ok(Some(module))
     };
     let float_atomics = match float_atomics(false)? {
@@ -1239,20 +1316,24 @@ fn scalar_name(s: naga::Scalar) -> &'static str {
     }
 }
 
-fn signature(module: &naga::Module, kind: StageKind, file: &str) -> Vec<Problem> {
-    let found = module
+fn signature_types(module: &naga::Module, name: &str) -> Option<(Vec<String>, Option<String>)> {
+    let (_, f) = module
         .functions
         .iter()
-        .find(|(_, f)| f.name.as_deref() == Some(kind.function()));
-    let Some((_, f)) = found else {
-        return vec![problem(file, format!("defines no `{}`", kind.signature()))];
-    };
+        .find(|(_, f)| f.name.as_deref() == Some(name))?;
     let args: Vec<String> = f
         .arguments
         .iter()
         .map(|a| type_name(module, a.ty))
         .collect();
     let result = f.result.as_ref().map(|r| type_name(module, r.ty));
+    Some((args, result))
+}
+
+fn signature(module: &naga::Module, kind: StageKind, file: &str) -> Vec<Problem> {
+    let Some((args, result)) = signature_types(module, kind.function()) else {
+        return vec![problem(file, format!("defines no `{}`", kind.signature()))];
+    };
     // A compute stage's function returns nothing: its output is "".
     if args == [kind.input().name] && result.as_deref().unwrap_or_default() == kind.output() {
         return Vec::new();
@@ -1278,19 +1359,9 @@ fn function_signature(
     expected: &str,
     file: &str,
 ) -> Vec<Problem> {
-    let found = module
-        .functions
-        .iter()
-        .find(|(_, f)| f.name.as_deref() == Some(name));
-    let Some((_, f)) = found else {
+    let Some((args, result)) = signature_types(module, name) else {
         return vec![problem(file, format!("defines no `{expected}`"))];
     };
-    let args: Vec<String> = f
-        .arguments
-        .iter()
-        .map(|a| type_name(module, a.ty))
-        .collect();
-    let result = f.result.as_ref().map(|r| type_name(module, r.ty));
     if args == args_expected && result.as_deref() == Some(output) {
         return Vec::new();
     }
@@ -1733,12 +1804,7 @@ pub fn cost(module: &naga::Module) -> (usize, usize) {
         reads += f
             .expressions
             .iter()
-            .filter(|(_, e)| {
-                matches!(
-                    e,
-                    naga::Expression::ImageSample { .. } | naga::Expression::ImageLoad { .. }
-                )
-            })
+            .filter(|(_, e)| budget::is_read(e))
             .count();
     }
     (expressions, reads)

@@ -49,6 +49,7 @@ impl Game<'_> {
             .handle_accumulated_movement(time, active, grabbed, look)
         {
             self.look_turn(xo, yo);
+            self.agent.mouse_look_applied();
         }
     }
     /// A look from any device, in `Entity.turn` units: the tutorial's "look
@@ -59,26 +60,28 @@ impl Game<'_> {
         let zoom = self.zoom_turn_scale();
         self.turn_player(x * zoom, y * zoom);
     }
-    /// `Minecraft.pause`: a single-player game with a pausing screen open.
+    /// `Minecraft.pause`: a single-player game with a pausing screen open, or
+    /// with the reload's `LoadingOverlay` up (`LoadingOverlay.isPauseScreen`).
     pub(super) fn pauses_game(&self) -> bool {
         self.has_singleplayer_server()
             && !self.is_published()
             && !self.has_split_players()
             && self.title.is_none()
-            && top_screen_pauses(
-                // A dialog (and its warning or waiting screen) is the
-                // screen Minecraft set, over whatever was open.
-                self.dialog_open().then(|| self.dialogs.pauses_world()),
-                self.book.as_ref().map(|book| book.pauses_world()),
-                if self.screen == Screen::Mod {
-                    self.native_replaced_screen
-                        .map(|s| s.is_pause_screen())
-                        .unwrap_or(false)
-                } else {
-                    self.screen.is_pause_screen()
-                },
-                self.win_screen_pauses(),
-            )
+            && (self.reload_overlay_shown()
+                || top_screen_pauses(
+                    // A dialog (and its warning or waiting screen) is the
+                    // screen Minecraft set, over whatever was open.
+                    self.dialog_open().then(|| self.dialogs.pauses_world()),
+                    self.book.as_ref().map(|book| book.pauses_world()),
+                    if self.screen == Screen::Mod {
+                        self.native_replaced_screen
+                            .map(|s| s.is_pause_screen())
+                            .unwrap_or(false)
+                    } else {
+                        self.screen.is_pause_screen()
+                    },
+                    self.win_screen_pauses(),
+                ))
     }
     /// A screen open over gameplay while `screen` stays `Playing`: a book or
     /// lectern, a sign, a server dialog, the code of conduct, a link or
@@ -231,7 +234,7 @@ impl Game<'_> {
             self.captured,
             self.keyboard_mouse,
             self.mouse_grab_hook_active,
-        ) && self.window.is_some()
+        ) && (self.window.is_some() || self.options.agent_session.is_some())
         {
             self.mouse_grab_hook_active = true;
             let mut canceled = false;
@@ -251,7 +254,7 @@ impl Game<'_> {
                 self.lan_acting.is_some(),
             )
         {
-            self.clicks.miss_time = 10000;
+            self.hand_input.clicks.miss_time = 10000;
         }
         // The container screen's press state belongs to the screen: a screen
         // that takes the pointer over starts with its own state, as
@@ -275,6 +278,21 @@ impl Game<'_> {
             // MouseHandler.grabMouse: KeyMapping.setAll unless
             // InputQuirks.RESTORE_KEY_STATE_AFTER_MOUSE_GRAB is off (macOS).
             self.restore_held_keys();
+        }
+        // A session owns a logical pointer, including focus, grab hooks and
+        // the return to centre when a menu opens. It has no desktop cursor.
+        if self.options.agent_session.is_some() {
+            let was_grabbed = std::mem::replace(&mut self.captured, capture);
+            if let Some(metrics) = self.pointer_metrics()
+                && let Some(pos) = horizon_client::mouse::mouse_position_after_grab_change(
+                    capture,
+                    was_grabbed,
+                    metrics.screen,
+                )
+            {
+                self.cursor = metrics.project(pos.into());
+            }
+            return;
         }
         let Some(window) = &self.window else { return };
         let size = self.renderer.as_ref().map_or_else(
@@ -625,6 +643,8 @@ impl Game<'_> {
     pub(super) fn apply_cursor_icon(&mut self) {
         use horizon_client::widgets::Cursor;
         let wanted = horizon_client::widgets::take_cursor();
+        #[cfg(target_os = "ios")]
+        self.touch_cursor(wanted);
         // The widgets under the keyboard's hidden pointer aren't under the
         // mouse (`handleCursor` asks only for a hovered widget).
         let effective = if self.settings.allow_cursor_changes && !self.key_focus_driving() {
@@ -636,7 +656,10 @@ impl Game<'_> {
             return;
         }
         self.cursor_icon = effective;
-        if !self.internal_grab() && !self.captured && let Some(window) = self.window.clone() {
+        if !self.internal_grab()
+            && !self.captured
+            && let Some(window) = self.window.clone()
+        {
             self.apply_native_cursor(&window);
         }
     }
@@ -884,7 +907,10 @@ mod tests {
     fn a_captured_pointer_uses_the_transparent_cursor_and_release_uses_the_screen_cursor() {
         use horizon_client::widgets::Cursor;
 
-        assert_eq!(native_cursor(true, Cursor::PointingHand), NativeCursor::Hidden);
+        assert_eq!(
+            native_cursor(true, Cursor::PointingHand),
+            NativeCursor::Hidden
+        );
         assert_eq!(
             native_cursor(false, Cursor::PointingHand),
             NativeCursor::Screen(Cursor::PointingHand)

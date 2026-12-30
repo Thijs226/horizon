@@ -11,6 +11,9 @@ mod dismount_tests;
 #[path = "minecarts/lifetime_tests.rs"]
 mod lifetime_tests;
 #[cfg(test)]
+#[path = "minecarts/passenger_tick_tests.rs"]
+mod passenger_tick_tests;
+#[cfg(test)]
 #[path = "minecarts/push_walk_tests.rs"]
 mod push_walk_tests;
 #[path = "minecarts/save_lending.rs"]
@@ -85,7 +88,7 @@ pub(super) use hit::CartHit;
 pub(in crate::game) use horizon_gameplay::minecarts::*;
 impl Game<'_> {
     /// `getCurrentBlockPosOrRailBelow`.
-    fn rail_block(&self, p: Vec3) -> [i32; 3] {
+    pub(super) fn rail_block(&self, p: Vec3) -> [i32; 3] {
         let (x, y, z) = (p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
         let below = if self.minecart_improvements() {
             (p.y - 0.1 - f64::from(1.0e-5_f32)).floor() as i32
@@ -916,7 +919,7 @@ impl Game<'_> {
             return;
         }
         self.push_from_cart(i, index);
-        if let Some(i) = self.carts.iter().position(|x| x.id == c.id) {
+        if let Some(i) = cart_at(&self.carts, c.id, i) {
             *c = self.carts[i].clone();
         }
         c.loot = loot;
@@ -930,6 +933,9 @@ impl Game<'_> {
         slot: usize,
         index: &mut CartIndex,
     ) -> bool {
+        // A player-driven cart reaches this from the rider's turn and skips the cart batch.
+        #[cfg(feature = "state-digest")]
+        self.trace_dispatch(c, false);
         #[cfg(not(test))]
         let cache_enabled = true;
         #[cfg(test)]
@@ -941,8 +947,6 @@ impl Game<'_> {
         }
 
         c.tick_count += 1;
-        // The tick-end lava pass reads this after the tick clears the flag.
-        c.first_tick_now = c.first_tick;
         c.last_tick = Some(self.ticks);
         c.previous = c.position;
         c.previous_yaw = c.yaw;
@@ -1017,13 +1021,16 @@ impl Game<'_> {
             self.push_from_ticked_cart(c, slot, index);
         }
         // AbstractMinecart.tick: updateFluidInteraction, a stream pushes the cart.
-        c.in_water = c
-            .push_by_fluid(&self.world, &self.res.motion().fluids, &self.loop_context)
-            .0
-            > 0.0;
-        // updateFluidInteraction: being in water resets the fall distance.
-        if c.in_water {
-            c.fall_distance = 0.0;
+        let (water, lava) =
+            c.push_by_fluid(&self.world, &self.res.motion().fluids, &self.loop_context);
+        c.in_water = water > 0.0;
+        c.in_lava = lava > 0.0;
+        c.touched_water = false;
+        // AbstractMinecart.tick uses the refreshed sample for its own hurt
+        // and halving, including on the cart's very first tick.
+        if c.in_lava {
+            c.fall_distance *= 0.5;
+            c.lava_hits += 1;
         }
         // Entity.move: water (WaterFluid.entityInside) and rain put a burning
         // entity out. (Powder snow and a water cauldron do too; not here yet.)
@@ -1301,6 +1308,7 @@ impl Game<'_> {
                         .is_none_or(|c| c.may_meet(r.around(m.position)))
                 }) && !m.removed
                     && m.alive()
+                    && !m.kind.flags.skip_do_push
                     && m.species() != Species::Bat
                     && reach.is_none_or(|r| self.mob_may_meet_cart(r, m, cells, &mut near))
                     && pushable_by(teams.of(Who::Mob(m.id)), None, true)
@@ -1436,12 +1444,14 @@ impl Game<'_> {
             Vec::new()
         } else {
             let (teams, own) = (self.mob_teams(), self.team_with_owner(id, || None));
+            // A type's explicit refusal also wins over the shulker pickup exception.
             // `Entity.startRiding` and `Entity.push` both refuse what carries the cart.
             let carriers = self.vehicle_carriers(id);
             near.iter()
                 .map(|&j| &self.mobs[j as usize])
                 .filter(|m| {
-                    offered_pickup(m.pushable(), m.species(), m.alive())
+                    m.kind.flags.is_pushable != Some(false)
+                        && offered_pickup(m.pushable(), m.species(), m.alive())
                         && !carriers.contains(&m.id)
                         && pushable_by(own, teams.of(Who::Mob(m.id)), true)
                 })
@@ -1475,6 +1485,7 @@ impl Game<'_> {
                     self.break_leash(mob, true, false);
                     self.note_started_riding(id);
                     self.vehicle_picked_up();
+                    self.note_vehicle_picked_up_mob(mob, id);
                 }
                 continue;
             }
@@ -1522,6 +1533,7 @@ impl Game<'_> {
                     !m.removed
                         && m.extra.mount != Some(c.id)
                         && hitbox.intersects(m.bounds())
+                        && m.kind.flags.is_pushable != Some(false)
                         && offered_pickup(m.pushable(), m.species(), m.alive())
                         && pushable_by(own, teams.of(Who::Mob(m.id)), true)
                         && pickup_instead_of_push(m.species(), m.extra.mount.is_some(), false)
@@ -1545,6 +1557,7 @@ impl Game<'_> {
                 self.break_leash(mob, true, false);
                 self.note_started_riding(c.id);
                 self.vehicle_picked_up();
+                self.note_vehicle_picked_up_mob(mob, c.id);
             }
         }
         if !horizontal_collision && !vertical_collision {
@@ -1563,6 +1576,7 @@ impl Game<'_> {
                 .filter(|m| {
                     !m.removed
                         && hitbox.intersects(m.bounds())
+                        && m.kind.flags.is_pushable != Some(false)
                         && pushable_by(own, teams.of(Who::Mob(m.id)), true)
                 })
                 .map(|m| m.id)
@@ -1725,12 +1739,24 @@ impl Game<'_> {
             && self.carts.store_back(index, cart)
     }
 
-    /// Every cart but the ridden one (which ticks with its rider).
+    /// Standalone pass for native callers and fixtures. World ticks use the
+    /// fallible entry point to propagate errors from intervening level events.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "native mods may tick this vehicle type directly")
+    )]
     pub(super) fn tick_carts(&mut self) {
+        self.tick_ordered_carts().unwrap();
+    }
+
+    /// Every cart but the ridden one (which ticks with its rider).
+    pub(super) fn tick_ordered_carts(&mut self) -> horizon_client::Result<()> {
         self.native_cart_sizes();
         self.vehicles_ticking(true);
-        self.tick_carts_now();
+        let result = self.tick_carts_now();
         self.vehicles_ticking(false);
+        horizon_threads::work::clear_work();
+        result
     }
     /// `Entity.rideTick`: a cart that rides something ticks from rest, then its vehicle seats it.
     fn rest_riding_cart(&mut self, i: usize) {
@@ -1738,37 +1764,100 @@ impl Game<'_> {
             self.carts.update(i, |c| c.velocity = Vec3::ZERO);
         }
     }
-    fn tick_carts_now(&mut self) {
+    fn tick_carts_now(&mut self) -> horizon_client::Result<()> {
         self.push_carts();
         // ServerLevel.tick: only entities in entity-ticking chunks tick.
         let ticking = self.entity_ticking_area();
         let mut round = self.native_tick_round();
         // A server player's minecart moves with its rider (lan_vehicles.rs).
         // Only the loop over the carts asks who rides one: with no cart, nobody.
-        let ridden = if self.carts.is_empty() {
+        let mut ridden = if self.carts.is_empty() {
             Vec::new()
         } else {
             self.guest_vehicles()
         };
         // By id: an exploding cart can destroy or prime others mid-loop.
         let ids: Vec<u32> = self.carts.iter().map(|c| c.id).collect();
+        let mut deferred_ids = Vec::new();
         let mut index = CartIndex {
             pass: true,
             ..Default::default()
         };
         let mut hint = 0;
         for &id in &ids {
-            let Some(i) = cart_at(&self.carts, id, hint) else {
+            let Some(mut i) = cart_at(&self.carts, id, hint) else {
                 continue;
             };
-            hint = i + 1;
+            let join = self.carts[i].join;
             let p = self.carts[i].position;
             let (bx, bz) = (
                 horizon_core::jmath::floor_i32(p.x),
                 horizon_core::jmath::floor_i32(p.z),
             );
+            if Some(id) != self.riding
+                && !ridden.contains(&id)
+                && !self.vehicle_rides(id)
+                && ticking(bx, bz)
+                && self.blocked_by_later(super::ordered_tick::Batch::Tridents, join)
+                && self.ordered_pending_before(join)
+                && self.seated_passengers(id).is_empty()
+                && self.ordered_live_passengers(id).is_empty()
+                && !self
+                    .creatures
+                    .projectiles
+                    .min_join()
+                    .is_some_and(|other| other < join)
+                && self.ordered.general_min() >= join
+                && self.ordered.late_stand_cut() >= join
+            {
+                self.defer_cart(join, id);
+                deferred_ids.push(id);
+                continue;
+            }
+            if self.advance_items_before_vehicle(super::ordered_tick::Batch::Tridents, id, join)? {
+                index.forget_carts();
+                ridden = self.guest_vehicles();
+                let Some(slot) = cart_at(&self.carts, id, i) else {
+                    continue;
+                };
+                i = slot;
+            }
+            hint = i + 1;
+            let p = self.carts[i].position;
+            let (mut bx, mut bz) = (
+                horizon_core::jmath::floor_i32(p.x),
+                horizon_core::jmath::floor_i32(p.z),
+            );
             if Some(id) == self.riding || ridden.contains(&id) || !ticking(bx, bz) {
                 continue;
+            }
+            if self.carts[i].kind == CartKind::Rideable
+                && !self.cart_is_vehicle(id)
+                && self.pre_tick_mobs_before_vehicle(
+                    id,
+                    self.carts[i].join,
+                    self.carts[i]
+                        .bounds()
+                        .expand_towards(self.carts[i].velocity)
+                        .inflate(Vec3::new(3.0, 2.0, 3.0)),
+                    super::creatures::PickupVehicle::Cart,
+                )?
+            {
+                index.forget_carts();
+                ridden = self.guest_vehicles();
+                let Some(slot) = cart_at(&self.carts, id, i) else {
+                    continue;
+                };
+                i = slot;
+                hint = i + 1;
+                let p = self.carts[i].position;
+                (bx, bz) = (
+                    horizon_core::jmath::floor_i32(p.x),
+                    horizon_core::jmath::floor_i32(p.z),
+                );
+                if Some(id) == self.riding || ridden.contains(&id) || !ticking(bx, bz) {
+                    continue;
+                }
             }
             // Before the mods hear of the tick: a velocity they set in it counts.
             self.rest_riding_cart(i);
@@ -1797,8 +1886,22 @@ impl Game<'_> {
         }
         horizon_threads::work::clear_work();
         // On the server for every cart, the ridden ones too.
+        let regular: Vec<u32> = ids
+            .into_iter()
+            .filter(|id| !deferred_ids.contains(id))
+            .collect();
+        self.cart_after_ticks(&regular, &round, &ticking);
+        Ok(())
+    }
+
+    fn cart_after_ticks(
+        &mut self,
+        ids: &[u32],
+        round: &super::native_ticks::TickRound,
+        ticking: &impl Fn(i32, i32) -> bool,
+    ) {
         let mut hint = 0;
-        for id in ids {
+        for &id in ids {
             if round.canceled(id) {
                 continue;
             }
@@ -1814,49 +1917,139 @@ impl Game<'_> {
                     horizon_threads::work::set_entity(horizon_threads::work::entity_id(
                         self.carts[i].kind.id(),
                     ));
-                    // `Entity.isInLava` is false while `firstTick` stands.
-                    // The tick recorded whether it was the cart's first
-                    // (`first_tick_now`), on the server and rider paths
-                    // alike, before clearing the flag itself.
-                    let first_tick = self.carts[i].first_tick_now;
                     self.cart_fire_tick(id, i);
                     self.cart_cactus_tick(id, i);
                     self.cart_rider_falls(id, i);
-                    self.cart_lava_tick(id, i, first_tick);
+                    self.cart_lava_tick(id, i);
                 }
             }
         }
-        horizon_threads::work::clear_work();
     }
-    /// `lavaHurt` twice a tick in lava: from `LavaFluid.entityInside` in the
-    /// behaviour's `applyEffectsFromBlocks`, then from `AbstractMinecart.tick`'s
-    /// own `isInLava`. The second breaks the cart, or primes a TNT minecart
-    /// (`MinecartTNT.destroy` for a fire source). A cart has no `baseTick`,
-    /// so the fire `lavaIgnite` lights never burns it. On the cart's first
-    /// tick `isInLava` is false (`Entity.firstTick`): no second hurt, and no
-    /// halving of the fall distance the tick's branch does after its hurt.
-    fn cart_lava_tick(&mut self, id: u32, slot: usize, first_tick: bool) {
+
+    /// Tick the unridden carts that joined after an earlier entity of a later
+    /// batch: that entity has now ticked, and the ordered entities before the
+    /// cart's turn tick ahead of it, in join order.
+    pub(super) fn tick_deferred_carts(&mut self) -> horizon_client::Result<()> {
+        if self.ordered.deferred_carts.is_empty() {
+            return Ok(());
+        }
+        let mut deferred = std::mem::take(&mut self.ordered.deferred_carts);
+        deferred.sort_unstable();
+        self.native_cart_sizes();
+        self.vehicles_ticking(true);
+        let result = self.tick_deferred_carts_now(&deferred);
+        self.vehicles_ticking(false);
+        horizon_threads::work::clear_work();
+        result
+    }
+
+    fn tick_deferred_carts_now(
+        &mut self,
+        deferred: &[(horizon_client::join_seq::JoinSeq, u32)],
+    ) -> horizon_client::Result<()> {
+        let ticking = self.entity_ticking_area();
+        let mut round = self.native_tick_round();
+        let mut index = CartIndex {
+            pass: true,
+            ..Default::default()
+        };
+        for &(join, id) in deferred {
+            let Some(i) = self.carts.locate(join) else {
+                continue;
+            };
+            if self.carts[i].id != id {
+                continue;
+            }
+            let p = self.carts[i].position;
+            let (bx, bz) = (
+                horizon_core::jmath::floor_i32(p.x),
+                horizon_core::jmath::floor_i32(p.z),
+            );
+            if !ticking(bx, bz) {
+                continue;
+            }
+            let cut = join.min(self.ordered.general_min());
+            if cut != horizon_client::join_seq::JoinSeq::MAX {
+                self.run_ordered_ticks(cut, false)?;
+                index.forget_carts();
+            }
+            let Some(i) = self.carts.locate(join) else {
+                continue;
+            };
+            if self.carts[i].id != id {
+                continue;
+            }
+            let p = self.carts[i].position;
+            let (bx, bz) = (
+                horizon_core::jmath::floor_i32(p.x),
+                horizon_core::jmath::floor_i32(p.z),
+            );
+            if !ticking(bx, bz) {
+                continue;
+            }
+            self.rest_riding_cart(i);
+            let kind = self.carts[i].kind.id();
+            horizon_threads::work::set_chunk(bx >> 4, bz >> 4);
+            horizon_threads::work::set_entity(horizon_threads::work::entity_id(kind));
+            if !self.native_tick_pre_one(&mut round, id, kind) {
+                continue;
+            }
+            let Some(i) = self.cart_in_world(id, i, &round, kind) else {
+                continue;
+            };
+            let before: Vec<u32> = self
+                .mobs
+                .iter()
+                .filter(|m| m.extra.mount == Some(id) && !m.removed)
+                .map(|m| m.id)
+                .collect();
+            let (due, section_step) =
+                self.with_entity_held_out(id, |game| section_steps::tick(game, id, i, &mut index));
+            section_steps::tell(self, id, section_step);
+            let newly: Vec<usize> = self
+                .mobs
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| !m.removed && m.extra.mount == Some(id) && !before.contains(&m.id))
+                .map(|(i, _)| i)
+                .collect();
+            if !newly.is_empty() {
+                let mut riding = super::passengers::Riders::default();
+                riding.insert(id, newly);
+                self.seat_cart_mobs(&riding);
+            }
+            if due {
+                self.perform_cart_command(id);
+                index.forget_carts();
+            }
+            self.native_tick_post_one(&round, id, kind);
+        }
+        horizon_threads::work::clear_work();
+        let ids: Vec<u32> = deferred.iter().map(|&(_, id)| id).collect();
+        self.cart_after_ticks(&ids, &round, &ticking);
+        Ok(())
+    }
+    /// `LavaFluid.entityInside` and cauldrons can each queue a hurt per
+    /// block per pass. The cart's own tick adds another when immersed.
+    /// Apply them once the cart is stored, stopping when a hurt breaks it.
+    fn cart_lava_tick(&mut self, id: u32, slot: usize) {
         let Some(i) = cart_at(&self.carts, id, slot) else {
             return;
         };
-        // Cauldrons queue a hurt per block and pass, even on the first
-        // tick. Only actual fluid gets the extra isInLava hurt and fall reset.
-        let hits = self.carts[i].lava_cauldron_hits;
-        if hits != 0 {
-            self.carts.update(i, |c| c.lava_cauldron_hits = 0);
-            self.ignite_cart(id, i, 300);
-            let c = &self.carts[i];
-            if c.in_water || self.in_rain(c.position, c.position.y + HEIGHT) {
-                self.clear_cart_fire(id);
-            }
+        let hits = self.carts[i].lava_hits;
+        if hits == 0 {
+            return;
         }
-        for pass in 0..hits + if first_tick { 1 } else { 2 } {
+        self.carts.update(i, |c| c.lava_hits = 0);
+        self.ignite_cart(id, i, 300);
+        let c = &self.carts[i];
+        if !c.in_lava && (c.in_water || self.in_rain(c.position, c.position.y + HEIGHT)) {
+            self.clear_cart_fire(id);
+        }
+        for _ in 0..hits {
             let Some(i) = cart_at(&self.carts, id, slot) else {
                 return;
             };
-            if pass >= hits && !self.in_lava(self.carts[i].bounds()) {
-                return;
-            }
             let p = self.carts[i].position;
             let kind = self.carts[i].kind.id();
             let source = horizon_client::health::HurtSource {
@@ -1874,12 +2067,6 @@ impl Game<'_> {
                 self.lava_hurt_sound([p.x, p.y, p.z]);
             }
         }
-        if !first_tick
-            && let Some(i) = cart_at(&self.carts, id, slot)
-            && self.in_lava(self.carts[i].bounds())
-        {
-            self.carts.update(i, |c| c.fall_distance *= 0.5);
-        }
     }
     /// `ClientPacketListener.postAddEntitySoundInstance` for the carts that
     /// joined the level since the last tick, and `LocalPlayer.startRiding`'s
@@ -1896,8 +2083,11 @@ impl Game<'_> {
                 speed: (c.velocity.x * c.velocity.x + c.velocity.z * c.velocity.z).sqrt(),
             })
             .collect();
-        self.cart_sounds
-            .retain(|id| carts.iter().any(|c| c.id == *id));
+        self.cart_sounds.retain(super::mob_sounds::sound_id_present(
+            &carts,
+            |c| c.id,
+            self.cart_sounds.len(),
+        ));
         for cart in &carts {
             if !self.cart_sounds.contains(&cart.id) {
                 let instance = SoundInstance::minecart(cart, random_source::create());
@@ -2066,6 +2256,14 @@ impl Game<'_> {
         });
         (Vec3::new(c.position.x, top, c.position.z), fit)
     }
+    /// A newly placed, dispensed or summoned cart carries its constructor
+    /// UUID before its first configuration, tracking pass or save.
+    pub(super) fn new_minecart(&mut self, kind: CartKind, at: Vec3) -> Minecart {
+        let (cart, uuid) = Minecart::new_with_uuid(self.take_entity_id(), kind, at);
+        self.persist.uuids.insert(cart.id, uuid);
+        cart
+    }
+
     /// The cart type `AbstractMinecart.createMinecart` makes from a minecart item: the one
     /// its entity data names (`TypedEntityData.getType`), None for no type or one that is
     /// no `AbstractMinecart`.
@@ -2090,13 +2288,12 @@ impl Game<'_> {
             f64::from(hit.pos[1]) + 0.0625 + offset,
             f64::from(hit.pos[2]) + 0.5,
         );
-        self.next_entity += 1;
-        let cart = Minecart::new(self.next_entity, kind, at);
+        let cart = self.new_minecart(kind, at);
+        let id = cart.id;
         self.world
             .modified
             .insert((hit.pos[0] >> 4, hit.pos[2] >> 4));
         self.carts.push(cart);
-        let id = self.next_entity;
         self.apply_item_stack_config(super::commands::Target::Cart(id), kind.id(), stack, true);
         if self.serving.is_some() || self.options.dedicated.is_some() {
             let cart = self.carts.last().unwrap();
@@ -2175,10 +2372,12 @@ impl Game<'_> {
             _ => Some(self.carts.update(i, |c| edit(&mut c.items))),
         }
     }
-    fn unpack_cart_loot(&mut self, i: usize) {
+    /// Pass the admitted opener and cart identity to the shared loot roll.
+    pub(super) fn unpack_cart_loot(&mut self, i: usize) {
+        let player = self.breaking_player();
         self.unpack_loot(
             super::container_loot::LootTarget::Cart(self.carts[i].id),
-            self.native_acting_player(),
+            player,
         );
     }
     /// `interact`: ride, open or fuel the cart under the crosshair, or the one
@@ -2252,35 +2451,10 @@ impl Game<'_> {
         self.swing_arm();
         true
     }
-    /// `AbstractMinecartContainer.interact`: the menu opens over the cart's
-    /// own slots, kept under a placeholder key until it closes
-    /// (`store_cart_items`/`close_cart_container`).
+    /// `AbstractMinecartContainer.interact`: ask before `createMenu` can
+    /// unpack the loot table or share the cart's slots with another viewer.
     pub(super) fn open_cart_container(&mut self, i: usize) {
-        self.unpack_cart_loot(i);
-        let c = self.carts[i].clone();
-        let key = (i32::MAX - 15, CART_KEY_Y, c.id as i32);
-        // `startOpen` shares one container, it does not reset it: a stand-in
-        // another player's menu is still editing over stays as it is.
-        if !self.world.block_entities.contains_key(&key) {
-            self.world
-                .block_entities
-                .insert(key, BlockEntity::Chest(c.items.clone()));
-        }
-        self.container = Some(key);
-        self.set_screen(super::Screen::Inventory);
-        self.capture(false);
-        self.right = false;
-        if c.kind == CartKind::Chest {
-            // `MinecartChest.interact` (which overrides
-            // `AbstractMinecartContainer.interact`): a successful open fires
-            // CONTAINER_OPEN with the player and angers the piglins that see
-            // it. `MinecartHopper` does not override it, so a hopper minecart
-            // fires neither. Vanilla plays no open sound for a chest minecart.
-            let at = [c.position.x, c.position.y, c.position.z];
-            let ctx = self.player_context(None);
-            self.post_game_event("minecraft:container_open", at, ctx);
-            self.anger_piglins(true);
-        }
+        self.open_vehicle_container(self.carts[i].id);
     }
     /// Closing the cart's container open under `key` copies the items back.
     pub(super) fn close_cart_container(&mut self, key: (i32, i32, i32)) {
@@ -2431,9 +2605,9 @@ impl Game<'_> {
         light: u32,
         diffuse: bool,
         out: &mut Vec<Vertex>,
-    ) {
+    ) -> bool {
         let tint = |index: i32| self.default_block_tint(state, index);
-        self.tinted_block_model_vertices(state, seed, m, |_| light, diffuse, tint, out);
+        self.tinted_block_model_vertices(state, seed, m, |_| light, diffuse, tint, out)
     }
     /// `block_model_vertices` with each face multiplied by `tint` of its
     /// tint index (RGB, `None` for untinted faces) and lit by `light` of
@@ -2443,30 +2617,33 @@ impl Game<'_> {
         state: BlockStateId,
         seed: i64,
         m: glam::Mat4,
-        light: impl Fn(&horizon_assets::bake::ModelQuad) -> u32,
+        light: impl Fn(&horizon_client::models::catalog::BakedQuad) -> u32,
         diffuse: bool,
         tint: impl Fn(i32) -> Option<u32>,
         out: &mut Vec<Vertex>,
-    ) {
+    ) -> bool {
         let Ok(models) = self.pack.render.model_catalog.collect_seeded(state, seed) else {
-            return;
+            return false;
         };
         let models = models.into_iter().map(|(_, model)| model);
-        self.baked_model_vertices(models, m, light, diffuse, tint, out);
+        self.baked_model_vertices(models, m, light, diffuse, tint, out)
     }
     /// `tinted_block_model_vertices` for baked models given as they are (a
-    /// state's, or a standalone model).
+    /// state's, or a standalone model). Returns whether a face of theirs is translucent
+    /// (`BlockStateModel.hasMaterialFlag`), which vanilla draws the whole model by.
     pub(super) fn baked_model_vertices<'m>(
         &self,
         models: impl IntoIterator<Item = &'m horizon_client::models::catalog::BakedModel>,
         m: glam::Mat4,
-        light: impl Fn(&horizon_assets::bake::ModelQuad) -> u32,
+        light: impl Fn(&horizon_client::models::catalog::BakedQuad) -> u32,
         diffuse: bool,
         tint: impl Fn(i32) -> Option<u32>,
         out: &mut Vec<Vertex>,
-    ) {
+    ) -> bool {
+        let (light, translucent) = (&light, &std::cell::Cell::new(false));
         let faces = models.into_iter().flat_map(|model| {
-            model.faces.iter().filter_map(|face| {
+            model.faces.iter().filter_map(move |face| {
+                translucent.set(translucent.get() | face.translucent);
                 let sprite = self
                     .pack
                     .layer_names
@@ -2479,6 +2656,7 @@ impl Game<'_> {
             })
         });
         emit_model_faces(faces, m, diffuse, tint, out);
+        translucent.get()
     }
 
     /// The block the cart shows: `None` for air (`AbstractMinecartRenderer`
@@ -2753,6 +2931,7 @@ impl Game<'_> {
             ),
             font: Some(&self.gui.atlas.font),
             dynamic_visible: None,
+            submission: None,
             simple_from: 0,
         };
         self.res
@@ -2792,8 +2971,8 @@ pub(super) struct PreparedModelFace {
 }
 
 impl PreparedModelFace {
-    pub(super) fn new(
-        quad: &horizon_assets::bake::ModelQuad,
+    pub(super) fn new<M>(
+        quad: &horizon_assets::bake::ModelQuad<M>,
         sprite: horizon_client::hud::Rect,
     ) -> Self {
         Self {
@@ -2953,7 +3132,7 @@ mod tnt_impact_tests {
                 (0, 0),
                 std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
             );
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let stone = registry.default_state("minecraft:stone").unwrap();
             let rail = registry.default_state("minecraft:rail").unwrap();
             let mut east_west = registry.state(rail).unwrap().clone();
@@ -2992,7 +3171,7 @@ mod tnt_impact_tests {
     fn a_powered_rail_pushes_a_resting_cart_away_from_soul_sand() {
         let mut resources = None;
         let mut game = crate::game::game_tests::tests::server_game(&mut resources);
-        let registry = game.pack.assets.registry;
+        let registry = &game.pack.assets.registry;
         let rail = registry.default_state("minecraft:powered_rail").unwrap();
         let mut state = registry.state(rail).unwrap().clone();
         state.properties.insert("shape".into(), "east_west".into());
@@ -3065,7 +3244,7 @@ mod tnt_impact_tests {
         // it on the slope; the tick's applyEffectsFromBlocks still sweeps the step.
         let mut resources = None;
         let mut game = crate::game::game_tests::tests::server_game(&mut resources);
-        let registry = game.pack.assets.registry;
+        let registry = &game.pack.assets.registry.clone();
         let stone = registry.default_state("minecraft:stone").unwrap();
         let plate = registry
             .default_state("minecraft:oak_pressure_plate")
@@ -3110,7 +3289,7 @@ mod tnt_impact_tests {
     fn a_cart_resting_against_a_fence_keeps_toggling_the_plate_above_it() {
         let mut resources = None;
         let mut game = crate::game::game_tests::tests::server_game(&mut resources);
-        let registry = game.pack.assets.registry;
+        let registry = &game.pack.assets.registry.clone();
         let stone = registry.default_state("minecraft:stone").unwrap();
         let fence = registry.default_state("minecraft:oak_fence").unwrap();
         let plate = registry
@@ -3170,7 +3349,7 @@ mod tnt_impact_tests {
         let mut last = false;
         for _ in 0..200 {
             game.world.game_time += 1;
-            game.tick_carts_now();
+            game.tick_carts_now().unwrap();
             game.tick_blocks().unwrap();
             let on = registry
                 .state(game.world.block(0, 65, 8))

@@ -529,6 +529,8 @@ struct ConnectionInfo {
 #[derive(Default)]
 struct Tab {
     listed: crate::fast_hash::FxHashSet<u128>,
+    /// Existing entries with a viewer-only name. Only the viewer's client keeps the text.
+    private_names: crate::fast_hash::FxHashSet<u128>,
     /// What the packets out for a mod's ruling ([`PlayerSender::take_staged`]) would change.
     ruling: Vec<TabChange>,
 }
@@ -626,6 +628,11 @@ impl PlayerSender {
     /// translates for it or the proxy in front does.
     pub fn client_release(&self) -> Option<horizon_protocol::adapter::ServerVersion> {
         self.older_client.or(self.info.behind_proxy)
+    }
+
+    /// The protocol number of the release the player's client is on ([`Self::client_release`]).
+    pub fn client_protocol(&self) -> i32 {
+        self.client_release().unwrap_or_default().protocol()
     }
 
     /// Optional client-reported Horizon build from configuration, for diagnostics only.
@@ -890,6 +897,34 @@ impl PlayerSender {
     pub fn has_tab_entry(&self, uuid: u128) -> bool {
         self.tab().listed.contains(&uuid)
     }
+    /// A private name belongs to this entry only. Refuse an add still up for a ruling or
+    /// an entry about to be removed. Look for just this UUID without cloning the whole list.
+    pub(crate) fn set_private_name(&self, uuid: u128, private: bool) -> bool {
+        let held = self.held();
+        let mut tab = self.tab();
+        if !tab.listed.contains(&uuid) {
+            return false;
+        }
+        let mut removed = false;
+        let mut check = |change| {
+            removed |= matches!(change, TabChange::Clear)
+                || matches!(change, TabChange::Remove(id) if id == uuid);
+        };
+        tab.ruling.iter().copied().for_each(&mut check);
+        tab_changes(&held, check);
+        if removed {
+            return false;
+        }
+        if private {
+            tab.private_names.insert(uuid);
+        } else {
+            tab.private_names.remove(&uuid);
+        }
+        true
+    }
+    pub(crate) fn has_private_name(&self, uuid: u128) -> bool {
+        self.tab().private_names.contains(&uuid)
+    }
     fn tab(&self) -> std::sync::MutexGuard<'_, Tab> {
         self.info.tab.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -930,6 +965,15 @@ impl PlayerSender {
         let mut tab = None;
         tab_changes(bodies, |change| {
             let tab = tab.get_or_insert_with(|| self.tab());
+            // The override belongs to a single entry on this connection. A removal a
+            // mod cancelled never reaches this point and keeps the name in force.
+            match change {
+                TabChange::Remove(uuid) => {
+                    tab.private_names.remove(&uuid);
+                }
+                TabChange::Clear => tab.private_names.clear(),
+                TabChange::Add(_) => {}
+            }
             if change.apply(&mut tab.listed) {
                 self.info.tab_version.fetch_add(1, Ordering::Release);
             }
@@ -1333,20 +1377,20 @@ impl PlayerSender {
 /// What `bodies` do to the client's tab list, in order.
 fn tab_changes(bodies: &[Body], mut each: impl FnMut(TabChange)) {
     use horizon_protocol::ids::play::clientbound as pid;
-    for packet in bodies.iter().flat_map(Body::packets) {
+    let mut see = |packet: &[u8]| {
         let mut reader = horizon_protocol::buf::Reader::new(packet);
         let Ok(id) = reader.varint() else {
-            continue;
+            return;
         };
         let payload = &packet[reader.position()..];
         if id == pid::START_CONFIGURATION {
             each(TabChange::Clear);
-            continue;
+            return;
         }
         // Only an update that adds matters: its first action bit.
         let adds = id == pid::PLAYER_INFO_UPDATE && payload.first().is_some_and(|a| a & 1 != 0);
         if !adds && id != pid::PLAYER_INFO_REMOVE {
-            continue;
+            return;
         }
         match play::Clientbound::decode(id, payload) {
             Ok(play::Clientbound::PlayerInfoUpdate(p)) => {
@@ -1356,6 +1400,13 @@ fn tab_changes(bodies: &[Body], mut each: impl FnMut(TabChange)) {
                 p.uuids.into_iter().for_each(|u| each(TabChange::Remove(u)));
             }
             _ => {}
+        }
+    };
+    // Borrow each packet where it lies, including those in a shared run.
+    for body in bodies {
+        match body {
+            Body::Run(run) => run.packets().for_each(&mut see),
+            one => see(one),
         }
     }
 }
@@ -4895,13 +4946,14 @@ mod tests {
     /// by itself runs out of the steps' allowance, however often it sends.
     #[test]
     fn a_trickle_of_packets_does_not_stretch_the_configuration_steps() {
+        const INTERVAL: Duration = Duration::from_millis(20);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         std::thread::spawn(move || {
             let mut client = Connection::from_stream(TcpStream::connect(address).unwrap()).unwrap();
             let pong = cfg::Serverbound::Pong(cfg::Ping { id: 1 }).encode();
             while client.send(&pong).is_ok() {
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(INTERVAL);
             }
         });
         let (stream, _) = listener.accept().unwrap();
@@ -4909,21 +4961,33 @@ mod tests {
         server.reader.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
         let (events, _receiver) = super::super::event_channel_with_capacity(1 << 20);
         let mut io = ConfigIo::new(&mut server, Transport::empty(), events).unwrap();
-        let mut left = Duration::from_millis(300);
+        let allowance = Duration::from_millis(300);
+        let mut left = allowance;
         let start = Instant::now();
         let mut read = 0;
         let ended = loop {
-            match recv_within(&mut io, &mut left) {
-                Ok(_) => read += 1,
-                Err(ended) => break ended,
-            }
+            let before = left;
+            let packet = recv_within(&mut io, &mut left);
             assert!(start.elapsed() < Duration::from_secs(5), "never ran out");
+            match packet {
+                Ok(_) => {
+                    read += 1;
+                    assert!(left <= before, "a packet renewed the allowance");
+                }
+                Err(ended) => {
+                    assert!(before < allowance, "successful reads spent no time");
+                    break ended;
+                }
+            }
         };
         assert!(read > 1, "the packets were read: {read}");
-        assert!(left.is_zero());
         assert_eq!(ended, horizon_protocol::Error::timed_out().to_string());
-        // A used-up allowance ends at once, as a read timeout too.
-        let again = recv_within(&mut io, &mut left).unwrap_err();
+        // The socket timer and the measured waits need not agree to the
+        // nanosecond. There shouldn't be another packet's wait left, though.
+        assert!(left < INTERVAL, "timed out with {left:?} still available");
+        // Check the zero case directly while packets keep coming.
+        let mut exhausted = Duration::ZERO;
+        let again = recv_within(&mut io, &mut exhausted).unwrap_err();
         assert_eq!(again, horizon_protocol::Error::timed_out().to_string());
     }
 
@@ -6758,6 +6822,21 @@ mod outgoing_budget_tests {
             s.body_for_client(State::Configuration, config.clone()),
             Some(config)
         );
+    }
+    /// The client's own number, whether this connection translates for it or the proxy in front does.
+    #[test]
+    fn a_client_keeps_its_own_protocol_number() {
+        use horizon_protocol::adapter::ServerVersion;
+        let mut s = sender(Framing::Memory);
+        assert_eq!(s.client_protocol(), 779, "26.4.1, the pinned release");
+        s.older_client = Some(ServerVersion::V1_21_4);
+        assert_eq!(s.client_protocol(), 769);
+        s.older_client = None;
+        s.info = Arc::new(ConnectionInfo {
+            behind_proxy: Some(ServerVersion::V1_21_1),
+            ..Default::default()
+        });
+        assert_eq!(s.client_protocol(), 767);
     }
     /// A mod's payload published while a watched packet waits for its ruling goes out behind the
     /// packets sent before it and ahead of the ones sent after it, never between them and the ruling.

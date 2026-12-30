@@ -79,9 +79,9 @@ fn a_click_with_an_item_on_cooldown_goes_on_to_the_off_hand() {
                 game.mobs.push(cow);
             }
             for cooling in [true, false] {
-                game.tick_mob = None;
+                game.crosshair.mob = crate::game::client_targeting::Pick::Live;
                 game.forced_hit = None;
-                game.tick_hit.set(None);
+                game.crosshair.invalidate_block();
                 game.inventory[game.selected] = Some(ItemStack::new("minecraft:wheat", 2));
                 game.offhand = None;
                 cool(game, cooling);
@@ -95,6 +95,50 @@ fn a_click_with_an_item_on_cooldown_goes_on_to_the_off_hand() {
                     clicks(&sent(&mut reader)),
                     expected,
                     "boat={boat} cooling={cooling}"
+                );
+            }
+        }
+    });
+}
+
+/// `Minecraft.startUseItem` on a sheep: a CONSUME of the main hand
+/// (`Sheep.mobInteract`) ends the click, so the off hand gets no turn (#29790).
+#[test]
+#[ignore = "daily"]
+fn a_click_that_the_sheep_takes_gives_the_off_hand_no_turn() {
+    with_client_game(|game| {
+        let (mut reader, _server) = scene(game);
+        let kind = game.res.mob_types().get("minecraft:sheep").unwrap().clone();
+        // (main hand, off hand, shorn, the click ends at the main hand)
+        for (main, off, sheared, ends) in [
+            ("red_dye", "blue_dye", false, true),
+            ("red_dye", "wheat", false, true),
+            ("shears", "wheat", true, true),
+            ("red_dye", "wheat", true, false),
+            ("stick", "wheat", false, false),
+            ("stick", "blue_dye", false, false),
+        ] {
+            let mut sheep = Mob::new(42, kind.clone(), Vec3::new(0.5, 64.5, 2.5), 0.0);
+            sheep.extra.color = 14;
+            sheep.extra.sheared = sheared;
+            game.mobs.clear();
+            game.mobs.push(sheep);
+            game.crosshair.mob = crate::game::client_targeting::Pick::Live;
+            game.forced_hit = None;
+            game.crosshair.invalidate_block();
+            game.inventory[game.selected] = Some(ItemStack::new(&format!("minecraft:{main}"), 1));
+            game.offhand = Some(ItemStack::new(&format!("minecraft:{off}"), 1));
+            let swings = game.swings_started;
+            game.remote_use(mod_api::InteractionAttempt::Press);
+            let packets = sent(&mut reader);
+            let clicks = clicks(&packets);
+            if ends {
+                assert_eq!(clicks, [("Interact", 0, Some(42))], "{main} + {off}");
+                assert_eq!(game.swings_started, swings, "{main} + {off}");
+            } else {
+                assert!(
+                    clicks.contains(&("Interact", 1, Some(42))),
+                    "{main} + {off}: {clicks:?}"
                 );
             }
         }

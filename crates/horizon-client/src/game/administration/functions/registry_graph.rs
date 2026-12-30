@@ -3,6 +3,8 @@
 //! This follows the holder positions in the 26.3 codecs, rather than treating arbitrary strings
 //! in JSON as references. Binding precedes cycle validation (`RegistryDataLoader` and
 //! `ReloadableServerRegistries`); tags obey pack order, `replace`, and optional entries.
+#[path = "registry_graph/cycles.rs"]
+mod cycles;
 #[path = "registry_graph/fields.rs"]
 mod fields;
 
@@ -171,8 +173,6 @@ struct Graph {
     under: BTreeMap<Key, Vec<Replaced>>,
     /// The pack of each definition above that is not the built-in one's.
     from: BTreeMap<Key, String>,
-    /// Lines to warn of, once each, when the load is over.
-    warnings: BTreeSet<String>,
 }
 
 struct Replaced {
@@ -353,27 +353,73 @@ fn tag_entries(value: &Value) -> Option<Vec<(String, bool)>> {
         .collect()
 }
 
-/// The lines to log for a load's `warnings`: at most twenty of them, then how many more.
-pub(super) fn warning_lines(warnings: &BTreeSet<String>) -> Vec<String> {
-    const NAMED: usize = 20;
-    let mut lines: Vec<String> = warnings.iter().take(NAMED).cloned().collect();
-    if warnings.len() > NAMED {
-        lines.push(format!("Horizon: and {} more", warnings.len() - NAMED));
+/// One file of the registries in a pack: its key and path, whether it could be read, and what it
+/// holds.
+type RegistryFile = (Key, String, bool, Result<Value, String>);
+
+/// `pack`'s files of the registries, parsed on the helpers (there are thousands), in the
+/// listing's order.
+fn read_files(pack: &DataPack) -> Vec<RegistryFile> {
+    let mut files = Vec::new();
+    for registry in Registry::ALL {
+        let elements = registry.directory().to_owned();
+        let tags = format!("tags/{elements}");
+        for (directory, tag) in [(elements, false), (tags, true)] {
+            for path in pack.list_folder(&directory) {
+                if let Some(id) = file_id(&path, &directory) {
+                    files.push((Key { registry, id, tag }, path));
+                }
+            }
+        }
     }
-    lines
+    let lanes = horizon_client::parallel::helper_lanes().min(8);
+    horizon_client::parallel::par_map_on(&files, 64, lanes, |part, out| {
+        out.extend(part.iter().map(|(key, path)| {
+            let (read, result) = match pack.source().read(path) {
+                Ok(bytes) => (
+                    true,
+                    serde_json::from_slice::<Value>(&bytes).map_err(|error| error.to_string()),
+                ),
+                Err(error) => (false, Err(error.to_string())),
+            };
+            (key.clone(), path.clone(), read, result)
+        }));
+    })
+}
+
+/// The built-in pack's files of the registries, read while the world is prepared.
+pub(in crate::game) struct PreparedFiles {
+    source: ResourceSource,
+    files: Vec<RegistryFile>,
+}
+
+impl PreparedFiles {
+    pub(in crate::game) fn read(source: &ResourceSource) -> Self {
+        let files = read_files(&DataPack::from_source("vanilla".into(), source.clone()));
+        Self {
+            source: source.clone(),
+            files,
+        }
+    }
+
+    /// Whether these are what reading `pack` now gives.
+    fn of(&self, pack: &DataPack) -> bool {
+        self.source.same_generation(pack.source())
+    }
 }
 
 /// `RegistryDataLoader.load`: read the selected resources and bind their holders before validation.
 /// Includes the same built-in registries as the candidate function library.
 /// A content mod's invalid file is left out and logged instead of refusing the load, and so are its
-/// slot sources in `refused`, which gives why each is invalid.
+/// slot sources in `refused`, which gives why each is invalid. `prepared` stands for reading the
+/// pack it was read from.
 pub(super) fn check(
     packs: &[&DataPack],
+    mut prepared: Option<PreparedFiles>,
     registries: Registries,
     conditions: &LoadConditions,
     mod_data: &ModData<'_>,
     refused: &BTreeMap<String, String>,
-    warnings: &mut BTreeSet<String>,
 ) -> Result<(BoundTags, SkippedFiles), Error> {
     let mut graph = Graph {
         fields: fields::Fields::new(registries),
@@ -398,31 +444,14 @@ pub(super) fn check(
             graph.mods.retain(|key, _| visible(key));
             graph.tag_mods.retain(|key, _| tag_visible(key));
         }
-        let mut files = Vec::new();
-        for registry in Registry::ALL {
-            let elements = registry.directory().to_owned();
-            let tags = format!("tags/{elements}");
-            for (directory, tag) in [(elements, false), (tags, true)] {
-                for path in pack.list_folder(&directory) {
-                    if let Some(id) = file_id(&path, &directory) {
-                        files.push((Key { registry, id, tag }, path));
-                    }
-                }
+        let files = match prepared.take() {
+            Some(prepared) if prepared.of(pack) => prepared.files,
+            other => {
+                prepared = other;
+                read_files(pack)
             }
-        }
-        // Thousands of files: read and parsed on the helpers, then taken here in the listing's
-        // order.
-        let lanes = horizon_client::parallel::helper_lanes().min(8);
-        let parsed = horizon_client::parallel::par_map_on(&files, 64, lanes, |part, out| {
-            out.extend(part.iter().map(|(_, path)| match pack.source().read(path) {
-                Ok(bytes) => (
-                    true,
-                    serde_json::from_slice::<Value>(&bytes).map_err(|error| error.to_string()),
-                ),
-                Err(error) => (false, Err(error.to_string())),
-            }));
-        });
-        for ((key, path), (supplied_bytes, result)) in files.into_iter().zip(parsed) {
+        };
+        for (key, path, supplied_bytes, result) in files {
             let owner = mod_data.owner(pack, &path);
             let registered = pack.registering_mod().is_some();
             if key.tag {
@@ -520,9 +549,7 @@ pub(super) fn check(
     let mut skipped = SkippedFiles::default();
     loop {
         graph.drop_dangling_mod_entries(&mut skipped);
-        let validated = graph.validate();
-        warnings.append(&mut graph.warnings);
-        let error = match validated {
+        let error = match graph.validate() {
             Ok(tags) => {
                 let kept = (graph.mods.into_keys())
                     .filter(|key| key.registry == Registry::Slots && !key.tag);
@@ -768,18 +795,7 @@ impl Graph {
         }
         for (key, value) in &self.values {
             let mut edges = Vec::new();
-            let mut warnings = Vec::new();
-            let references =
-                fields::references(value, key.registry, &mut self.fields, &mut warnings);
-            for (at, problem) in warnings {
-                let (ns, name) = key.id.split_once(':').expect("canonical resource id");
-                self.warnings.insert(format!(
-                    "Horizon: data pack {}: data/{ns}/{}/{name}.json{at}: {problem}; vanilla refuses to load this",
-                    self.from.get(key).map_or("vanilla", String::as_str),
-                    key.registry.directory(),
-                ));
-            }
-            let references = match references {
+            let references = match fields::references(value, key.registry, &mut self.fields) {
                 Ok(references) => references,
                 Err(problems) => {
                     faulty.insert(key.clone(), problems.join("; "));
@@ -862,6 +878,7 @@ impl Graph {
             );
         }
         let mut acyclic = BTreeSet::new();
+        let mut cycles = cycles::Report::default();
         for root in self
             .values
             .keys()
@@ -870,10 +887,10 @@ impl Graph {
             walk(
                 &graph,
                 root,
-                &root.path(),
+                None,
                 &mut BTreeMap::new(),
                 &mut acyclic,
-                &mut errors,
+                &mut cycles,
                 &mut |key, active, start| {
                     // One of the mods' files in the loop has to go: the one that closes it, if
                     // any, and a tag, which vanilla and other mods share, only for want of another.
@@ -896,14 +913,14 @@ impl Graph {
                 },
             );
         }
-        if errors.is_empty() {
-            Ok(tags)
-        } else {
+        if let Some(report) = cycles.message() {
             Err(Error {
-                lines: errors,
+                lines: vec![report],
                 binding: false,
                 faulty,
             })
+        } else {
+            Ok(tags)
         }
     }
 }
@@ -911,42 +928,39 @@ impl Graph {
 fn walk(
     graph: &BTreeMap<Key, Vec<Edge>>,
     key: &Key,
-    path: &str,
+    parent: Option<&cycles::Step<'_>>,
     active: &mut BTreeMap<Key, usize>,
     acyclic: &mut BTreeSet<Key>,
-    errors: &mut Vec<String>,
+    cycles: &mut cycles::Report,
     closes_loop: &mut impl FnMut(&Key, &BTreeMap<Key, usize>, usize),
 ) {
     if acyclic.contains(key) {
         return;
     }
     active.insert(key.clone(), active.len());
-    let before = errors.len();
+    let before = cycles.count;
     for edge in &graph[key] {
         if !edge.follow {
             continue;
         }
-        let here = format!("{path}{}", edge.path);
+        let here = cycles::Step { parent, key, edge };
         if let Some(&start) = active.get(&edge.target) {
             closes_loop(key, active, start);
-            errors.push(format!(
-                "Found loot table element validation problem in {here}: {} of type minecraft:{} is recursively called",
-                edge.target.display_id(), edge.target.registry.directory(),
-            ));
+            cycles.record(&here);
         } else {
             walk(
                 graph,
                 &edge.target,
-                &format!("{here}->{}", edge.target.path()),
+                Some(&here),
                 active,
                 acyclic,
-                errors,
+                cycles,
                 closes_loop,
             );
         }
     }
     active.remove(key);
-    if before == errors.len() {
+    if before == cycles.count {
         acyclic.insert(key.clone());
     }
 }

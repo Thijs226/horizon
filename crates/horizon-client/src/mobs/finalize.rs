@@ -30,6 +30,9 @@ use mod_api::NamedSlotGroup;
 use serde_json::Value;
 use std::{path::Path, sync::Arc};
 
+mod attribute_load;
+pub(crate) use attribute_load::{apply_modifier, refresh_resident_modifiers, resume_attributes};
+
 /// What a level's finalizeSpawn event decided for a mob another mob's
 /// finalizeSpawn created: the rider is dropped, added without its own rolls,
 /// or finalized. Vanilla fires the event for every `finalizeSpawn` call,
@@ -613,11 +616,16 @@ pub struct Attributes {
     /// The transient modifiers mods added: in the value and synced, never
     /// saved.
     pub transient: Vec<Modifier>,
+    /// Operation entries left by a live `AttributeInstance.apply`. They affect
+    /// the value, but neither lookup by id nor the next save includes them.
+    pub previous_operations: Option<Box<[Modifier]>>,
     /// `NAME_TAG_DISTANCE` from a server attribute update: the client reads
     /// it for nameplates and a save never writes it.
     pub name_tag_distance: Option<f64>,
     /// `BELOW_NAME_DISTANCE` from a server attribute update.
     pub below_name_distance: Option<f64>,
+    /// Synced `GRAVITY` for client-side travel of a mount. Never saved.
+    pub remote_gravity: Option<f64>,
     /// The transient minecraft:baby speed modifier was taken away
     /// (`/attribute ... modifier remove`) until the next setBaby. Not
     /// saved: a load runs setBaby again.
@@ -758,6 +766,9 @@ pub fn takes_effect_modifier(m: &Mob, a: Attr) -> bool {
 /// `/attribute` finds and a save keeps. An effect loaded from `active_effects` does not
 /// come here: its modifiers are in the saved `attributes`, or nowhere.
 pub fn add_effect_modifiers(m: &mut Mob, effect: &str, amplifier: i32) {
+    if effect == "minecraft:absorption" {
+        super::armor::absorption::set_modifier(m, Some(amplifier));
+    }
     for (a, id, amount, op) in effect_modifiers(effect, amplifier) {
         if !takes_effect_modifier(m, a) {
             continue;
@@ -765,6 +776,7 @@ pub fn add_effect_modifiers(m: &mut Mob, effect: &str, amplifier: i32) {
         let s = m.extra.attributes.get_or_insert_default();
         s.modifiers.retain(|x| x.attr != a || x.id != id);
         s.transient.retain(|x| x.attr != a || x.id != id);
+        s.replace_operation(a, id, op);
         s.modifiers.push(Modifier {
             attr: a,
             id: id.into(),
@@ -776,11 +788,17 @@ pub fn add_effect_modifiers(m: &mut Mob, effect: &str, amplifier: i32) {
 }
 /// Whether the mob stores a modifier of `effect`.
 pub fn has_effect_modifier(m: &Mob, effect: &str) -> bool {
+    if effect == "minecraft:absorption" {
+        return super::armor::absorption::has_modifier(m);
+    }
     effect_modifiers(effect, 0).any(|(a, id, _, _)| has_modifier(m, a, id))
 }
 /// `MobEffect.removeAttributeModifiers`, for `LivingEntity.onEffectsRemoved`. The
 /// attribute's instance stays, as `AttributeMap.getInstance` made it.
 pub fn remove_effect_modifiers(m: &mut Mob, effect: &str) {
+    if effect == "minecraft:absorption" {
+        super::armor::absorption::set_modifier(m, None);
+    }
     for (a, id, _, _) in effect_modifiers(effect, 0) {
         if !takes_effect_modifier(m, a) {
             continue;
@@ -831,6 +849,7 @@ pub fn effect_speed_factor(m: &Mob) -> f64 {
         s.modifiers
             .iter()
             .chain(&s.transient)
+            .chain(s.previous_operations.as_deref().unwrap_or_default())
             .filter(|x| is_effect_speed(x))
             .fold(1.0, |v, x| v * (1.0 + x.amount))
             .max(0.0)
@@ -966,6 +985,18 @@ fn compute_unbounded(
         .map(|x| (x.amount, x.op))
         .collect();
     if let Some(s) = m.extra.attributes.as_deref() {
+        if let Some(old) = &s.previous_operations {
+            ops.extend(
+                old.iter()
+                    .filter(|x| x.attr == a && (with_transient || !is_effect_speed(x)))
+                    .filter(|x| {
+                        !replaced
+                            .iter()
+                            .any(|(id, _, op)| *id == x.id && *op == x.op)
+                    })
+                    .map(|x| (x.amount, x.op)),
+            );
+        }
         ops.extend(
             s.transient
                 .iter()
@@ -1064,6 +1095,7 @@ pub fn add_modifier(
 ) {
     let id = id.into();
     let s = m.extra.attributes.get_or_insert_default();
+    s.replace_operation(a, &id, op);
     let new = Modifier {
         attr: a,
         id: id.clone(),
@@ -1088,6 +1120,7 @@ pub fn has_transient_modifier(m: &Mob, a: Attr, id: &str) -> bool {
 /// and is synced, but is not saved.
 pub fn add_transient_modifier(m: &mut Mob, a: Attr, id: &str, amount: f64, op: Op) {
     let s = m.extra.attributes.get_or_insert_default();
+    s.replace_operation(a, id, op);
     s.transient.retain(|x| x.attr != a || x.id != id);
     s.transient.push(Modifier {
         attr: a,
@@ -1227,6 +1260,14 @@ pub fn refresh_dirty_attributes(m: &mut Mob) {
     {
         clamp_health(m);
     }
+    // LivingEntity collects worn modifiers before clamping absorption.
+    // Mobs with gear finish the clamp in the server equipment pass.
+    if m.extra.equipment.is_empty() && !m.extra.live.has_worn() {
+        refresh_dirty_absorption(m);
+    }
+}
+
+pub fn refresh_dirty_absorption(m: &mut Mob) {
     if let Some(s) = m.extra.attributes.as_mut()
         && std::mem::take(&mut s.max_absorption_dirty)
     {

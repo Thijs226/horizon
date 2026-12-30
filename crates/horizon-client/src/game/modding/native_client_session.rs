@@ -58,6 +58,16 @@ impl Game<'_> {
         remote.brand_received.then(|| remote.brand.clone())
     }
 
+    pub(super) fn native_should_hide_messages_from(&self, sender: u128) -> Option<bool> {
+        self.native_session()?;
+        Some(
+            sender != 0
+                && self.social_hides_with(sender, |id| {
+                    horizon_client::social::cached_player_blocked(id).unwrap_or(false)
+                }),
+        )
+    }
+
     /// The player list as the Tab overlay draws it ([`tab_list`]); None outside a logged-in
     /// client world.
     pub(super) fn native_client_tab_list(&self) -> Option<mod_api::ClientTabList> {
@@ -70,11 +80,54 @@ impl Game<'_> {
         ))
     }
 
+    /// The chat's retained messages as mods read them; None outside a logged-in client world.
+    pub(in crate::game) fn native_client_chat_messages(
+        &self,
+    ) -> Option<Vec<mod_api::ClientChatMessage>> {
+        self.native_session()?;
+        Some(
+            self.ui
+                .chat
+                .retained()
+                .map(|(id, added, text)| mod_api::ClientChatMessage::new(id, added, api_text(text)))
+                .collect(),
+        )
+    }
+
+    /// The whole player-info table in the overlay's order, listed or not; None outside a
+    /// logged-in client world.
+    pub(super) fn native_client_player_infos(&self) -> Option<Vec<mod_api::ClientPlayerInfo>> {
+        let remote = self.native_session()?;
+        let all: Vec<_> = remote.tab_players.values().cloned().collect();
+        let board = &self.score.board;
+        Some(
+            horizon_client::tab_list::ordered_players(&all, board)
+                .into_iter()
+                .map(|p| player_info(p, remote.is_listed(p.uuid), board))
+                .collect(),
+        )
+    }
+
+    /// One player's info entry; None for a UUID the table lacks.
+    pub(super) fn native_client_player_info(
+        &self,
+        uuid: u128,
+    ) -> Option<mod_api::ClientPlayerInfo> {
+        let remote = self.native_session()?;
+        let p = remote.tab_players.get(&uuid)?;
+        Some(player_info(p, remote.is_listed(uuid), &self.score.board))
+    }
+
     /// The scoreboard sidebar as the HUD draws it ([`sidebar`]); None when no objective is in
     /// the sidebar or outside a logged-in client world.
     pub(super) fn native_client_sidebar(&self) -> Option<mod_api::ClientSidebar> {
         self.native_session()?;
         Some(sidebar(&self.score.board, self.sidebar_objective()?))
+    }
+
+    pub(super) fn client_scoreboard(&self) -> Option<mod_api::ClientScoreboard> {
+        self.native_session()?;
+        Some(self.score.client_snapshot())
     }
 
     /// Ask `tab_list_players` who the overlay lists. The answer is written back as list orders,
@@ -110,6 +163,20 @@ impl Game<'_> {
         self.native_session()?;
         Some(waypoints(&self.waypoints))
     }
+    /// What this client last told the server about the local player's movement. None
+    /// outside a logged-in client world, and until the world's first position has left.
+    pub(super) fn native_client_sent_movement(&self) -> Option<mod_api::ClientSentMovement> {
+        let ([x, y, z], (yaw, pitch), on_ground, sneak) =
+            self.native_session()?.sent_movement.get().read()?;
+        Some(mod_api::ClientSentMovement::new(
+            mod_api::Vec3::new(x, y, z),
+            yaw,
+            pitch,
+            on_ground,
+            sneak,
+        ))
+    }
+
     /// The local player's fishing hook: its position, whether a fish is biting, and whether
     /// it floats in open water. None when no hook is out or outside a logged-in client world.
     pub(super) fn native_client_fishing_hook(&self) -> Option<mod_api::ClientFishingHook> {
@@ -476,6 +543,61 @@ impl Game<'_> {
         }
         self.local_player_model()?.previous_head_yaw = yaw;
         Ok(())
+    }
+
+    /// Sets the head pitch the local player's model is drawn with (`Entity.setXRot`, `% 360`
+    /// clamped to -90..90), leaving the look and the previous shown pitch alone.
+    pub(in crate::game) fn set_local_head_pitch(
+        &mut self,
+        pitch: f32,
+    ) -> Result<(), mod_api::LocalRotationError> {
+        self.local_rotation_ready()?;
+        if !pitch.is_finite() {
+            return Err(mod_api::LocalRotationError::NotFinite);
+        }
+        self.local_player_model()?.extra.shown_head_pitch[0] =
+            Some((pitch % 360.0).clamp(-90.0, 90.0));
+        Ok(())
+    }
+
+    /// Sets the previous-frame head pitch the model is drawn from (`Entity.xRotO`), as given,
+    /// leaving the look and the current shown pitch alone.
+    pub(in crate::game) fn set_local_head_pitch_previous(
+        &mut self,
+        pitch: f32,
+    ) -> Result<(), mod_api::LocalRotationError> {
+        self.local_rotation_ready()?;
+        if !pitch.is_finite() {
+            return Err(mod_api::LocalRotationError::NotFinite);
+        }
+        self.local_player_model()?.extra.shown_head_pitch[1] = Some(pitch);
+        Ok(())
+    }
+
+    /// The local player model's head yaw and the previous one; `None` outside a client world.
+    pub(in crate::game) fn local_head_yaw(&self) -> Option<[f32; 2]> {
+        if self.native_session().is_none() || self.player.is_none() {
+            return None;
+        }
+        // Without a model yet, what `ensure_local_player_model` would build it with.
+        Some(
+            self.player_model
+                .as_ref()
+                .map_or([self.yaw; 2], |m| [m.head_yaw, m.previous_head_yaw]),
+        )
+    }
+
+    /// The head pitch the local player's model is drawn with and the previous one; `None`
+    /// outside a client world.
+    pub(in crate::game) fn local_head_pitch(&self) -> Option<[f32; 2]> {
+        if self.native_session().is_none() || self.player.is_none() {
+            return None;
+        }
+        Some(
+            self.player_model
+                .as_ref()
+                .map_or([self.pitch, self.rope_rot_old.1], |m| m.posed_head_pitch()),
+        )
     }
 
     /// Sets the local player's body yaw (`LivingEntity.setYBodyRot`) without wrapping or
@@ -978,10 +1100,19 @@ fn dialog_view(dialog: &horizon_client::dialog::Dialog) -> mod_api::ClientDialog
 }
 
 /// A text too deep for the API reads as its plain words rather than dropping the entry.
-fn api_text(text: &horizon_client::text::Text) -> mod_api::Text {
+pub(super) fn api_text(text: &horizon_client::text::Text) -> mod_api::Text {
     use super::api_values::TryIntoApi;
     text.try_into_api()
         .unwrap_or_else(|_| mod_api::Text::literal(text.plain()))
+}
+
+/// One player-info entry, listed or not.
+fn player_info(
+    p: &horizon_client::tab_list::TabPlayer,
+    listed: bool,
+    board: &horizon_client::scoreboard::Scoreboard,
+) -> mod_api::ClientPlayerInfo {
+    mod_api::ClientPlayerInfo::new(tab_list_entry(p, board), listed, p.list_order, p.show_hat)
 }
 
 /// One listed player as mods are told of them.
@@ -1084,22 +1215,23 @@ pub(super) mod tests {
     use crate::game::Screen;
     use horizon_client::items::ItemStack;
 
+    fn plain(text: &mod_api::Text) -> String {
+        let own = match &text.content {
+            mod_api::text::TextContent::Literal(words) => words.as_str(),
+            _ => "",
+        };
+        text.children
+            .iter()
+            .map(plain)
+            .fold(own.to_owned(), |all, c| all + &c)
+    }
+
     /// A pre-join server dialog reads with its title, body, typed input
     /// kinds and button labels; no logged-in session is involved in the read.
     #[test]
     fn a_server_dialog_reads_with_typed_input_kinds() {
         use horizon_client::dialog::{Body, Button, Control, Dialog, Input, Kind};
         use horizon_client::text::Text as EngineText;
-        fn plain(text: &mod_api::Text) -> String {
-            let own = match &text.content {
-                mod_api::text::TextContent::Literal(words) => words.as_str(),
-                _ => "",
-            };
-            text.children
-                .iter()
-                .map(plain)
-                .fold(own.to_owned(), |all, c| all + &c)
-        }
         let button = |label: &str| Button {
             label: EngineText::literal(label),
             tooltip: None,
@@ -1172,7 +1304,7 @@ pub(super) mod tests {
         team.suffix = serde_json::json!(" *");
         board.add_to_team("Alex", "red");
         let mut named = TabPlayer::new(1, "Steve");
-        named.display_name = Some(serde_json::json!({"text": "Captain"}));
+        named.display_name = Some(serde_json::json!({"text": "Captain"}).into());
         named.latency = 42;
         let teamed = TabPlayer::new(2, "Alex");
         let mut watcher = TabPlayer::new(3, "Bob");
@@ -1192,16 +1324,6 @@ pub(super) mod tests {
             ["Zed", "Steve", "Alex", "Bob"],
             "list order, then spectators last"
         );
-        fn plain(text: &mod_api::Text) -> String {
-            let own = match &text.content {
-                mod_api::text::TextContent::Literal(words) => words.as_str(),
-                _ => "",
-            };
-            text.children
-                .iter()
-                .map(plain)
-                .fold(own.to_owned(), |all, c| all + &c)
-        }
         assert_eq!(plain(&list.entries[1].display), "Captain");
         assert_eq!(list.entries[1].latency, 42);
         assert_eq!(list.entries[1].uuid, 1);
@@ -1331,17 +1453,6 @@ pub(super) mod tests {
             Tag::String(text.into())
         }
 
-        fn plain(text: &mod_api::Text) -> String {
-            let own = match &text.content {
-                mod_api::text::TextContent::Literal(words) => words.as_str(),
-                _ => "",
-            };
-            text.children
-                .iter()
-                .map(plain)
-                .fold(own.to_owned(), |all, c| all + &c)
-        }
-
         with_client_game(|game| {
             assert_eq!(game.client_session().client_titles(), None);
             assert_eq!(game.client_session().client_boss_bars(), None);
@@ -1404,16 +1515,6 @@ pub(super) mod tests {
     #[test]
     fn the_sidebar_reads_as_the_hud_draws_it() {
         use horizon_client::scoreboard::{NumberFormat, RenderType, Scoreboard};
-        fn plain(text: &mod_api::Text) -> String {
-            let own = match &text.content {
-                mod_api::text::TextContent::Literal(words) => words.as_str(),
-                _ => "",
-            };
-            text.children
-                .iter()
-                .map(plain)
-                .fold(own.to_owned(), |all, c| all + &c)
-        }
         let mut board = Scoreboard::default();
         board.add_objective(
             "kills",
@@ -1757,6 +1858,42 @@ pub(super) mod tests {
             game.last_server
                 .connecting("stale.example:25565", "OldPlayer", false);
             assert_eq!(game.client_session().client_server(), None);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn message_filter_follows_social_interactions_and_connection() {
+        with_client_game(|game| {
+            let sender = 0x1111_2222_3333_4444_5555_6666_7777_8888;
+            assert_eq!(
+                game.client_session().should_hide_messages_from(sender),
+                None
+            );
+            let _server = logged_client(game);
+            game.social.hidden.extend([sender, 42, 0]);
+            assert_eq!(
+                game.client_session().should_hide_messages_from(sender),
+                Some(true)
+            );
+            assert_eq!(
+                game.client_session().should_hide_messages_from(42),
+                Some(false)
+            );
+            assert_eq!(
+                game.client_session().should_hide_messages_from(0),
+                Some(false)
+            );
+            game.social.hidden.remove(&sender);
+            assert_eq!(
+                game.client_session().should_hide_messages_from(sender),
+                Some(false)
+            );
+            game.remote.as_mut().unwrap().logged_in = false;
+            assert_eq!(
+                game.client_session().should_hide_messages_from(sender),
+                None
+            );
         });
     }
 
@@ -2116,7 +2253,8 @@ pub(super) mod tests {
     #[test]
     fn send_use_item_on_refuses_face_above_5() {
         with_client_game(|game| {
-            let _server = logged_client(game);
+            let _server = crate::game::remote::tests::connect_menu_test(game);
+            crate::game::remote::tests::spawn_menu_test(game);
             assert!(
                 !game.send_use_item_on([0, 0, 0], 6, false),
                 "face 6 refused"
@@ -2239,6 +2377,136 @@ pub(super) mod tests {
                 "a model left without its player is not written"
             );
             assert_eq!(game.player_model.as_ref().unwrap().body_yaw, 395.5);
+        });
+    }
+
+    /// The shown head pitch: what the model is posed with and the reads give, holding across a
+    /// turn of the view and gone at the next client tick, the look itself never written.
+    #[ignore = "daily"]
+    #[test]
+    fn local_head_pitch_is_drawn_without_turning_the_look() {
+        use mod_api::LocalRotationError;
+        with_client_game(|game| {
+            assert_eq!(game.local_head_yaw(), None, "no client world");
+            assert_eq!(game.local_head_pitch(), None, "no client world");
+            assert_eq!(
+                game.set_local_head_pitch(10.0),
+                Err(LocalRotationError::NoWorld)
+            );
+            assert_eq!(
+                game.set_local_head_pitch_previous(10.0),
+                Err(LocalRotationError::NoWorld)
+            );
+            let _server = logged_client(game);
+            assert_eq!(game.local_head_pitch(), None, "no local player");
+            game.player = Some(
+                horizon_client::motion::PlayerMotion::new(
+                    game.motion,
+                    horizon_core::geometry::Vec3::ZERO,
+                )
+                .unwrap(),
+            );
+            game.yaw = 15.0;
+            game.pitch = -30.0;
+            game.rope_rot_old = (1.0, 2.0);
+            assert_eq!(game.local_head_yaw(), Some([15.0, 15.0]));
+            assert_eq!(game.local_head_pitch(), Some([-30.0, 2.0]));
+
+            assert_eq!(game.set_local_head_pitch(400.0), Ok(()));
+            assert_eq!(game.local_head_pitch(), Some([40.0, 2.0]), "% 360");
+            assert_eq!(game.set_local_head_pitch(120.0), Ok(()));
+            assert_eq!(game.set_local_head_pitch_previous(135.0), Ok(()));
+            assert_eq!(game.local_head_pitch(), Some([90.0, 135.0]));
+            for bad in [f32::NAN, f32::INFINITY] {
+                assert_eq!(
+                    game.set_local_head_pitch(bad),
+                    Err(LocalRotationError::NotFinite)
+                );
+                assert_eq!(
+                    game.set_local_head_pitch_previous(bad),
+                    Err(LocalRotationError::NotFinite)
+                );
+            }
+            assert_eq!(game.local_head_pitch(), Some([90.0, 135.0]));
+            assert_eq!(game.local_rotation(), Some([15.0, -30.0]));
+            assert_eq!(game.rope_rot_old, (1.0, 2.0));
+            let model = game.player_model.as_ref().unwrap();
+            assert_eq!((model.head_pitch, model.previous_head_pitch), (-30.0, 2.0));
+
+            game.turn_player(0.0, 40.0);
+            assert_ne!(game.pitch, -30.0, "the view turned");
+            assert_eq!(game.local_head_pitch(), Some([90.0, 135.0]), "still held");
+
+            let look = game.pitch;
+            game.tick_player_model();
+            assert_eq!(game.local_head_pitch(), Some([look, 90.0]), "eased back");
+            game.tick_player_model();
+            assert_eq!(game.local_head_pitch(), Some([look, look]));
+        });
+    }
+
+    /// The player-info reads: every entry past the overlay's 80, unlisted ones included, and
+    /// one by UUID, following the server's updates and removals.
+    #[ignore = "daily"]
+    #[test]
+    fn player_info_reads_every_entry_listed_or_not() {
+        use horizon_protocol::packets::play;
+        use play::Clientbound as C;
+        with_client_game(|game| {
+            assert_eq!(game.client_player_infos(), None, "no client world");
+            assert_eq!(game.client_player_info(1), None, "no client world");
+            let _server = logged_client(game);
+            assert_eq!(game.client_player_infos(), Some(Vec::new()));
+            // Add 100 players and list all but the last.
+            let entries = (1..=100u128)
+                .map(|uuid| play::PlayerInfo {
+                    uuid,
+                    name: Some(format!("p{uuid:03}")),
+                    listed: Some(uuid != 100),
+                    latency: Some(5),
+                    ..Default::default()
+                })
+                .collect();
+            game.handle_packet(C::PlayerInfoUpdate(play::PlayerInfoUpdate {
+                actions: 1 | 8 | 16,
+                entries,
+            }))
+            .unwrap();
+            assert_eq!(game.client_tab_list().unwrap().entries.len(), 80);
+            let all = game.client_player_infos().unwrap();
+            assert_eq!(all.len(), 100);
+            assert_eq!(all.iter().filter(|p| p.listed).count(), 99);
+            let names: Vec<_> = all.iter().map(|p| p.player.name.clone()).collect();
+            let sorted: Vec<_> = (1..=100).map(|i| format!("p{i:03}")).collect();
+            assert_eq!(names, sorted, "the overlay's order");
+            let drawn: Vec<_> = game.client_tab_list().unwrap().entries;
+            assert!(drawn.iter().eq(all.iter().map(|p| &p.player).take(80)));
+            let hidden = game.client_player_info(100).unwrap();
+            assert!(!hidden.listed);
+            assert_eq!(hidden.player.name, "p100");
+            assert_eq!(hidden.player.latency, 5);
+            assert_eq!(game.client_player_info(101), None);
+
+            game.handle_packet(C::PlayerInfoUpdate(play::PlayerInfoUpdate {
+                actions: 64 | 128,
+                entries: vec![play::PlayerInfo {
+                    uuid: 100,
+                    list_order: Some(3),
+                    show_hat: Some(true),
+                    ..Default::default()
+                }],
+            }))
+            .unwrap();
+            let moved = game.client_player_info(100).unwrap();
+            assert_eq!((moved.list_order, moved.show_hat), (3, true));
+            assert_eq!(game.client_player_infos().unwrap()[0].player.uuid, 100);
+
+            game.handle_packet(C::PlayerInfoRemove(play::PlayerInfoRemove {
+                uuids: vec![100],
+            }))
+            .unwrap();
+            assert_eq!(game.client_player_info(100), None);
+            assert_eq!(game.client_player_infos().unwrap().len(), 99);
         });
     }
 

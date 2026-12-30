@@ -2,7 +2,7 @@
 //! Seeded noise registration is supported; serialized codecs and remaining
 //! function kinds are pending.
 use super::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map};
 mod compiler;
 mod seeded;
 mod sky;
@@ -197,6 +197,10 @@ pub enum GraphNode {
         coordinate: i32,
         input: FunctionId,
     },
+    DomainWarp {
+        input: FunctionId,
+        offsets: [FunctionId; 3],
+    },
     Cache(FunctionId),
     Interpolated {
         input: FunctionId,
@@ -248,6 +252,10 @@ impl GraphNode {
             | Self::BlendDensity(input)
             | Self::Interpolated { input, .. }
             | Self::Upscale { input, .. } => vec![input],
+            Self::DomainWarp {
+                input,
+                offsets: [x, y, z],
+            } => vec![input, x, y, z],
             Self::Binary { left, right, .. } => vec![left, right],
             Self::Round {
                 input, multiple, ..
@@ -376,6 +384,10 @@ impl GraphNode {
                 coordinate,
                 input,
             } => vec![7, axis as u64, i(coordinate), id(input)],
+            Self::DomainWarp {
+                input,
+                offsets: [x, y, z],
+            } => vec![24, id(input), id(x), id(y), id(z)],
             Self::Cache(input) => vec![8, id(input)],
             Self::Interpolated { input, xz, y } => vec![9, id(input), i(xz), i(y)],
             Self::Upscale { input, axes } => {
@@ -503,8 +515,8 @@ pub struct DensityGraph {
     // unknown (including an external binding) and never resume.
     skippable: Vec<SkipInfo>,
     entries: Vec<Entry>,
-    interned: HashMap<(Vec<u64>, bool), FunctionId>,
-    equal: HashMap<Vec<u64>, FunctionId>,
+    // One key per Java equality class, with a slot for each possible hash.
+    interned: HashMap<Vec<u64>, [Option<FunctionId>; 2]>,
     noises: Vec<seeded::NoiseEntry>,
     noise_names: HashMap<String, NoiseId>,
     holders: Vec<FunctionId>,
@@ -650,6 +662,9 @@ impl DensityGraph {
                 kind: GraphUnary::Reciprocal | GraphUnary::Log | GraphUnary::Sqrt | GraphUnary::Sign,
                 ..
             }
+            // A warp can read a shared cache at a different position, or
+            // switch from a bulk fill to scalar reads as the bounds grow.
+            | DomainWarp { .. }
             | Round { .. }
             | Power { .. } => return None,
         };
@@ -730,14 +745,20 @@ impl DensityGraph {
             }
             *child = entry.equality_id;
         }
-        let key = canonical.key();
-        if let Some(id) = self.interned.get(&(key.clone(), hash_variant)) {
-            return Ok(*id);
+        let class = self.interned.entry(canonical.key());
+        if let hash_map::Entry::Occupied(entry) = &class
+            && let Some(id) = entry.get()[usize::from(hash_variant)]
+        {
+            return Ok(id);
         }
         if depth > 256 {
             return Err(CompileError::NestingTooDeep);
         }
         let id = FunctionId(self.entries.len());
+        let variants = class.or_default();
+        // A new variant shares the first variant's equality ID, whichever came first.
+        let equality_id = variants[usize::from(!hash_variant)].unwrap_or(id);
+        variants[usize::from(hash_variant)] = Some(id);
         if self.can_skip_cache_fills()
             && let Some(bounds) = self.skip_range(&node)
         {
@@ -746,14 +767,12 @@ impl DensityGraph {
                 shape: self.divisor_shape(&node),
             });
         }
-        let equality_id = *self.equal.entry(key.clone()).or_insert(id);
         self.entries.push(Entry {
             definition: Definition::Node(node),
             depth,
             equality_id,
             hash_variant,
         });
-        self.interned.insert((key, hash_variant), id);
         Ok(id)
     }
     /// Bind a precompiled input with its declared range and axis dependency
@@ -982,6 +1001,7 @@ impl DensityGraph {
                 ],
             )?,
             GraphNode::Slice { input, .. }
+            | GraphNode::DomainWarp { input, .. }
             | GraphNode::Cache(input)
             | GraphNode::BlendDensity(input)
             | GraphNode::Reference { input, .. } => range(input)?,

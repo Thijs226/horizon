@@ -260,7 +260,7 @@ pub const ROUTES: [Route; 32] = [
         method: "GET",
         path: "/api/v1/config",
         takes: "",
-        answers: "`{\"config\": {...}}`: server.toml's settings by section (`api.token` and `api.tls_keystore_password` hidden)",
+        answers: "`{\"config\": {...}}`: server.toml's settings by section (`api.token`, `api.tls_keystore_password` and `launch.*` hidden)",
         what: "The settings",
     },
     Route {
@@ -268,7 +268,7 @@ pub const ROUTES: [Route; 32] = [
         path: "/api/v1/config",
         takes: "`{\"changes\": {\"world.difficulty\": \"hard\", ...}}`",
         answers: "`saved`, `applied` (taken by the running game at once), `restart` (from the next start), `running`",
-        what: "Change settings as `config set` does; not `engine.*`, `panel.*`, `api.*`, nor RCON, query or management keys",
+        what: "Change settings as `config set` does. Only the host can change `engine.*`, `launch.*`, `panel.*`, `api.*`, `mod_http.*`, RCON, query and management keys",
     },
     Route {
         method: "POST",
@@ -333,10 +333,12 @@ impl Log {
         }
         self.lines.push_back(line);
     }
-    /// The lines after the `since`th, and the number to ask from next.
+    /// The lines after the `since`th, and the number to ask from next. The numbers begin again when
+    /// horizon-server restarts, so one that wasn't given out yet is from before: all are new.
     pub fn since(&self, since: u64) -> (u64, Vec<String>) {
-        let skip = since.saturating_sub(self.first) as usize;
         let next = self.first + self.lines.len() as u64;
+        let since = if since > next { 0 } else { since };
+        let skip = since.saturating_sub(self.first) as usize;
         (next, self.lines.iter().skip(skip).cloned().collect())
     }
 }
@@ -605,8 +607,9 @@ impl Shared {
     /// process exits, as vanilla's does. Only a `stop` that reaches the game some other way leaves the supervisor
     /// in [`Phase::Stopped`].
     pub fn shut_down(&self) {
-        self.shutdown.store(true, Ordering::SeqCst);
+        // `stop` first: whoever sees `shutdown` without it knows the request was already taken.
         self.stop.store(true, Ordering::SeqCst);
+        self.shutdown.store(true, Ordering::SeqCst);
         self.wake();
     }
 
@@ -1022,8 +1025,15 @@ pub fn route(shared: &Arc<Shared>, request: &Request) -> Response {
             )
         }
         ("POST", "/api/v1/backups") => {
-            let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
-            let made = backup::file_name(std::time::SystemTime::now(), body["name"].as_str())
+            let body = match optional_body(&request.body) {
+                Ok(body) => body,
+                Err(response) => return response,
+            };
+            let name = match optional_text(&body, "name") {
+                Ok(name) => name,
+                Err(response) => return response,
+            };
+            let made = backup::file_name(std::time::SystemTime::now(), name)
                 .and_then(|name| shared.back_up_with_config(&name));
             match made {
                 Ok(made) => Response::json(
@@ -1045,13 +1055,18 @@ pub fn route(shared: &Arc<Shared>, request: &Request) -> Response {
             else {
                 return Response::error(400, "a backup name is required");
             };
+            // Before anything is chosen: without its dimension the whole world would go back.
+            let dimension = match optional_text(&body, "dimension") {
+                Ok(dimension) => dimension,
+                Err(response) => return response,
+            };
             let config = match Config::load(&shared.dir) {
                 Ok(config) => config,
                 Err(e) => return Response::error(409, &e),
             };
             match backup::find_checked(&shared.dir, &config, name) {
                 Ok((name, backups)) => {
-                    let dimension = match body["dimension"].as_str() {
+                    let dimension = match dimension {
                         None => None,
                         Some(d) => match backup::dimension_folder(d) {
                             Ok((id, _)) => Some(id),
@@ -1075,11 +1090,20 @@ pub fn route(shared: &Arc<Shared>, request: &Request) -> Response {
             }
         }
         ("POST", "/api/v1/update") => {
-            let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
-            let timeout = body["timeout"].as_u64().map_or(UPDATE_TIMEOUT, |s| {
-                Duration::from_secs(s.max(1)).min(MAX_UPDATE_TIMEOUT)
-            });
-            match shared.start_update(body["tag"].as_str().map(str::to_owned), timeout) {
+            let body = match optional_body(&request.body) {
+                Ok(body) => body,
+                Err(response) => return response,
+            };
+            let tag = match optional_text(&body, "tag") {
+                Ok(tag) => tag.map(str::to_owned),
+                Err(response) => return response,
+            };
+            let timeout = match (&body["timeout"], body["timeout"].as_u64()) {
+                (Value::Null, _) => UPDATE_TIMEOUT,
+                (_, Some(s)) => Duration::from_secs(s.max(1)).min(MAX_UPDATE_TIMEOUT),
+                _ => return Response::error(400, "\"timeout\" is a whole number of seconds"),
+            };
+            match shared.start_update(tag, timeout) {
                 Ok(()) => Response::json(200, &json!({ "ok": true })),
                 Err(e) => Response::error(409, &e),
             }
@@ -1103,57 +1127,38 @@ pub fn route(shared: &Arc<Shared>, request: &Request) -> Response {
         ("POST", "/api/v1/whitelist/remove") => {
             admin::act(shared, Action::WhitelistRemove, &request.body)
         }
-        ("DELETE", "/api/v1/backups") => {
+        ("DELETE", "/api/v1/backups") | ("GET", "/api/v1/backups/download") => {
             let name = request.param("name").unwrap_or_default();
+            let name = name.as_str();
             let config = match Config::load(&shared.dir) {
                 Ok(config) => config,
                 Err(e) => return Response::error(409, &e),
             };
+            let missing =
+                || Response::error(404, "no such backup (`GET /api/v1/backups` lists them)");
             let backups = match backup::checked_directory(&shared.dir, &config) {
                 Ok(Some(backups)) => backups,
-                Ok(None) => {
-                    return Response::error(
-                        404,
-                        "no such backup (`GET /api/v1/backups` lists them)",
-                    );
-                }
+                Ok(None) => return missing(),
                 Err(e) => return Response::error(409, &e),
             };
             if !backup::list_in(&backups).iter().any(|b| b.name == name) {
-                return Response::error(404, "no such backup (`GET /api/v1/backups` lists them)");
+                return missing();
             }
-            match std::fs::remove_file(backups.join(name)) {
-                Ok(()) => {
-                    crate::supervisor::note(
-                        shared,
-                        "INFO",
-                        &format!("Control API: deleted the backup {name}"),
-                    );
-                    Response::json(200, &json!({ "name": name }))
+            if request.method == "DELETE" {
+                match std::fs::remove_file(backups.join(name)) {
+                    Ok(()) => {
+                        crate::supervisor::note(
+                            shared,
+                            "INFO",
+                            &format!("Control API: deleted the backup {name}"),
+                        );
+                        Response::json(200, &json!({ "name": name }))
+                    }
+                    Err(e) => Response::error(409, &e.to_string()),
                 }
-                Err(e) => Response::error(409, &e.to_string()),
+            } else {
+                Response::file(backups.join(name), name)
             }
-        }
-        ("GET", "/api/v1/backups/download") => {
-            let name = request.param("name").unwrap_or_default();
-            let config = match Config::load(&shared.dir) {
-                Ok(config) => config,
-                Err(e) => return Response::error(409, &e),
-            };
-            let backups = match backup::checked_directory(&shared.dir, &config) {
-                Ok(Some(backups)) => backups,
-                Ok(None) => {
-                    return Response::error(
-                        404,
-                        "no such backup (`GET /api/v1/backups` lists them)",
-                    );
-                }
-                Err(e) => return Response::error(409, &e),
-            };
-            if !backup::list_in(&backups).iter().any(|b| b.name == name) {
-                return Response::error(404, "no such backup (`GET /api/v1/backups` lists them)");
-            }
-            Response::file(backups.join(name), name)
         }
         ("GET", "/api/v1/crash-reports") => {
             let list: Vec<Value> = crash_reports(&shared.dir)
@@ -1165,6 +1170,7 @@ pub fn route(shared: &Arc<Shared>, request: &Request) -> Response {
         ("GET", "/api/v1/crash-reports/read") => {
             // Only a name the listing holds is read, so a path (`../`, `/`) matches nothing.
             let name = request.param("name").unwrap_or_default();
+            let name = name.as_str();
             if !crash_reports(&shared.dir).iter().any(|(n, _)| n == name) {
                 return Response::error(
                     404,
@@ -1181,12 +1187,45 @@ pub fn route(shared: &Arc<Shared>, request: &Request) -> Response {
             }
         }
         ("GET", "/api/v1/config") => match settings::shown(&shared.dir) {
-            Ok(config) => Response::json(200, &json!({ "config": config })),
+            Ok(mut config) => {
+                // The owner's commands and variables can hold passwords, and only the host sets them.
+                for value in config["launch"]
+                    .as_object_mut()
+                    .into_iter()
+                    .flat_map(|l| l.values_mut())
+                {
+                    if value.as_str() != Some("") {
+                        *value = json!("(set)");
+                    }
+                }
+                Response::json(200, &json!({ "config": config }))
+            }
             Err(e) => Response::error(409, &e),
         },
         ("PATCH", "/api/v1/config") => patch_config(shared, &request.body),
         (_, path) if ROUTES.iter().any(|r| r.path == path) => Response::error(405, "wrong method"),
         _ => Response::error(404, "no such endpoint"),
+    }
+}
+
+/// The body of a request that may come without one. One that can't be read is refused rather than taken for
+/// none: `update` without its tag would download the newest release instead.
+fn optional_body(body: &[u8]) -> Result<Value, Response> {
+    if body.trim_ascii().is_empty() {
+        return Ok(Value::Null);
+    }
+    match serde_json::from_slice(body) {
+        Ok(value @ (Value::Object(_) | Value::Null)) => Ok(value),
+        _ => Err(Response::error(400, "the body must be a JSON object")),
+    }
+}
+
+/// A text of the body that may be left out or null.
+fn optional_text<'a>(body: &'a Value, key: &str) -> Result<Option<&'a str>, Response> {
+    match &body[key] {
+        Value::Null => Ok(None),
+        Value::String(text) => Ok(Some(text)),
+        _ => Err(Response::error(400, &format!("{key:?} is a text"))),
     }
 }
 
@@ -1417,6 +1456,15 @@ impl Client {
 mod tests {
     use super::*;
     use horizon_server_launch::config;
+
+    #[test]
+    fn a_log_number_from_before_a_restart_gets_every_line() {
+        let mut log = Log::default();
+        log.push("Starting".into());
+        log.push("Done".into());
+        assert_eq!(log.since(2), (2, Vec::new()));
+        assert_eq!(log.since(900), (2, vec!["Starting".into(), "Done".into()]));
+    }
 
     #[cfg(unix)]
     #[test]
@@ -2337,6 +2385,74 @@ mod tests {
             assert!(shared.restore.lock().unwrap().is_none(), "{body:?}");
             assert!(!shared.restart.load(Ordering::SeqCst), "{body:?}");
         }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_body_that_cant_be_read_changes_nothing() {
+        let root = std::env::temp_dir().join(format!(
+            "horizon-server-api-unread-body-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("backups")).unwrap();
+        std::fs::write(root.join(config::FILE), config::TEMPLATE).unwrap();
+        std::fs::write(root.join("backups/old.zip"), b"PK\x05\x06zip").unwrap();
+        let shared = Shared::with_install(&root, None);
+        shared.set_phase(Phase::Stopped);
+        for (path, body) in [
+            ("restore", r#"{"name":"old","dimension":-1}"#),
+            (
+                "restore",
+                r#"{"name":"old","dimension":["minecraft:the_nether"]}"#,
+            ),
+            ("update", r#"{"tag":"v1""#),
+            ("update", r#"{"tag":12}"#),
+            ("update", r#""v1""#),
+            ("update", r#"{"timeout":"60"}"#),
+            ("backups", r#"{"name":7}"#),
+            ("backups", "name=before"),
+            ("players/ban", r#"{"name":"Kim0","reason":["griefing"]}"#),
+        ] {
+            let path = format!("/api/v1/{path}");
+            let request = test_request("POST", &path, "", body.as_bytes().to_vec());
+            let response = route(&shared, &request);
+            assert_eq!(response.status, 400, "{path} {body}: {}", response.body);
+        }
+        assert!(shared.restore.lock().unwrap().is_none());
+        assert!(!shared.restart.load(Ordering::SeqCst));
+        assert_eq!(backup::list_in(&root.join("backups")).len(), 1);
+        // Left out or null, the dimension still means the whole world.
+        let body = br#"{"name":"old","dimension":null}"#.to_vec();
+        let response = route(&shared, &test_request("POST", "/api/v1/restore", "", body));
+        assert_eq!(response.status, 200, "{}", response.body);
+        assert_eq!(
+            shared.restore.lock().unwrap().take().unwrap().dimension,
+            None
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_backup_with_a_space_in_its_name_is_found() {
+        let root = std::env::temp_dir().join(format!(
+            "horizon-server-api-backup-space-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("backups")).unwrap();
+        std::fs::write(root.join(config::FILE), config::TEMPLATE).unwrap();
+        let file = root.join("backups/before the move.zip");
+        std::fs::write(&file, b"PK\x05\x06zip").unwrap();
+        let shared = Shared::with_install(&root, None);
+        let status = |method: &str, path: &str| {
+            let query = "name=before%20the%20move.zip";
+            let path = format!("/api/v1/{path}");
+            route(&shared, &test_request(method, &path, query, Vec::new())).status
+        };
+        assert_eq!(status("GET", "backups/download"), 200);
+        assert_eq!(status("DELETE", "backups"), 200);
+        assert!(!file.exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

@@ -38,6 +38,45 @@ fn a_linux_entry_plays_its_instance() {
 }
 
 #[test]
+fn a_linux_entry_with_percent_in_its_executable_forwards_the_instance() {
+    let id = "port:Pack's %20; extras";
+    let entry = desktop_entry(Path::new("/opt/Horizon%20Launcher.AppImage"), id, "My pack");
+    let line = entry.lines().find(|line| line.starts_with("Exec="));
+    assert_eq!(
+        line,
+        Some(
+            r#"Exec=sh -c 'exec "$@"' _ "/opt/Horizon%%20Launcher.AppImage" play --instance "port:Pack's %%20; extras""#
+        )
+    );
+    assert!(entry.contains("\nTryExec=/opt/Horizon%20Launcher.AppImage\n"));
+    assert!(entry.ends_with(&format!("\nX-Horizon-Instance={id}\n")));
+
+    // A percent in the instance ID alone does not need the executable wrapper.
+    let entry = desktop_entry(Path::new("/opt/Horizon Launcher.AppImage"), id, "My pack");
+    let line = entry.lines().find(|line| line.starts_with("Exec="));
+    assert_eq!(
+        line,
+        Some(r#"Exec="/opt/Horizon Launcher.AppImage" play --instance "port:Pack's %%20; extras""#)
+    );
+}
+
+#[test]
+fn a_linux_entry_escapes_exec_words_and_try_exec_without_changing_ownership() {
+    let path = r#"/opt/Horizon $` "my pack"\test%20.AppImage"#;
+    let id = r#"port:pack "$`"%20 \section"#;
+    let entry = desktop_entry(Path::new(path), id, "My pack");
+    assert_eq!(
+        entry.lines().find(|line| line.starts_with("Exec=")),
+        Some(
+            r#"Exec=sh -c 'exec "$@"' _ "/opt/Horizon \\$\\` \\"my pack\\"\\\\test%%20.AppImage" play --instance "port:pack \\"\\$\\`\\"%%20 \\\\section""#
+        )
+    );
+    assert!(entry.contains(r#"TryExec=/opt/Horizon $` "my pack"\\test%20.AppImage"#));
+    // The launcher reads this marker literally, including legacy backslashes.
+    assert!(entry.ends_with(&format!("\nX-Horizon-Instance={id}\n")));
+}
+
+#[test]
 fn a_mac_app_runs_a_script_that_plays_its_instance() {
     let files = mac_app(
         Path::new("/Applications/Horizon Launcher.app/Contents/MacOS/horizon-launcher"),

@@ -16,7 +16,7 @@ use horizon_client::{
     block_entity_render::{TEXT_OVER_OUTLINE, diffuse, diffuse_lights, vertex_light},
     containers::{BlockEntity, ModRevision},
     fast_hash::FxHashMap,
-    gfx::Cull,
+    gfx::{self, Cull},
     hud::Rect,
     items::ItemStack,
     mesher::Vertex,
@@ -26,7 +26,7 @@ use horizon_client::{
 use horizon_world::registry::BlockStateId;
 #[cfg(test)]
 use mod_api::prelude::*;
-use mod_api::{Identifier, ModelError, ModelPart, ModelRef};
+use mod_api::{Identifier, LivingDrawError, ModelError, ModelPart, ModelRef};
 
 /// High bit of a `ModelRef` slot distinguishing a block-state model from a standalone slot.
 pub(super) const BLOCK_STATE_SLOT_BIT: u32 = 1 << 31;
@@ -367,6 +367,8 @@ pub struct BlockEntityDraw {
     model_frame: Option<Mat4>,
     /// True inside a first-person hand draw (`render_hand`), where `textured_quad` is refused.
     hand: bool,
+    /// The pipeline slot `shade_hand` named for this hand's default geometry.
+    hand_shade: Option<u32>,
 }
 
 struct PreparedRecord {
@@ -461,7 +463,13 @@ pub(super) fn place_turning(
             v.pos = m.transform_point3(Vec3::from_array(v.pos)).to_array();
             // An unshaded face (`w` 0, `shade_from`) keeps its normal for a shader pack: it
             // turns too.
-            if v.normal[..3] != [0; 3] {
+            if gfx::is_native_terrain(v.layer) {
+                if let Some(n) = terrain_model_normal(&v) {
+                    let n = m.transform_vector3(n);
+                    v.glint_uv = [n.x, n.y];
+                    v.normal = n.z.to_ne_bytes().map(|b| b as i8);
+                }
+            } else if v.normal[..3] != [0; 3] {
                 let n = Vec3::new(
                     f32::from(v.normal[0]),
                     f32::from(v.normal[1]),
@@ -479,6 +487,18 @@ pub(super) fn place_turning(
         v.pos = (Vec3::from_array(v.pos) + origin).to_array();
         out.push(v);
     }
+}
+
+/// The normal a `terrain_model` vertex is lit by, which it keeps as floats in fields other
+/// vertices use otherwise (`draw_model`). `None` for an unshaded one, a fluid, and any other
+/// vertex.
+pub(super) fn terrain_model_normal(v: &Vertex) -> Option<Vec3> {
+    if !gfx::is_native_terrain(v.layer) || v.layer & 0xFFFF == gfx::FLUID_OVERLAY {
+        return None;
+    }
+    let z = f32::from_ne_bytes(v.normal.map(|b| b as u8));
+    let normal = Vec3::new(v.glint_uv[0], v.glint_uv[1], z);
+    (normal != Vec3::ZERO).then_some(normal)
 }
 
 /// `v` moved by `pose`: its position, and its normal turned by `normals`
@@ -559,7 +579,13 @@ impl BlockEntityDraw {
             unlit: false,
             model_frame: None,
             hand: false,
+            hand_shade: None,
         }
+    }
+
+    /// The pipeline slot `shade_hand` named for this hand's default geometry, if any.
+    pub(super) fn hand_shade(&self) -> Option<u32> {
+        self.hand_shade
     }
 
     /// Marks this draw as a first-person hand draw (`render_hand`).
@@ -594,6 +620,11 @@ impl BlockEntityDraw {
     /// which turns its `spin` parts and `animation_time` reads.
     pub(super) fn animated(mut self, time: f64) -> Self {
         self.animation = time;
+        self
+    }
+    /// Quads keep their normals for the shader when another pose turns this draw afterwards.
+    pub(super) fn lit_after(mut self, posed_later: bool) -> Self {
+        self.shader_lit |= posed_later;
         self
     }
     /// The pose of the entity this draw belongs to, for
@@ -846,6 +877,23 @@ impl BlockEntityDraw {
         }
         self.vertices.len() - start
     }
+    /// Adds a mob's `vertices`, drawn around its feet, under the current pose
+    /// (`native_draw_living`). Refused, with nothing added, when they don't all fit or that pose
+    /// takes some of them out of all numbers.
+    pub(super) fn append_living(&mut self, vertices: &[Vertex]) -> Result<(), LivingDrawError> {
+        let room = super::draw_boundary::MAX_DRAW_VERTICES.saturating_sub(self.vertices.len());
+        if vertices.len() > room {
+            return Err(LivingDrawError::CapacityExceeded);
+        }
+        let start = self.vertices.len();
+        if self.append_posed(vertices) < vertices.len() {
+            self.vertices.truncate(start);
+            return Err(LivingDrawError::BadPose);
+        }
+        self.shade_from(start);
+        self.unlit_from(start);
+        Ok(())
+    }
     pub(super) fn vertices_mut(&mut self) -> &mut Vec<Vertex> {
         &mut self.vertices
     }
@@ -857,12 +905,22 @@ impl BlockEntityDraw {
     /// (`native_draw_set_glint`): `ARMOR_GLINT` at their own texture coordinates, as
     /// `armorCutoutNoCullGlint` draws over a model on its atlas.
     pub(super) fn glint_from(&mut self, start: usize) {
-        if !self.glint {
-            return;
-        }
+        self.model_overlay_from(start, false);
+    }
+    /// Only the faces just submitted get this draw's overlay. Both effects share the low
+    /// 16 bits, so a glinting model needs the hurt variant of the armour glint.
+    pub(super) fn model_overlay_from(&mut self, start: usize, hurt: bool) {
+        let overlay = match (hurt, self.glint) {
+            (false, false) => return,
+            (true, false) => horizon_client::overlay::living(0.0, true),
+            (false, true) => horizon_client::mobs::render::ARMOR_GLINT,
+            (true, true) => horizon_client::overlay::HURT_ARMOR_GLINT,
+        };
         for v in self.vertices.iter_mut().skip(start) {
-            v.layer = (v.layer & !0xFFFF) | horizon_client::mobs::render::ARMOR_GLINT;
-            v.glint_uv = v.uv;
+            v.layer = (v.layer & !0xFFFF) | overlay;
+            if self.glint {
+                v.glint_uv = v.uv;
+            }
         }
     }
     /// The vertices from `start` on are lit as text is when shading is off
@@ -1202,7 +1260,7 @@ impl Game<'_> {
     /// (`native_block_entity_view_distance`) the first time they're needed, and kept.
     fn view_distances(&self) -> &ViewDistances {
         self.mod_view_distances.get_or_init(|| {
-            let registry = self.pack.assets.registry;
+            let registry = &self.pack.assets.registry;
             let states = (0..registry.len() as u32).filter_map(|i| {
                 registry
                     .state(BlockStateId(i))
@@ -1263,6 +1321,7 @@ impl Game<'_> {
             unlit: false,
             model_frame: None,
             hand: false,
+            hand_shade: None,
         };
         let now = self.world.game_time;
         let mut kept = self.kept_block_entities.borrow_mut();
@@ -1511,6 +1570,18 @@ impl Game<'_> {
     /// no shading by the way it faces, until `native_draw_set_shade(true)`: quads, boxes, blocks,
     /// models and model parts. Text and fluid boxes are never shaded by direction, terrain models
     /// have their own option and items their own lighting.
+    pub(super) fn native_draw_shade_hand(
+        &self,
+        draw: &mut BlockEntityDraw,
+        pipeline: mod_api::RenderPipelineRef,
+    ) -> Result<(), mod_api::RenderPipelineError> {
+        if !draw.hand {
+            return Err(mod_api::RenderPipelineError::Invalid);
+        }
+        draw.hand_shade = Some(self.hand_pipeline_slot(pipeline)?);
+        Ok(())
+    }
+
     pub(super) fn native_draw_set_shade(&self, draw: &mut BlockEntityDraw, shade: bool) {
         draw.shade = shade;
     }
@@ -1844,7 +1915,8 @@ impl Game<'_> {
         let mut faces = Vec::new();
         for (_, model) in models {
             for face in &model.faces {
-                let mut quad = face.quad.clone();
+                let mut copy = face.clone();
+                let quad = &mut copy.quad;
                 if quad.tint_index >= 0
                     && let Some(rgb) = self.default_block_tint(state, quad.tint_index)
                 {
@@ -1855,13 +1927,7 @@ impl Game<'_> {
                     let a = (base >> 24) & 0xff;
                     quad.color = Some(((a << 24) | (r << 16) | (g << 8) | b) as i32);
                 }
-                faces.push(horizon_client::models::catalog::BakedFace::new(
-                    quad,
-                    face.layer,
-                    face.opaque,
-                    face.translucent,
-                    face.fusion,
-                ));
+                faces.push(copy);
             }
         }
         let translucent = faces.iter().any(|face| {
@@ -1971,13 +2037,14 @@ impl Game<'_> {
         part: &ModelPart,
         sprite: &str,
         tint: u32,
+        hurt: bool,
     ) -> bool {
         let Some(rect) = self.gui.atlas.sprites.get(sprite).copied() else {
             return false;
         };
         let start = draw.vertices.len();
         draw_model_part(draw, part, rect, tint);
-        draw.glint_from(start);
+        draw.model_overlay_from(start, hurt);
         draw.unlit_from(start);
         true
     }
@@ -2186,6 +2253,7 @@ mod tests {
             unlit: false,
             model_frame: None,
             hand: false,
+            hand_shade: None,
         }
     }
 
@@ -3744,7 +3812,8 @@ mod tests {
                 .bake_layer("golem_mod:golem#main")
                 .expect("the mod's layer bakes");
             let mut d = draw();
-            assert!(game.native_draw_model_part(&mut d, &part, "entity/zombie/zombie", 0xFF_FFFF));
+            let mut ctx = GameBlockEntityDrawContext::new(game, &mut d);
+            assert!(ctx.model_part(&part, "entity/zombie/zombie", 0xFF_FFFF));
             d.into_vertices().iter().map(|v| v.pos).collect::<Vec<_>>()
         };
         let face = [
@@ -4085,6 +4154,35 @@ mod tests {
         // One tick: a quarter turn about +y takes +x to -z.
         place_turning(&draw.vertices, &draw.spins, 1.0, Vec3::ZERO, &mut out);
         assert_eq!(out[0].normal, [0, 0, -127, 0]);
+    }
+
+    /// A `terrain_model` vertex keeps its normal as floats, and a fluid its sprite in the same
+    /// field: a spinning part turns the one and leaves the other.
+    #[test]
+    fn a_spinning_terrain_model_turns_its_float_normal() {
+        let mut draw = draw();
+        draw.spin([0.0, 1.0, 0.0], [0.5; 3], 90.0, 0.0);
+        let vertex = |layer, glint_uv| Vertex {
+            pos: [1.0, 0.5, 0.5],
+            layer,
+            glint_uv,
+            ..bytemuck::Zeroable::zeroed()
+        };
+        draw.vertices.push(vertex(
+            gfx::TERRAIN_MODEL_SOLID_OVERLAY | 7 << 16,
+            [0.6, 0.8],
+        ));
+        draw.vertices.push(vertex(gfx::FLUID_OVERLAY, [41.0, 0.0]));
+        let mut out = Vec::new();
+        // One tick: a quarter turn about +y takes +x to -z.
+        place_turning(&draw.vertices, &draw.spins, 1.0, Vec3::ZERO, &mut out);
+        let turned = terrain_model_normal(&out[0]).unwrap();
+        assert!(
+            turned.abs_diff_eq(Vec3::new(0.0, 0.8, -0.6), 1e-6),
+            "{turned}"
+        );
+        assert_eq!(out[1].glint_uv, [41.0, 0.0]);
+        assert_eq!(terrain_model_normal(&out[1]), None);
     }
 
     /// An unshaded spinning `quad` (likewise `cube`/`model_part`, which draw through it or

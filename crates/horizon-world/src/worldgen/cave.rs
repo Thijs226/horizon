@@ -15,13 +15,13 @@ use super::{
     tree_blocks::{self as tb, TreeBlocks},
     value_provider::IntProvider,
 };
-use crate::registry::BlockStateId;
+use crate::registry::{BlockStateId, StateSet};
 use horizon_core::{
     geometry::Direction,
     noise::{DensityVolume, Noise, NormalNoise},
     random::{LegacyRandom, RandomSource},
 };
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 
 fn query<E>(error: PlacementQueryError) -> FeatureExecutionError<E> {
     FeatureExecutionError::Query(error)
@@ -72,7 +72,7 @@ pub struct LakeFeature {
 impl LakeFeature {
     pub(crate) fn decode(
         json: &str,
-        bindings: &FeatureBlockBindings<'_>,
+        bindings: &FeatureBlockBindings,
         depth: usize,
         remaining: &mut usize,
     ) -> Result<Self, DecodeError> {
@@ -269,7 +269,7 @@ pub struct MonsterRoomFeature {
     blocks: Arc<TreeBlocks>,
 }
 impl MonsterRoomFeature {
-    pub(crate) fn new(bindings: &FeatureBlockBindings<'_>) -> Result<Self, DecodeError> {
+    pub(crate) fn new(bindings: &FeatureBlockBindings) -> Result<Self, DecodeError> {
         Ok(Self {
             blocks: bindings.tree_blocks()?,
         })
@@ -447,8 +447,8 @@ pub struct GeodeFeature {
     middle: BlockStateProvider,
     outer: BlockStateProvider,
     inner_placements: Vec<BlockStateId>,
-    cannot_replace: Arc<BTreeSet<BlockStateId>>,
-    invalid_blocks: Arc<BTreeSet<BlockStateId>>,
+    cannot_replace: Arc<StateSet>,
+    invalid_blocks: Arc<StateSet>,
     layers: [f64; 4],
     crack_chance: f64,
     base_crack_size: f64,
@@ -475,7 +475,7 @@ fn chance(object: &Object, name: &'static str, default: f64) -> Result<f64, Deco
 impl GeodeFeature {
     pub(crate) fn decode(
         json: &str,
-        bindings: &FeatureBlockBindings<'_>,
+        bindings: &FeatureBlockBindings,
         depth: usize,
         remaining: &mut usize,
     ) -> Result<Self, DecodeError> {

@@ -21,6 +21,7 @@ fn is_zombie(s: Species) -> bool {
         Species::Zombie
             | Species::Husk
             | Species::Drowned
+            | Species::Frostbite
             | Species::ZombieVillager
             | Species::ZombifiedPiglin
     )
@@ -84,9 +85,7 @@ impl Game<'_> {
             return;
         };
         let ensure = self.mobs.iter().position(|m| m.id == victim);
-        if let Some(i) = ensure {
-            self.ensure_offers(i);
-        }
+        let ensure = ensure.and_then(|i| self.ensure_offers(i));
         let old = ensure.map_or(old, |i| self.mobs[i].clone());
         let Some(z) = self.mobs.iter_mut().find(|m| m.id == id) else {
             return;
@@ -98,7 +97,7 @@ impl Game<'_> {
         // replacement, so this copy wins over any join listener's values.
         self.transfer_conversion_identity(old.id, id);
         self.copy_conversion_attachments(old.id, id, "minecraft:zombie_villager");
-        self.portals.entities.remove(&old.id);
+        self.portals.level.entities.remove(&old.id);
         for rider in self.mobs.iter_mut() {
             if rider.extra.mount == Some(old.id) {
                 rider.extra.mount = Some(id);
@@ -185,7 +184,7 @@ impl Game<'_> {
         // pre-join copy loses to them.
         self.transfer_conversion_identity(old.id, vid);
         self.copy_conversion_attachments(old.id, vid, "minecraft:villager");
-        self.portals.entities.remove(&old.id);
+        self.portals.level.entities.remove(&old.id);
         for rider in self.mobs.iter_mut() {
             if rider.extra.mount == Some(old.id) {
                 rider.extra.mount = Some(vid);
@@ -195,11 +194,7 @@ impl Game<'_> {
             self.position_riders();
         }
         for stack in drops {
-            self.spawn_item_own(
-                stack,
-                [old.position.x, old.position.y, old.position.z],
-                10,
-            );
+            self.spawn_item_own(stack, [old.position.x, old.position.y, old.position.z], 10);
         }
         // `level.getPlayerByUUID(conversionStarter)`: the player who fed the
         // apple, if still in this level (the host or a server's guest).
@@ -420,12 +415,7 @@ pub(super) fn convert_to_villager(
                 5 => 3,
                 _ => 0,
             };
-            let inventory = &mut villager::ext_mut(to).inventory;
-            if index < inventory.len() {
-                inventory[index] = stack;
-            } else {
-                inventory.push(stack);
-            }
+            villager::set_inventory_item(to, index, Some(stack));
         } else if drops::drop_chance(from, name) > 1.0 {
             drops_out.push(stack);
         }
@@ -603,6 +593,7 @@ mod tests {
             Species::Zombie,
             Species::Husk,
             Species::Drowned,
+            Species::Frostbite,
             Species::ZombieVillager,
             Species::ZombifiedPiglin,
         ] {

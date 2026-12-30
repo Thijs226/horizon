@@ -1,7 +1,7 @@
 //! Control commands leave the client as a player's own input does: in the tick's order, with a
 //! yaw that never wraps, and chat only once the server has heard the keys come up.
 use super::*;
-use crate::game::{Screen, event_loop::EventLoopCtl};
+use crate::game::{Screen, event_loop::NoEventLoop};
 use std::sync::mpsc::{Receiver, channel};
 
 /// Every packet sent, with its body.
@@ -18,12 +18,6 @@ impl Hooks for Recorder {
         let sent = (e.packet.id.to_string(), e.body.clone());
         self.0.lock().unwrap().push(sent);
     }
-}
-
-struct NoLoop;
-impl EventLoopCtl for NoLoop {
-    fn exit(&self) {}
-    fn set_control_flow(&self, _: winit::event_loop::ControlFlow) {}
 }
 
 fn with_playing_game(test: impl FnOnce(&mut Game<'_>, &Log)) {
@@ -49,7 +43,7 @@ fn with_playing_game(test: impl FnOnce(&mut Game<'_>, &Log)) {
 
 fn command(game: &mut Game<'_>, line: &str) -> Receiver<String> {
     let (reply, answer) = channel();
-    if let Some(value) = game.control_command(line, &reply, &NoLoop).unwrap() {
+    if let Some(value) = game.control_command(line, &reply, &NoEventLoop).unwrap() {
         reply.send(value.to_string()).unwrap();
     }
     answer
@@ -112,7 +106,10 @@ fn control_looks_keep_the_yaw_continuous_across_turns() {
         command(game, &format!("look-at {} {y} {z}", x + 5.0));
         assert!((game.yaw - 630.0).abs() < 1e-3, "{}", game.yaw);
         let (reply, _answer) = channel();
-        assert!(game.control_command("look NaN 0", &reply, &NoLoop).is_err());
+        assert!(
+            game.control_command("look NaN 0", &reply, &NoEventLoop)
+                .is_err()
+        );
         assert!((game.yaw - 630.0).abs() < 1e-3, "{}", game.yaw);
     });
 }
@@ -192,6 +189,55 @@ fn control_chat_waits_for_the_server_to_hear_the_keys_released() {
     });
 }
 
+/// Lost isolated requests cannot send chat or discard items on a later client tick.
+#[test]
+#[ignore = "daily"]
+fn isolated_control_disconnect_abandons_queued_input() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    with_playing_game(|game, log| {
+        game.options.agent_session = Some(crate::game::launch_options::AgentMode::Rendered);
+        game.inventory[game.selected] = Some(ItemStack::new("minecraft:stone", 5));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        for line in ["drop all", "chat unsent"] {
+            let (reply, _) = channel();
+            assert!(
+                game.control_command_with_cancel(line, &reply, &cancelled, &NoEventLoop)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(game.screen == Screen::Chat);
+        cancelled.store(true, Ordering::Relaxed);
+        for _ in 0..3 {
+            tick(game);
+        }
+        assert!(game.screen == Screen::Playing);
+        assert!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .all(|(id, _)| id != "minecraft:player_action" && id != "minecraft:chat")
+        );
+        assert_eq!(game.inventory[game.selected].as_ref().unwrap().count, 5);
+
+        // A new connection can still act. The reply identifies its original input,
+        // even if another input arrives before the tick that performs the drop.
+        game.settings.extras.repro_keys = true;
+        game.note_socket_line("drop all");
+        let dropped = command(game, "drop all");
+        let seq = game.input_trace.events();
+        game.note_socket_line("key w down");
+        command(game, "key w down");
+        assert!(game.input_trace.events() > seq);
+        tick(game);
+        let reply: serde_json::Value = serde_json::from_str(&dropped.try_recv().unwrap()).unwrap();
+        assert_eq!(reply["action"]["input_seq"], seq);
+        assert_eq!(reply["dropped_from"]["count"], 5);
+        assert!(reply["held"].is_null());
+    });
+}
+
 /// `stop` before the tick leaves nothing to happen later.
 #[test]
 #[ignore = "daily"]
@@ -241,5 +287,30 @@ fn control_chat_opens_after_the_screen_it_waited_behind_closes() {
             .iter()
             .rfind(|(id, _)| id == "minecraft:player_input");
         assert_eq!(input.map(|(_, body)| body[0]), Some(0), "{sent:?}");
+    });
+}
+
+/// A server's menu is also clicked by slot id on a headless client: the click is predicted
+/// and sent as a `ContainerClick` even though no renderer can measure the slot's pixels.
+#[test]
+#[ignore = "daily"]
+fn control_click_slot_on_a_server_needs_no_renderer() {
+    with_playing_game(|game, log| {
+        assert!(game.renderer.is_none());
+        game.screen = Screen::Inventory;
+        game.inventory[30] = Some(ItemStack::new("minecraft:stone", 5));
+        let answer = command(game, "click-slot 30");
+        let reply: serde_json::Value = serde_json::from_str(&answer.try_recv().unwrap()).unwrap();
+        assert_eq!(reply["ok"], true);
+        let sent = log.lock().unwrap().clone();
+        assert!(
+            sent.iter().any(|(id, _)| id == "minecraft:container_click"),
+            "no ContainerClick sent: {sent:?}"
+        );
+        assert_eq!(
+            game.carried.as_ref().map(|s| (&*s.item, s.count)),
+            Some(("minecraft:stone", 5))
+        );
+        assert!(game.inventory[30].is_none());
     });
 }

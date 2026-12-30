@@ -342,9 +342,8 @@ pub(super) struct Crystal {
     pub invulnerable: bool,
     /// `Entity.remainingFireTicks`, saved as `Fire` (`Tag::Short`).
     pub fire_ticks: i32,
-    /// `onGround` and `fallDistance`: a crystal never moves itself, so they stay
-    /// as loaded until `/tp` grounds it or a cobweb or powder snow resets the
-    /// fall (`crystal.rs`).
+    /// `onGround` and `fallDistance`: a crystal never moves itself. Its block
+    /// effects can still reset its fall on landing or inside a block.
     pub fall: (bool, f64),
     /// `Motion` and `Rotation`, as loaded: `EndCrystal.tick` never moves or turns it.
     pub motion: Vec3,
@@ -1521,7 +1520,7 @@ fn wrap(d: f32) -> f32 {
     r
 }
 /// `Mth.wrapDegrees(double)`.
-fn wrap64(d: f64) -> f64 {
+pub(super) fn wrap64(d: f64) -> f64 {
     let mut r = d % 360.0;
     if r >= 180.0 {
         r -= 360.0;
@@ -1748,6 +1747,29 @@ impl Game<'_> {
             .map(horizon_client::lan::playerdata::ints_uuid);
         let entity = uuid.and(self.player.as_ref()).map(|p| p.entity_id);
         (uuid, entity)
+    }
+
+    /// The living of [`Self::fight_players`] whose box meets `area`, in its order, without what
+    /// it works out for each player (how visible each one's armor and effects leave it).
+    pub(super) fn fight_players_in(&self, area: Aabb) -> Vec<FightWho> {
+        let host = self.player.as_ref().filter(|p| {
+            p.bounds().intersects(area)
+                && !p.health.dead_or_dying()
+                && !self.current_staff_vanished()
+        });
+        let guests = self.lan.iter().flat_map(|h| {
+            h.hub.guests.iter().filter(move |g| {
+                super::lan_mobs::guest_bounds(g).intersects(area)
+                    && !g.dead
+                    && h.hub.here(g)
+                    && g.loaded
+                    && !h.staff_vanished(g.uuid)
+            })
+        });
+        host.map(|_| FightWho::Host)
+            .into_iter()
+            .chain(guests.map(|g| FightWho::Guest(g.conn)))
+            .collect()
     }
 
     pub(super) fn fight_players(&self) -> Vec<FightPlayer> {
@@ -2642,6 +2664,10 @@ impl Game<'_> {
             self.settle_dragon_phases();
         }
         let silent = self.dragon_silent();
+        let play_hurt = self
+            .combat
+            .attack()
+            .plays_hurt_sound(Some(self.items()), hit_source.damage_type);
         let Some(d) = self.dragon.as_mut() else {
             return hurt;
         };
@@ -2649,11 +2675,14 @@ impl Game<'_> {
             // Mob.playHurtSound: the ambient sound clock starts again.
             d.ambient_time = -AMBIENT_INTERVAL;
             let at = [d.position.x, d.position.y, d.position.z];
-            let pitch = 0.8 + self.world.random.next_float() * 0.3;
-            // Entity.playSound: a silent dragon's hurt sound is never heard.
-            if !silent {
-                self.audio
-                    .play("minecraft:entity.ender_dragon.hurt", Some(at), 5.0, pitch);
+            // LivingEntity.getHurtSoundForDamage precedes makeSound's pitch
+            // draw. A silent entity still draws it for an untagged hit.
+            if play_hurt {
+                let pitch = 0.8 + self.world.random.next_float() * 0.3;
+                if !silent {
+                    self.audio
+                        .play("minecraft:entity.ender_dragon.hurt", Some(at), 5.0, pitch);
+                }
             }
             if kind == DamageKind::Thorns {
                 self.audio
@@ -2824,6 +2853,14 @@ impl Game<'_> {
         let reach: f64 = self.entity_interaction_range();
         let mut best: Option<(u32, f64)> = None;
         for (id, b) in self.special_targets() {
+            // A mod's answer names the entity itself, not its reserved id here.
+            let entity = match id.checked_sub(CRYSTAL_IDS) {
+                Some(i) => self.crystals.get(i as usize).map(|c| c.id),
+                None => (self.hit_dragon_part(id)).map(|(d, part)| d.id + 1 + part as u32),
+            };
+            if self.crosshair_skips(entity.unwrap_or(id)) {
+                continue;
+            }
             let (lo, hi) = (b.min_position(), b.max_position());
             let (lo, hi) = ([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z]);
             let (mut t0, mut t1) = (0.0f64, reach);
@@ -3537,7 +3574,7 @@ impl Game<'_> {
             if horizontal > 0.0 {
                 yd = (yd / horizontal).clamp(-max, max);
             }
-            d.velocity.y += yd * 0.01;
+            d.velocity.y += yd * 0.1;
             d.yaw = wrap(d.yaw);
             // Mth.sin / Mth.cos (the table) and Mth.atan2, as vanilla computes them: a hovering
             // dragon's target is a hair away, where the exact functions turn it another way.
@@ -4256,7 +4293,13 @@ impl Game<'_> {
     /// The boss bars' draws on a `w` x `h` GUI.
     pub(super) fn boss_bar_draws(&self, w: i32, h: i32) -> Vec<hud_layout::GuiDraw> {
         let now = horizon_client::boss_overlay::now_millis();
-        let bars = self.boss_overlay.bars(now);
+        let mut bars = self.boss_overlay.bars(now);
+        if mod_api::__private::listened(mod_api::HookId::DrawnText) {
+            for bar in &mut bars {
+                bar.name = bar.name.resolve_legacy();
+                self.drawn_text(mod_api::DrawnTextKind::BossBarName, &mut bar.name);
+            }
+        }
         // NeoForge's `CustomizeGuiOverlayEvent.BossEventProgress`, asked per
         // bar only while a mod listens.
         let customized = mod_api::__private::listened(mod_api::HookId::CustomizeBossEventProgress);
@@ -5223,7 +5266,7 @@ impl Game<'_> {
     }
     /// Any entity touching `room` (`Level.getEntities(null, box)`): every kind,
     /// no spectators, none removed (`Entity.setRemoved` leaves the level at once).
-    fn entity_in(&self, room: Aabb) -> bool {
+    pub(super) fn entity_in(&self, room: Aabb) -> bool {
         use super::entity::{Entity as _, with_entity};
         let touches = |b: Aabb| b.intersects(room);
         let extents = |(lo, hi): ([f64; 3], [f64; 3])| {
@@ -5243,8 +5286,85 @@ impl Game<'_> {
             || self.cushions.iter().any(|c| touches(extents(c.bounds())))
             || self.entity_handles().any(|h| {
                 with_entity!(self, h, e => !e.is_removed()
+                    // Another player on a connected client is one of the mobs.
+                    && !e.is_spectator()
                     && !self.dragon.iter().any(|d| d.id == e.id())
                     && touches(e.bounds()))
+            })
+            || self.unlisted_entity_in(room)
+    }
+    /// [`Self::entity_in`] for the kinds outside the entity lists, and a connected client's
+    /// own copies of the ones it keeps apart. The sizes are `EntityType`'s; a cloud's is
+    /// `AreaEffectCloud.getDimensions`.
+    fn unlisted_entity_in(&self, room: Aabb) -> bool {
+        let meets = |at: [f64; 3], width: f32, height: f32| {
+            let at = Vec3::new(at[0], at[1], at[2]);
+            super::entity_sizes::make_bounding_box(at, width, height).intersects(room)
+        };
+        let knot = |fence: [i32; 3]| {
+            let at = horizon_client::mobs::leash::knot_state(fence);
+            meets(at.position.components(), 0.375, 0.5)
+        };
+        // Gone at once (`Entity.setRemoved`), before its list drops it.
+        let here = |target: Target| !self.target_removed(&target);
+        self.fishing_hooks_here()
+            .any(|(h, _)| h.bounds().intersects(room) && here(Target::Hook(h.id())))
+            || self
+                .remote_hooks
+                .iter()
+                .any(|h| h.bounds().intersects(room))
+            || self
+                .resident_entities
+                .knots
+                .iter()
+                .any(|k| knot(k.fence) && here(Target::Knot(k.id)))
+            || self.remote_knots.values().any(|&fence| knot(fence))
+            || self
+                .fangs
+                .list
+                .iter()
+                .any(|f| meets(f.pos, 0.5, 0.8) && here(Target::Fangs(f.id)))
+            || self
+                .breath_clouds
+                .iter()
+                .any(|c| meets(c.at, c.radius * 2.0, 0.5) && here(Target::Cloud(c.id)))
+            || self
+                .potions
+                .clouds
+                .iter()
+                .any(|c| meets(c.at, c.radius * 2.0, 0.5))
+            || self
+                .ominous_spawners
+                .iter()
+                .any(|s| meets(s.position, 0.25, 0.25) && here(Target::Spawner(s.id)))
+            || self
+                .potions
+                .thrown
+                .iter()
+                .any(|t| meets(t.position.components(), 0.25, 0.25))
+            || self
+                .end
+                .eye_motions()
+                .any(|(_, _, at)| meets(at.to_array(), 0.25, 0.25))
+            || self.bolts.iter().any(|b| meets(b.at, 0.0, 0.0))
+            || self.interactions.iter().any(|(&id, i)| {
+                self.client_interaction_bounds(id as u32, i)
+                    .intersects(room)
+            })
+            || self
+                .text_displays
+                .values()
+                .any(|d| meets(d.position().to_array(), 0.0, 0.0))
+            || self.others.iter().any(|o| {
+                let there = match &o.interaction {
+                    Some(i) => i.bounds(o.position).intersects(room),
+                    None => {
+                        let size = self.registered_entity_dimensions(&o.kind);
+                        let [w, h] = size.unwrap_or_default();
+                        meets(o.position.components(), w, h)
+                    }
+                };
+                there && here(Target::Other(o.id))
             })
     }
     /// `EnderDragonFight.tryRespawn`: a crystal on each side of the portal.
@@ -5492,7 +5612,7 @@ impl Game<'_> {
     }
     /// Iron bars connected north, south, west and east.
     fn set_bars(&mut self, pos: [i32; 3], sides: [bool; 4]) {
-        let registry = self.pack.assets.registry;
+        let registry = &self.pack.assets.registry;
         let Some(mut state) = registry
             .default_state("minecraft:iron_bars")
             .and_then(|d| registry.state(d).cloned())
@@ -5662,6 +5782,13 @@ impl Game<'_> {
         let _ = self.activate_exit_portal();
         self.fight.dirty = true;
     }
+    /// Run the healing-beam search without waiting for a random tick.
+    #[cfg(test)]
+    pub(super) fn choose_test_healing_crystal(&mut self) {
+        let at = self.dragon.as_ref().unwrap().position;
+        self.dragon.as_mut().unwrap().nearest_crystal = self.nearest_crystal_to(at);
+    }
+
     /// `EnderDragon.checkCrystals`' search: the nearest crystal whose box
     /// meets the dragon's box grown by 32.
     fn nearest_crystal_to(&self, p: Vec3) -> Option<horizon_client::join_seq::JoinSeq> {
@@ -6024,6 +6151,7 @@ impl Game<'_> {
                 d.parts
                     .iter()
                     .enumerate()
+                    .filter(|(i, _)| !self.crosshair_skips(d.id + 1 + *i as u32))
                     .filter_map(|(i, part)| {
                         let b = d.part_box(i);
                         super::ray_box(eye, dir, reach, b).map(|t| {

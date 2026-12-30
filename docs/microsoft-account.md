@@ -1,14 +1,14 @@
 # Microsoft account sign-in and online-mode play
 
 Horizon signs players in with their Microsoft account in the launcher and joins online-mode
-(authenticated) servers like vanilla 26.3 does. The launcher plays only with an account that owns
+(authenticated) servers like vanilla 26.4.1 does. The launcher plays only with an account that owns
 Minecraft: Java Edition ([the owner gate](#the-owner-gate)), as that account, on LAN and
 offline-mode servers too. There are no offline names. This note is the design, the status of each
-part and what Ludovic has to register.
+part and the required app registration.
 
-## What Ludovic registers (needs his accounts)
+## App registration
 
-Nothing below can be done by an agent: the app registrations belong to Ludovic. A build without
+The app registration owner performs these steps. A build without
 the client ID can't sign in, so its launcher can't start the game ("This build of the launcher has
 no Microsoft sign-in"); release builds have it.
 
@@ -47,14 +47,14 @@ All requests use HTTPS and JSON except the two OAuth calls (form-encoded):
 
 1. **Device code**: `POST https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode`
    (`client_id`, `scope=XboxLive.signin offline_access`). The launcher shows the `user_code` and
-   `verification_uri` (https://www.microsoft.com/link) with a copy button and opens the browser.
-   The device code page takes whatever Microsoft account the browser is signed in to, and the flow has
-   no option for an account picker (no `prompt`, no `login_hint`). To add a different account without any
-   change to the Azure app (#3786), the sign-in panel offers **Open in private window**: the default
-   browser's private window (`launcher/src/private_window.rs`: the `https` ProgId on Windows, LaunchServices
-   on macOS, `xdg-settings` on Linux; `--incognito`, `--inprivate`, `--private`, `--private-window`) has no
-   Microsoft session. Safari and unknown browsers get **Copy link** and a hint instead. **Use a different
-   Microsoft account** opens `login.live.com/logout.srf` and then the code page.
+   `verification_uri` (usually https://www.microsoft.com/link). **Open link** uses the normal browser,
+   so Microsoft may use the account already signed in there. Device codes have no account-picker option
+   (no `prompt`, no `login_hint`). For another account, **Open in private window** requests the same
+   page directly in the default browser's private mode, without signing anyone out. If the button is
+   missing (Safari or an unknown browser), the window doesn't open or a private session already has
+   the wrong account, use **Copy link** or type the address in a fresh private window, a different
+   browser or on another device. Enter the code the launcher currently shows. If it expires, start
+   sign-in again and use the new code.
 2. **Poll** `POST …/consumers/oauth2/v2.0/token` (`grant_type=urn:ietf:params:oauth:grant-type:device_code`)
    every `interval` seconds; `authorization_pending` waits, `slow_down` adds 5 s, `authorization_declined`,
    `expired_token` and `bad_verification_code` end the sign-in with a message. Result: the Microsoft
@@ -66,17 +66,23 @@ All requests use HTTPS and JSON except the two OAuth calls (form-encoded):
    `SandboxId=RETAIL`, `RelyingParty=rp://api.minecraftservices.com/`. The `XErr` codes become
    messages: 2148916233 no Xbox profile yet, 2148916235 Xbox Live not available in the country,
    2148916236/2148916237 adult verification (South Korea), 2148916238 child account (needs a family).
-5. **Minecraft**: `POST https://api.minecraftservices.com/authentication/login_with_xbox`
-   (`identityToken = "XBL3.0 x=<uhs>;<XSTS token>"`). Result: the Minecraft access token (24 h).
+5. **Minecraft** uses `POST /launcher/login` with the Xbox token and `PC_LAUNCHER`.
+   If that returns no access token, the launcher tries `POST /authentication/login_with_xbox`.
+   Both requests go to `https://api.minecraftservices.com` and send `XBL3.0 x=<uhs>;<XSTS token>`
+   as `xtoken` and `identityToken`, respectively. The launcher uses the token lifetime returned
+   by the service, defaulting to 24 hours.
 6. **Entitlements**: `GET https://api.minecraftservices.com/entitlements/mcstore`: the account must
    own `game_minecraft` or `product_minecraft` (Game Pass included), else "This account doesn't own
    Minecraft Java Edition".
 7. **Profile**: `GET https://api.minecraftservices.com/minecraft/profile`: UUID, name, skins, capes.
-   404 = owns the game but has no profile yet ("Create your Minecraft profile on minecraft.net first").
+   On a new sign-in, both the launcher window and CLI retry this request once after a 404.
+   If Minecraft still returns 404, sign-in stops. This means the service returned no profile
+   for this sign-in. If you already play Java Edition, make sure the browser picked the same
+   Microsoft account you use in the official launcher. You can check the profile at minecraft.net.
 
 ## The owner gate
 
-Decided 2026-10-27 (Ludovic, after a modder's suggestion): like other launchers, Horizon's
+Like other launchers, Horizon's
 launcher starts the game only while an account in it owns Java Edition. Offline play stays
 possible; the launcher just doesn't offer it on its own.
 
@@ -338,7 +344,7 @@ player renderer. Until a skin arrives the default skin for the UUID shows (as to
 
 ## Chat signing (part d)
 
-26.3's dedicated servers default to `enforce-secure-profile=true`. A client without a chat session
+26.4.1's dedicated servers default to `enforce-secure-profile=true`. A client without a chat session
 can join and play, but every chat message and signed command argument is refused with "Chat
 disabled due to missing profile public key. Please try reconnecting." (`SignedMessageChain.Decoder.unsigned`).
 To chat on such servers the game (`auth.rs`, `game/network/remote_chat.rs`, `horizon_protocol::secure_chat`):
@@ -391,14 +397,3 @@ Rust unit tests: server hash vectors (Notch, jeb_, simon), RSA wrapping round tr
 X.509 key parsing, AES/CFB8 vectors (already in `horizon-protocol`), the session file (permissions,
 age, deletion), the error mapping. Launcher: the whole token chain against a local mock of the
 Microsoft, Xbox and Minecraft endpoints, and the keychain abstraction with an in-memory backend.
-
-## PR plan
-
-- (a) Game: online-mode handshake, encryption, session join, session file, harness (15/15 checks
-  against vanilla 26.3 on macOS).
-- (c) Launcher: device-code sign-in, token chain, keychain, accounts UI, CLI/MCP (`account list`,
-  `account sign-in`, `account sign-out`, never tokens), session file handoff.
-- (b) Game: skins and capes over HTTPS, the real names and skins in game.
-- (d) Game: chat signing (profile keys, chat session, signed messages and commands).
-
-Each part ships on its own: online mode needs a session, which only (c) creates.

@@ -1,11 +1,11 @@
 import json
-import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
+from tests.environment import patched_environment
 from tools import port_harness as harness
 
 JAVAC = """/x/mods/horizon/src/test/java/dev/horizonlab/parity/ParityData.java:45: error: cannot find symbol
@@ -147,7 +147,7 @@ sys.exit({"failure": 1, "contradictory": 1, "runner-error": 2}.get(mode, 0))
                      "missing-failed", "stale", "contradictory", "runner-error"):
             with self.subTest(mode=mode):
                 self.marker.write_text(json.dumps({"run": "old-run", "failed": []}))
-                with patch.dict(os.environ, {"PARITY_RUN_ID": "old-run"}):
+                with patched_environment({"PARITY_RUN_ID": "old-run"}):
                     with self.assertRaisesRegex(SystemExit, "parity.log"):
                         self.run_candidate(mode)
                 self.assertIn("fixture mode: " + mode, self.log.read_text())
@@ -156,7 +156,7 @@ sys.exit({"failure": 1, "contradictory": 1, "runner-error": 2}.get(mode, 0))
         previous_id = "old-run"
         for mode, status in (("pass", "pass"), ("failure", "fail"), ("known", "fail")):
             with self.subTest(mode=mode):
-                with patch.dict(os.environ, {"PARITY_RUN_ID": previous_id}):
+                with patched_environment({"PARITY_RUN_ID": previous_id}):
                     result = self.run_candidate(mode, names=["alpha"])
                 self.assertEqual(list(result["harnesses"]), ["alpha"])
                 self.assertEqual(result["harnesses"]["alpha"]["status"], status)
@@ -164,6 +164,14 @@ sys.exit({"failure": 1, "contradictory": 1, "runner-error": 2}.get(mode, 0))
                 self.assertTrue(run_id)
                 self.assertNotEqual(run_id, previous_id)
                 previous_id = run_id
+
+    def test_candidate_alias_reports_driver_failure_even_on_reclassification(self):
+        (self.root / "tools/test_phase_parity.py").write_text('PARITY_ALIAS = "alpha"\n')
+        result = self.run_candidate("failure", names=["phase"])
+        repeated = harness.harnesses("test", self.root, self.root, previous=result, names=["phase"])
+        for report in (result, repeated):
+            self.assertEqual(report["harnesses"], {"alpha": {"status": "fail", "baseline": None, "new": True}})
+            self.assertEqual(report["summary"]["new"], 1)
 
     def test_no_run_can_explicitly_reclassify_old_state(self):
         with patch.object(harness, "run_harnesses") as run, patch.object(harness, "prepare_resources") as prepare:
