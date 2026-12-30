@@ -135,56 +135,26 @@ impl Game<'_> {
             f64::from(pos.y),
             f64::from(pos.z) + 0.5,
         );
-        // An id from the entity counter at once, so a command can name it.
-        self.next_entity += 1;
-        // Entity: the UUID is the first two draws of the TNT's own random.
-        let uuid =
-            horizon_client::save::insecure_uuid(&mut horizon_client::random_source::entity());
-        self.persist.uuids.insert(self.next_entity, uuid);
+        let (tnt, uuid) = PrimedTnt::new_with_uuid(self.take_entity_id(), position);
+        self.persist.uuids.insert(tnt.id, uuid);
         let primer = self.tnt_player_uuid(owner, guest);
         self.tnts.push(PrimedTnt {
-            ticks: 0,
-            attachment_lifetime: Default::default(),
-            rotation: [0.0, 0.0],
-            join: Default::default(),
-            no_gravity: false,
-            id: self.next_entity,
-            position,
-            previous: position,
             velocity: Vec3::new(
                 -jmath::sin(rot) * 0.02,
                 f64::from(0.2f32),
                 -jmath::cos(rot) * 0.02,
             ),
             fuse,
-            on_ground: false,
-            support: Default::default(),
-            fall_distance: 0.0,
-            stuck: Vec3::ZERO,
-            in_water: false,
             owner,
             guest,
             primer,
-            // PrimedTnt's constructor: 4 when nothing sets it.
-            power: 4.0,
-            used_portal: false,
-            block_state: None,
-            size_answer: None,
+            ..tnt
         });
     }
     /// The end of a piston's `Entity.move(MoverType.PISTON, …)` for primed TNT
-    /// `i`, after restitution, for a step of `moved` from `from` (which it
-    /// skipped if tiny): its fall and the block speed factor, then
-    /// `moveEntityByPiston`'s `applyEffectsFromBlocks(previousPos, position)`,
-    /// so powder snow it was pushed into makes it stuck.
-    pub(super) fn finish_tnt_piston_move(&mut self, i: usize, from: Vec3, moved: Vec3) {
-        let t = &mut self.tnts[i];
-        if let Some(fall) = t.check_fall_damage(moved.y) {
-            let (id, position, bounds) = (t.id, t.position, t.bounds());
-            let support = t.support.supporting_block;
-            self.non_living_fall_on(id, position, bounds, support, fall);
-            self.post_landing_event(position, support, false);
-        }
+    /// `i`, after restitution: the block speed factor, then
+    /// `moveEntityByPiston`'s `applyEffectsFromBlocks(previousPos, position)`.
+    pub(super) fn finish_tnt_piston_move(&mut self, i: usize, from: Vec3) {
         let blocks = world_movement!(self);
         let t = &mut self.tnts[i];
         let factor = horizon_client::motion::block_speed_factor_at(
@@ -197,7 +167,7 @@ impl Game<'_> {
         t.velocity = horizon_world::entity_move::scale_by_block_speed(t.velocity, factor);
         self.tnt_piston_block_effects(i, from);
     }
-    /// `moveEntityByPiston`'s `applyEffectsFromBlocks(previousPos, position)`
+    /// `PistonMovingBlockEntity.moveEntityByPiston`'s `Entity.applyEffectsFromBlocks`
     /// for primed TNT `i`, also run when `limitPistonMovement` left no push.
     pub(super) fn tnt_piston_block_effects(&mut self, i: usize, from: Vec3) {
         let t = &mut self.tnts[i];
@@ -212,6 +182,11 @@ impl Game<'_> {
             Some(world_movement!(self)),
         );
         let (to, bounds) = (t.position, t.bounds());
+        if let Some(fall) = t.check_fall_damage(&self.world, self.res.facts(), from, None) {
+            let (id, support) = (t.id, t.support.supporting_block);
+            self.non_living_fall_on(id, to, bounds, support, fall);
+            self.post_non_living_landing(id, to, support, None);
+        }
         self.entity_powder_snow_particles(from, to, bounds, known, false);
         for pos in tops {
             self.bubble_column_particles(pos);
@@ -248,8 +223,9 @@ impl Game<'_> {
         }
         // Entity.checkFallDamage: fallOn and HIT_GROUND after a fall, during the move.
         if let Some(fall) = landed {
+            self.flush_ordered_item_removals();
             self.non_living_fall_on(id, snow.1, snow.2, support, fall);
-            self.post_landing_event(snow.1, support, false);
+            self.post_non_living_landing(id, snow.1, support, None);
         }
         self.entity_powder_snow_particles(snow.0, snow.1, snow.2, snow.3, false);
         // Its move is filed at once, also for one about to explode.
@@ -259,6 +235,7 @@ impl Game<'_> {
             self.bubble_column_particles(pos);
         }
         if self.tnts[i].fuse <= 0 {
+            self.flush_ordered_item_removals();
             self.explode_primed_tnt(i)?;
         }
         Ok(())
@@ -335,7 +312,7 @@ impl Game<'_> {
             t.fall_distance,
             t.fuse,
             t.power,
-            t.block_state_nbt(self.pack.assets.registry),
+            t.block_state_nbt(&self.pack.assets.registry),
             t.rotation,
             uuid,
             owner,
@@ -425,11 +402,7 @@ impl Game<'_> {
     /// The attack a player-owned blast's hits land in: its causing player's,
     /// so a mob it kills is that player's kill.
     pub(super) fn blast_owner_attack(&self) -> horizon_client::health::Attack {
-        let id = self
-            .combat
-            .blast_owner
-            .as_ref()
-            .map_or(0, |(id, _)| *id);
+        let id = self.combat.blast_owner.as_ref().map_or(0, |(id, _)| *id);
         self.player_blast_attack(id, self.combat.blast_guest)
     }
     /// The attack of a blast the player `id` caused: the one on `guest`, else the host.
@@ -579,30 +552,7 @@ mod tests {
     use horizon_core::nbt::Tag;
 
     fn primed_tnt(at: Vec3) -> PrimedTnt {
-        PrimedTnt {
-            ticks: 0,
-            attachment_lifetime: Default::default(),
-            rotation: [0.0, 0.0],
-            join: Default::default(),
-            no_gravity: false,
-            id: 0,
-            position: at,
-            previous: at,
-            velocity: Vec3::ZERO,
-            fuse: 80,
-            on_ground: false,
-            support: Default::default(),
-            fall_distance: 0.0,
-            stuck: Vec3::ZERO,
-            in_water: false,
-            owner: None,
-            guest: None,
-            primer: None,
-            power: 4.0,
-            used_portal: false,
-            block_state: None,
-            size_answer: None,
-        }
+        PrimedTnt::new_with_uuid(0, at).0
     }
 
     #[test]
@@ -705,7 +655,7 @@ mod tests {
                 root.to_path_buf(),
             ))
             .unwrap();
-        let facts = horizon_client::blocks::BlockFacts::load(&root, assets.registry).unwrap();
+        let facts = horizon_client::blocks::BlockFacts::load(&root, &assets.registry).unwrap();
         Some((root, assets, render, facts))
     }
 
@@ -718,7 +668,7 @@ mod tests {
             return;
         };
         let fluids = horizon_client::motion::FluidResources::new(&assets, &facts).unwrap();
-        let collision = horizon_client::collisions::load(&root, assets.registry).unwrap();
+        let collision = horizon_client::collisions::load(&root, &assets.registry).unwrap();
         let world = horizon_client::world::World::test_scene(&assets, &render, 3).unwrap();
         let border =
             horizon_core::geometry::border::BorderGeometry::new([20.0, 20.0], 10.0, 29_999_984)
@@ -764,7 +714,7 @@ mod tests {
             return;
         };
         let fluids = horizon_client::motion::FluidResources::new(&assets, &facts).unwrap();
-        let collision = horizon_client::collisions::load(&root, assets.registry).unwrap();
+        let collision = horizon_client::collisions::load(&root, &assets.registry).unwrap();
         let motion = horizon_client::motion::MotionResources::load(&root, &assets).unwrap();
         let mut after = Vec::new();
         // The tops of the blocks: stone 1, soul sand 7/8, honey 15/16.
@@ -818,7 +768,7 @@ mod tests {
             return;
         };
         let fluids = horizon_client::motion::FluidResources::new(&assets, &facts).unwrap();
-        let collision = horizon_client::collisions::load(&root, assets.registry).unwrap();
+        let collision = horizon_client::collisions::load(&root, &assets.registry).unwrap();
         let mut world = horizon_client::world::World::test_scene(&assets, &render, 3).unwrap();
         let stone = assets.registry.default_state("minecraft:stone").unwrap();
         let water = assets.registry.default_state("minecraft:water").unwrap();
@@ -944,7 +894,7 @@ mod tests {
             return;
         };
         let fluids = horizon_client::motion::FluidResources::new(&assets, &facts).unwrap();
-        let collision = horizon_client::collisions::load(&root, assets.registry).unwrap();
+        let collision = horizon_client::collisions::load(&root, &assets.registry).unwrap();
         let mut world = horizon_client::world::World::test_scene(&assets, &render, 3).unwrap();
         let water = assets.registry.default_state("minecraft:water").unwrap();
         let soul_sand = assets
@@ -1030,7 +980,7 @@ mod tests {
         let Some((root, assets, render, facts)) = movement_blocks() else {
             return;
         };
-        let collision = horizon_client::collisions::load(&root, assets.registry).unwrap();
+        let collision = horizon_client::collisions::load(&root, &assets.registry).unwrap();
         let mut world = horizon_client::world::World::test_scene(&assets, &render, 3).unwrap();
         let water = assets.registry.default_state("minecraft:water").unwrap();
         let default = assets
@@ -1078,7 +1028,7 @@ mod tests {
             return;
         };
         let fluids = horizon_client::motion::FluidResources::new(&assets, &facts).unwrap();
-        let collision = horizon_client::collisions::load(&root, assets.registry).unwrap();
+        let collision = horizon_client::collisions::load(&root, &assets.registry).unwrap();
         let mut world = horizon_client::world::World::test_scene(&assets, &render, 3).unwrap();
         let water = assets.registry.default_state("minecraft:water").unwrap();
         let soul_sand = assets
@@ -1290,7 +1240,7 @@ mod tests {
         use super::super::explosion::{BlockInteraction, ExplosionSource};
         let mut resources = None;
         let mut game = server_game(&mut resources).expect("set HORIZON_TEST_RESOURCES");
-        let registry = game.pack.assets.registry;
+        let registry = &game.pack.assets.registry;
         let portal = registry.default_state("minecraft:nether_portal").unwrap();
         let glass = registry.default_state("minecraft:glass").unwrap();
         let air = game.world.air;
@@ -1437,7 +1387,7 @@ mod tests {
             cube.extra.set_body(Some("minecraft:tnt".into()));
             cube.extra.counter2 = 2; // fuse 1: explodes on this tick.
             game.mobs.push(cube);
-            game.portals.entities.insert(
+            game.portals.level.entities.insert(
                 9123,
                 PortalState {
                     cooldown,
@@ -1532,7 +1482,7 @@ mod tests {
             assert_eq!(t.velocity, Vec3::new(0.125, 0.0, 0.0));
             assert!(t.no_gravity);
             assert_eq!(t.power, 2.5);
-            let state = t.block_state_nbt(game.pack.assets.registry);
+            let state = t.block_state_nbt(&game.pack.assets.registry);
             assert_eq!(state, Tag::String("minecraft:stone".into()));
             let saved = crate::entity_nbt::tnt_to_nbt(
                 t.position,
@@ -1560,6 +1510,50 @@ mod tests {
                 assert_eq!(saved.get(field), tag.get(field), "{field}");
             }
         }
+    }
+
+    /// `Entity.load` applies a supplied UUID after construction. The item,
+    /// another TNT, the reloaded copy and a primed block each get one stream.
+    #[test]
+    #[ignore = "daily"]
+    fn a_summoned_tnt_takes_one_entity_stream_even_with_a_saved_uuid() {
+        use horizon_client::{entity_nbt::uuid, random_source::repeat_seeds};
+
+        let mut resources = None;
+        let mut game = server_game(&mut resources).expect("set HORIZON_TEST_RESOURCES");
+        game.build_registries();
+        game.set_allow_commands(true);
+        game.world.random.set_seed(0);
+        // 26.4.1 LegacyRandomSource and Mth.createInsecureUUID, clock omitted.
+        repeat_seeds(0, || {
+            assert!(game.run_command("summon tnt 2.5 80 7.5 {UUID:[I;0,0,0,5],fuse:400s}"));
+            assert_eq!(uuid(&game.tnt_nbt(0)), Some([0, 0, 0, 5]));
+            let command = r#"summon item 4.5 80 7.5 {Item:{id:"minecraft:diamond",count:1}}"#;
+            assert!(game.run_command(command));
+            let item = game.dropped[0].id;
+            assert_eq!(
+                game.uuid_for(item),
+                uuid_ints(0x0175169d_25cf4da4_95cb11b7_26584600)
+            );
+
+            assert!(game.run_command("summon tnt 6.5 80 7.5"));
+            let saved = game.tnt_nbt(1);
+            let generated = uuid_ints(0xd52ca999_6b4f441f_bbeae9d1_28e4f407);
+            assert_eq!(uuid(&saved), Some(generated));
+            let id = game.tnts.remove(1).id;
+            game.forget_entity(id);
+            game.load_tnt(saved, Some(generated));
+            assert_eq!(uuid(&game.tnt_nbt(1)), Some(generated));
+
+            // TntBlock.wasExploded uses the level for the launch angle
+            // and then nextInt(20) + 10, and stream five for the UUID.
+            game.spawn_primed_tnt(BlockPos::new(8, 80, 7), true, None, None);
+            assert_eq!(game.tnts[2].fuse, 19);
+            assert_eq!(
+                uuid(&game.tnt_nbt(2)),
+                Some(uuid_ints(0x8d8d7283_1ae042e6_b097bbb7_fe4607a0))
+            );
+        });
     }
 
     #[test]

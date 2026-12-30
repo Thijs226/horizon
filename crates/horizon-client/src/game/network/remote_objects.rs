@@ -106,6 +106,9 @@ impl Game<'_> {
             stand.previous_body_yaw = head_yaw;
             stand.head_yaw = head_yaw;
             stand.previous_head_yaw = head_yaw;
+            // And its `absSnapTo` takes the packet's pitch: a server's camera looks along it.
+            stand.pitch = pitch.clamp(-90.0, 90.0);
+            stand.previous_pitch = stand.pitch;
             self.armor_stands.push(stand);
         } else if kind == "minecraft:item_frame" || kind == "minecraft:glow_item_frame" {
             self.item_frames.push(ItemFrame {
@@ -186,6 +189,7 @@ impl Game<'_> {
                     velocity: Vec3::ZERO,
                     rotation: [yaw, pitch],
                     previous_rotation: [yaw, pitch],
+                    on_ground: false,
                     age: 0,
                     dimensions_override: None,
                     render_bounds_override: None,
@@ -343,7 +347,7 @@ impl Game<'_> {
                     (11, Value::Id(state)) => {
                         c.custom_display = (*state > 0).then(|| {
                             horizon_client::entity_nbt::state_to_nbt(
-                                self.pack.assets.registry,
+                                &self.pack.assets.registry,
                                 horizon_world::registry::BlockStateId(*state as u32),
                             )
                         });
@@ -627,6 +631,16 @@ impl Game<'_> {
     }
 
     pub(super) fn remove_remote_object(&mut self, id: u32) {
+        self.remove_remote_vanilla_object(id);
+        let rows = &mut self.resident_entities.general.rows;
+        if !rows.is_empty() {
+            rows.retain(|row| row.id != id);
+        }
+    }
+
+    /// The packet path filters the resident general rows once for the whole
+    /// batch; a single object replacement above must still retire its old row.
+    pub(super) fn remove_remote_vanilla_object(&mut self, id: u32) {
         self.text_displays.remove(&(id as i32));
         self.interactions.remove(&(id as i32));
         self.ominous_spawners.retain(|s| s.id != id);
@@ -649,10 +663,6 @@ impl Game<'_> {
         self.item_frames.retain(|f| f.id != id);
         self.paintings.retain(|p| p.id != id);
         self.bolts.retain(|b| b.id != id);
-        self.resident_entities
-            .general
-            .rows
-            .retain(|row| row.id != id);
     }
 }
 

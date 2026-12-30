@@ -1,6 +1,6 @@
 # Horizon documentation
 
-To play, use [the launcher](../launcher/README.md); the project site is [playhorizon.dev](https://playhorizon.dev). These pages are for developers. What is being done now and next, the work board and how to help: [the hub](https://playhorizon.dev/hub) ([ROADMAP.md](../ROADMAP.md), [roadmap/README.md](../roadmap/README.md) for keeping it current).
+To play, use [the launcher](../launcher/README.md); the project site is [playhorizon.dev](https://playhorizon.dev). These pages are for developers. See [Contributing](../CONTRIBUTING.md) to report bugs, suggest changes or pick a task.
 
 ## Start here and workflow
 
@@ -25,7 +25,7 @@ To play, use [the launcher](../launcher/README.md); the project site is [playhor
 - [Graphics](graphics.md): the graphics settings screen (pages, search, descriptions), the graphics benchmark and what it measured.
 - [HDR and render passes](hdr-passes.md): what a pass on the world's picture (upscaling, anti-aliasing, frame generation, post effects, captures) keeps so HDR works, and how to check it.
 - [Controllers](controllers.md): playing with PlayStation, Xbox and Nintendo Switch Pro controllers, Steam Deck built-in controls, analog movement, and the input layer.
-- [Extras](extras.md): optional zoom, minimap, FPS and keystroke overlays, dynamic lights and auto-reconnect, all off by default.
+- [Extras](extras.md): optional built-in features such as dynamic lights and auto-reconnect, and the features moved to official mods.
 - [PvP & HUD](pvp.md): optional client settings for PvP players (custom crosshair, block outline, hit colour, HUD widgets), fair-play boundaries, and why each is off by default.
 - [Cosmetics](cosmetics.md): optional Horizon-only cosmetics, emotes and badges: rules, service protocol and settings.
 - [Play with Friends](play-with-friends.md): invite codes, encrypted tunnels and the relay for sharing a local world without port forwarding.
@@ -38,6 +38,7 @@ To play, use [the launcher](../launcher/README.md); the project site is [playhor
 
 ## Dedicated server
 
+- [Proxmox VE](proxmox.md) covers unprivileged LXC, importing game files, persistent storage and backups.
 - [Host a server](hosting.md): install `horizon-server`, prepare the game files, first run, `server.toml`, the commands, the server mods in horizon-mods, the web panel, backups, services and Docker; what works today and what doesn't yet.
 - [For server owners](owners.md): every `server.properties` key next to its `server.toml` field.
 - [A server's levels](server-levels.md): how the dedicated server and single player's server thread tick, save and travel between dimensions.
@@ -50,6 +51,7 @@ To play, use [the launcher](../launcher/README.md); the project site is [playhor
 - [Parallel mob tick](mob-islands.md): reach and acceptance requirements for the opt-in `upstream-parallel-mobs` mob-island loop.
 - [Survival multiplayer](smp.md): the official server's `smp` native mod (economy, market, auction house, trades, games of chance, spawn, homes, warps, claims): what it is, how it's built, its permission nodes and data; commands are in its README in horizon-mods.
 - [Hosting a server: design](server.md): `horizon-server`, the design and the plan: install, `server.toml`, the CLI, the web panel, backups, services, Docker, and the bot benchmark against vanilla.
+- [Browser status experiment](browser-status.md) checks a selected local server’s protocol, ping and player counts over WSS.
 
 ## Mods, shaders and APIs
 
@@ -90,7 +92,6 @@ To play, use [the launcher](../launcher/README.md); the project site is [playhor
 
 ## Parity
 
-- [Horizon status](status.md): player-visible gaps open and the subsystem-by-subsystem harness score table.
 - [Parity workflow](parity-workflow.md): `tools/parity.py`, the gate, other machines, merging.
 - [Shared state dump](shared-state-dump.md): per-tick JSONL both vanilla (test agent) and Horizon (state-digest build) write, the diff between them, and scripted sessions run on both servers.
 - [RNG tape](rng-tape.md): vanilla random draws recorded per source per tick, replayed into Horizon to separate RNG drift from logic divergence.

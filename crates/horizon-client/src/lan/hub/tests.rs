@@ -13,6 +13,7 @@ mod effect_meta_tests;
 mod far_tests;
 mod floating_kick_tests;
 mod glide_landing_tests;
+mod glide_log_tests;
 mod glide_motion_tests;
 mod gravity_floating_tests;
 mod ground_claim_tests;
@@ -215,6 +216,71 @@ fn block_broadcast_keeps_viewed_level_wrapping_separate() {
             &body[1..],
         )]
     );
+}
+
+/// Consecutive sections can share a column, but a different z at the same x
+/// interrupts the run. The next broadcast must see the current guest rows.
+#[test]
+fn section_packets_follow_the_current_column_holders() {
+    use horizon_world::registry::BlockStateId;
+    let (mut hub, _first) = hub_with_a_guest();
+    let _second = add_broadcast_test_guest(&mut hub, 2);
+    hub.guests
+        .update(0, |g| g.sent_chunks.extend([(0, 0), (0, 1)]));
+    hub.guests.update(1, |g| {
+        g.placed = false;
+        g.held = true;
+        g.sent_chunks.insert((0, 0));
+    });
+    let mut world = World::new(BlockStateId(0), 0);
+    let positions = [(1, 16, 2), (1, 32, 2), (1, 32, 18), (1, 48, 2)];
+    let _holding = Holding::start();
+    let mut check = |hub: &mut Hub, recipients: &[&[u32]]| {
+        world.block_log = Some(positions.into_iter().rev().collect());
+        for pos in positions {
+            world.block_packet_states.insert(pos, BlockStateId(7));
+        }
+        hub.broadcast_block_changes(&mut world);
+        for guest in hub.guests.iter() {
+            let bodies = guest.sender.held_bodies();
+            let expected: Vec<_> = positions
+                .iter()
+                .zip(recipients)
+                .filter(|(_, rows)| rows.contains(&guest.conn))
+                .map(|(&(x, y, z), rows)| {
+                    (
+                        C::BlockUpdate(play::BlockUpdate {
+                            pos: [x, y, z],
+                            state: 7,
+                        })
+                        .encode(),
+                        rows.len() > 1,
+                    )
+                })
+                .collect();
+            assert_eq!(bodies.len(), expected.len());
+            for (body, (bytes, shared)) in bodies.iter().zip(expected) {
+                assert_eq!(&body[..], bytes);
+                assert_eq!(matches!(body, Body::Shared(_)), shared);
+            }
+        }
+        flush_all(hub.guests.iter().map(|g| &g.sender));
+    };
+    check(&mut hub, &[&[1, 2], &[1, 2], &[1], &[1, 2]]);
+    hub.guests.update(0, |g| {
+        g.sent_chunks.remove(&(0, 0));
+    });
+    hub.guests
+        .update(1, |g| g.dimension = "minecraft:the_nether".into());
+    let _third = add_broadcast_test_guest(&mut hub, 3);
+    hub.guests.update(2, |g| {
+        g.sent_chunks.insert((0, 0));
+    });
+    check(&mut hub, &[&[3], &[3], &[1], &[3]]);
+    hub.guests.remove(0);
+    hub.guests
+        .update(0, |g| g.dimension = "minecraft:overworld".into());
+    check(&mut hub, &[&[2, 3], &[2, 3], &[], &[2, 3]]);
 }
 
 /// A light update reaches every direct holder with identical wire bytes.
@@ -3141,6 +3207,60 @@ fn an_effect_synced_after_its_command_is_sent_once_at_its_full_duration() {
     assert_eq!(sent_durations(&rx), vec![599]);
 }
 
+#[test]
+fn an_effect_countdown_leaves_the_guest_unwritten_until_the_refresh() {
+    let (mut hub, rx) = hub_with_a_guest();
+    hub.guests.update(0, |g| {
+        g.effects.add(EffectInstance::new("speed", 602, 0));
+    });
+    hub.sync_all_effects();
+    hub.guests.update(0, |g| g.effects.tick());
+    hub.guests.drain_written(|_, _| {});
+    hub.sync_all_effects();
+    hub.guests
+        .drain_written(|_, _| panic!("countdown rewrote the guest"));
+    hub.guests.update(0, |g| g.effects.tick());
+    hub.sync_all_effects();
+    hub.sync_all_effects();
+    assert_eq!(sent_durations(&rx), [602, 600]);
+}
+
+#[test]
+fn clearing_effects_after_a_refresh_and_quiet_sync_removes_in_active_order() {
+    let mut sync = SyncData::empty();
+    sync.builtin.registries.insert(
+        "minecraft:mob_effect".to_string(),
+        horizon_protocol::registry::Ids::from_names(vec![
+            "minecraft:speed".to_string(),
+            "minecraft:haste".to_string(),
+        ]),
+    );
+    let (mut hub, rx) = hub_with_sync(sync);
+    hub.guests.update(0, |g| {
+        g.effects.add(EffectInstance::new("speed", 601, 0));
+        g.effects.add(EffectInstance::new("haste", -1, 0));
+    });
+    hub.sync_all_effects();
+    hub.guests.update(0, |g| g.effects.tick());
+    hub.sync_all_effects(); // The refresh puts speed after haste.
+    hub.sync_all_effects(); // A quiet sync restores active order.
+    assert_eq!(sent_durations(&rx), [601, -1, 600]);
+    hub.guests.update(0, |g| g.effects.clear());
+    hub.sync_all_effects();
+    hub.sync_all_effects();
+    let removed: Vec<_> = rx
+        .try_iter()
+        .filter_map(|out| {
+            let (id, payload) = packet_parts(&out)?;
+            match C::decode(id, payload).ok()? {
+                C::RemoveMobEffect(p) => Some(p.effect),
+                _ => None,
+            }
+        })
+        .collect();
+    assert_eq!(removed, [0, 1]);
+}
+
 /// A horse's Levitation and Slow Falling reach the player riding it, whose client moves the
 /// horse by them: `ServerPlayer.startRiding` sends each effect unblended, `tickEffects`'
 /// `onEffectUpdated` refreshes one at 600 ticks left and `addEffect` a changed one
@@ -4571,6 +4691,50 @@ fn the_memory_connection_is_sent_128_chunks_a_tick() {
     }
 }
 
+/// The workers may take the server's core while nobody is on or every player still waits for the
+/// first view, and no longer once one player's view was sent.
+#[test]
+fn only_first_views_until_a_view_is_sent() {
+    let (mut hub, _rx) = hub_with_a_guest();
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    let generate = |world: &mut World, (x, z)| {
+        let mut chunk = crate::chunk::Chunk::empty(x, z);
+        chunk.lit = true;
+        world.chunks.insert((x, z), std::sync::Arc::new(chunk));
+    };
+    hub.guests.update(0, |g| {
+        g.batch_quota = 0.0;
+        g.chunks_per_tick = 1000.0;
+    });
+    generate(&mut world, (0, 0));
+    send_chunks(&mut hub, &mut world);
+    assert!(hub.guests[0].sent_chunks.contains(&(0, 0)));
+    assert!(hub.only_first_views(), "the rest isn't generated yet");
+    // The last chunk of the view.
+    hub.guests.update(0, |g| g.chunk_queue.truncate(1));
+    let last = hub.guests[0].chunk_queue[0];
+    generate(&mut world, last);
+    send_chunks(&mut hub, &mut world);
+    assert!(hub.guests[0].chunk_queue.is_empty());
+    assert!(!hub.only_first_views());
+    hub.guests.update(0, |g| g.chunk_queue.push((40, 0)));
+    assert!(!hub.only_first_views(), "a player who plays loads more");
+
+    // A view made smaller than what was sent has nothing left to send.
+    let (mut hub, _rx) = hub_with_a_guest();
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    hub.guests.update(0, |g| {
+        let sent: Vec<_> = (-5..=5)
+            .flat_map(|x| (-5..=5).map(move |z| (x, z)))
+            .collect();
+        g.sent_chunks.extend(sent);
+        g.view_distance = 2;
+        g.center = None;
+    });
+    send_chunks(&mut hub, &mut world);
+    assert!(!hub.only_first_views(), "the smaller view was sent");
+}
+
 /// A single-player memory connection sends every ready view column before
 /// `PlayerLoaded`. After that, on a respawn, and for a socket guest, the
 /// batch is `chunks_per_tick` again (64). An unlit column stays out, and
@@ -5332,7 +5496,7 @@ fn blatant_setback_discards_unconsumed_movement() {
             boundary: None,
         });
         g.moves_from_ground = true;
-        g.moves_origin.boundary = Some(crate::lan::prediction::MoveBoundary::Report(1));
+        g.movement.origin.boundary = Some(crate::lan::prediction::MoveBoundary::Report(1));
         g.known_movement = [1.25, 0.0, 0.0];
         g.movement_this_tick = true;
         g.client_is_floating = true;
@@ -6061,7 +6225,7 @@ fn virtual_operator_opens_clicks_and_closes_native_menus() {
     hub.close_container(vop_conn);
     assert!(hub.native_menu_events.iter().any(|ev| matches!(
         ev,
-        crate::lan::menu::NativeMenuEvent::Closed { uuid, window: w }
+        crate::lan::menu::NativeMenuEvent::Closed { uuid, window: w, .. }
             if *uuid == vop_uuid && *w == window
     )));
     assert!(sink.recent(10).iter().any(|e| matches!(
@@ -6096,7 +6260,7 @@ fn virtual_operator_kick_finishes_on_poll() {
             vop_conn,
             1,
             horizon_protocol::text::literal("Admin"),
-            vec![],
+            vec![Some(crate::items::ItemStack::new("minecraft:stone", 5))],
         )
         .expect("menu opens");
 
@@ -6123,8 +6287,9 @@ fn virtual_operator_kick_finishes_on_poll() {
     );
     assert!(hub.native_menu_events.iter().any(|ev| matches!(
         ev,
-        crate::lan::menu::NativeMenuEvent::Closed { uuid, window: w }
+        crate::lan::menu::NativeMenuEvent::Closed { uuid, window: w, items }
             if *uuid == vop_uuid && *w == window
+                && items[0] == Some(crate::items::ItemStack::new("minecraft:stone", 5))
     )));
     assert!(sink.recent(10).iter().any(|e| matches!(
         &e.kind,

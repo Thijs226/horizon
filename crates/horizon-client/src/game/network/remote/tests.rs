@@ -26,6 +26,28 @@ mod client_living_hurt_tests {
 
 #[test]
 #[ignore = "daily"]
+fn content_do_push_also_controls_a_guests_local_push() {
+    with_client_game(|game| {
+        let (client, _server) = Pipe::pair();
+        game.connect_local(client, "Push").unwrap();
+        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
+        let mut kind = game
+            .res
+            .mob_types()
+            .get("minecraft:zombie")
+            .unwrap()
+            .clone();
+        Arc::make_mut(&mut kind).flags.is_pushable = Some(false);
+        game.mobs
+            .push(Mob::new(9, kind, Vec3::new(0.75, 64.0, 0.5), 0.0));
+        assert!(game.remote_pushes(false).x < 0.0);
+        Arc::make_mut(&mut game.mobs[0].kind).flags.skip_do_push = true;
+        assert_eq!(game.remote_pushes(false), Vec3::ZERO);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
 fn vehicle_tick_groups_boat_pushes_and_preserves_the_drivers_codec() {
     use super::*;
     use crate::game::{boats::Boat, native_entity_refs::tests::with_client_game};
@@ -575,12 +597,14 @@ fn stopping_a_retained_client_dig_aborts_only_once() {
                 .default_state("minecraft:stone")
                 .unwrap();
             game.world.set(0, 64, 0, stone).unwrap();
-            game.tick_hit.set(Some(Some(Hit {
-                pos,
-                face: [0, 1, 0],
-                point: [0.5, 65.0, 0.5],
-                inside: false,
-            })));
+            game.crosshair
+                .block
+                .set(crate::game::client_targeting::Pick::Fixed(Some(Hit {
+                    pos,
+                    face: [0, 1, 0],
+                    point: [0.5, 65.0, 0.5],
+                    inside: false,
+                })));
             let held = game.main_hand_key();
             let remote = game.remote.as_mut().unwrap();
             remote.destroying = Some((pos, 1, 0.5));
@@ -801,7 +825,7 @@ fn client_sleep_metadata_and_tick_preserve_shape_and_authoritative_positions() {
         game.mobs.push(Mob::new(66, kind, authoritative, 0.0));
         game.streaming
             .insert_remote(&mut game.world, Chunk::empty(0, 0));
-        let registry = game.pack.assets.registry;
+        let registry = &game.pack.assets.registry.clone();
         let air = registry.default_state("minecraft:air").unwrap();
         let stone = registry.default_state("minecraft:stone").unwrap();
 
@@ -3531,7 +3555,7 @@ fn a_servers_viewer_is_on_its_team_by_its_profile_name() {
 
 #[test]
 #[ignore = "daily"]
-fn client_camera_entity_returns_to_player_after_removal() {
+fn client_camera_entity_keeps_the_view_after_removal() {
     use super::super::{Game, native_lifecycle::NativeLifecycle};
     use mod_api::ClientHost;
 
@@ -3605,18 +3629,55 @@ fn client_camera_entity_returns_to_player_after_removal() {
             Some(attached),
             "unknown packet targets are ignored"
         );
-        game.handle_packet(C::RemoveEntities(play::RemoveEntities { ids: vec![31] }))
+        // `ClientLevel.removeEntity` and `addEntity` call no `setCameraEntity`: the view stays
+        // where the creeper was, and does not go to the entity that takes its id, nor to one
+        // with the lowest id there is.
+        let add = |id: i32, x: f64| {
+            C::AddEntity(play::AddEntity {
+                id,
+                uuid: x as u128,
+                kind: creeper,
+                position: [x, 64.0, 12.0],
+                velocity: [0.0; 3],
+                pitch: 0,
+                yaw: 0,
+                head_yaw: 0,
+                data: 0,
+            })
+        };
+        let removal = || C::RemoveEntities(play::RemoveEntities { ids: vec![31] });
+        for leaves in [
+            vec![removal()],
+            vec![add(31, 20.0)],
+            vec![removal(), add(31, 20.0), add(i32::MIN, 30.0)],
+        ] {
+            game.handle_packet(removal()).unwrap();
+            game.handle_packet(add(31, 10.0)).unwrap();
+            game.remote_set_camera(31);
+            for packet in leaves {
+                game.handle_packet(packet).unwrap();
+            }
+            let view = game.spectated_camera_snapshot().unwrap();
+            assert_eq!(view.position, [10.0, 64.0, 12.0]);
+            assert_eq!(game.remote_camera_uuid(), Some(10), "the locator bar's");
+            assert!(!game.controls_camera(), "the player still sends no moves");
+            assert_eq!(camera(game).unwrap().id(), 31);
+            assert!(!game.hides_as_camera(31) && !game.hides_as_camera(i32::MIN as u32));
+            let effect = game.spectated_post_effect;
+            assert!(effect.is_some());
+            game.check_entity_post_effect(false);
+            assert_eq!(game.spectated_post_effect, None, "third person");
+            game.check_entity_post_effect(true);
+            assert_eq!(game.spectated_post_effect, effect, "and back");
+        }
+        game.handle_packet(C::SetCamera(play::SetCamera { camera_id: 7 }))
             .unwrap();
         assert_eq!(camera(game), Some(local));
         assert!(
             game.controls_camera(),
             "movement input and position packets are enabled"
         );
-        assert!(!game.hides_as_camera(31));
         assert!(game.spectated_post_effect.is_none());
-        game.handle_packet(C::SetCamera(play::SetCamera { camera_id: 7 }))
-            .unwrap();
-        assert_eq!(camera(game), Some(local));
 
         game.title = Some(game.new_title(game.save.root.clone()));
         assert!(
@@ -3649,7 +3710,7 @@ fn client_camera_entity_returns_to_player_after_removal() {
 /// player with no player-info entry is refused whole — the entity under
 /// its id, the camera on it and its bound sound stay put — until the
 /// roster entry arrives, after which the admitted replacement spawns
-/// and the camera returns to the local player. Later packets for the
+/// and the view stays where the camera entity was. Later packets for the
 /// refused player create no stub entity.
 #[test]
 #[ignore = "daily"]
@@ -3738,7 +3799,7 @@ fn add_entity_refuses_a_player_with_no_player_info_entry() {
         let remote = game.remote.as_ref().unwrap();
         assert_eq!(remote.entities[&31].kind, "minecraft:creeper");
         assert_eq!(remote.entities[&31].position, [10.0, 64.0, 12.0]);
-        assert_eq!(remote.camera, Some(31));
+        assert_eq!(game.remote_camera_id(), Some(31));
         assert_eq!(remote.level_players.get(&31), None);
         assert!(!remote.seen_players.contains(&stranger));
         assert!(!bound[0].state().removed, "its sound is untouched");
@@ -3777,7 +3838,7 @@ fn add_entity_refuses_a_player_with_no_player_info_entry() {
         assert!(game.mobs.iter().all(|m| m.id != 32));
 
         // The roster entry arrives (unlisted): the same packet now spawns
-        // the player in the creeper's place and returns the view home.
+        // the player in the creeper's place, where the view stays.
         game.handle_packet(C::PlayerInfoUpdate(play::PlayerInfoUpdate {
             actions: 1,
             entries: vec![play::PlayerInfo {
@@ -3793,10 +3854,16 @@ fn add_entity_refuses_a_player_with_no_player_info_entry() {
         assert_eq!(remote.entities[&31].kind, "minecraft:player");
         assert_eq!(remote.level_players.get(&31), Some(&stranger));
         assert!(remote.seen_players.contains(&stranger));
-        assert_eq!(remote.camera, None);
-        assert!(game.controls_camera());
+        assert_eq!(
+            game.remote_camera_id(),
+            None,
+            "the player is not the camera"
+        );
+        assert!(!game.controls_camera());
+        let view = game.spectated_camera_snapshot().unwrap();
+        assert_eq!(view.position, [10.0, 64.0, 12.0]);
         assert!(!game.hides_as_camera(31));
-        assert!(game.spectated_post_effect.is_none());
+        assert!(game.spectated_post_effect.is_some());
         assert!(
             bound[0].state().removed,
             "the admitted replacement retires the old sound"
@@ -5090,6 +5157,47 @@ fn mod_open_chat_fills_the_box_only_over_the_world() {
     // The chat is a screen too: a second call doesn't replace what's typed.
     assert!(game.open_chat("hello").is_err());
     assert_eq!(game.ui.chat_screen.as_ref().unwrap().input.value, "/tp ");
+}
+
+/// `MultiPlayerGameMode.setLocalMode` changes the mode and the abilities, never the ride: a
+/// client that becomes a spectator stays seated until the server empties the seat
+/// (`ServerPlayer.setGameMode`'s `stopRiding`, then `SetPassengers`).
+#[test]
+#[ignore = "daily"]
+fn a_client_made_a_spectator_keeps_its_seat() {
+    with_game(|game| {
+        game.options.execution_role = ExecutionRole::Client;
+        let (client, _server) = Pipe::pair();
+        game.connect_local(client, "SeatModeTest").unwrap();
+        game.remote.as_mut().unwrap().entity_id = 7;
+        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
+        for (id, kind) in [
+            (40, "minecraft:oak_boat"),
+            (41, "minecraft:minecart"),
+            (42, "minecraft:item_display"),
+        ] {
+            game.spawn_entity(id, id as u128, kind, [0.5, 64.0, 0.5], [0.0; 3]);
+            let seat = |game: &mut Game<'_>, passengers| {
+                game.handle_packet(C::SetPassengers(play::SetPassengers {
+                    vehicle: id,
+                    passengers,
+                }))
+                .unwrap();
+            };
+            let mode = |game: &mut Game<'_>, param| {
+                game.handle_packet(C::GameEvent(play::GameEvent { event: 3, param }))
+                    .unwrap();
+            };
+            seat(game, vec![7]);
+            assert_eq!(game.riding, Some(id as u32), "{kind}");
+            mode(game, 3.0);
+            assert!(game.spectator());
+            assert_eq!(game.riding, Some(id as u32), "still on its {kind}");
+            seat(game, Vec::new());
+            assert_eq!(game.riding, None, "the server emptied the {kind}");
+            mode(game, 0.0);
+        }
+    });
 }
 
 /// The packet riding graph must retain invisible intermediary entities. A custom
@@ -6854,6 +6962,73 @@ fn a_damage_event_plays_the_hurt_sound_at_the_player_randoms_pitch() {
     });
 }
 
+/// LivingEntity.handleDamageEvent keeps the red flash while the server's
+/// no_hurt_sound tag is set. Removing that tag restores the first pitch draw.
+#[test]
+#[ignore = "daily"]
+fn a_synced_quiet_hit_keeps_the_flash_and_skips_the_pitch_draws() {
+    use horizon_protocol::packets::configuration::{
+        RegistryData, RegistryEntry, RegistryTags, TagEntry, UpdateTags,
+    };
+    mod_platform::testing::with_mods(Vec::new().into(), || {
+        with_client_game(|game| {
+            let (client, _server) = Pipe::pair();
+            game.connect_local(client, "quiet-hits").unwrap();
+            let remote = game.remote.as_mut().unwrap();
+            remote.logged_in = true;
+            remote.entity_id = 7;
+            Arc::make_mut(&mut remote.registries).add(RegistryData {
+                registry: "minecraft:damage_type".into(),
+                entries: vec![RegistryEntry {
+                    id: "test:quiet".into(),
+                    data: None,
+                }],
+            });
+            let mut player = PlayerMotion::new(game.motion, Vec3::ZERO).unwrap();
+            player.random = horizon_core::random::EntityRandom::own(
+                horizon_core::random::LegacyRandom::new(42),
+            );
+            game.player = Some(player);
+            game.audio.capture = Some(Vec::new());
+            for muted in [true, false] {
+                game.handle_packet(C::UpdateTags(UpdateTags {
+                    registries: vec![RegistryTags {
+                        registry: "minecraft:damage_type".into(),
+                        tags: vec![TagEntry {
+                            name: "minecraft:no_hurt_sound".into(),
+                            ids: if muted { vec![0] } else { Vec::new() },
+                        }],
+                    }],
+                }))
+                .unwrap();
+                game.handle_packet(C::DamageEvent(play::DamageEvent {
+                    id: 7,
+                    source_type: 0,
+                    cause: None,
+                    direct: None,
+                    position: None,
+                }))
+                .unwrap();
+                assert_eq!(game.player.as_ref().unwrap().health.hurt_animation_time, 10);
+                let heard: Vec<_> = game
+                    .audio
+                    .capture
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .filter(|s| s.event == "minecraft:entity.player.hurt")
+                    .map(|s| s.pitch)
+                    .collect();
+                if muted {
+                    assert!(heard.is_empty());
+                } else {
+                    assert_eq!(heard, [1.134_579_7_f32]);
+                }
+            }
+        });
+    });
+}
+
 /// #19952: an unfocused window doesn't pause a world whose level loading
 /// screen is still up over `Screen::Playing` (vanilla's screen is the
 /// `LevelLoadingScreen` then); once the screen closes, it pauses as before.
@@ -7981,7 +8156,12 @@ fn a_relative_teleport_after_a_client_position_write_counts_from_the_servers_pos
         // where the player was.
         let target = [start.x + 3.0, 70.0, start.z];
         game.world
-            .set(target[0].floor() as i32, 69, target[2].floor() as i32, stone)
+            .set(
+                target[0].floor() as i32,
+                69,
+                target[2].floor() as i32,
+                stone,
+            )
             .unwrap();
         {
             let p = game.player.as_mut().unwrap();
@@ -8091,7 +8271,11 @@ fn client_menu_contents_synced_fires_once_per_sync_of_the_open_menu() {
                 event.menu.state_id(host),
                 count(3),
                 count(4),
-                event.menu.carried(host).flatten().map(|stack| stack.count()),
+                event
+                    .menu
+                    .carried(host)
+                    .flatten()
+                    .map(|stack| stack.count()),
             ));
         }
     }

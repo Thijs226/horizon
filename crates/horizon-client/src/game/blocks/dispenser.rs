@@ -178,18 +178,7 @@ impl Slot {
 }
 
 fn equine(s: Species) -> bool {
-    matches!(
-        s,
-        Species::Horse
-            | Species::Donkey
-            | Species::Mule
-            | Species::SkeletonHorse
-            | Species::ZombieHorse
-            | Species::Camel
-            | Species::CamelHusk
-            | Species::Llama
-            | Species::TraderLlama
-    )
+    horizon_client::mobs::equine::is_equine(s)
 }
 /// Mobs with species-specific body equipment.
 pub(super) fn body_equipment_species(s: Species) -> bool {
@@ -1392,9 +1381,7 @@ impl Game<'_> {
         // and then the shot's spread come from that one.
         if item == "minecraft:firework_rocket" {
             self.launch_angled_rocket(at, &one, None, |own| {
-                let mut shot = Projectile::new(ProjectileKind::Snowball, at, None);
-                shot.shoot(own, dir, power, uncertainty);
-                shot.velocity
+                Projectile::movement_to_shoot(own, dir, power, uncertainty)
             });
             return;
         }
@@ -1572,7 +1559,7 @@ impl Game<'_> {
         }
         self.world.mark_dirty((front.0 >> 4, front.2 >> 4));
         let (id, kind, yaw) = (boat.id, boat.entity_type(), boat.yaw);
-        self.boats.push(boat);
+        self.add_placed_boat(boat);
         // BoatDispenseItemBehavior: createDefaultStackConfig with no user,
         // then setYRot(direction.toYRot()).
         self.apply_item_stack_config(super::commands::Target::Boat(id), &kind, &stack, false);
@@ -1615,16 +1602,11 @@ impl Game<'_> {
                 -0.9
             }
         };
-        self.next_entity += 1;
-        let cart = super::minecarts::Minecart::new(
-            self.next_entity,
-            kind,
-            Vec3::new(x, base_y + y_offset, z),
-        );
+        let cart = self.new_minecart(kind, Vec3::new(x, base_y + y_offset, z));
+        let id = cart.id;
         self.world.mark_dirty((front.0 >> 4, front.2 >> 4));
         self.carts.push(cart);
         // AbstractMinecart.createMinecart: createDefaultStackConfig with no user.
-        let id = self.next_entity;
         self.apply_item_stack_config(super::commands::Target::Cart(id), kind.id(), &stack, false);
         if self.serving.is_some() || self.options.dedicated.is_some() {
             let cart = self.carts.last().unwrap();

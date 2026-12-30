@@ -306,12 +306,19 @@ impl Game<'_> {
     /// where this game seats its riders itself.
     fn listed_boat_passengers(&self, i: usize) -> Vec<u32> {
         let b = &self.boats[i];
-        let Some(me) = self.remote.as_ref().map(|r| r.entity_id as u32) else {
+        let Some(remote) = self.remote.as_ref() else {
             return Vec::new();
         };
         let riding = |p: u32| {
-            if p == me {
+            if p == remote.entity_id as u32 {
                 self.riding == Some(b.id)
+            } else if remote.general_entities.shown(p as i32).is_some()
+                || self.general_row(p).is_some()
+            {
+                remote
+                    .passenger_vehicles
+                    .get(&p)
+                    .is_some_and(|s| s.vehicle == b.id)
             } else {
                 self.mobs
                     .iter()
@@ -493,7 +500,10 @@ impl Game<'_> {
             .into_iter()
             .filter_map(|j| {
                 let m = &self.mobs[j];
-                if !pushable(m)
+                // A type refusing pushes can still push the boat on its own turn.
+                // The boat cannot pick it up, even if its template is a shulker.
+                let refuses = m.kind.flags.is_pushable == Some(false);
+                if !(pushable(m) || refuses && !m.removed && m.alive())
                     || m.extra.mount.is_some() && self.mob_root_vehicle(j) == Some(id)
                     || carried_by(m.id)
                 {
@@ -501,10 +511,11 @@ impl Game<'_> {
                 }
                 let mb = m.bounds();
                 let team = teams.of(Who::Mob(m.id));
-                let touched = mb.intersects(area) && pushable_by(None, team, true);
+                let touched = !refuses && mb.intersects(area) && pushable_by(None, team, true);
                 // Bats push nothing (Bat.pushEntities).
                 let pushes = m.species() != Species::Bat
                     && mb.intersects(bb)
+                    && !m.kind.flags.skip_do_push
                     && pushable_by(team, None, true);
                 (touched || pushes).then_some((m.join, Met::Mob(m.id, touched, pushes)))
             })
@@ -599,6 +610,7 @@ impl Game<'_> {
                         self.break_leash(mob, true, false);
                         self.note_started_riding(id);
                         self.vehicle_picked_up();
+                        self.note_vehicle_picked_up_mob(mob, id);
                         // The unleash and advancement hooks have `&mut self` too.
                         count = self.boat_passengers(id);
                     }

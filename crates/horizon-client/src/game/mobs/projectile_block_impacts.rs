@@ -41,7 +41,8 @@ impl Game<'_> {
         pos: [i32; 3],
     ) {
         let state = self.world.block(pos[0], pos[1], pos[2]);
-        let Some(reaction) = burning_reaction(self.pack.assets.registry, state) else {
+        let Some(reaction) = burning_reaction(&self.pack.assets.registry, self.res.facts(), state)
+        else {
             return;
         };
         let pos = BlockPos::new(pos[0], pos[1], pos[2]);
@@ -108,6 +109,45 @@ impl Game<'_> {
 }
 
 #[cfg(test)]
+mod candle_tests {
+    use horizon_client::{
+        arrows::{BlockReaction, burning_reaction},
+        blocks::BlockFacts,
+    };
+
+    /// `onProjectileHit` lights an `AbstractCandleBlock`, whatever its id says. The lamp stands
+    /// in for a mod's candle, and the candle for a mod's block that only has such a name.
+    #[test]
+    #[ignore = "daily"]
+    fn a_burning_projectile_knows_a_candle_by_its_class_not_its_id() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            let registry = &game.pack.assets.registry;
+            for (block, class, lights) in [
+                ("minecraft:redstone_lamp", "AbstractCandleBlock", true),
+                ("minecraft:candle", "RedstoneLampBlock", false),
+            ] {
+                let block_state = registry.default_state(block).unwrap();
+                let mut states = game.res.facts().states.iter().cloned().collect::<Vec<_>>();
+                states[block_state.0 as usize].classes = [class.into()].into();
+                let facts = BlockFacts {
+                    states: states.into(),
+                    air: game.res.facts().air,
+                    woods: Default::default(),
+                    sign_texts: Default::default(),
+                    experience: Default::default(),
+                    contacts: Default::default(),
+                };
+                let lit = matches!(
+                    burning_reaction(registry, &facts, block_state),
+                    Some(BlockReaction::LightCandle(_))
+                );
+                assert_eq!(lit, lights, "{block}");
+            }
+        });
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::game::{native_entity_refs::tests::with_game, trident::ThrownTrident};
@@ -138,7 +178,7 @@ mod tests {
             game.world.chunks.insert((0, 0), std::sync::Arc::new(empty));
             // The forced chunk ticks entities once its ticket is applied.
             game.tickets.update(None);
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry.clone();
             let lights = |game: &mut Game<'_>, name: &str, hit: &dyn Fn(&mut Game<'_>)| {
                 let state = registry.default_state(name).unwrap();
                 let mut unlit = registry.state(state).unwrap().clone();

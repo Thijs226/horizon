@@ -57,11 +57,7 @@ pub fn villager_bonemeal<L: VillagerLevel + ?Sized>(l: &mut L, id: u32, pos: Blo
     let m = &mut p.mobs[i];
     let inventory = &mut villager::ext_mut(m).inventory;
     if slot < inventory.len() {
-        if stack.count == 0 {
-            inventory.remove(slot);
-        } else {
-            inventory[slot] = stack;
-        }
+        villager::put_container_slot(inventory, slot, (stack.count > 0).then_some(stack));
     }
     if grown {
         // Vanilla's tick order: the level event, then the repick over the
@@ -442,9 +438,10 @@ pub fn villager_pickups<L: VillagerLevel + ?Sized>(l: &mut L) {
             }
             let before = l.dropped()[j].clone();
             let rest = villager::ext_mut(&mut l.parts().mobs[i]).add_item(stack, max);
-            if rest.as_ref().is_none_or(|r| r.count < before.stack.count) {
+            let remaining = rest.as_ref().map_or(0, |r| r.count);
+            if remaining < before.stack.count {
                 let id = l.mobs()[i].id;
-                l.take(id, before);
+                l.take(id, before.stack.count - remaining, before);
             }
             match rest {
                 None => {

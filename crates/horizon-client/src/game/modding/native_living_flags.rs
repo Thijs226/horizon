@@ -4,7 +4,7 @@
 //! `stopFallFlying`),
 //! the sleep of a player or a villager (`isSleeping`, `getSleepingPos`,
 //! `startSleeping`, `stopSleeping`, `setSleepingPos` and `clearSleepingPos`),
-//! the jump of the player in place (`isJumping`, `setJumping`), climbing
+//! the jump flag of a player or mob (`isJumping`, `setJumping`), climbing
 //! (`LivingEntity.onClimbable`), the baby age (`LivingEntity.isBaby` and
 //! `Mob.setBaby`) and the mob flags `Mob.isNoAi`/`setNoAi`,
 //! `isPersistenceRequired`/`setPersistenceRequired` and
@@ -318,16 +318,16 @@ impl Game<'_> {
             true
         })
     }
-    /// Whether the entity jumps (`LivingEntity.isJumping`; Paper's
-    /// `LivingEntity#isJumping`): the player in place answers from their
-    /// own jump state. The guests' jump is their client's, and a mob has no
-    /// jump controller in the game's own AI, so both read false. None for
-    /// an armor stand or the dragon.
+    /// The current jump flag (`LivingEntity.isJumping`, Paper's
+    /// `LivingEntity#isJumping`) of the player in place or a server mob.
+    /// A mob's jump request takes effect when its jump control ticks.
+    /// Guests outside their turn read false. None for an armor stand or
+    /// the dragon.
     pub(super) fn living_is_jumping(&self, living: LivingRef) -> Option<bool> {
         match self.native_living_read_target(living)? {
             Target::Player => Some(self.player.as_ref()?.jumping),
             Target::Guest(_) => Some(false),
-            Target::Mob(_) => Some(false),
+            Target::Mob(id) => Some(self.native_mob_by_id(id)?.ai.jumping),
             _ => None,
         }
     }
@@ -450,7 +450,7 @@ impl Game<'_> {
 /// walks the level the flag's entity stands in, at its feet.
 struct FlagClimbing<'a> {
     world: &'a horizon_client::world::World,
-    cached_shapes: &'a horizon_world::collision::CachedCollisionRegistry<'a>,
+    cached_shapes: &'a horizon_world::collision::CachedCollisionRegistry,
     context: &'a horizon_world::native_load_context::LoopContext,
     entity: u32,
     position: BlockPos,
@@ -568,14 +568,14 @@ pub(in crate::game) mod tests {
                 &game.mobs[0],
                 [1, 2, 3, 4],
                 None,
-                Some(game.pack.assets.registry),
+                Some(&game.pack.assets.registry),
                 |_| None,
             );
             let restored = horizon_client::entity_nbt::mob_from_nbt(
                 &tag,
                 game.res.mob_types(),
                 7,
-                Some(game.pack.assets.registry),
+                Some(&game.pack.assets.registry),
             )
             .unwrap();
             assert!(restored.no_ai && restored.persistent);
@@ -597,14 +597,14 @@ pub(in crate::game) mod tests {
                 &game.mobs[1],
                 [5, 6, 7, 8],
                 None,
-                Some(game.pack.assets.registry),
+                Some(&game.pack.assets.registry),
                 |_| None,
             );
             let restored = horizon_client::entity_nbt::mob_from_nbt(
                 &tag,
                 game.res.mob_types(),
                 8,
-                Some(game.pack.assets.registry),
+                Some(&game.pack.assets.registry),
             )
             .unwrap();
             assert!(restored.persistent && restored.no_ai);
@@ -1369,7 +1369,7 @@ pub(in crate::game) mod tests {
                     &game.mobs[0],
                     [1, 2, 3, 4],
                     None,
-                    Some(game.pack.assets.registry),
+                    Some(&game.pack.assets.registry),
                     |_| None,
                 );
                 assert!(!game.living_start_sleeping(living, pos), "{pos:?}");
@@ -1378,7 +1378,7 @@ pub(in crate::game) mod tests {
                         &game.mobs[0],
                         [1, 2, 3, 4],
                         None,
-                        Some(game.pack.assets.registry),
+                        Some(&game.pack.assets.registry),
                         |_| None
                     ),
                     before
@@ -1421,7 +1421,7 @@ pub(in crate::game) mod tests {
                 (0, 0),
                 std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
             );
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let state = |name: &str| registry.default_state(name).unwrap();
             let (glass, vine, ladder, stone) = (
                 state("minecraft:glass"),
@@ -1565,7 +1565,7 @@ pub(in crate::game) mod tests {
                     (0, 0),
                     std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
                 );
-                let registry = game.pack.assets.registry;
+                let registry = &game.pack.assets.registry.clone();
                 let state = |name: &str, properties: &[(&str, &str)]| {
                     registry
                         .resolve(&horizon_world::chunk::BlockState {

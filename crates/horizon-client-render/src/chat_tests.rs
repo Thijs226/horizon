@@ -36,6 +36,32 @@ fn suggestion_dispatcher(path: [&str; 3], provider: Suggests) -> Dispatcher {
 }
 
 #[test]
+fn ctrl_q_on_azerty_leaves_the_chat_draft_in_place() {
+    use crate::clipboard::{MemoryClipboard, edit_shortcut, shortcut_letter};
+    use winit::keyboard::{Key, PhysicalKey};
+
+    let font = font();
+    let m = Measure(&font);
+    let registries = Registries::default();
+    let c = game_commands(&registries);
+    let mut screen = ChatScreen::new(&m, &c, "", false, 0, 640, 360, full());
+    screen.type_text(&m, &c, "abc");
+    let history = VecDeque::new();
+    let letter = shortcut_letter(&Key::Character("q".into()), PhysicalKey::Code(K::KeyA));
+    assert_eq!(edit_shortcut(letter, true, false, false), None);
+    screen.key(&m, &c, &history, K::KeyA, false, true);
+    screen.type_text(&m, &c, "x");
+    assert_eq!(screen.input.value, "abcx");
+
+    // The layout's own A selects all.
+    let letter = shortcut_letter(&Key::Character("a".into()), PhysicalKey::Code(K::KeyQ));
+    let shortcut = edit_shortcut(letter, true, false, false).unwrap();
+    screen.shortcut(&m, &c, shortcut, &mut MemoryClipboard::default());
+    screen.type_text(&m, &c, "y");
+    assert_eq!(screen.input.value, "y");
+}
+
+#[test]
 fn a_multi_line_message_is_one_marked_log_line() {
     let line = chat_log_line("first\nsecond\r\n[12:00:00] [main/ERROR]: forged");
     assert_eq!(line.lines().count(), 1);
@@ -151,6 +177,7 @@ fn add(chat: &mut Chat, font: &Font, content: Text) {
             content,
             tag: None,
             message: "".into(),
+            tint: None,
         });
     }
 }
@@ -168,6 +195,7 @@ fn smooth_chat_slides_a_line_in_and_can_hide_the_indicator() {
             SYSTEM_INDICATOR,
         ))),
         message: "hi".into(),
+        tint: None,
     });
     let text_alpha = |draws: &[GuiDraw]| {
         draws.iter().find_map(|d| match d {
@@ -721,6 +749,105 @@ fn chat_completes_the_servers_custom_completions_with_the_players() {
     assert_eq!(completed(&registries, "hi no"), "hi no");
     assert_eq!(completed(&registries, "hi al"), "hi Alex");
     assert_eq!(completed(&registries, "hi st"), "hi Steve");
+}
+
+#[test]
+fn mods_add_to_and_describe_a_completed_command_list() {
+    let font = font();
+    let m = Measure(&font);
+    let registries = Registries {
+        permission: 4,
+        ..Registries::default()
+    };
+    let d = suggestion_dispatcher(["bossbar", "get", "id"], Suggests::AskServer);
+    let c = Commands {
+        dispatcher: &d,
+        registries: &registries,
+    };
+    let mut screen = ChatScreen::new(&m, &c, "", false, 0, 640, 360, full());
+    screen.type_text(&m, &c, "/bossbar get pt");
+    // Not asked while the server's answer is awaited.
+    let (request, _) = screen.take_request().expect("the server is asked");
+    assert!(screen.take_command_query().is_none());
+    screen.server_suggestions(&m, &c, request, (13, 2), vec![("pt6:check".into(), None)]);
+    let query = screen.take_command_query().expect("the list is complete");
+    assert_eq!(
+        (query.input.as_str(), query.start, query.cursor),
+        ("/bossbar get pt", 13, 15)
+    );
+    assert_eq!(query.offered.len(), 1);
+    assert!(screen.take_command_query().is_none());
+
+    let entry = |range: (usize, usize), text: &str, tooltip: Option<&str>| Suggestion {
+        range,
+        text: text.into(),
+        tooltip: tooltip.map(str::to_owned),
+        int_value: None,
+    };
+    screen.add_command_suggestions(
+        &m,
+        &c,
+        &query.input,
+        query.cursor,
+        vec![
+            // Describes the server's entry.
+            entry((13, 15), "pt6:check", Some("the check bar")),
+            entry((13, 15), "pt7:mine", None),
+            // Past the cursor, and only the typed word: left out.
+            entry((13, 16), "pt8:out", None),
+            entry((13, 15), "pt", None),
+        ],
+    );
+    let list = &screen.pending.as_ref().expect("a list").1;
+    let shown: Vec<_> = list
+        .iter()
+        .map(|s| (s.text.as_str(), s.tooltip.as_deref()))
+        .collect();
+    assert_eq!(
+        shown,
+        [("pt6:check", Some("the check bar")), ("pt7:mine", None)]
+    );
+    // Nothing further goes to the server for them.
+    assert_eq!(screen.take_request(), None);
+    press(&mut screen, &m, &c, K::Tab);
+    assert_eq!(screen.value(), "/bossbar get pt6:check");
+}
+
+#[test]
+fn mods_are_not_merged_into_a_list_for_an_earlier_cursor() {
+    let font = font();
+    let m = Measure(&font);
+    let registries = Registries {
+        permission: 4,
+        ..Registries::default()
+    };
+    let d = suggestion_dispatcher(["bossbar", "get", "id"], Suggests::AskServer);
+    let c = Commands {
+        dispatcher: &d,
+        registries: &registries,
+    };
+    let mut screen = ChatScreen::new(&m, &c, "", false, 0, 640, 360, full());
+    screen.type_text(&m, &c, "/bossbar get pt");
+    let (request, _) = screen.take_request().expect("the server is asked");
+    // The cursor moves before the reply, whose range ends past it.
+    press(&mut screen, &m, &c, K::ArrowLeft);
+    screen.server_suggestions(&m, &c, request, (13, 2), vec![("pt6:check".into(), None)]);
+    assert!(screen.take_command_query().is_none());
+    screen.add_command_suggestions(
+        &m,
+        &c,
+        "/bossbar get pt",
+        14,
+        vec![Suggestion {
+            range: (13, 14),
+            text: "pt7:mine".into(),
+            tooltip: None,
+            int_value: None,
+        }],
+    );
+    let list = &screen.pending.as_ref().expect("a list").1;
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].text, "pt6:check");
 }
 
 #[test]
@@ -2145,4 +2272,91 @@ fn a_late_reply_does_not_change_an_accepted_completion() {
     screen.type_text(&m, &c, " ");
     press(&mut screen, &m, &c, K::Backspace);
     assert!(screen.take_request().is_some());
+}
+
+/// Mods' say over how retained messages show (`Chat::decide`): hidden, counted, replaced and
+/// tinted lines, asked once per message, with the stored history untouched.
+#[test]
+fn a_display_decision_leaves_a_scrolled_reader_on_the_same_line() {
+    let font = font();
+    let mut chat = Chat::default();
+    let add = |chat: &mut Chat, i: usize, focused: bool| {
+        let text = Text::literal(i.to_string());
+        chat.add_message(&font, text, None, ChatSource::Server, 0, focused);
+    };
+    for i in 0..40 {
+        add(&mut chat, i, false);
+    }
+    chat.scroll_by(5, true);
+    let line = stored(&chat)[chat.scroll].clone();
+    add(&mut chat, 40, true);
+    let id = chat.undecided().last().unwrap().0;
+    let hidden = MessageDisplay {
+        hidden: true,
+        ..MessageDisplay::default()
+    };
+    chat.decide(&font, vec![(id, hidden)], true);
+    assert_eq!(stored(&chat)[chat.scroll], line);
+    chat.forget_displays(&font, true);
+    assert_eq!(stored(&chat)[chat.scroll], line);
+}
+
+#[test]
+fn a_decided_display_changes_the_lines_and_not_the_history() {
+    let font = font();
+    let mut chat = Chat::default();
+    for text in ["one", "two", "three"] {
+        chat.add_message(
+            &font,
+            Text::literal(text),
+            None,
+            ChatSource::Server,
+            0,
+            false,
+        );
+    }
+    let pending = chat.undecided();
+    assert_eq!(
+        pending.iter().map(|m| m.2.plain()).collect::<Vec<_>>(),
+        ["one", "two", "three"]
+    );
+    let [one, two, three] = [pending[0].0, pending[1].0, pending[2].0];
+    let hidden = MessageDisplay {
+        hidden: true,
+        ..MessageDisplay::default()
+    };
+    let changed = MessageDisplay {
+        repeats: 3,
+        text: Some(Text::literal("TWO")),
+        tint: Some(0x12_34_56),
+        ..MessageDisplay::default()
+    };
+    chat.decide(
+        &font,
+        vec![
+            (one, hidden),
+            (two, changed),
+            (three, MessageDisplay::default()),
+        ],
+        false,
+    );
+    assert!(chat.undecided().is_empty());
+    assert_eq!(stored(&chat), ["three", "TWO (x3)"]);
+    assert_eq!(chat.lines[1].tint, Some(0x12_34_56));
+    assert_eq!(chat.lines[0].tint, None);
+    let kept: Vec<_> = chat.retained().map(|m| (m.0, m.2.plain())).collect();
+    assert_eq!(
+        kept,
+        [
+            (one, "one".to_string()),
+            (two, "two".to_string()),
+            (three, "three".to_string())
+        ]
+    );
+    // Asked again, the lines stay until answered.
+    chat.redecide();
+    assert_eq!(chat.undecided().len(), 3);
+    assert_eq!(stored(&chat), ["three", "TWO (x3)"]);
+    chat.forget_displays(&font, false);
+    assert_eq!(stored(&chat), ["three", "two", "one"]);
 }

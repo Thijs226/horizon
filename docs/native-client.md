@@ -8,9 +8,8 @@ hardness/tool rules, collect drops from the block loot tables, place blocks,
 craft in the 2x2 inventory grid or on a crafting table, and save and reload worlds
 in vanilla's Anvil format.
 
-**Status:** playable; players get it through [the launcher](../launcher/README.md). The [harness table](status.md#what-the-harnesses-compare)
-scores each subsystem against vanilla and lists what is still
-missing.
+Get the client through [the launcher](../launcher/README.md). See the [parity workflow](parity-workflow.md)
+for how we compare behaviour against vanilla and [known issues](known-issues.md) for current limitations.
 
 On Windows, the launcher uses a stable executable path for each game home across
 release and native-mod updates. Its private runtime copy lives under the launcher's
@@ -128,7 +127,7 @@ main stack to 4 MiB and prevents guest mods from starting.
 
 ## Run from a checkout
 
-Use current stable Rust (1.90+) and JDK 25 (Python 3.11+ only for the development
+Use current stable Rust (1.95 or newer) and JDK 25 (Python 3.11+ only for the development
 harnesses). A checkout never
 downloads the game: resource preparation imports **your own copy** (the 26.4.1
 client from your official launcher install, and the 26.4.1 server jar you
@@ -254,7 +253,8 @@ Horizon recognizes 26.4, 26.3, 26.2, 26.1.x, 1.21.11, 1.21.9/1.21.10,
 
 **Troubleshooting proxies.** Horizon selects an adapter from the server's
 status reply. If a proxy echoes the client's protocol, Horizon can still
-recognize an exact release name like `26.3` in the reply. A log entry like
+recognize an exact release name like `26.3` in the reply, or a range like
+`Velocity 1.21-26.3`, which it joins as the newest release named. A log entry like
 `Joining <address> as a 26.3 server` confirms which adapter Horizon selected.
 
 If detection fails and you know the server runs 26.3, open the launch

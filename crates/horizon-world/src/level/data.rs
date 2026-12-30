@@ -336,6 +336,7 @@ pub enum ItemKind {
     DoubleHigh,
     StandingAndWall,
     Scaffolding,
+    /// `PlaceOnFluidBlockItem` uses its own source ray, including non-water fluids.
     PlaceOnWater,
     HangingSign,
     SolidBucket,
@@ -786,7 +787,7 @@ pub(super) fn load_with_gameplay<G: GameplayStateSource>(
 pub(super) fn load_with_shapes(
     registry: &BlockRegistry,
     root: &Path,
-    shapes: &CachedCollisionRegistry<'_>,
+    shapes: &CachedCollisionRegistry,
     read: Option<&cache::shared::SourceStamps>,
 ) -> io::Result<Behaviours> {
     cached(registry, root, read, || {
@@ -802,7 +803,7 @@ pub(super) fn load_with_gameplay_and_shapes<G: GameplayStateSource>(
     root: &Path,
     behaviour: &Value,
     gameplay_states: &[G],
-    shapes: &CachedCollisionRegistry<'_>,
+    shapes: &CachedCollisionRegistry,
     read: Option<&cache::shared::SourceStamps>,
 ) -> io::Result<Behaviours> {
     cached(registry, root, read, || {
@@ -819,14 +820,20 @@ fn cached(
     read: Option<&cache::shared::SourceStamps>,
     build: impl FnOnce() -> io::Result<Behaviours>,
 ) -> io::Result<Behaviours> {
-    if let Some(behaviours) = cache::load(registry, root) {
-        return Ok(behaviours);
-    }
-    let before = read.and_then(|read| cache::stamps_before_load(root, read));
-    let behaviours = build()?;
-    if let Some(before) = before {
-        cache::store(registry, root, &behaviours, &before);
-    }
+    let mut behaviours = match cache::load(registry, root) {
+        Some(behaviours) => behaviours,
+        None => {
+            let before = read.and_then(|read| cache::stamps_before_load(root, read));
+            let behaviours = build()?;
+            if let Some(before) = before {
+                cache::store(registry, root, &behaviours, &before);
+            }
+            behaviours
+        }
+    };
+    behaviours.fluid_interactions = crate::fluid_interactions::with_declared(|declared| {
+        super::fluid_interactions::FluidInteractions::resolve(&behaviours, declared)
+    });
     Ok(behaviours)
 }
 
@@ -847,7 +854,7 @@ fn build_with_behaviour_json_and_shapes(
     registry: &BlockRegistry,
     root: &Path,
     behaviour: &Value,
-    shapes: Option<&CachedCollisionRegistry<'_>>,
+    shapes: Option<&CachedCollisionRegistry>,
 ) -> io::Result<Behaviours> {
     crate::gameplay_facts::with_states(root, false, |states| {
         build_with_gameplay(registry, root, behaviour, states, shapes)
@@ -887,7 +894,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
     root: &Path,
     behaviour: &Value,
     gameplay_states: &[G],
-    shared_shapes: Option<&CachedCollisionRegistry<'_>>,
+    shared_shapes: Option<&CachedCollisionRegistry>,
 ) -> io::Result<Behaviours> {
     let mut table = StateTable::new(registry)?;
     let props = Props::resolve(&mut table);
@@ -1025,7 +1032,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
     let mut item_definitions = TagDefinitions::default();
     let item_dir = root.join("data/minecraft/tags/item");
     if item_dir.is_dir() {
-        let mut pending = vec![(item_dir.clone(), PathBuf::new())];
+        let mut pending = vec![(item_dir, PathBuf::new())];
         while let Some((dir, relative)) = pending.pop() {
             for entry in fs::read_dir(&dir)? {
                 let path = entry?.path();
@@ -1312,7 +1319,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
             ItemKind::DoubleHigh
         } else if has("ScaffoldingBlockItem") {
             ItemKind::Scaffolding
-        } else if has("PlaceOnWaterBlockItem") {
+        } else if has("PlaceOnFluidBlockItem") {
             ItemKind::PlaceOnWater
         } else if has("SolidBucketItem") {
             ItemKind::SolidBucket
@@ -1374,6 +1381,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
         item_tags,
         potted_by_content,
         liquid_blocks,
+        fluid_interactions: Default::default(),
         dynamic,
         occlusion_cache: Default::default(),
         growth: Default::default(),

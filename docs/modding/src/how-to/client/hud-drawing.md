@@ -46,6 +46,20 @@ Use `screen_render_background` to draw between the container panel and its slots
 `screen_render_pre` can cancel stock screen drawing; `screen_render_post` runs after
 tooltips even if Pre cancelled. These are the actual container render stages.
 
+`screen_recipe_book_button_pre` fires immediately before the stock recipe book toggle
+draws, even with the book closed. Use `event.screen.id` and `event.screen.menu` to identify
+the screen. The player's own inventory has no menu id. Server menus report
+`minecraft:crafting`, `minecraft:furnace`, `minecraft:blast_furnace` or `minecraft:smoker`.
+`event.rect` is the toggle's `[x, y, width, height]` in GUI pixels. Draw a replacement there
+with `event.draw` and return `Flow::Cancel` to skip both the normal and highlighted sprites.
+
+The button still toggles the book. To consume a physical mouse press, check
+`event.screen.mouse` against the latest bounds for this screen in
+`screen_mouse_button_pressed_pre` and return `Flow::Cancel` there too. On the stock
+inventory screen, controller presses bypass this hook and still toggle the book.
+Refresh the bounds on every draw as opening the book can move the menu. Discard
+them when the screen changes.
+
 `recipe_book_render` draws on the same batch after the **open stock** recipe book's panel,
 current page and alternatives, before Foreground and deferred tooltips. `event.rect` is
 the panel in GUI pixels (`[x, y, width, height]`); `event.covers_menu` marks the narrow
@@ -317,6 +331,32 @@ show the same overlay with synthetic progress. It returns `false` when a preview
 cannot start, for example when a real reload is underway. Its lifetime is
 bounded; Escape or the controller's Back action dismisses it and returns to the
 underlying settings screen. A preview does not reload resources or save settings.
+
+## Skipping the screen on a dimension change
+
+`level_loading_screen` is asked when a change of dimension is about to show its loading screen. Return
+`Flow::Cancel` and the screen is not drawn: the new level and the HUD show while it loads.
+
+```rust,ignore
+fn level_loading_screen(
+    &self,
+    _host: &mut dyn ClientHost,
+    event: &mut LevelLoadingScreenEvent<'_>,
+) -> Flow {
+    // A network's lobbies are dimensions of one world: keep the view while moving between them.
+    if event.from.starts_with("lobby:") && event.to.starts_with("lobby:") {
+        return Flow::Cancel;
+    }
+    Flow::Continue
+}
+```
+
+Only the drawing changes. The player is held still until the level is ready, the load waits for the
+same things and times out the same way, and the server is sent the same packets. So the player sees
+the level before it can be played in: chunks still arriving, from where the player stands. A key that
+opens a menu does what it does behind the drawn screen, so the menu is seen. It is not asked for
+joining a world, for a respawn or teleport within one dimension, or for a travel into a viewed level,
+which shows no screen.
 
 ## World loading screen (native client)
 

@@ -46,6 +46,19 @@ impl Game<'_> {
         culling_with_views(self.settings.horizon.entity_culling, views)
     }
 
+    /// Whether the mesh culler can use posed bounds this frame. Without an async
+    /// worker the mesh checks still fall back to the synchronous culler.
+    pub(super) fn needs_skinned_bounds(&self) -> bool {
+        match self.entity_culling_mode() {
+            EntityCullingMode::Off => false,
+            EntityCullingMode::Synchronous => true,
+            EntityCullingMode::Asynchronous => self
+                .occlusion
+                .asynchronous()
+                .is_none_or(|culler| culler.camera_is_stationary()),
+        }
+    }
+
     pub(super) fn prepare_entity_culling(&mut self, camera: glam::DVec3) {
         // The ray scene's entity layer reads the stream's vertices: GPU-posed models have none.
         let reach = self.renderer.as_ref().filter(|_| !self.skinning());
@@ -371,9 +384,8 @@ impl Game<'_> {
             && self.model_packs_are_vanilla()
             && self.player.is_some()
             && !self.spectator();
-        let cave_culling = self.settings.horizon.cave_culling;
         self.occlusion
-            .prepare(section_scene!(self), mode, camera, eligible, cave_culling);
+            .prepare(section_scene!(self), mode, camera, eligible);
     }
 
     pub(super) fn finish_async_occlusion_culling(&mut self) {
@@ -390,7 +402,11 @@ mod precheck_envelope_tests {
 
     #[test]
     fn vanilla_models_and_animations_stay_inside_the_precheck_envelope() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.4.1");
+        let root = std::env::var_os("HORIZON_TEST_RESOURCES")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.4.1")
+            });
         if !root.join("entity-models.json").exists() {
             eprintln!("no prepared resources: skipped model coverage");
             return;
@@ -416,8 +432,11 @@ mod precheck_envelope_tests {
         let camera = glam::DVec3::new(3.0, 62.0, -4.0);
         let mut checked = 0;
         for kind in types.types.values() {
-            for sample in 0..12 {
+            // Include the maximum scale. A baby donkey rolling onto its side
+            // and an upside-down dolphin can outgrow fixed pose margins.
+            for (sample, scale) in (0..12).flat_map(|i| [(i, 1.0), (i, 16.0)]) {
                 let mut mob = Mob::new(1, Arc::new(kind.clone()), Vec3::new(1.5, 64.0, 3.25), 37.0);
+                mob.extra.model_scale = scale;
                 mob.previous = Vec3::new(1.25, 64.25, 3.0);
                 mob.age = sample * 37;
                 mob.limb_speed = 0.8;
@@ -465,7 +484,7 @@ mod precheck_envelope_tests {
                             let world = f64::from(vertex.pos[axis]) + camera[axis];
                             assert!(
                                 world >= lo[axis] - 1.0e-4 && world <= hi[axis] + 1.0e-4,
-                                "{} sample {sample} partial {partial}: {world} outside {lo:?}..{hi:?}",
+                                "{} scale {scale} sample {sample} partial {partial}: {world} outside {lo:?}..{hi:?}",
                                 kind.id,
                             );
                         }

@@ -26,8 +26,10 @@ pub mod mod_recipes;
 pub mod native_hooks;
 #[cfg(test)]
 mod ragged_pattern_tests;
+mod recipe_list;
 #[cfg(test)]
 mod registration_tests;
+pub use recipe_list::RecipeList;
 mod remainders;
 mod repair_item;
 #[path = "crafting/shapeless_matching.rs"]
@@ -100,7 +102,9 @@ pub(crate) fn template_count(v: &Value) -> Option<u32> {
 }
 impl Template {
     pub(crate) fn parse(v: &Value) -> Option<Self> {
-        let components = v.get("components").map(json_tag);
+        let components = v
+            .get("components")
+            .map(crate::item_data::components_json_to_tag);
         let (damage, extra) = crate::item_data::decode_components(components.as_ref());
         Some(Self {
             item: horizon_world::loot::recipe_result_id(v).map(Arc::from),
@@ -196,17 +200,7 @@ fn assembly_components(stack: &ItemStack) -> Tag {
 }
 /// A JSON recipe value as the NBT a component codec reads.
 pub(crate) fn json_tag(v: &Value) -> Tag {
-    match v {
-        Value::Null => Tag::End,
-        Value::Bool(b) => Tag::Byte(i8::from(*b)),
-        Value::Number(n) => match n.as_i64() {
-            Some(i) => i32::try_from(i).map_or(Tag::Long(i), Tag::Int),
-            None => Tag::Double(n.as_f64().unwrap_or(0.0).to_bits()),
-        },
-        Value::String(s) => Tag::String(s.as_str().into()),
-        Value::Array(a) => Tag::List(a.iter().map(json_tag).collect()),
-        Value::Object(o) => Tag::compound(o.iter().map(|(k, v)| (k.as_str(), json_tag(v)))),
-    }
+    crate::item_data::item_json_to_tag(v)
 }
 #[derive(Clone, Debug)]
 pub enum Recipe {
@@ -1435,8 +1429,8 @@ pub struct Recipes {
     /// Decoded read-only recipes, retained for their serializers when synchronizing.
     pub mod_read_only: Vec<(String, mod_kinds::ModRecipe)>,
     mod_crafting: bool,
-    pub crafting: Vec<(String, Recipe)>,
-    pub cooking: Vec<Cooking>,
+    pub crafting: RecipeList<(String, Recipe)>,
+    pub cooking: RecipeList<Cooking>,
     /// Every effective recipe's file, by recipe type (`minecraft:smelting`,
     /// `mymod:crusher`), in file order: data packs merged, load conditions held.
     pub by_type: HashMap<String, std::sync::Arc<[crate::crafting::RecipeSnapshot]>>,
@@ -1924,8 +1918,8 @@ impl Recipes {
         Self {
             mod_read_only: Vec::new(),
             mod_crafting: false,
-            crafting: Vec::new(),
-            cooking: Vec::new(),
+            crafting: Vec::new().into(),
+            cooking: Vec::new().into(),
             by_type: HashMap::new(),
             meta: HashMap::new(),
             items: Default::default(),
@@ -1939,11 +1933,7 @@ impl Recipes {
 
     /// `RecipeManager.byKey`: look up a crafting recipe by its id name.
     pub fn recipe(&self, name: &str) -> Option<&Recipe> {
-        let bare = name.strip_prefix("minecraft:").unwrap_or(name);
-        self.crafting
-            .iter()
-            .find(|(n, _)| n == name || n == bare)
-            .map(|(_, r)| r)
+        self.crafting.hinted(name).map(|(_, recipe)| recipe)
     }
 
     pub fn load(
@@ -2399,8 +2389,8 @@ impl Recipes {
             mod_read_only,
             mod_crafting: !mod_api::__private::parts_installation::crafting_recipe_kinds()
                 .is_empty(),
-            crafting,
-            cooking,
+            crafting: crafting.into(),
+            cooking: cooking.into(),
             by_type: by_type
                 .into_iter()
                 .map(|(kind, files)| (kind, files.into()))
@@ -2510,7 +2500,7 @@ impl Recipes {
         size: usize,
     ) -> bool {
         let name = id.trim_start_matches("minecraft:");
-        let Some((_, recipe)) = self.crafting.iter().find(|(n, _)| n == name) else {
+        let Some(recipe) = self.crafting.exact(name) else {
             return false;
         };
         if let Recipe::Mod(recipe) = recipe {
@@ -2531,10 +2521,10 @@ impl Recipes {
     /// an unknown id, an empty placement when it is impossible to place.
     pub fn placement(&self, id: &str) -> Option<Placement> {
         let name = id.trim_start_matches("minecraft:");
-        if let Some(c) = self.cooking.iter().find(|c| c.id == name) {
+        if let Some(c) = self.cooking.exact(name) {
             return Some(Placement::of(vec![Some(c.ingredient.clone())], None));
         }
-        let (_, recipe) = self.crafting.iter().find(|(n, _)| n == name)?;
+        let recipe = self.crafting.exact(name)?;
         Some(match recipe {
             Recipe::Shaped {
                 width,
@@ -2580,7 +2570,7 @@ impl Recipes {
     /// (`RecipeAccess.byKey`). `id` with or without the `minecraft:` namespace.
     pub fn cooking_recipe(&self, id: &str) -> Option<&Cooking> {
         let id = id.strip_prefix("minecraft:").unwrap_or(id);
-        self.cooking.iter().find(|c| c.id == id)
+        self.cooking.exact(id)
     }
     /// The mod-created sets of this load, with fully qualified keys.
     pub fn custom_property_sets(&self) -> impl Iterator<Item = (&str, &HashSet<String>)> {
@@ -3208,7 +3198,7 @@ pub(crate) mod tests {
                     .get("minecraft:custom_data")
                     .unwrap()
                     .get("rule"),
-                Some(&Tag::Int(1))
+                Some(&Tag::Byte(1))
             );
         }
     }
@@ -3459,12 +3449,12 @@ pub(crate) mod tests {
                 experience: 0.1,
                 time: 200,
             })
-            .collect();
+            .collect::<Vec<_>>();
         Recipes {
             mod_read_only: Vec::new(),
             mod_crafting: false,
-            crafting: Vec::new(),
-            cooking,
+            crafting: Vec::new().into(),
+            cooking: cooking.into(),
             by_type: HashMap::new(),
             meta: HashMap::new(),
             items: Default::default(),
@@ -3475,6 +3465,92 @@ pub(crate) mod tests {
             property_additions: PropertyAdditions::default(),
         }
     }
+    #[test]
+    fn recipe_ids_keep_the_first_matching_spelling_after_edits() {
+        let mut recipes = Recipes::empty();
+        for (id, count) in [
+            ("mod:other", 1),
+            ("oak", 2),
+            ("minecraft:oak", 3),
+            ("oak", 4),
+        ] {
+            recipes.crafting.push((
+                id.into(),
+                Recipe::Shapeless {
+                    ingredients: vec![ingredient(&["minecraft:oak_log"])],
+                    result: Template::parse(
+                        &serde_json::json!({"id":"minecraft:stick","count":count}),
+                    )
+                    .unwrap(),
+                },
+            ));
+        }
+        let grid = [Some(ItemStack::new("minecraft:oak_log", 1))];
+        let check = |recipes: &Recipes| {
+            for id in [
+                "mod:other",
+                "oak",
+                "minecraft:oak",
+                "minecraft:minecraft:oak",
+                "missing",
+            ] {
+                let bare = id.strip_prefix("minecraft:").unwrap_or(id);
+                let first = recipes.crafting.iter().find(|(n, _)| n == id || n == bare);
+                assert_eq!(
+                    recipes.recipe(id).map(std::ptr::from_ref),
+                    first.map(|(_, r)| std::ptr::from_ref(r)),
+                    "{id}"
+                );
+                let (name, stack) = recipes
+                    .find_hinted(lc(), Crafter::NOBODY, &grid, 1, Some(id), &|_| None)
+                    .unwrap();
+                let (expected, recipe) = first.unwrap_or(&recipes.crafting[0]);
+                let Recipe::Shapeless { result, .. } = recipe else {
+                    unreachable!()
+                };
+                assert_eq!(
+                    (name, stack.count),
+                    (expected.as_str(), result.count),
+                    "{id}"
+                );
+            }
+        };
+        check(&recipes);
+        recipes.crafting.swap(1, 2);
+        check(&recipes);
+        recipes.crafting[2].0 = "mod:renamed".into();
+        check(&recipes);
+        assert!(recipes.recipe("mod:renamed").is_some());
+        assert!(recipes.recipe_matches(lc(), "minecraft:minecraft:oak", &grid, 1));
+    }
+
+    #[test]
+    fn cooking_ids_strip_one_prefix_but_placement_strips_all() {
+        let mut recipes = cooking_book();
+        recipes.cooking.truncate(3);
+        for (recipe, id) in recipes
+            .cooking
+            .iter_mut()
+            .zip(["oak", "minecraft:oak", "oak"])
+        {
+            recipe.id = id.into();
+        }
+        for id in ["oak", "minecraft:oak", "minecraft:minecraft:oak", "missing"] {
+            let bare = id.strip_prefix("minecraft:").unwrap_or(id);
+            let expected = recipes.cooking.iter().find(|c| c.id == bare);
+            assert_eq!(
+                recipes.cooking_recipe(id).map(|c| &c.ingredient.items),
+                expected.map(|c| &c.ingredient.items),
+                "{id}"
+            );
+        }
+        let placement = recipes.placement("minecraft:minecraft:oak").unwrap();
+        assert_eq!(
+            placement.ingredients[0].items,
+            recipes.cooking[0].ingredient.items
+        );
+    }
+
     #[test]
     fn only_types_outside_minecraft_are_custom() {
         let kind = |json: &str| {
@@ -3917,8 +3993,8 @@ pub(crate) mod tests {
         let recipes = Recipes {
             mod_read_only: Vec::new(),
             mod_crafting: false,
-            crafting: Vec::new(),
-            cooking: Vec::new(),
+            crafting: Vec::new().into(),
+            cooking: Vec::new().into(),
             by_type: HashMap::new(),
             meta: HashMap::new(),
             items: Default::default(),

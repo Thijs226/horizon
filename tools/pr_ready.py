@@ -40,7 +40,6 @@ import concurrent.futures
 from contextlib import ExitStack, contextmanager, redirect_stdout
 import datetime
 import fnmatch
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -68,6 +67,7 @@ if "PARITY_SHARED" not in os.environ and not (ROOT / ".local" / "minecraft").exi
     os.environ["PARITY_SHARED"] = str(FLEET_SHARED)
 from tools import lab, parity, process_tree, release_train  # noqa: E402
 from tools.ci import cargo_timings, rust_changes  # noqa: E402
+from tools.ci.prepare_key import prepare_key as prepare_key_for_root  # noqa: E402
 
 RBUILD = Path.home() / "fleet" / "rbuild"
 LINE_LIMIT = 3000
@@ -169,7 +169,7 @@ def touched_crates(paths, packages):
 
 def area(path):
     """The part of the project a path belongs to; None for what goes with any change (docs, tests, harnesses)."""
-    if is_doc(path) or path.startswith(("tests/", "mods/", "docs/", "roadmap/")) or path == "research-lock.json" or \
+    if is_doc(path) or path.startswith(("tests/", "mods/", "docs/")) or path == "research-lock.json" or \
             (path.startswith("tools/") and not path.startswith("tools/ci/")):
         return None
     if path.startswith(("launcher/", "crates/horizon-prepare/")):
@@ -257,6 +257,25 @@ def git(*arguments):
     return subprocess.run(["git", *arguments], cwd=ROOT, capture_output=True, check=True).stdout.decode("utf-8")
 
 
+def worktree_source(path):
+    """Read the text Git would store for a file or symlink. Leave special files alone."""
+    source = ROOT / path
+    try:
+        mode = source.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            return os.readlink(source)
+        if stat.S_ISREG(mode):
+            return source.read_bytes().decode("utf-8")
+    except (UnicodeDecodeError, OSError):
+        pass
+    return None
+
+
+def diff_lines(text):
+    """Git splits on LF only, including in a symlink's target name."""
+    return text.removesuffix("\n").split("\n") if text else []
+
+
 def line_counts(base, changed):
     """Lines added and removed in each changed path since base, untracked files included: {path: (added, removed)}."""
     counts = {}
@@ -265,11 +284,8 @@ def line_counts(base, changed):
         if plus != "-":
             counts[path] = (int(plus), int(minus))
     for path in git("ls-files", "--others", "--exclude-standard", "-z").split("\0"):
-        if path in changed:
-            try:
-                counts[path] = (len((ROOT / path).read_text(encoding="utf-8").splitlines()), 0)
-            except (UnicodeDecodeError, OSError):
-                pass
+        if path in changed and (text := worktree_source(path)) is not None:
+            counts[path] = (len(diff_lines(text)), 0)
     return counts
 
 
@@ -445,20 +461,14 @@ def skipped_in_branch(base, changed):
         except subprocess.CalledProcessError:
             return None
 
-    def new_source(path):
-        try:
-            return (ROOT / path).read_text(encoding="utf-8")
-        except (UnicodeDecodeError, OSError):
-            return None
-
     diff = git("-c", "core.quotePath=false", "diff", "-U0", "--no-renames", "--no-color", "--no-ext-diff", base)
     for path in git("ls-files", "--others", "--exclude-standard", "-z").split("\0"):
-        text = new_source(path) if path in changed else None
+        text = worktree_source(path) if path in changed else None
         if text:
-            lines = text.splitlines()
+            lines = diff_lines(text)
             diff += f"\ndiff --git a/{path} b/{path}\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{len(lines)} @@\n"
             diff += "\n".join("+" + line for line in lines)
-    return skipped_lines(diff, old_source, new_source)
+    return skipped_lines(diff, old_source, worktree_source)
 
 
 def packages():
@@ -496,11 +506,7 @@ def dependent_crates(crates, dependencies):
 
 
 def prepare_key():
-    """tools/ci/vanilla-data.sh's preparation key, for a copy without Git history."""
-    listing = git("ls-files", "-s", "crates/horizon-prepare", "mods/horizon/src/test/java", "research-lock.json",
-                  "tools/ci/vanilla-data.sh", "tools/ci/seed_prepared_extras.py", "tools/ci/prepare_vanilla_extras.py",
-                  "tools/ci/preparation_step.py", "tools/prepare_output.py")
-    return hashlib.sha256(listing.encode()).hexdigest()[:16]
+    return prepare_key_for_root(ROOT)
 
 
 class Step:
@@ -922,7 +928,6 @@ def plan(args, base, changed, crates_of, libraries, dependencies, review_base=No
     """The checks for these changed files, in the order they run."""
     rust = any(workspace_rust(path) for path in changed)
     launcher = any(launcher_rust(path) for path in changed)
-    # The Python tests also hold ROADMAP.md to roadmap/roadmap.toml (tests/test_roadmap.py).
     crates = touched_crates(changed, crates_of) if rust else []
     # An unrecognised Rust path must not silently skip validation.
     if rust and crates == []:
@@ -955,14 +960,13 @@ def plan(args, base, changed, crates_of, libraries, dependencies, review_base=No
         Step("Test stand-ins", "python3 tools/hotspots/check_stand_ins.py", where="here"),
         Step("Scoped review records", "python3 tools/check_security_review.py --base "
              + shlex.quote(review_base or base) + " --against HEAD --worktree", where="here"),
-        # Always, as in CI: some read the crates, the roadmap or the workflows.
+        # Always, as in CI: some read the crates or the workflows.
         python_tests,
         # Cargo fmt, then the files no `mod` line reaches, checked by path.
         Step("rustfmt", "python3 tools/ci/format_scan.py", skip=None if rust else no_rust),
         Step("clippy", clippy, skip=None if rust else no_rust),
         Step("holder actor", HOLDER_ACTOR,
-             skip=None if crates is None or "horizon-mod-package" in crates or launcher
-             else "holder tests untouched"),
+             skip=None if crates is None or "horizon-mod-package" in crates else "holder tests untouched"),
         Step("tests" + (": workspace" if crates is None else f": {', '.join(crates)}" if crates else ""),
              f"cargo test --locked {selection}{mod_features(crates)} --tests",
              skip=test_skip, summary=tests_passed),
@@ -1502,12 +1506,27 @@ def run_windows(steps, verbose, environment=None, processes=None):
         finish(step, verbose)
 
 
+def builds_apart(launcher):
+    """Whether the launcher's checks can run beside the workspace's: on a machine with the cores and memory for two
+    builds (a testbox has 16 and 64 GB), and where Cargo builds it in another folder, whose lock the other doesn't hold."""
+    if not launcher or (os.cpu_count() or 1) < 16:
+        return False
+    folders = []
+    for name in (launcher[0].name, "clippy"):
+        probe = Step(name)
+        probe.timings_dir = timings_report_dir(probe)
+        folders.append(timings_target_dir(probe))
+    return folders[0] != folders[1]
+
+
 def run_checks(steps, host, verbose):
     """Runs the checks: the Python ones here beside the cargo ones on host, then the harnesses.
 
     The Python tests and the public-tree check only read files, and they took about two minutes of a warm run that
     waited for them before cargo started (114 of 213 s, 2026-11-03). Side by side, the run takes about as long as the
-    longer of the two. The harnesses build with cargo, so they still come after it. With --verbose, every check's
+    longer of the two. The launcher is its own workspace: where builds_apart, it runs beside the rest too (on a testbox
+    it took 2 min 11 s of a 6 min 52 s run, 2026-12-29). The harnesses build with cargo, so they still come after. With
+    --verbose, every check's
     output is shown, and the checks run one after another so that it doesn't interleave.
     """
     here = [step for step in steps if step.where == "here" and step.status is None]
@@ -1520,23 +1539,29 @@ def run_checks(steps, host, verbose):
         return
     processes = CheckProcesses()
     startup_finished = threading.Event()
+    launcher = [step for step in on_host if step.name.startswith("launcher ")] if host == "local" else []
+    if not builds_apart(launcher):
+        launcher = []
 
-    def run_local_checks():
+    def run_beside(group):
         startup_finished.wait()
-        run_script(beside, "local", verbose, processes)
+        run_script(group, "local", verbose, processes)
 
-    local_checks = threading.Thread(target=run_local_checks)
+    workers = [threading.Thread(target=run_beside, args=(group,)) for group in (beside, launcher) if group]
     try:
-        local_checks.start()
+        for worker in workers:
+            worker.start()
         startup_finished.set()
-        run_script(on_host, host, verbose)
-        local_checks.join()
+        run_script([step for step in on_host if step not in launcher], host, verbose)
+        for worker in workers:
+            worker.join()
     except BaseException:
         # An interrupt before start() returns releases the worker only after cancelling its checks.
         processes.stopping.set()
         startup_finished.set()
-        if local_checks.is_alive():
-            local_checks.join()
+        for worker in workers:
+            if worker.is_alive():
+                worker.join()
         raise
     run_script(after, "local", verbose)
 

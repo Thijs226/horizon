@@ -401,7 +401,6 @@ impl EntityOcclusion {
         mode: EntityCullingMode,
         camera: glam::DVec3,
         eligible: bool,
-        cave_culling: bool,
     ) {
         self.section_camera = None;
         self.section_visibility_valid = false;
@@ -424,8 +423,7 @@ impl EntityOcclusion {
             self.async_failed = false;
             return;
         }
-        self.section_visibility_valid =
-            cave_culling && !camera_facts.solid_render && self.section_camera.is_some();
+        self.section_visibility_valid = !camera_facts.solid_render && self.section_camera.is_some();
 
         let wants_async = mode == EntityCullingMode::Asynchronous;
         let wants_sync = mode == EntityCullingMode::Synchronous;
@@ -529,11 +527,7 @@ pub fn cull_box_with_dims(
         height,
         mob.extra.head_id() == Some("minecraft:dragon_head"),
     );
-    let pos = glam::DVec3::new(
-        mob.previous.x + (mob.position.x - mob.previous.x) * alpha,
-        mob.previous.y + (mob.position.y - mob.previous.y) * alpha,
-        mob.previous.z + (mob.position.z - mob.previous.z) * alpha,
-    );
+    let pos = mob.presentation_pose().feet(alpha as f32);
     grown_box(pos, width, height, grow)
 }
 

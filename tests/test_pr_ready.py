@@ -2,6 +2,7 @@ import argparse
 import contextlib
 import io
 import datetime
+import hashlib
 import io
 import json
 import os
@@ -116,6 +117,24 @@ class GitChangedPathsTests(unittest.TestCase):
             after = pr_ready.revision_state()
         self.assertNotEqual(before, after)
 
+    def test_branch_size_counts_link_text_before_and_after_staging(self):
+        self.git("config", "core.symlinks", "true")
+        self.write("source.rs", "#[cfg(test)]\nmod tests {\n}\n")
+        self.commit()
+        try:
+            (self.root / "alias.rs").symlink_to("source.rs")
+            # A Unicode line separator is part of the name, not an LF in Git's diff.
+            (self.root / "dangling").symlink_to("missing\u2028target")
+        except OSError as error:
+            self.skipTest(f"cannot create symlinks: {error}")
+        changed = {"alias.rs", "dangling"}
+        for staged in (False, True):
+            if staged:
+                self.git("add", "alias.rs", "dangling")
+            with self.subTest(staged=staged):
+                self.assertEqual(pr_ready.line_counts("HEAD", changed), {"alias.rs": (1, 0), "dangling": (1, 0)})
+                self.assertEqual(pr_ready.skipped_in_branch("HEAD", changed), (0, 0))
+
     def test_self_check_header_identifies_commit_and_dirty_state(self):
         self.write("tracked.txt", "base\n")
         self.write(".gitignore", "ignored-output/\n")
@@ -172,6 +191,255 @@ class GitChangedPathsTests(unittest.TestCase):
         changed = pr_ready.parity.changed_files("HEAD")
         self.assertEqual(changed, {tracked, untracked})
         self.assertEqual(pr_ready.line_counts("HEAD", changed), {tracked: (1, 0), untracked: (1, 0)})
+
+    def preparation_bash(self):
+        bash = BASH if POSIX_BASH else None
+        if bash is None and os.name == "nt":
+            candidate = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git/bin/bash.exe"
+            if candidate.is_file():
+                bash = str(candidate)
+        if bash is None:
+            self.skipTest("requires POSIX bash")
+
+        # The persistent-cache manifest uses GNU find and sha256sum, including on Git Bash.
+        probe = subprocess.run([bash, "-c", "find . -maxdepth 0 -printf x && sha256sum </dev/null"],
+                               cwd=self.root, capture_output=True)
+        if probe.returncode:
+            self.skipTest("persistent cache requires find -printf and sha256sum")
+        return bash
+
+    def hosted_prepare_key(self):
+        # Independent copy of parity-hosted.yml's restore/save key.
+        paths = ("crates/horizon-prepare", "mods/horizon/src/test/java", "research-lock.json",
+                 "tools/ci/vanilla-data.sh", "tools/ci/seed_prepared_extras.py",
+                 "tools/ci/prepare_vanilla_extras.py", "tools/ci/preparation_step.py", "tools/prepare_output.py")
+        listing = subprocess.check_output(["git", "ls-files", "-s", "--", *paths], cwd=self.root)
+        return hashlib.sha256(listing).hexdigest()[:16]
+
+    def test_preparation_does_not_publish_outputs_after_input_change(self):
+        bash = self.preparation_bash()
+        ci = Path(pr_ready.__file__).resolve().parent / "ci"
+        for name in ("vanilla-data.sh", "prepare_key.py"):
+            self.write(f"tools/ci/{name}", (ci / name).read_text(encoding="utf-8"))
+        self.write("research-lock.json", json.dumps({"version": lab.VERSION}) + "\n")
+        tracked = "crates/horizon-prepare/src/lib.rs"
+        self.write(tracked, "original\n")
+        self.commit()
+        self.write(tracked, "edited\n")
+        dirty = pr_ready.prepare_key()
+        for name in ("prepared.json", "manifest.json"):
+            self.write(f"source/minecraft/{lab.VERSION}/{name}", "{}")
+        (self.root / "source/tools").mkdir()
+        # Simulate reverting the edit while the preparer runs, without network or game data.
+        self.write("bin/python3", """#!/bin/sh
+if [ "$1" = tools/ci/prepare_key.py ]; then exec "$TEST_PYTHON" "$@"; fi
+if [ "$2" = resource-export ]; then
+  git checkout -- crates/horizon-prepare/src/lib.rs || exit 1
+  mkdir -p .local/horizon-client
+fi
+""")
+        (self.root / "bin/python3").chmod(0o755)
+        env = dict(os.environ, HORIZON_PERSISTENT_CACHE="true", HORIZON_PREPARE_BINARY="bin/python3",
+                   TEST_PYTHON=sys.executable)
+        env.pop("HORIZON_PREPARE_KEY", None)
+        result = subprocess.run(
+            [bash, "-c", 'export PATH="$PWD/bin:$PATH" HORIZON_SHARED_SOURCE="$PWD/source" '
+             'HORIZON_PREPARED_CACHE="$PWD/cache" RUNNER_TEMP="$PWD"; exec bash tools/ci/vanilla-data.sh'],
+            cwd=self.root, env=env, capture_output=True, text=True, timeout=60,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("preparation inputs changed", result.stdout + result.stderr)
+        self.assertFalse((self.root / "cache/prepared" / dirty).exists())
+
+    def test_prepare_key_tracks_working_tree_inputs_and_matches_vanilla_data_script(self):
+        bash = self.preparation_bash()
+        vanilla_script = Path(pr_ready.__file__).resolve().parent / "ci/vanilla-data.sh"
+        self.write("tools/ci/vanilla-data.sh", vanilla_script.read_text(encoding="utf-8"))
+        self.write("tools/ci/prepare_key.py", vanilla_script.with_name("prepare_key.py").read_text(encoding="utf-8"))
+        for path in ("tools/ci/preparation_step.py", "tools/ci/seed_prepared_extras.py",
+                     "tools/ci/prepare_vanilla_extras.py", "tools/prepare_output.py"):
+            self.write(path, "# fixture\n")
+        version = lab.VERSION
+        self.write("research-lock.json", json.dumps({"version": version}) + "\n")
+        self.write("crates/horizon-prepare/src/lib.rs", "pub const V: u32 = 1;\n")
+        self.write("mods/horizon/src/test/java/Oracle.java", "class Oracle {}\n")
+        self.write(".gitignore", "crates/horizon-prepare/ignored.tmp\n")
+        self.commit()
+
+        clean_key = self.hosted_prepare_key()
+
+        # Synthetic valid persistent prepared cache for the clean v1 inputs, with fallback blocked.
+        source = self.root / "fixture-source"
+        cache = self.root / "fixture-cache"
+        tmp = self.root / "fixture-tmp"
+        bin_dir = self.root / "fixture-bin"
+        for folder in (source / "minecraft" / version, source / "tools",
+                       cache / "prepared" / clean_key / "horizon-client" / version / "assets/minecraft/sounds",
+                       cache / "prepared" / clean_key / "horizon-client" / version / "assets/minecraft/lang", tmp, bin_dir):
+            folder.mkdir(parents=True)
+        (source / "minecraft" / version / "prepared.json").write_text("{}", encoding="utf-8")
+        (source / "minecraft" / version / "manifest.json").write_text("{}", encoding="utf-8")
+        prepared = cache / "prepared" / clean_key
+        (prepared / ".entries").write_text("horizon-client\n", encoding="utf-8", newline="\n")
+        resources = prepared / "horizon-client" / version / "assets"
+        (resources / "pack.mcmeta").write_text("{}", encoding="utf-8", newline="\n")
+        (resources / "minecraft/sounds.json").write_text("{}", encoding="utf-8", newline="\n")
+        (resources / "minecraft/lang/en_us.json").write_text("{}", encoding="utf-8", newline="\n")
+        manifest = subprocess.run(
+            [bash, "-c",
+             'set -euo pipefail; sha() { if command -v shasum >/dev/null; then shasum -a 256; else sha256sum; fi; }; '
+             'cd "$1"; { find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum; '
+             'find . -type f -printf "mode %-59m  %p\\n" | LC_ALL=C sort -k 3; } | sha | cut -c1-16',
+             "_", str(prepared)],
+            capture_output=True, text=True, encoding="utf-8", check=True,
+        ).stdout.strip()
+        (prepared / ".manifest").write_text(manifest + "\n", encoding="utf-8", newline="\n")
+        # Stub python3 blocks download-extras and prints the key computed by vanilla-data.sh.
+        stub = bin_dir / "python3"
+        stub.write_text('#!/bin/sh\n'
+                        'if [ "$1" = tools/ci/prepare_key.py ]; then exec "$TEST_PYTHON" "$@"; fi\n'
+                        'echo "MISS_KEY=$HORIZON_DIAGNOSTIC_EXPECTED_KEY"\nexit 42\n', encoding="utf-8", newline="\n")
+        stub.chmod(0o755)
+        env = dict(os.environ, HORIZON_PERSISTENT_CACHE="true", HORIZON_PREPARED_CACHE=str(cache),
+                   HORIZON_SHARED_SOURCE=str(source), RUNNER_TEMP=str(tmp), TEST_BIN=str(bin_dir), TEST_PYTHON=sys.executable)
+        env.pop("HORIZON_PREPARE_KEY", None)
+
+        def run_shell():
+            local_dir = self.root / ".local"
+            if local_dir.exists():
+                shutil.rmtree(local_dir)
+            result = subprocess.run(
+                [bash, "-c",
+                 'bin=$(command -v cygpath >/dev/null && cygpath -u "$TEST_BIN" || printf "%s" "$TEST_BIN"); '
+                 'export PATH="$bin:$PATH"; exec bash tools/ci/vanilla-data.sh'],
+                cwd=self.root, env=env, capture_output=True, text=True, encoding="utf-8",
+            )
+            if result.returncode == 0:
+                match = re.search(r"prepared key ([0-9a-f]{16}) fresh", result.stdout)
+                self.assertIsNotNone(match, result.stdout + result.stderr)
+                return match.group(1), True
+            self.assertEqual(result.returncode, 42, result.stdout + result.stderr)
+            match = re.search(r"MISS_KEY=([0-9a-f]{16})", result.stdout)
+            self.assertIsNotNone(match, result.stdout + result.stderr)
+            return match.group(1), False
+
+        def assert_matches_shell(expect_fresh):
+            py_key = pr_ready.prepare_key()
+            sh_key, fresh = run_shell()
+            self.assertEqual(py_key, sh_key)
+            self.assertEqual(fresh, expect_fresh)
+            return py_key
+
+        # Clean control matches the legacy key and reuses the prepared cache.
+        self.assertEqual(assert_matches_shell(True), clean_key)
+
+        # Hosted parity normalizes source mtimes after restoring the clean cache.
+        tracked = "crates/horizon-prepare/src/lib.rs"
+        lib_rs = self.root / tracked
+        with self.subTest(change="timestamp only"):
+            os.utime(lib_rs, (946684800, 946684800))
+            self.assertEqual(assert_matches_shell(True), clean_key)
+
+        # Neither index flag changes what the preparer reads from disk.
+        for flag in ("assume-unchanged", "skip-worktree"):
+            with self.subTest(flag=flag):
+                self.git("update-index", "--" + flag, tracked)
+                try:
+                    index = self.root / ".git/index"
+                    before = index.read_bytes()
+                    self.assertEqual(assert_matches_shell(True), clean_key)
+                    self.write(tracked, "pub const V: u32 = 2;\n")
+                    self.assertNotEqual(assert_matches_shell(False), clean_key)
+                    self.assertEqual(index.read_bytes(), before)
+                finally:
+                    self.git("update-index", "--no-" + flag, tracked)
+                    self.git("checkout", "--", tracked)
+
+        # Unrelated and gitignored files keep the clean key and cache hit.
+        self.write("docs/unrelated.md", "note\n")
+        self.write("crates/horizon-prepare/ignored.tmp", "scratch\n")
+        self.assertEqual(assert_matches_shell(True), clean_key)
+        (self.root / "docs/unrelated.md").unlink()
+        (self.root / "crates/horizon-prepare/ignored.tmp").unlink()
+
+        # Unstaged edit must not report the v1 cache fresh.
+        self.write("crates/horizon-prepare/src/lib.rs", "pub const V: u32 = 2;\n")
+        dirty_key = assert_matches_shell(False)
+        self.assertNotEqual(dirty_key, clean_key)
+
+        # Staging v2 yields a distinct clean key matching git ls-files -s.
+        self.git("add", "crates/horizon-prepare/src/lib.rs")
+        staged_key = assert_matches_shell(False)
+        self.assertNotIn(staged_key, (clean_key, dirty_key))
+        self.assertEqual(staged_key, self.hosted_prepare_key())
+
+        # Reverting v2 to v1 only in the working tree stays distinct from both clean v1 and staged v2.
+        self.write("crates/horizon-prepare/src/lib.rs", "pub const V: u32 = 1;\n")
+        reverted_dirty_key = assert_matches_shell(False)
+        self.assertNotIn(reverted_dirty_key, (clean_key, staged_key))
+        self.git("reset", "--hard", "HEAD")
+        self.assertEqual(assert_matches_shell(True), clean_key)
+
+        # Untracked non-ignored input (with a space in its path) invalidates the cache and tracks edits.
+        untracked = "mods/horizon/src/test/java/nested/New File.java"
+        self.write(untracked, "class NewFile { int a = 1; }\n")
+        untracked_key_1 = assert_matches_shell(False)
+        self.assertNotEqual(untracked_key_1, clean_key)
+        self.write(untracked, "class NewFile { int a = 2; }\n")
+        untracked_key_2 = assert_matches_shell(False)
+        self.assertNotIn(untracked_key_2, (clean_key, untracked_key_1))
+        (self.root / untracked).unlink()
+        self.assertEqual(assert_matches_shell(True), clean_key)
+
+        # Unstaged deletion of a tracked input invalidates the cache.
+        lib_rs.unlink()
+        deleted_key = assert_matches_shell(False)
+        self.assertNotEqual(deleted_key, clean_key)
+
+        # Replacing a tracked file with a directory is distinct from deleting it.
+        lib_rs.mkdir()
+        dir_key = assert_matches_shell(False)
+        self.assertNotIn(dir_key, (clean_key, deleted_key))
+        lib_rs.rmdir()
+
+        # Replacing a tracked parent directory with a regular file also hides the child.
+        parent = lib_rs.parent
+        parent.rmdir()
+        parent.write_text("not a directory\n", encoding="utf-8", newline="\n")
+        parent_file_key = assert_matches_shell(False)
+        self.assertNotEqual(parent_file_key, clean_key)
+        parent.unlink()
+        parent.mkdir()
+        self.git("checkout", "--", "crates/horizon-prepare/src/lib.rs")
+        self.assertEqual(assert_matches_shell(True), clean_key)
+
+        if os.name == "posix":
+            # Mode change invalidates the cache when core.fileMode is true.
+            self.git("config", "core.fileMode", "true")
+            lib_rs.chmod(0o755)
+            exec_key = assert_matches_shell(False)
+            self.assertNotEqual(exec_key, clean_key)
+            lib_rs.chmod(0o644)
+            self.assertEqual(assert_matches_shell(True), clean_key)
+
+            # Dangling symlink target changes alter the key without following the symlink.
+            link = self.root / "crates/horizon-prepare/link"
+            link.symlink_to("target-a")
+            link_a = assert_matches_shell(False)
+            link.unlink()
+            link.symlink_to("target-b")
+            link_b = assert_matches_shell(False)
+            self.assertNotIn(link_a, (clean_key, link_b))
+            self.assertNotEqual(link_b, clean_key)
+            link.unlink()
+
+            # Replace a tracked file with a FIFO (Git skips untracked FIFOs) to ensure neither script opens it.
+            lib_rs.unlink()
+            os.mkfifo(lib_rs)
+            self.assertNotIn(assert_matches_shell(False), (clean_key, deleted_key))
+            lib_rs.unlink()
+            self.git("checkout", "--", "crates/horizon-prepare/src/lib.rs")
+            self.assertEqual(assert_matches_shell(True), clean_key)
 
 
 class PrReadyTests(unittest.TestCase):
@@ -388,7 +656,7 @@ class PrReadyTests(unittest.TestCase):
     def test_holder_actor_is_built_before_applicable_tests(self):
         packages = {**PACKAGES, "horizon-mod-package": "crates/horizon-mod-package"}
         for path in ("Cargo.lock", "crates/unknown/src/lib.rs",
-                     "crates/horizon-mod-package/src/holder.rs", "launcher/src/main.rs"):
+                     "crates/horizon-mod-package/src/holder.rs"):
             with self.subTest(path=path), mock.patch.object(pr_ready, "affected_here", return_value=[]):
                 steps = pr_ready.plan(args(quick=True), "origin/main", {path}, packages,
                                       LIBRARIES, DEPENDENCIES)
@@ -401,8 +669,7 @@ class PrReadyTests(unittest.TestCase):
                 # examples directory in the root test target, including CARGO_TARGET_DIR.
                 self.assertLess(steps.index(actor), next(i for i, step in enumerate(steps)
                                 if step.name.startswith("tests")))
-                self.assertLess(steps.index(actor), steps.index(by_name["launcher tests"]))
-        for path in ("README.md", "crates/horizon-client/src/lib.rs"):
+        for path in ("README.md", "crates/horizon-client/src/lib.rs", "launcher/src/main.rs"):
             with self.subTest(path=path), mock.patch.object(pr_ready, "affected_here", return_value=[]):
                 steps = pr_ready.plan(args(quick=True), "origin/main", {path}, packages,
                                       LIBRARIES, DEPENDENCIES)
@@ -1258,7 +1525,8 @@ class PrReadyTests(unittest.TestCase):
             elif names:
                 runs.append(("after", names))
 
-        with mock.patch.object(pr_ready, "run_script", run_script):
+        with mock.patch.object(pr_ready, "run_script", run_script), \
+                mock.patch.object(pr_ready, "builds_apart", return_value=False):
             pr_ready.run_checks(steps, "local", verbose=False)
         self.assertCountEqual(runs[:2], [("python", True), ("cargo", "local")])
         self.assertEqual(runs[2], ("after", ["Parity"]))
@@ -1268,6 +1536,25 @@ class PrReadyTests(unittest.TestCase):
         with mock.patch.object(pr_ready, "run_script", run_script):
             pr_ready.run_checks(steps, "local", verbose=True)
         self.assertEqual(runs[0], ("python", False))
+
+    def test_the_launcher_runs_beside_the_workspace_where_it_builds_apart(self):
+        steps = [pr_ready.Step("clippy", "c"), pr_ready.Step("launcher tests", "l")]
+        launcher_started = threading.Event()
+        runs = []
+
+        def run_script(group, host, verbose, processes=None):
+            names = [step.name for step in group]
+            if names == ["launcher tests"]:
+                launcher_started.set()
+                runs.append("launcher")
+            elif names:
+                # Times out if the launcher only started after this.
+                runs.append(("workspace", names, launcher_started.wait(2)))
+
+        with mock.patch.object(pr_ready, "run_script", run_script), \
+                mock.patch.object(pr_ready, "builds_apart", return_value=True):
+            pr_ready.run_checks(steps, "local", verbose=False)
+        self.assertCountEqual(runs, ["launcher", ("workspace", ["clippy"], True)])
 
     def test_unittest_passed_aggregates_multiple_worker_results(self):
         multi = (

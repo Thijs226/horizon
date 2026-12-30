@@ -4,6 +4,7 @@ use super::*;
 impl Launcher {
     pub(crate) fn play_page(&mut self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
+        self.refresh_suggestion();
         // A Java instance plays Mojang's game: no Horizon version, nothing of Horizon's to prepare.
         let java = self.selected_instance().and_then(|i| i.java.clone());
         let Some(tag) = self
@@ -91,7 +92,15 @@ impl Launcher {
                         .child(actions),
                 ),
                 None => {
-                    let mid = centered(&waiting, &t);
+                    let mid = if self.installing.is_none()
+                        && self
+                            .selected_instance()
+                            .is_some_and(|i| i.held.on.is_some())
+                    {
+                        div()
+                    } else {
+                        centered(&waiting, &t)
+                    };
                     if self.installing.is_some() {
                         crate::glass_ui::tabular(mid)
                     } else {
@@ -110,16 +119,11 @@ impl Launcher {
                     "Start the game, or run a server for others to join.",
                     &t,
                 ))
+                .child(div().flex().child(self.picker(cx)))
+                .children(self.picker_notice(cx))
                 // A version deleted while the window was open leaves none selected: why, here too.
                 .children(self.prepare_notice(cx))
-                // A failed Steam launch can open Home before any version is installed.
-                .children(self.client_error.clone().map(|message| {
-                    if t.glass {
-                        crate::glass_home::play_notice(message, &t)
-                    } else {
-                        notice(message, &t)
-                    }
-                }))
+                .children(self.held_notice(cx))
                 .child(middle)
                 .children(memory);
         };
@@ -424,20 +428,8 @@ impl Launcher {
             .flex_col()
             .gap(px(28.))
             .child(banner)
+            .children(self.picker_notice(cx))
             .children((!t.glass).then(|| self.prepare_notice(cx)).flatten());
-        // Home's Stable Update failed, its one retry included: its offer is gone until the list
-        // is read again, so Home says why.
-        let stable_failed = self.install_error.as_ref().filter(|(tag, _)| {
-            self.stable_failed
-                .as_ref()
-                .is_some_and(|failed| failed.tag == *tag)
-        });
-        if let Some((_, e)) = stable_failed {
-            page = page.child(notice(
-                format!("{} {e}", tr("Couldn't download Horizon.")),
-                &t,
-            ));
-        }
         // On the instance, before its tabs: what crashed and the way back into the game.
         if let Some(crash) = self.crash.clone() {
             page = page.child(self.crash_notice(crash, cx));
@@ -476,19 +468,41 @@ impl Launcher {
             pin,
             self.prepare_error.clone(),
             self.prepare_fix.clone(),
-            |pin| backend::version_gone(&self.version_name(pin)),
+            |pin| {
+                let gone = backend::version_gone(&self.version_name(pin));
+                let Load::Ready(list) = &self.releases else {
+                    return gone;
+                };
+                if !self
+                    .selected_instance()
+                    .is_some_and(|i| i.held.on.as_deref() == Some(pin))
+                {
+                    return gone;
+                }
+                match list.iter().find(|r| r.tag == pin) {
+                    Some(r) if r.asset.is_some() => gone,
+                    Some(r) if !r.withdrawn => {
+                        format!("{gone} {}", tr("No build for this platform"))
+                    }
+                    _ => format!("{gone} {}", horizon_launcher::refusals::withdrawn()),
+                }
+            },
         )?;
         let busy = self.preparing || installing.is_some();
         let action = match fix.filter(|_| !busy) {
             Some(PrepareFix::Reinstall(tag)) => self.release_to_install(&tag).map(|release| {
-                button("prepare-reinstall", "Reinstall", Kind::Secondary, &t).on_click(cx.listener(
-                    move |this, _: &ClickEvent, _, cx| {
-                        this.prepare_error = None;
-                        this.prepare_fix = None;
-                        this.reinstall(&release);
-                        cx.notify();
-                    },
-                ))
+                button(
+                    "prepare-reinstall",
+                    trf("Install {name}", &[("name", &self.version_name(&tag))]),
+                    Kind::Secondary,
+                    &t,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.prepare_error = None;
+                    this.prepare_fix = None;
+                    this.reinstall(&release);
+                    cx.notify();
+                }))
             }),
             Some(PrepareFix::Mojang(tag)) => Some(
                 button(
@@ -519,7 +533,7 @@ impl Launcher {
     fn api_notice(&self, cx: &mut Context<Self>) -> Option<Div> {
         use backend::api_fallback::{self, Notice};
         let t = self.theme;
-        if self.client.is_some() || self.starting_client.is_some() {
+        if self.game_running() || self.starting_client.is_some() {
             return None;
         }
         let instance = self.selected_instance();
@@ -697,6 +711,7 @@ impl Launcher {
                 ),
             );
         }
+        let logs = crash.home.join("logs");
         if let Some(report) = crash.report.clone() {
             let open = report.clone();
             let home = crash.home;
@@ -736,8 +751,8 @@ impl Launcher {
         actions = actions.child(
             button("crash-logs", "Open logs folder", Kind::Secondary, &t)
                 .bg(t.plate)
-                .on_click(|_, _, cx| {
-                    let dir = backend::logs_dir();
+                .on_click(move |_, _, cx| {
+                    let dir = logs.clone();
                     let _ = std::fs::create_dir_all(&dir);
                     crate::glass_toast::open(cx, &dir);
                 }),

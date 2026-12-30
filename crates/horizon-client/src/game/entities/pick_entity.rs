@@ -9,7 +9,7 @@ use horizon_client::{
     save::uuid_text,
 };
 use horizon_core::geometry::Vec3;
-use mod_api::{BlockPos, CrosshairTarget, EntityRef};
+use mod_api::{CrosshairTarget, EntityRef};
 use std::cell::OnceCell;
 
 /// `Entity.canBePickedFromInside`, with `SulfurCube`'s override: a sulfur
@@ -19,10 +19,6 @@ pub(super) fn mob_can_be_picked_from_inside(m: &Mob) -> bool {
     m.species() != Species::SulfurCube || !sulfur_cube::has_body(m)
 }
 
-/// Nearest pickable mob along the ray `(eye, dir)` within `reach`
-/// (`ProjectileUtil.getEntityHitResult`), skipping `skipped` (the ridden
-/// vehicle and the camera entity) and zero-distance candidates whose
-/// `Entity.canBePickedFromInside` is false.
 /// The root vehicle of `id` under `parent_of` (`Entity.getRootVehicle()`):
 /// follow the vehicle chain to its end, however long it is. A cycle (which
 /// vanilla recursion would not survive) resolves to the smallest id in the
@@ -46,6 +42,9 @@ pub(super) fn root_with_parents(id: u32, parent_of: &dyn Fn(u32) -> Option<u32>)
     }
 }
 
+/// `ProjectileUtil.getEntityHitResult`: `LocalPlayer.pick` interpolates the
+/// camera ray, not the candidates. Use the same current feet for rejection,
+/// clipping and the hit location sent back to the server.
 pub(super) fn pick_mob_within(
     mobs: &[Mob],
     eye: [f64; 3],
@@ -67,12 +66,13 @@ pub(super) fn pick_mob_within(
         if m.removed || m.extra.spectator || skipped.contains(&Some(m.id)) {
             continue;
         }
+        let feet = m.presentation_pose().current();
         if m.extra.model_scale <= 1.0
             && m.extra.size == 0
             && m.size_answer.is_none()
-            && ((m.position.x - eye[0]).abs() > cheap_limit
-                || (m.position.z - eye[2]).abs() > cheap_limit
-                || (m.position.y - eye[1]).abs() > cheap_limit)
+            && ((feet.x - eye[0]).abs() > cheap_limit
+                || (feet.z - eye[2]).abs() > cheap_limit
+                || (feet.y - eye[1]).abs() > cheap_limit)
         {
             continue;
         }
@@ -80,7 +80,7 @@ pub(super) fn pick_mob_within(
         if camera_root.is_some_and(|root| root_with_parents(m.id, parent_of) == root) {
             continue;
         }
-        if let Some(t) = ray_box(eye, dir, reach, m.bounds())
+        if let Some(t) = ray_box(eye, dir, reach, m.bounds_at(feet))
             && (t > 0.0 || mob_can_be_picked_from_inside(m))
             && best.is_none_or(|b| t < b.1)
         {
@@ -89,7 +89,7 @@ pub(super) fn pick_mob_within(
                 eye[1] + dir[1] * t,
                 eye[2] + dir[2] * t,
             );
-            best = Some((i, t, interact_location(point, m.position)));
+            best = Some((i, t, interact_location(point, feet)));
         }
     }
     best
@@ -104,7 +104,7 @@ struct CrosshairEntityHit {
 }
 
 fn nearest_entity(
-    hits: [Option<CrosshairEntityHit>; 4],
+    hits: [Option<CrosshairEntityHit>; 5],
     block_distance: Option<f64>,
 ) -> Option<CrosshairEntityHit> {
     hits.into_iter().flatten().fold(None, |best, hit| {
@@ -143,10 +143,7 @@ impl Game<'_> {
             return d.vehicle;
         }
         if let Some(row) = self.general_row(id)
-            && !self
-                .persist
-                .removals
-                .contains(&crate::game::commands::Target::General(id))
+            && !self.target_removed(&crate::game::commands::Target::General(id))
         {
             return row.mount;
         }
@@ -198,14 +195,16 @@ impl Game<'_> {
             .text_displays
             .iter()
             .filter_map(|(&id, d)| Some((u32::try_from(id).ok()?, d.vehicle?)));
-        let rows = self.resident_entities.general.rows.iter().filter_map(|row| {
-            let vehicle = row.mount?;
-            let removed = self
-                .persist
-                .removals
-                .contains(&crate::game::commands::Target::General(row.id));
-            (!removed).then_some((row.id, vehicle))
-        });
+        let rows = self
+            .resident_entities
+            .general
+            .rows
+            .iter()
+            .filter_map(|row| {
+                let vehicle = row.mount?;
+                let removed = self.target_removed(&crate::game::commands::Target::General(row.id));
+                (!removed).then_some((row.id, vehicle))
+            });
         own.into_iter()
             .chain(seats)
             .chain(mobs)
@@ -245,9 +244,13 @@ impl Game<'_> {
 
     /// [`Self::same_camera_vehicle_chain`] for a pick over many candidates: the camera's root and
     /// the parent links are read once, at the first candidate, not searched for again for each.
+    /// Also true for what a mod aimed the crosshair past ([`Self::crosshair_skips`]).
     pub(super) fn camera_chain(&self) -> impl Fn(u32) -> bool + '_ {
         let chain = OnceCell::new();
         move |id| {
+            if self.crosshair_skips(id) {
+                return true;
+            }
             let (root, parents) = chain.get_or_init(|| {
                 let root = self.camera_root_vehicle();
                 let parents = self.vehicle_parents(root);
@@ -333,10 +336,7 @@ impl Game<'_> {
             .filter(|row| {
                 row.id != 0
                     && row.is_pickable()
-                    && !self
-                        .persist
-                        .removals
-                        .contains(&crate::game::commands::Target::General(row.id))
+                    && !self.target_removed(&crate::game::commands::Target::General(row.id))
                     && !in_chain(row.id)
             })
             .filter_map(|row| {
@@ -390,6 +390,8 @@ impl Game<'_> {
                 pickable: false,
                 suggest_uuid: false,
             }),
+            self.remote_knot_hit()
+                .map(|(id, distance, _)| hit(id as u32, distance, true)),
         ];
         if hits.iter().all(Option::is_none) {
             return None;
@@ -402,7 +404,6 @@ impl Game<'_> {
     /// or on a miss. Entity hits carry this client level's epoch. Unlike
     /// view_hit, this never traces distant terrain.
     pub(super) fn crosshair_target(&self) -> Option<CrosshairTarget> {
-        use crate::game::api_values::TryIntoApi;
         if !self.native_window() || self.title.is_some() {
             return None;
         }
@@ -420,15 +421,7 @@ impl Game<'_> {
             });
         }
         let hit = self.pick()?;
-        Some(CrosshairTarget::Block {
-            pos: BlockPos::new(hit.pos[0], hit.pos[1], hit.pos[2]),
-            state: self
-                .world
-                .block(hit.pos[0], hit.pos[1], hit.pos[2])
-                .try_into_api()
-                .ok()?,
-            hit: hit.native(),
-        })
+        self.crosshair_block(&hit)
     }
 
     /// The entity the crosshair hits before any block, as `Entity.getId`; an
@@ -600,23 +593,29 @@ mod tests {
             pickable: false,
             suggest_uuid: false,
         };
-        assert_eq!(nearest_entity([None; 4], None), None);
+        assert_eq!(nearest_entity([None; 5], None), None);
         assert_eq!(
-            nearest_entity([Some(object), None, None, None], None),
+            nearest_entity([Some(object), None, None, None, None], None),
             Some(object)
         );
         for block_distance in [1.0, 2.0] {
             assert_eq!(
-                nearest_entity([Some(object), None, None, None], Some(block_distance)),
+                nearest_entity([Some(object), None, None, None, None], Some(block_distance)),
                 None
             );
         }
         assert_eq!(
-            nearest_entity([Some(object), None, Some(projectile), None], Some(3.0)),
+            nearest_entity(
+                [Some(object), None, Some(projectile), None, None],
+                Some(3.0)
+            ),
             Some(projectile)
         );
         assert_eq!(
-            nearest_entity([Some(object), None, Some(projectile), Some(dragon)], None),
+            nearest_entity(
+                [Some(object), None, Some(projectile), Some(dragon), None],
+                None
+            ),
             Some(dragon)
         );
         assert_eq!(
@@ -628,7 +627,8 @@ mod tests {
                         ..projectile
                     }),
                     None,
-                    None
+                    None,
+                    None,
                 ],
                 None
             ),
@@ -1001,6 +1001,7 @@ mod frame_pick_tests {
                         velocity: Vec3::ZERO,
                         rotation: [0.0, 0.0],
                         previous_rotation: [0.0, 0.0],
+                        on_ground: false,
                         age: 0,
                         dimensions_override: None,
                         render_bounds_override: None,
@@ -1049,6 +1050,12 @@ mod frame_pick_tests {
                     game.riding = Some(9101);
                     assert_eq!(game.pick_entity_hit(), Some(Some(9102)));
                     game.riding = None;
+
+                    // A killed target stops intercepting use/attack before its slot is swept.
+                    game.kill_target(crate::game::commands::Target::General(9101));
+                    assert_eq!(game.pick_entity_hit(), Some(Some(9102)));
+                    game.kill_target(crate::game::commands::Target::General(9102));
+                    assert!(game.general_entity_hit(5.0).is_none());
                 });
             });
         });

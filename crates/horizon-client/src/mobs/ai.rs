@@ -103,6 +103,8 @@ mod inside_walk_tests {
     fn install_walk_hooks() {
         let _ = crate::block_contact::HOOKS.set(crate::block_contact::Hooks {
             step_on: |_, _| {},
+            step_listens: |_| false,
+            step_parts: |_, _, _, _, _, _| unreachable!(),
             any_inside: || ENABLED.load(Ordering::SeqCst),
             inside_listens: |_| ENABLED.load(Ordering::SeqCst),
             pass_listens: |_| false,
@@ -1437,11 +1439,8 @@ fn ai_and_finish_tick(
                 hurt_teleports(m, w, events);
             }
             super::equine::drop_ridden_input(m);
-            m.apply_effects_from_blocks(w, events);
         } else if m.behaviour.navigation_ticks && m.alive() && !m.ai.ai_paused {
             no_ai_navigation_step(m, w, level, events);
-        } else {
-            m.apply_effects_from_blocks(w, events);
         }
         walk_and_freeze(m, w, level, events);
         push_entities(m, w, level, events);
@@ -1568,7 +1567,8 @@ pub fn finish_tick(
             let at = m.position;
             let [bx, by, bz] = m.block_on_legacy(w);
             let below = w.world.block(bx, by, bz);
-            let mut inert = is_inert_static_mannequin_below(&w.facts.get(below).name);
+            let mut inert = is_inert_static_mannequin_below(&w.facts.get(below).name)
+                && !crate::block_contact::step_listens(below);
             if inert {
                 let body = m.bounds_at(at).deflate(Vec3::new(1.0e-5, 1.0e-5, 1.0e-5));
                 let lo = body.min_position();
@@ -1689,6 +1689,19 @@ pub fn tick_static_mannequin(m: &mut Mob, world_revision: u64, bottom_y: i32) ->
     tick_swing(m);
     true
 }
+
+fn contact_body(m: &Mob) -> mod_api::SweptEntity {
+    mod_api::SweptEntity::new(
+        m.position,
+        m.previous,
+        m.velocity,
+        m.extra.avatar_pose == crate::pose::Pose::Crouching,
+        m.extra.crouching,
+        m.fall_distance,
+        true,
+    )
+}
+
 /// `LivingEntity.aiStep` -> `Entity.applyEffectsFromBlocks` for the blocks
 /// that hurt, hold or slide a mob: the cactus (`CactusBlock.entityInside`, 1),
 /// the cobweb (stuck at 0.25, 0.05, 0.25), the sweet berry bush
@@ -1717,21 +1730,40 @@ pub(crate) fn effects_from_blocks(
     let (tick_from, tick_to) = (m.previous, m.position);
     // Block.stepOn for the block under a mob on the ground (`getOnPosLegacy`):
     // MagmaBlock.stepOn's hot floor, 1 damage, unless it steps carefully.
-    if m.on_ground && m.alive() {
+    let support = (m.on_ground && m.alive()).then(|| {
         // 0.2 below the feet, or the supporting block when the centre is over
         // its edge.
         let [x, y, z] = m.block_on_legacy(w);
         let state = w.world.block(x, y, z);
         let name: &str = &w.facts.get(state).name;
-        crate::block_contact::step_on(
-            name,
-            crate::block_contact::Contact {
-                entity: m.id as i32,
-                kind: &m.kind.id,
-                state,
-                position: horizon_core::position::BlockPos::new(x, y, z),
-            },
-        );
+        ([x, y, z], state, name)
+    });
+    if let Some(([x, y, z], state, name)) = support {
+        let contact = crate::block_contact::Contact {
+            entity: m.id as i32,
+            kind: &m.kind.id,
+            state,
+            position: horizon_core::position::BlockPos::new(x, y, z),
+        };
+        crate::block_contact::step_on(name, contact);
+        if let Some(step) = crate::block_contact::step_parts(w.loop_context, contact, || {
+            (contact_body(m), m.stuck_multiplier)
+        }) {
+            m.velocity = step.velocity;
+            m.stuck_multiplier = step.stuck;
+            if step.damage > 0.0 {
+                m.damage(level, step.damage, Damage::of(DamageKind::Generic));
+                hurt_teleports(m, w, events);
+                if !m.alive() {
+                    return;
+                }
+            }
+        }
+    }
+    // BubbleColumnBlock.entityInside must see the step's movement edits too.
+    // Keep its existing position before the vanilla hazard and slime handling.
+    m.apply_bubbles_on_path(w, events, tick_from, tick_to);
+    if let Some(([x, y, z], _, name)) = support {
         if name == "minecraft:magma_block" && !m.stepping_carefully() {
             m.damage(level, 1.0, Damage::of(DamageKind::HotFloor));
             // Enderman.hurtServer finishes before stepOn returns; the scan
@@ -2104,15 +2136,7 @@ impl crate::block_contact::InsideWalk for MobInside<'_, '_, '_> {
                     position: at,
                 },
                 precise,
-                &mod_api::SweptEntity::new(
-                    m.position,
-                    m.previous,
-                    m.velocity,
-                    m.extra.avatar_pose == crate::pose::Pose::Crouching,
-                    m.extra.crouching,
-                    m.fall_distance,
-                    true,
-                ),
+                &contact_body(m),
                 &mut staged,
                 &mut writes,
             );
@@ -3126,7 +3150,6 @@ fn no_ai_navigation_step(
     );
     m.travel(w, level, input, events);
     hurt_teleports(m, w, events);
-    m.apply_effects_from_blocks(w, events);
 }
 
 /// LivingEntity.aiStep (and Mob/AgeableMob/Animal additions).
@@ -3212,7 +3235,6 @@ fn ai_step(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &mut 
     }
     // LivingEntity.aiStep: applyEffectsFromBlocks and freezing follow travel,
     // before pushEntities (cramming) and the water hurt.
-    m.apply_effects_from_blocks(w, events);
     walk_and_freeze(m, w, level, events);
     push_entities(m, w, level, events);
     hurt_by_water(m, w, level, events);
@@ -3272,23 +3294,24 @@ impl Mob {
     /// by the last tick) unless its own `isPushable` says otherwise
     /// (`Parrot.isPushable` is a plain true), nor a ridden horse
     /// (`AbstractHorse.isPushable` is `!isVehicle`). The ticking gate is
-    /// LivingEntity's own: the two overrides that never call super --
-    /// `Parrot.isPushable` (a plain true) and `AbstractHorse.isPushable`
-    /// (`!isVehicle`, the equines) -- bypass it entirely, while Creaking's
-    /// and Warden's overrides call super and keep it. The audited
-    /// `isPushable` declarations are Bat's and the armor stand's constant
-    /// false (neither a pushable mob here), the vehicles' plain true
-    /// (not mobs), and those five.
+    /// LivingEntity's own. Parrot, AbstractHorse and a content type with a
+    /// constant `is_pushable` bypass it. Creaking and Warden call super.
     pub fn pushable(&self) -> bool {
+        let declared = self.kind.flags.is_pushable;
         self.alive()
             && (self.entity_ticking
                 || self.species() == Species::Parrot
-                || super::equine::is_equine(self.species()))
-            && !matches!(self.species(), Species::Bat | Species::Shulker)
-            && (!self.on_climbable || self.species() == Species::Parrot)
-            && (self.species() != Species::Creaking || super::creaking::can_move(self))
-            && (self.species() != Species::Warden || !super::warden::digging_or_emerging(self))
-            && !(super::equine::is_equine(self.species()) && super::equine::is_vehicle(self))
+                || super::equine::is_equine(self.species())
+                || declared.is_some())
+            && declared.unwrap_or_else(|| {
+                !matches!(self.species(), Species::Bat | Species::Shulker)
+                    && (!self.on_climbable || self.species() == Species::Parrot)
+                    && (self.species() != Species::Creaking || super::creaking::can_move(self))
+                    && (self.species() != Species::Warden
+                        || !super::warden::digging_or_emerging(self))
+                    && !(super::equine::is_equine(self.species())
+                        && super::equine::is_vehicle(self))
+            })
     }
 }
 /// LivingEntity.onClimbable for the pusher (Spider.onClimbable: climbing a wall).
@@ -3397,6 +3420,12 @@ pub(super) fn push_entities(
     {
         m.damage(level, 6.0, Damage::of(DamageKind::Cramming));
         hurt_teleports(m, w, events);
+    }
+    // An empty doPush suppresses the contact effects (including Warden anger)
+    // and both impulses for this turn only. Cramming above still sees the crowd.
+    if m.kind.flags.skip_do_push {
+        super::world::give_push_targets(targets);
+        return;
     }
     // The server's collision cap, after the cramming check above, which counts every entity.
     let mut cap = Cap::new(m, w);
@@ -4007,6 +4036,9 @@ pub fn requires_custom_persistence(m: &Mob) -> bool {
 /// Mob.checkDespawn, before the tick. Returns false when the mob is discarded.
 fn check_despawn(m: &mut Mob, w: &MobWorld, nearest_player: Option<Vec3>, peaceful: bool) -> bool {
     let mut distance = nearest_player.map(|p| m.distance_sqr(p));
+    if let Some(fake) = w.fake_despawn_distance_sqr {
+        distance = Some(distance.map_or(fake, |d| d.min(fake)));
+    }
     // A loader block counts as a player for how far a monster is: for the idle roll as for the
     // hard distance. AI still sees only real players.
     if m.kind.category == "monster"
@@ -4955,9 +4987,8 @@ fn tick_effects_in_world(
                 && let Some(chain) = m.extra.effect_chains.iter().position(|e| e.id == effect)
             {
                 let hidden = m.extra.effect_chains.remove(chain);
-                if effect == "minecraft:absorption" {
-                    m.absorption = m.absorption.min(4.0 * (hidden.amplifier + 1) as f32);
-                }
+                // The maximum after promotion includes the mob's base,
+                // equipment and modifiers. The clamp below uses that value.
                 m.extra.effects[pos] = super::StoredEffect::from_instance(effect, &hidden);
                 m.extra.effects[pos].pass_slot = Some(slot);
                 m.bump_effects_revision();
@@ -9148,6 +9179,48 @@ mod flight_effect_fall_tests {
     use super::*;
     use std::sync::Arc;
 
+    /// Two travel steps expose both the change to velocity and the next
+    /// position. The pinned server's Cow reads its own attribute at travel.
+    fn gravity_travel(world: &MobWorld, types: &crate::mobs::MobTypes, rows: &mut Vec<String>) {
+        use horizon_world::attributes::{Modifier, Operation};
+        for base in [0.08_f64, 0.125, 0.0, -0.04] {
+            let kind = Arc::new(types.types["minecraft:cow"].clone());
+            let mut cow = Mob::new(1, kind, Vec3::new(2.5, 64.0, 2.5), 0.0);
+            if base != 0.08 {
+                cow.extra
+                    .live
+                    .edit(
+                        world.attributes,
+                        "minecraft:cow",
+                        "minecraft:gravity",
+                        true,
+                        Vec::new,
+                        |attr, observer| {
+                            attr.set_base_value(base, observer)?;
+                            if base == 0.125 {
+                                let half =
+                                    Modifier::new("test:half", -0.5, Operation::AddMultipliedBase)
+                                        .unwrap();
+                                attr.add_transient(half, observer)?;
+                            }
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+            }
+            let mut level = crate::health::TestLevel::new(0);
+            for step in 1..=2 {
+                cow.travel(world, &mut level.level(), Vec3::ZERO, &mut Vec::new());
+                rows.push(format!(
+                    "gravity {:016x} {step} {:016x} {:016x}",
+                    base.to_bits(),
+                    cow.position.y.to_bits(),
+                    cow.velocity.y.to_bits()
+                ));
+            }
+        }
+    }
+
     #[test]
     #[ignore = "daily"]
     fn flight_effects_reset_accumulated_fall_distance_even_without_ai() {
@@ -9215,6 +9288,7 @@ mod flight_effect_fall_tests {
                     }
                 }
                 if let Some(path) = std::env::var_os("HORIZON_MOB_FALL_RESET_OUTPUT") {
+                    gravity_travel(world, types, &mut rows);
                     std::fs::write(path, rows.join("\n") + "\n").unwrap();
                 }
                 assert!(failures.is_empty(), "fall distance differs: {failures:?}");

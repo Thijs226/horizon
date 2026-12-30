@@ -184,7 +184,8 @@ pub fn declared_bucket_fluid<T>(item: &str, resolve: impl FnOnce(&str) -> Option
     resolve(looks.by_bucket.get(item)?.as_deref()?)
 }
 
-/// Registers the world fluids the mods declare, before any block table is read from the root.
+/// Registers the world fluids the mods declare and how fluids react, before any block table is
+/// read from the root.
 /// Returns their registry names, source and flowing, for the fluid keys.
 pub fn register_world_fluids(
     mods: &[ContentMod],
@@ -207,6 +208,7 @@ pub fn register_world_fluids(
             },
         })?;
     }
+    fluid_declarations::set_fluid_interactions(mods);
     Ok(names)
 }
 
@@ -1292,6 +1294,14 @@ pub fn accept_mod(
     {
         return Err(error.into());
     }
+    for rule in &candidate.content.fluid_interactions {
+        for m in mods.iter() {
+            let mut declared = m.content.fluid_interactions.iter();
+            if let Some(e) = declared.find_map(|other| rule.clash(other)) {
+                return Err(format!("{e}, first by {}", m.id).into());
+            }
+        }
+    }
     mods.push(candidate);
     Ok(())
 }
@@ -1434,6 +1444,35 @@ impl Plan<'_> {
         Ok(out)
     }
 
+    /// `attributes.json` with the default attribute supplier of each living
+    /// content type (horizon-rust/horizon#32017). The live attribute map reads
+    /// this table, not the type's spawn fields in `entity-types.json`.
+    fn entity_attribute_rows(&self, doc: &mut J) -> Result<()> {
+        let rows = doc.at("entities").ok_or("attributes.json: no entities")?;
+        if !matches!(rows, J::Obj(_)) {
+            return Err("attributes.json: entities is not an object".into());
+        }
+        for t in self.entity_types.iter().filter(|t| t.is_living()) {
+            if rows.get(&t.id).is_some() {
+                continue;
+            }
+            let mut row = rows
+                .get(&t.template)
+                .filter(|row| matches!(row, J::Obj(_)))
+                .cloned()
+                .ok_or_else(|| format!("{}: no attribute supplier for {}", t.id, t.template))?;
+            for (id, value) in &t.attributes {
+                // The export stores the exact double bits, not JSON numbers.
+                let base = row.get_mut(id).ok_or_else(|| {
+                    format!("{}: attribute {id} is not one of {}'s", t.id, t.template)
+                })?;
+                *base = J::Str(format!("{:016x}", value.to_bits()));
+            }
+            rows.set(&t.id, row);
+        }
+        Ok(())
+    }
+
     /// Which of the base's generated tables this plan changes. A table left
     /// out keeps the base root's link instead of being parsed and written.
     fn table_mask(&self, base: &Path) -> Result<TableMask> {
@@ -1502,6 +1541,9 @@ impl Plan<'_> {
             mask.insert("entity-types.json");
             mask.insert("registries.json");
             mask.insert("command-registries.json");
+        }
+        if self.entity_types.iter().any(|t| t.is_living()) {
+            mask.insert("attributes.json");
         }
         if !self.vanilla_contexts.is_empty() {
             for name in [
@@ -2494,6 +2536,7 @@ impl<'a> Plan<'a> {
             }
         };
         match name {
+            "attributes.json" => self.entity_attribute_rows(doc)?,
             "facts.json" => {
                 states(doc, "states", false, false)?;
                 block_rules::patch_facts(&self.blocks, doc);
@@ -3107,9 +3150,10 @@ impl<'a> Plan<'a> {
 }
 
 /// The JSON and NBT tables rewritten for new blocks and items.
-const JSON_TABLES: [&str; 17] = [
+const JSON_TABLES: [&str; 18] = [
     "facts.json",
     "entity-types.json",
+    "attributes.json",
     "creative-inventory.json",
     "registries.json",
     "gameplay-facts.json",
@@ -3865,8 +3909,14 @@ impl Overlay<'_> {
         Ok(overlay)
     }
     fn link_children(&self, rel: &Path) -> Result<()> {
-        let Ok(read) = fs::read_dir(self.base.join(rel)) else {
-            return Ok(());
+        let dir = self.base.join(rel);
+        let read = match fs::read_dir(&dir) {
+            Ok(read) => read,
+            #[cfg(windows)]
+            Err(e) if e.raw_os_error() == Some(448) => {
+                return Err(format!("{}: {e}", dir.display()).into());
+            }
+            Err(_) => return Ok(()),
         };
         for entry in read.flatten() {
             let rel = rel.join(entry.file_name());
@@ -3932,19 +3982,25 @@ fn out_path(overlay: &Overlay<'_>, rel: &str) -> PathBuf {
 use std::os::unix::fs::symlink as link;
 #[cfg(not(unix))]
 fn link(target: &Path, at: &Path) -> std::io::Result<()> {
-    if target.is_dir() {
-        // A whole directory in one junction, as unix links it with one symlink.
+    let context = |e: std::io::Error| {
+        std::io::Error::new(
+            e.kind(),
+            format!("{} → {}: {e}", target.display(), at.display()),
+        )
+    };
+    if fs::metadata(target).map_err(context)?.is_dir() {
         #[cfg(windows)]
-        if !at.exists() && horizon_mod_package::junction::junction(target, at).is_ok() {
+        if horizon_mod_package::junction::try_overlay_link(target, at)? {
             return Ok(());
         }
-        fs::create_dir_all(at)?;
-        for entry in fs::read_dir(target)?.flatten() {
+        fs::create_dir_all(at).map_err(context)?;
+        for entry in fs::read_dir(target).map_err(context)? {
+            let entry = entry.map_err(context)?;
             link(&entry.path(), &at.join(entry.file_name()))?;
         }
         Ok(())
     } else {
-        link_file(target, at, |target, at| fs::hard_link(target, at))
+        link_file(target, at, |target, at| fs::hard_link(target, at)).map_err(context)
     }
 }
 /// A file of the overlay where symlinks need a privilege: a hard link to the base's file, which costs a name where
@@ -4509,6 +4565,7 @@ pub fn live_switch(content: &Content) -> std::result::Result<(), &'static str> {
         || !content.effects.is_empty()
         || !content.potions.is_empty()
         || !content.fluids.is_empty()
+        || !content.fluid_interactions.is_empty()
         || !content.entity_types.is_empty()
         || !content.menu_types.is_empty()
         || !content.creative_tabs.is_empty()
@@ -4599,9 +4656,15 @@ fn stamp(
         ))
     };
     let mut parts = vec![
-        "horizon mod content 9".to_owned(),
+        "horizon mod content 10".to_owned(),
         serde_json::to_string(inventory)?,
     ];
+    // Separate roots use the usual locks and pruning. A policy change isn't cache damage:
+    // another game can still be reading the root whose junctions this process can't open.
+    #[cfg(windows)]
+    if horizon_mod_package::junction::redirection_guard() {
+        parts.push("RedirectionGuard".into());
+    }
     // The path is not part of the build: the same game binary moved to another
     // path keeps the roots it built.
     let exe = std::env::current_exe()?;
@@ -4627,9 +4690,12 @@ fn stamp(
         horizon_protocol::item::custom::entries().map(|(_, name)| format!("component {name}")),
     );
     let base = std::path::absolute(base)?;
-    parts.push(
-        String::from_utf8_lossy(&fs::read(base.join("horizon-resources.json"))?).into_owned(),
-    );
+    let manifest = base.join("horizon-resources.json");
+    let bytes = fs::read(&manifest);
+    #[cfg(windows)]
+    let bytes = bytes.map_err(|e| format!("{}: {e}", manifest.display()));
+    let bytes = bytes?;
+    parts.push(String::from_utf8_lossy(&bytes).into_owned());
     for name in JSON_TABLES.iter().chain(&NBT_TABLES).chain(&TAG_BUNDLES) {
         if base.join(name).exists() {
             parts.push(meta(&base.join(name))?);

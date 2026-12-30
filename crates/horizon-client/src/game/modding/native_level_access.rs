@@ -77,7 +77,7 @@ impl Game<'_> {
             .map(|save| &**save)
     }
 
-    /// `level_saved_chunk_modified`: the region header's timestamp of the saved chunk.
+    /// `level_saved_chunk_modified`: the storage backend's timestamp of the saved chunk.
     pub(super) fn level_saved_chunk_modified(&self, level: LevelRef, pos: [i32; 2]) -> Option<i64> {
         if !chunk_in_world(pos) {
             return None;
@@ -307,7 +307,7 @@ mod tests {
     fn saved_chunks_have_a_timestamp_and_a_backup_precedes_the_erase() {
         with_game(|game| {
             let level = game.level(game.dim.id()).unwrap();
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry.clone();
             let mut saved = Chunk::empty(3, 3);
             saved.lit = true;
             game.save

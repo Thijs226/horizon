@@ -176,6 +176,8 @@ pub enum Event {
     Orb(i32),
     /// The villager reached this level (regeneration for 200 ticks).
     LevelUp(i32),
+    /// A level-up rolled the offers from `start` on, which a mod wants to hear.
+    OffersRolled { start: usize },
     /// A level-up recomputed the trading player's special prices.
     OffersRefreshed,
     /// `notifyTradeUpdated`: the merchant says yes (a result) or no, at
@@ -229,6 +231,9 @@ pub struct Session {
     pub ambient_sound_interval: i32,
     /// `Villager.lastTradedPlayer` is set: the TRADE reputation event is due.
     pub last_traded: bool,
+    /// A level-up's offers wait for the mods (`merchant_offers_rolled`): nothing is sold until
+    /// they have been heard.
+    pub unheard: bool,
     pub events: Vec<Event>,
 }
 impl Session {
@@ -252,6 +257,7 @@ impl Session {
             ambient_sound_time: 0,
             ambient_sound_interval: 80,
             last_traded: false,
+            unheard: false,
             events: Vec::new(),
         }
     }
@@ -307,6 +313,7 @@ impl Session {
             self.last_traded = true;
             if can_level_up(self.level) && self.xp >= max_xp(self.level) {
                 self.level += 1;
+                let start = self.offers.len();
                 if let Some(env) = env {
                     let set = env.trades.set_for(&self.profession, self.level);
                     if env.trades.sets.contains_key(&set) {
@@ -316,6 +323,10 @@ impl Session {
                         self.events.push(Event::OffersRefreshed);
                         prices = true;
                     }
+                }
+                if mod_api::__private::listened(mod_api::HookId::MerchantOffersRolled) {
+                    self.unheard = true;
+                    self.events.push(Event::OffersRolled { start });
                 }
                 self.events.push(Event::LevelUp(self.level));
                 pop += 5;
@@ -604,8 +615,9 @@ fn cost<R: RandomSource>(items: &Items, v: &Value, additional: i32, random: &mut
     // contents and stack limits both land on the cost, and the price clamp
     // reads the stack's own limit.
     if let Some(components) = v.get("components") {
-        let (damage, extra) =
-            crate::item_data::decode_components(Some(&crate::scoreboard::json_to_tag(components)));
+        let (damage, extra) = crate::item_data::decode_components(Some(
+            &crate::item_data::components_json_to_tag(components),
+        ));
         stack.damage = damage;
         stack.extra = extra;
     }
@@ -980,6 +992,26 @@ mod tests {
             )>::new())),
         );
         assert_eq!(o.cost_a_count(&items), 1);
+    }
+
+    /// A trade takes the item a recipe made with the same custom data, numbers and all.
+    #[test]
+    fn a_trade_takes_the_crafted_item_it_names() {
+        let items = Items::for_tests(Default::default());
+        let named = |data: Value| json!({"id": "minecraft:stick", "components": {"minecraft:custom_data": data}});
+        let mut random = sequence_random(1, "cost");
+        for data in [
+            json!({"a": 1}),
+            json!({"a": 0.5}),
+            json!({"a": "x", "b": [300, 0.1]}),
+        ] {
+            let wanted = cost(&items, &named(data.clone()), 0, &mut random);
+            let made = crate::crafting::Template::parse(&named(data.clone())).unwrap();
+            assert!(wanted.test(&made.create()), "{data}");
+        }
+        let wanted = cost(&items, &named(json!({"a": 1})), 0, &mut random);
+        let made = crate::crafting::Template::parse(&named(json!({"a": 2}))).unwrap();
+        assert!(!wanted.test(&made.create()));
     }
 
     /// `TradeCost.toItemCost` builds the payment with the trade's exact

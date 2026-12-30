@@ -47,6 +47,14 @@ const POLL_LIST: Duration = Duration::from_secs(3);
 /// Lines of the server's log kept on the page.
 const CONSOLE_KEEP: usize = 1000;
 
+/// The Settings tab's fields for server.toml's `[launch]`, with their keys.
+const SERVER_LAUNCH: [(Field, &str); 4] = [
+    (Field::ServerBefore, "before"),
+    (Field::ServerWrapper, "wrapper"),
+    (Field::ServerAfter, "after"),
+    (Field::ServerEnv, "env"),
+];
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) enum Field {
     Name,
@@ -76,6 +84,11 @@ pub(super) enum Field {
     Wrapper,
     LaunchEnv,
     PostExit,
+    /// A server's own commands around its game (Settings tab).
+    ServerBefore,
+    ServerWrapper,
+    ServerAfter,
+    ServerEnv,
     /// Home's memory row (`launch_page.rs`).
     MemoryLimit,
     DeleteServer,
@@ -118,6 +131,53 @@ const DIFFICULTIES: [(&str, &str); 4] = [
     ("normal", "Normal"),
     ("hard", "Hard"),
 ];
+
+/// Snapshot the target and log cursor when the UI schedules a refresh.
+enum ServerPoll {
+    Open { dir: PathBuf, seq: u64, since: u64 },
+    List(Vec<PathBuf>),
+}
+
+impl ServerPoll {
+    fn worker(events: Sender<Event>) -> Sender<Self> {
+        let (tx, rx) = channel::<Self>();
+        std::thread::spawn(move || {
+            for poll in rx {
+                if events.send(poll.run()).is_err() {
+                    break;
+                }
+            }
+        });
+        tx
+    }
+
+    fn run(self) -> Event {
+        match self {
+            Self::Open { dir, seq, since } => {
+                let api = servers::Api::open(&dir);
+                let status = api
+                    .as_ref()
+                    .and_then(|a| a.status())
+                    .unwrap_or_else(Status::stopped);
+                let logs = api.and_then(|a| a.logs(since));
+                Event::Polled {
+                    dir,
+                    seq,
+                    status: Box::new(status),
+                    logs,
+                }
+            }
+            Self::List(dirs) => Event::Statuses(
+                dirs.into_iter()
+                    .map(|dir| {
+                        let status = servers::status(&dir);
+                        (dir, status)
+                    })
+                    .collect(),
+            ),
+        }
+    }
+}
 
 /// What the background work reports.
 pub(super) enum Event {
@@ -240,6 +300,7 @@ pub(super) struct Servers {
     pub(super) statuses: HashMap<PathBuf, Status>,
     /// Each listed server's game mode from its `server.toml`, read once while it is listed.
     modes: HashMap<PathBuf, Option<String>>,
+    poll_worker: Option<Sender<ServerPoll>>,
     polling: bool,
     polled: Option<Instant>,
     log: VecDeque<String>,
@@ -294,6 +355,7 @@ impl Servers {
             tab: Tab::Overview,
             statuses: HashMap::new(),
             modes: HashMap::new(),
+            poll_worker: None,
             polling: false,
             polled: None,
             log: VecDeque::new(),
@@ -516,6 +578,9 @@ impl Launcher {
         s.texts.remove(&Field::Motd);
         s.texts.remove(&Field::Port);
         s.texts.remove(&Field::BackupPath);
+        for (field, _) in SERVER_LAUNCH {
+            s.texts.remove(&field);
+        }
         s.invalid = None;
         s.polled = None;
         self.load_details();
@@ -531,7 +596,12 @@ impl Launcher {
         while let Ok(event) = self.servers.rx.try_recv() {
             changed |= self.servers_event_and_ports(event);
         }
-        if self.page != Page::Servers || self.servers.polling || !self.servers.loaded {
+        if self.page != Page::Servers {
+            // Dropping the sender lets any outstanding poll report back before the worker exits.
+            self.servers.poll_worker = None;
+            return changed;
+        }
+        if self.servers.polling || !self.servers.loaded {
             return changed;
         }
         let every = if self.servers.open.is_some() {
@@ -543,44 +613,25 @@ impl Launcher {
             return changed;
         }
         self.servers.polled = Some(Instant::now());
-        self.servers.polling = true;
-        let tx = self.servers.tx.clone();
-        match self.servers.open.clone() {
+        let s = &mut self.servers;
+        let poll = match s.open.clone() {
             Some(dir) => {
-                let seq = self.servers.begin_poll();
-                let since = if self.servers.log_dir.as_ref() == Some(&dir) {
-                    self.servers.log_next
+                let seq = s.begin_poll();
+                let since = if s.log_dir.as_ref() == Some(&dir) {
+                    s.log_next
                 } else {
                     0
                 };
-                std::thread::spawn(move || {
-                    let api = servers::Api::open(&dir);
-                    let status = api
-                        .as_ref()
-                        .and_then(|a| a.status())
-                        .unwrap_or_else(Status::stopped);
-                    let logs = api.and_then(|a| a.logs(since));
-                    let _ = tx.send(Event::Polled {
-                        dir,
-                        seq,
-                        status: Box::new(status),
-                        logs,
-                    });
-                });
+                ServerPoll::Open { dir, seq, since }
             }
-            None => {
-                let dirs: Vec<PathBuf> = self.servers.list.iter().map(|e| e.dir.clone()).collect();
-                std::thread::spawn(move || {
-                    let all = dirs
-                        .into_iter()
-                        .map(|d| {
-                            let s = servers::status(&d);
-                            (d, s)
-                        })
-                        .collect();
-                    let _ = tx.send(Event::Statuses(all));
-                });
-            }
+            None => ServerPoll::List(s.list.iter().map(|e| e.dir.clone()).collect()),
+        };
+        let worker = s
+            .poll_worker
+            .get_or_insert_with(|| ServerPoll::worker(s.tx.clone()));
+        s.polling = worker.send(poll).is_ok();
+        if !s.polling {
+            s.poll_worker = None;
         }
         changed
     }
@@ -1066,6 +1117,10 @@ impl Launcher {
                             | Field::Motd
                             | Field::Port
                             | Field::BackupPath
+                            | Field::ServerBefore
+                            | Field::ServerWrapper
+                            | Field::ServerAfter
+                            | Field::ServerEnv
                             | Field::Token
                             | Field::AddPlayer
                             | Field::DeleteServer
@@ -1223,6 +1278,12 @@ impl Launcher {
             }
             Field::Port => self.save_port(),
             Field::BackupPath => self.save_backup_path(),
+            Field::ServerBefore | Field::ServerWrapper | Field::ServerAfter | Field::ServerEnv => {
+                let value = self.servers.value(f).trim().to_string();
+                if let Some((_, key)) = SERVER_LAUNCH.iter().find(|(field, _)| *field == f) {
+                    self.set_setting(&format!("launch.{key}"), value);
+                }
+            }
             Field::Token => self.save_token(),
             Field::Email => self.invite_friend(),
             Field::InstanceName
@@ -2343,7 +2404,11 @@ impl Launcher {
                     .flex_1()
                     .min_w_0()
                     .gap(px(2.))
-                    .child(text(theme::UI).text_color(t.ink).child(name.to_string()))
+                    .child(
+                        text(theme::UI)
+                            .text_color(t.ink)
+                            .child(tr(name).to_string()),
+                    )
                     .child(match error {
                         Some(e) => text(theme::CAPTION).text_color(t.danger).child(e),
                         None => text(theme::CAPTION).text_color(t.muted).child(about),
@@ -2596,6 +2661,7 @@ impl Launcher {
                 accounts_switch,
             ))
             .child(self.background_row(cx))
+            .children(self.server_launch_rows(later, cx))
             .child(self.delete_server_section(status, cx));
         div()
             .flex()
@@ -2606,6 +2672,63 @@ impl Launcher {
                  a restart, and the page says so.",
             )))
             .child(form)
+    }
+
+    /// The owner's commands around the game. None for a server whose Horizon is from before them: its
+    /// `config` doesn't list the section.
+    fn server_launch_rows(&mut self, later: &str, cx: &mut Context<Self>) -> Vec<Div> {
+        if self.servers.setting("launch", "before").is_none() {
+            return Vec::new();
+        }
+        let t = self.theme;
+        SERVER_LAUNCH
+            .into_iter()
+            .map(|(field, key)| {
+                if self.servers.focused != Some(field) && !self.servers.texts.contains_key(&field) {
+                    let value = self.servers.shown("launch", key);
+                    self.servers.text(field).set(value);
+                }
+                let (name, placeholder, about) = match field {
+                    Field::ServerBefore => (
+                        "Before the game",
+                        tr("For example ./backup.sh"),
+                        tr("A shell command, run in the server's folder before every start. The game starts only if it succeeds."),
+                    ),
+                    Field::ServerWrapper => (
+                        "Run the game through",
+                        tr("For example nice -n 5"),
+                        tr("A program and its arguments; the game's command line goes after them."),
+                    ),
+                    Field::ServerAfter => (
+                        "After the game",
+                        tr("For example ./backup.sh"),
+                        tr("A shell command, run in the server's folder each time the game stops, restarts or crashes."),
+                    ),
+                    _ => (
+                        "Environment variables",
+                        tr("For example NAME=value OTHER=\"two words\""),
+                        tr("For the game and the commands."),
+                    ),
+                };
+                let save = button(format!("launch-{key}-save"), "Save", Kind::Secondary, &t)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.field_enter(field);
+                        cx.notify();
+                    }));
+                let control = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        self.field(field, placeholder, 260., cx)
+                            .font_family(theme::MONO),
+                    )
+                    .child(save)
+                    .into_any_element();
+                let key = format!("launch.{key}");
+                self.setting_row_key(name, format!("{about} {later}"), &key, control)
+            })
+            .collect()
     }
 
     fn delete_server_section(&mut self, status: &Status, cx: &mut Context<Self>) -> Div {
@@ -3383,7 +3506,8 @@ impl Launcher {
             .bg(t.page)
             .child(self.servers.create_scroll.wrap(body, &t))
             .child(foot);
-        Some(
+        Some(crate::a11y::dialog(
+            "create-dialog",
             div()
                 .id("create-dialog")
                 .absolute()
@@ -3399,7 +3523,8 @@ impl Launcher {
                 .on_scroll(|_, _, cx| cx.stop_propagation())
                 .occlude()
                 .child(card),
-        )
+            tr("Create a server"),
+        ))
     }
 }
 
@@ -3436,6 +3561,46 @@ fn setting_name(key: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_worker_switches_targets_and_finishes_the_last_request_on_close() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        let (events, rx) = channel();
+        let worker = ServerPoll::worker(events);
+        let timeout = Duration::from_secs(5);
+        worker.send(ServerPoll::List(vec![first.clone()])).unwrap();
+        let Event::Statuses(all) = rx.recv_timeout(timeout).unwrap() else {
+            panic!("expected server list");
+        };
+        assert_eq!(all, vec![(first, Status::stopped())]);
+
+        worker
+            .send(ServerPoll::Open {
+                dir: second.clone(),
+                seq: 7,
+                since: 42,
+            })
+            .unwrap();
+        drop(worker);
+        let Event::Polled {
+            dir,
+            seq,
+            status,
+            logs,
+        } = rx.recv_timeout(timeout).unwrap()
+        else {
+            panic!("expected open server");
+        };
+        assert_eq!((dir, seq), (second, 7));
+        assert_eq!(*status, Status::stopped());
+        assert_eq!(logs, None);
+        assert!(matches!(
+            rx.recv_timeout(timeout),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
 
     #[cfg(unix)]
     #[test]

@@ -378,6 +378,144 @@ fn refresh_dimensions_fudges_a_mob_whose_grown_box_no_longer_fits() {
     });
 }
 
+/// A mod that holds a horse at one size at every age: a feed that grows it up does not move it.
+#[test]
+#[ignore = "daily"]
+fn a_fed_horse_that_a_mod_keeps_small_stays_beside_a_wall() {
+    let size = Arc::new(Mutex::new([0.9, 1.0, 0.8]));
+    let mods = vec![mod_api::ModEntry::new("set_size", Box::new(SetSize(size)))].into();
+    mod_platform::testing::with_mods(mods, || {
+        with_game(|game| {
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            let id = game
+                .spawn_mob_spawned(
+                    "horse",
+                    [8.5, 64.0, 8.5],
+                    crate::game::creatures::SpawnSite::Plain,
+                )
+                .unwrap();
+            let i = game.mobs.iter().position(|m| m.id == id).unwrap();
+            let stone = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:stone")
+                .unwrap();
+            game.world.set(9, 64, 8, stone).unwrap();
+            game.mobs[i].age = 1;
+            // A negative ForcedAge turns it back into a baby at once, which asks the mod again.
+            for forced_age in [0, -300] {
+                horizon_client::mobs::finalize::set_age(&mut game.mobs[i], -100, None);
+                game.mobs[i].extra.forced_age = forced_age;
+                game.native_mob_sizes();
+                let before = game.mobs[i].position;
+                assert_eq!(game.age_up_fed_mount(i, 20), Some(i));
+                assert_eq!(game.mobs[i].extra.age, forced_age);
+                assert_eq!(game.mobs[i].position, before);
+                assert_eq!(game.mobs[i].dims(), wide([0.9, 1.0, 0.8]));
+            }
+        })
+    });
+}
+
+struct DiscardOnCrossing;
+
+#[mod_api::__subscriptions]
+impl Hooks for DiscardOnCrossing {
+    fn entity_entering_section(
+        &self,
+        host: mod_api::HostSide<'_>,
+        event: &mut mod_api::EntityEnteringSectionEvent,
+    ) {
+        if let mod_api::HostSide::Server(host) = host {
+            assert!(event.entity.discard(host));
+        }
+    }
+}
+
+/// `AbstractHorse.handleEating` goes on with a horse that a mod removed as it grew up.
+#[test]
+#[ignore = "daily"]
+fn a_fed_horse_removed_as_it_grows_up_still_makes_its_eating_sound() {
+    let mods = vec![mod_api::ModEntry::new(
+        "discard",
+        Box::new(DiscardOnCrossing),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        with_game(|game| {
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            // In the air a grown box keeps its old centre, so the feet drop a section.
+            let id = game
+                .spawn_mob_spawned(
+                    "horse",
+                    [8.5, 64.1, 8.5],
+                    crate::game::creatures::SpawnSite::Plain,
+                )
+                .unwrap();
+            let i = game.mobs.iter().position(|m| m.id == id).unwrap();
+            game.mobs[i].age = 1;
+            game.mobs[i].extra.tame = true;
+            horizon_client::mobs::finalize::set_age(&mut game.mobs[i], -100, None);
+            assert!(game.native_joins_flush(false, 0));
+            game.audio.capture = Some(Vec::new());
+            assert!(game.interact_mount(i, "minecraft:wheat"));
+            assert!(game.mobs[i].removed);
+            let sounds = game.audio.capture.take().unwrap();
+            assert_eq!(sounds.len(), 1);
+            assert_eq!(sounds[0].event, "minecraft:entity.horse.eat");
+        })
+    });
+}
+
+struct BabyOnCrossing;
+
+#[mod_api::__subscriptions]
+impl Hooks for BabyOnCrossing {
+    fn entity_entering_section(
+        &self,
+        host: mod_api::HostSide<'_>,
+        event: &mut mod_api::EntityEnteringSectionEvent,
+    ) {
+        if let mod_api::HostSide::Server(host) = host {
+            let mob = host.mob(event.entity).unwrap();
+            assert!(mob.set_baby(host, true));
+        }
+    }
+}
+
+/// `AgeableMob.ageUp` applies `forcedAge` only to a mount that is still aged 0 after its move.
+#[test]
+#[ignore = "daily"]
+fn a_fed_horse_that_a_mod_turns_back_into_a_foal_stays_one() {
+    let mods = vec![mod_api::ModEntry::new("baby", Box::new(BabyOnCrossing))].into();
+    mod_platform::testing::with_mods(mods, || {
+        with_game(|game| {
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            let id = game
+                .spawn_mob_spawned(
+                    "horse",
+                    [8.5, 64.1, 8.5],
+                    crate::game::creatures::SpawnSite::Plain,
+                )
+                .unwrap();
+            let i = game.mobs.iter().position(|m| m.id == id).unwrap();
+            game.mobs[i].age = 1;
+            horizon_client::mobs::finalize::set_age(&mut game.mobs[i], -100, None);
+            game.mobs[i].extra.forced_age = 300;
+            assert!(game.native_joins_flush(false, 0));
+            assert_eq!(game.age_up_fed_mount(i, 20), Some(i));
+            assert_eq!(game.mobs[i].extra.age, -24000);
+        })
+    });
+}
+
 #[test]
 #[ignore = "daily"]
 fn refresh_dimensions_reports_a_grown_mobs_section_crossing() {
@@ -965,6 +1103,7 @@ fn every_simulated_entity_family_takes_a_listeners_size() {
                 join: Default::default(),
                 section_order: 0,
                 health: 5,
+                destroyed: false,
                 fire_ticks: 0,
                 id: item_id,
                 stack: ItemStack::new("minecraft:stone", 1),
@@ -1079,30 +1218,9 @@ fn every_simulated_entity_family_takes_a_listeners_size() {
 
             // 7. Primed TNT
             let tnt_id = alloc();
-            game.tnts.push(PrimedTnt {
-                attachment_lifetime: Default::default(),
-                rotation: [0.0, 0.0],
-                join: Default::default(),
-                id: tnt_id,
-                position: at,
-                previous: at,
-                velocity: Vec3::ZERO,
-                fuse: 80,
-                on_ground: true,
-                fall_distance: 0.0,
-                stuck: Vec3::ZERO,
-                in_water: false,
-                owner: None,
-                guest: None,
-                primer: None,
-                no_gravity: false,
-                power: 4.0,
-                used_portal: false,
-                block_state: None,
-                ticks: 0,
-                support: Default::default(),
-                size_answer: None,
-            });
+            let (mut tnt, _) = PrimedTnt::new_with_uuid(tnt_id, at);
+            tnt.on_ground = true;
+            game.tnts.push(tnt);
             let tnt_vanilla = game.tnts.last().unwrap().vanilla_dims();
             game.native_tnt_sizes();
             assert_box_size(game, tnt_id, tnt_vanilla[0] * 2.0, tnt_vanilla[1] * 2.0);
@@ -1116,6 +1234,7 @@ fn every_simulated_entity_family_takes_a_listeners_size() {
                 .default_state("minecraft:sand")
                 .unwrap();
             game.falling.push(Box::new(crate::game::FallingBlock {
+                random: crate::game::FallingBlock::initial_random().0,
                 attachment_lifetime: Default::default(),
                 rotation: [0.0, 0.0],
                 join: Default::default(),

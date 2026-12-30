@@ -11,6 +11,9 @@ use std::time::Instant;
 
 pub use crate::settings::Opt;
 
+/// `CommonLinks.SYMLINK_HELP`, shared by the world and pack symlink warnings.
+pub const SYMLINK_HELP: &str = "https://aka.ms/MinecraftSymLinks";
+
 #[path = "options_ui_widgets.rs"]
 mod widgets;
 use crate::{
@@ -182,6 +185,17 @@ pub(crate) const MOUSE_OPTIONS: &[Opt] = &[
     Opt::AllowCursorChanges,
 ];
 
+impl Settings {
+    /// The localized caption key shared by video options and F3.
+    pub fn texture_filtering_key(&self) -> &'static str {
+        [
+            "options.textureFiltering.none",
+            "options.textureFiltering.rgss",
+            "options.textureFiltering.anisotropic",
+        ][self.file.int("textureFiltering").clamp(0, 2) as usize]
+    }
+}
+
 impl Opt {
     /// Keep controls visible while their underlying systems are still missing.
     pub(crate) fn available(self) -> bool {
@@ -194,8 +208,6 @@ impl Opt {
                 | Opt::RealmsNotifications
                 | Opt::InGameNotification
                 | Opt::SharePresence
-                // Saved, but nothing in rendering reads it yet.
-                | Opt::ChunkBuilder
         )
     }
     fn file_key(self) -> Option<&'static str> {
@@ -489,11 +501,7 @@ impl Opt {
                     "options.exclusiveFullscreen.off"
                 }
             }
-            Opt::TextureFiltering => [
-                "options.textureFiltering.none",
-                "options.textureFiltering.rgss",
-                "options.textureFiltering.anisotropic",
-            ][s.file.int("textureFiltering").clamp(0, 2) as usize],
+            Opt::TextureFiltering => s.texture_filtering_key(),
             // `MusicToastDisplayState`: a tooltip per value.
             Opt::MusicToast => [
                 "options.musicToast.never",
@@ -855,11 +863,7 @@ impl Opt {
             Opt::Vsync => on_off(s.vsync),
             Opt::Fullscreen => on_off(s.fullscreen),
             Opt::ExclusiveFullscreen => on_off(s.file.bool("exclusiveFullscreen")),
-            Opt::TextureFiltering => tr([
-                "options.textureFiltering.none",
-                "options.textureFiltering.rgss",
-                "options.textureFiltering.anisotropic",
-            ][s.file.int("textureFiltering").clamp(0, 2) as usize]),
+            Opt::TextureFiltering => tr(s.texture_filtering_key()),
             Opt::GraphicsBackend => tr(match s.horizon.api {
                 crate::graphics::GraphicsApi::OpenGl => "options.graphicsApi.opengl",
                 crate::graphics::GraphicsApi::Vulkan => "options.graphicsApi.vulkanNonExperimental",
@@ -1867,6 +1871,13 @@ pub struct MusicGroup {
     /// The rows, in `sounds.json` order.
     pub tracks: Vec<MusicTrack>,
 }
+/// The held modifier that makes a text field's key a shortcut, in GLFW's bits
+/// (`InputQuirks.EDIT_SHORTCUT_KEY_MODIFIER`): Command on macOS, else Ctrl.
+const EDIT_MODIFIER: u32 = if cfg!(target_os = "macos") {
+    8
+} else {
+    crate::mod_list::CONTROL
+};
 pub struct OptionsUi {
     frame_draw: Option<draw::FrameDraw>,
     pub stack: Vec<Page>,
@@ -2505,10 +2516,14 @@ impl OptionsUi {
             self.native_box = Some((at, edit));
         }
     }
-    /// Puts text typed into a mod's field (`type_text`, `shortcut`, a key) into its setting,
-    /// answering with the event that has the game keep it.
+    /// Puts text typed into a mod's field or a settings page's (`type_text`, `shortcut`, a key)
+    /// into its setting, answering with the event that has the game keep it.
     pub fn take_typed(&mut self, s: &mut Settings) -> Vec<Event> {
         use crate::mod_list::NativeSettingValue as V;
+        if let Some(shell) = self.shell_mut() {
+            let outputs = shell.take_typed(s);
+            return self.shell_events(s, outputs);
+        }
         if !std::mem::take(&mut self.native_typed) {
             return Vec::new();
         }
@@ -2654,23 +2669,23 @@ impl OptionsUi {
         self.discard_draw();
         self.stack.clear();
         self.data_pack_dir = None;
-        self.focus = None;
-        self.focus_from_keyboard = false;
-        self.can_change_value = false;
         self.push(page);
         self.in_world = in_world;
         self.selected_key = None;
         self.selected_mod_key = None;
         self.pending_mod_key = None;
     }
+    fn clear_widget_focus(&mut self) {
+        self.focus = None;
+        self.focus_from_keyboard = false;
+        self.can_change_value = false;
+    }
     fn push(&mut self, page: Page) {
         self.relayout();
         self.stack.push(page);
         self.scroll = 0.0;
         self.scrollbar_drag_y = None;
-        self.focus = None;
-        self.focus_from_keyboard = false;
-        self.can_change_value = false;
+        self.clear_widget_focus();
         if matches!(
             page,
             Page::Video | Page::Controls | Page::KeyBinds | Page::ModBrowser
@@ -3782,105 +3797,7 @@ impl OptionsUi {
                 } => {
                     self.can_change_value = false;
                     events.push(Event::ButtonClick);
-                    match act {
-                        Act::Push(p) => {
-                            if *p == Page::ShaderPacks {
-                                // The pack list, and the picked pack's own settings with it.
-                                events.push(Event::ListShaderPacks);
-                                s.shader_options = None;
-                                events.push(Event::OpenShaderOptions);
-                            }
-                            if *p == Page::Music {
-                                events.push(Event::ListMusicTracks);
-                            }
-                            if *p == Page::ModBrowser {
-                                events.push(Event::BrowseMods);
-                            }
-                            self.push(*p)
-                        }
-                        Act::Done => events.extend(self.back(s)),
-                        Act::Cycle(opt) => {
-                            events.extend(self.cycle_option(s, *opt, self.shift, framebuffer));
-                        }
-                        Act::Extra(item) => {
-                            if let Some(name) = item.key_name() {
-                                self.selected_key = Some(name);
-                            } else {
-                                item.cycle(&mut s.extras, self.shift);
-                                events.push(Event::Changed);
-                            }
-                        }
-                        Act::PlayMusicTrack(event, track) => {
-                            events.push(Event::PlayMusicTrack(event.clone(), track.clone()));
-                        }
-                        Act::MusicTrackOn(track, was_on) => {
-                            s.extras
-                                .music_off
-                                .retain(|off| off.as_str() != track.as_str());
-                            if *was_on {
-                                s.extras.music_off.push(track.clone());
-                            }
-                            events.push(Event::Changed);
-                        }
-                        Act::Key(name) => self.selected_key = Some(*name),
-                        Act::ResetKey(name) => {
-                            s.bind_key(name, KeyBinds::default_of(name));
-                            events.push(Event::Changed);
-                        }
-                        Act::ResetKeys => {
-                            s.reset_bindings();
-                            s.mods.keys.clear();
-                            events.push(Event::Changed);
-                        }
-                        Act::ModKey(i, k) => {
-                            self.selected_key = Some(MOD_KEY);
-                            self.selected_mod_key = Some((*i, *k));
-                            self.pending_mod_key = None;
-                        }
-                        Act::ResetModKey(i, k) => {
-                            if let Some((id, mapping)) = mod_mapping(s, *i, *k) {
-                                s.mods.reset_binding(&id, &mapping);
-                                events.push(Event::Changed);
-                            }
-                        }
-                        Act::NativeAdd(..) | Act::NativeRemove(..) => {
-                            events.extend(self.change_list(s, act));
-                        }
-                        Act::NativeField(..) => {}
-                        Act::NativeSetting(i, j) => {
-                            let setting = s
-                                .mods
-                                .installed
-                                .get_mut(*i)
-                                .and_then(|m| m.native.as_mut())
-                                .and_then(|page| page.settings.get_mut(*j));
-                            if let Some(setting) = setting {
-                                setting.value.click();
-                                events.push(Event::NativeSetting(*i, *j));
-                            }
-                        }
-                        Act::ModProject(i) => {
-                            if let Some(listing) = self.mod_browser.listings.get(*i) {
-                                self.mod_project = listing.id.clone();
-                                self.push(Page::ModProject);
-                            }
-                        }
-                        Act::InstallMod => {
-                            self.mod_browser.message = None;
-                            events.push(Event::InstallMod(self.mod_project.clone()));
-                        }
-                        Act::OpenModPage => {
-                            if let Some(l) = self.mod_browser.listing(&self.mod_project) {
-                                events.push(Event::OpenModPage(l.page.clone()));
-                            }
-                        }
-                        Act::AccessibilityHelp => events.push(Event::AccessibilityHelp),
-                        Act::Credits => events.push(Event::Credits),
-                        Act::CopyAgentDetails => events.push(Event::CopyAgentDetails),
-                        Act::ToggleRecording => events.push(Event::ToggleRecording),
-                        Act::ExportRepro => events.push(Event::ExportRepro),
-                        Act::None => {}
-                    }
+                    self.activate_button(s, act, self.shift, framebuffer, &mut events);
                 }
                 WKind::Slider { opt, value, .. } => {
                     self.can_change_value = true;
@@ -3935,6 +3852,114 @@ impl OptionsUi {
             break;
         }
         events
+    }
+    fn activate_button(
+        &mut self,
+        s: &mut Settings,
+        act: &Act,
+        shift: bool,
+        framebuffer: [i32; 2],
+        events: &mut Vec<Event>,
+    ) {
+        match act {
+            Act::Push(p) => {
+                if *p == Page::ShaderPacks {
+                    // The pack list, and the picked pack's own settings with it.
+                    events.push(Event::ListShaderPacks);
+                    s.shader_options = None;
+                    events.push(Event::OpenShaderOptions);
+                }
+                if *p == Page::Music {
+                    events.push(Event::ListMusicTracks);
+                }
+                if *p == Page::ModBrowser {
+                    events.push(Event::BrowseMods);
+                }
+                self.push(*p)
+            }
+            Act::Done => events.extend(self.back(s)),
+            Act::Cycle(opt) => {
+                events.extend(self.cycle_option(s, *opt, shift, framebuffer));
+            }
+            Act::Extra(item) => {
+                if let Some(name) = item.key_name() {
+                    self.selected_key = Some(name);
+                } else {
+                    item.cycle(&mut s.extras, shift);
+                    events.push(Event::Changed);
+                }
+            }
+            Act::PlayMusicTrack(event, track) => {
+                events.push(Event::PlayMusicTrack(event.clone(), track.clone()));
+            }
+            Act::MusicTrackOn(track, was_on) => {
+                s.extras
+                    .music_off
+                    .retain(|off| off.as_str() != track.as_str());
+                if *was_on {
+                    s.extras.music_off.push(track.clone());
+                }
+                events.push(Event::Changed);
+            }
+            Act::Key(name) => self.selected_key = Some(*name),
+            Act::ResetKey(name) => {
+                s.bind_key(name, KeyBinds::default_of(name));
+                events.push(Event::Changed);
+            }
+            Act::ResetKeys => {
+                s.reset_bindings();
+                s.mods.keys.clear();
+                events.push(Event::Changed);
+            }
+            Act::ModKey(i, k) => {
+                self.selected_key = Some(MOD_KEY);
+                self.selected_mod_key = Some((*i, *k));
+                self.pending_mod_key = None;
+            }
+            Act::ResetModKey(i, k) => {
+                if let Some((id, mapping)) = mod_mapping(s, *i, *k) {
+                    s.mods.reset_binding(&id, &mapping);
+                    events.push(Event::Changed);
+                }
+            }
+            Act::NativeAdd(..) | Act::NativeRemove(..) => {
+                events.extend(self.change_list(s, act));
+            }
+            Act::NativeField(..) => {}
+            Act::NativeSetting(i, j) => {
+                let setting = s
+                    .mods
+                    .installed
+                    .get_mut(*i)
+                    .and_then(|m| m.native.as_mut())
+                    .and_then(|page| page.settings.get_mut(*j));
+                if let Some(setting) = setting {
+                    setting.value.click();
+                    events.push(Event::NativeSetting(*i, *j));
+                }
+            }
+            Act::ModProject(i) => {
+                if let Some(listing) = self.mod_browser.listings.get(*i) {
+                    self.mod_project = listing.id.clone();
+                    self.push(Page::ModProject);
+                }
+            }
+            Act::InstallMod => {
+                self.mod_browser.message = None;
+                events.push(Event::InstallMod(self.mod_project.clone()));
+            }
+            Act::OpenModPage => {
+                if let Some(l) = self.mod_browser.listing(&self.mod_project) {
+                    events.push(Event::OpenModPage(l.page.clone()));
+                }
+            }
+            Act::AccessibilityHelp => events.push(Event::AccessibilityHelp),
+            Act::Credits => events.push(Event::Credits),
+            Act::CopyAgentDetails => events.push(Event::CopyAgentDetails),
+            Act::ToggleRecording => events.push(Event::ToggleRecording),
+            Act::ExportRepro => events.push(Event::ExportRepro),
+            Act::None => {}
+        }
     }
     /// Where a slider's handle sits: its own position while held (or until
     /// a delayed one applies), else the option's stepped value.
@@ -4296,11 +4321,9 @@ impl OptionsUi {
         self.selected_mod_key = None;
         self.pending_mod_key = None;
         self.selected_pad_action = None;
-        self.focus = None;
-        self.focus_from_keyboard = false;
+        self.clear_widget_focus();
         self.settings_search.focused = false;
         self.language_search.focused = false;
-        self.can_change_value = false;
         match page {
             Page::PackOptions => {
                 let screen = std::mem::take(&mut self.pack_options.screen);
@@ -4517,7 +4540,8 @@ impl OptionsUi {
         key: winit::keyboard::KeyCode,
         text: Option<&str>,
     ) -> Vec<Event> {
-        self.key_modifiers(s, atlas, key, text, false)
+        let shift = self.modifiers & crate::mod_list::SHIFT != 0;
+        self.key_modifiers(s, atlas, key, text, shift)
     }
 
     /// Keys while the options are open, including Shift modifier state.
@@ -4560,6 +4584,13 @@ impl OptionsUi {
             }
             return Vec::new();
         }
+        // `hasControlDownWithQuirk`: a word at a time in the pack and mod searches.
+        let ctrl = self.modifiers & EDIT_MODIFIER != 0;
+        // Ctrl+B types no b into a search, but AltGr's letters are text.
+        let alt = self.modifiers & crate::mod_list::ALT != 0;
+        let text = text.filter(|_| {
+            crate::clipboard::types_text(ctrl, alt, crate::clipboard::ALTGR_IS_CTRL_ALT)
+        });
         if self.page() == Page::Packs
             && let Some(p) = &mut self.pack_screen
         {
@@ -4570,10 +4601,7 @@ impl OptionsUi {
                     p.cancel_confirm(&m);
                     return Vec::new();
                 }
-                K::Backspace => {
-                    p.erase(&m, 1);
-                    return Vec::new();
-                }
+                _ if p.key(&m, key, text, shift, ctrl) => return Vec::new(),
                 _ => {}
             }
         }
@@ -4582,10 +4610,6 @@ impl OptionsUi {
         {
             let m = crate::screen_draw::Measure(&atlas.font);
             match key {
-                K::Backspace => {
-                    p.erase(&m, 1);
-                    return Vec::new();
-                }
                 K::ArrowUp => {
                     p.step(-1);
                     return Vec::new();
@@ -4594,6 +4618,7 @@ impl OptionsUi {
                     p.step(1);
                     return Vec::new();
                 }
+                _ if p.key(&m, key, text, shift, ctrl) => return Vec::new(),
                 _ => {}
             }
         }
@@ -4899,121 +4924,20 @@ impl OptionsUi {
                     // among the focusable (active) widgets, so Enter must
                     // not dispatch it, as the mouse path already refuses
                     // inactive buttons.
-                    if !focusables
-                        .iter()
-                        .any(|(id, ..)| matches!(id, FocusId::Act(a) if a == act))
-                    {
+                    let Some(button) = focusables.iter().find_map(|(id, ..)| match id {
+                        FocusId::Act(button) if button == act => Some(button),
+                        _ => None,
+                    }) else {
                         return Vec::new();
-                    }
+                    };
                     let mut events = vec![Event::ButtonClick];
-                    let act = act.clone();
-                    match act {
-                        Act::Push(p) => {
-                            self.focus = None;
-                            self.focus_from_keyboard = false;
-                            self.can_change_value = false;
-                            if p == Page::ShaderPacks {
-                                // The pack list, and the picked pack's own settings with it.
-                                events.push(Event::ListShaderPacks);
-                                s.shader_options = None;
-                                events.push(Event::OpenShaderOptions);
-                            }
-                            if p == Page::Music {
-                                events.push(Event::ListMusicTracks);
-                            }
-                            if p == Page::ModBrowser {
-                                events.push(Event::BrowseMods);
-                            }
-                            self.push(p);
-                        }
-                        Act::Done => {
-                            self.focus = None;
-                            self.focus_from_keyboard = false;
-                            self.can_change_value = false;
-                            events.extend(self.back(s));
-                        }
-                        Act::Cycle(opt) => {
-                            events.extend(self.cycle_option(s, opt, shift, self.framebuffer));
-                        }
-                        Act::Extra(item) => {
-                            if let Some(name) = item.key_name() {
-                                self.selected_key = Some(name);
-                            } else {
-                                item.cycle(&mut s.extras, shift);
-                                events.push(Event::Changed);
-                            }
-                        }
-                        Act::PlayMusicTrack(event, track) => {
-                            events.push(Event::PlayMusicTrack(event, track.clone()));
-                        }
-                        Act::MusicTrackOn(track, was_on) => {
-                            s.extras
-                                .music_off
-                                .retain(|off| off.as_str() != track.as_str());
-                            if was_on {
-                                s.extras.music_off.push(track.clone());
-                            }
-                            events.push(Event::Changed);
-                        }
-                        Act::Key(name) => self.selected_key = Some(name),
-                        Act::ResetKey(name) => {
-                            s.bind_key(name, KeyBinds::default_of(name));
-                            events.push(Event::Changed);
-                        }
-                        Act::ResetKeys => {
-                            s.reset_bindings();
-                            s.mods.keys.clear();
-                            events.push(Event::Changed);
-                        }
-                        Act::ModKey(i, k) => {
-                            self.selected_key = Some(MOD_KEY);
-                            self.selected_mod_key = Some((i, k));
-                            self.pending_mod_key = None;
-                        }
-                        Act::ResetModKey(i, k) => {
-                            if let Some((id, mapping)) = mod_mapping(s, i, k) {
-                                s.mods.reset_binding(&id, &mapping);
-                                events.push(Event::Changed);
-                            }
-                        }
-                        Act::NativeAdd(..) | Act::NativeRemove(..) => {
-                            events.extend(self.change_list(s, &act));
-                            self.relayout();
-                        }
-                        Act::NativeField(..) => {}
-                        Act::NativeSetting(i, j) => {
-                            let setting = s
-                                .mods
-                                .installed
-                                .get_mut(i)
-                                .and_then(|m| m.native.as_mut())
-                                .and_then(|page| page.settings.get_mut(j));
-                            if let Some(setting) = setting {
-                                setting.value.click();
-                                events.push(Event::NativeSetting(i, j));
-                            }
-                        }
-                        Act::ModProject(i) => {
-                            if let Some(listing) = self.mod_browser.listings.get(i) {
-                                self.mod_project = listing.id.clone();
-                                self.push(Page::ModProject);
-                            }
-                        }
-                        Act::InstallMod => {
-                            self.mod_browser.message = None;
-                            events.push(Event::InstallMod(self.mod_project.clone()));
-                        }
-                        Act::OpenModPage => {
-                            if let Some(l) = self.mod_browser.listing(&self.mod_project) {
-                                events.push(Event::OpenModPage(l.page.clone()));
-                            }
-                        }
-                        Act::AccessibilityHelp => events.push(Event::AccessibilityHelp),
-                        Act::Credits => events.push(Event::Credits),
-                        Act::CopyAgentDetails => events.push(Event::CopyAgentDetails),
-                        Act::ToggleRecording => events.push(Event::ToggleRecording),
-                        Act::ExportRepro => events.push(Event::ExportRepro),
-                        Act::None => {}
+                    // Done can leave a shader subpage before back clears focus.
+                    if matches!(button, Act::Done) {
+                        self.clear_widget_focus();
+                    }
+                    self.activate_button(s, button, shift, self.framebuffer, &mut events);
+                    if matches!(button, Act::NativeAdd(..) | Act::NativeRemove(..)) {
+                        self.relayout();
                     }
                     return events;
                 }
@@ -5188,6 +5112,63 @@ mod tests {
         ui.settings_search.focused = false;
         ui.show(Page::Packs);
         assert!(!ui.typing(), "the pack screen's search is not open yet");
+    }
+
+    /// The keyboard reaches the pack and mod searches as the window sends it: a key with the
+    /// text it types.
+    #[test]
+    fn the_pack_and_mod_searches_take_the_keyboard() {
+        use winit::keyboard::KeyCode as K;
+        let atlas = atlas();
+        let mut s = Settings::default();
+        let mut ui = OptionsUi::default();
+        let size = (480.0, 320.0);
+        ui.show(Page::Packs);
+        ui.packs(&atlas, size);
+        assert!(ui.typing(), "the pack search opens with the focus");
+        let searched = |ui: &OptionsUi| match ui.page() {
+            Page::Packs => ui.pack_screen.as_ref().unwrap().search.value.clone(),
+            _ => ui.mods_screen.as_ref().unwrap().search.value.clone(),
+        };
+        for page in [Page::Packs, Page::Mods] {
+            if page == Page::Mods {
+                ui.show(page);
+                ui.click(&mut s, &atlas, 60.0, 16.0, size, [480, 320], false, false);
+                assert!(ui.typing());
+            }
+            for (key, text) in [(K::KeyF, "f"), (K::KeyA, "a"), (K::KeyR, "r")] {
+                ui.key(&mut s, &atlas, key, Some(text));
+            }
+            assert_eq!(searched(&ui), "far");
+            ui.key(&mut s, &atlas, K::Home, None);
+            ui.key(&mut s, &atlas, K::Delete, None);
+            ui.key(&mut s, &atlas, K::ArrowRight, None);
+            ui.key(&mut s, &atlas, K::KeyI, Some("i"));
+            assert_eq!(searched(&ui), "air");
+            ui.key(&mut s, &atlas, K::End, None);
+            ui.key(&mut s, &atlas, K::Space, Some(" "));
+            ui.key(&mut s, &atlas, K::KeyX, Some("x"));
+            assert_eq!(searched(&ui), "air x");
+            ui.modifiers = EDIT_MODIFIER;
+            ui.key(&mut s, &atlas, K::Backspace, None);
+            assert_eq!(searched(&ui), "air ", "a word at a time with Ctrl");
+            ui.key(&mut s, &atlas, K::KeyB, Some("b"));
+            assert_eq!(searched(&ui), "air ", "Ctrl+B types nothing");
+            // Polish AltGr+A, which Windows reports as Ctrl+Alt+A.
+            ui.modifiers = crate::mod_list::ALT;
+            if crate::clipboard::ALTGR_IS_CTRL_ALT {
+                ui.modifiers |= EDIT_MODIFIER;
+            }
+            ui.key(&mut s, &atlas, K::KeyA, Some("ą"));
+            ui.modifiers = 0;
+            ui.key(&mut s, &atlas, K::KeyB, Some("b"));
+            assert_eq!(searched(&ui), "air ąb", "AltGr+A types and selects nothing");
+            ui.modifiers = crate::mod_list::SHIFT;
+            ui.key(&mut s, &atlas, K::ArrowLeft, None);
+            ui.modifiers = 0;
+            ui.key(&mut s, &atlas, K::KeyX, Some("x"));
+            assert_eq!(searched(&ui), "air ąx", "Shift+Left selects one letter");
+        }
     }
 
     /// The page layout is made once per size and revision, not per frame,
@@ -5651,6 +5632,7 @@ mod tests {
         for opt in [
             Opt::ChunkFade,
             Opt::ImprovedTransparency,
+            Opt::ChunkBuilder,
             Opt::ChatDelay,
             Opt::SaveChatDrafts,
             Opt::HideMatchedNames,
@@ -5664,9 +5646,19 @@ mod tests {
             Opt::RealmsNotifications,
             Opt::InGameNotification,
             Opt::SharePresence,
-            Opt::ChunkBuilder,
         ] {
             assert!(!opt.available(), "{opt:?} still has no reader");
+        }
+    }
+
+    #[test]
+    fn chunk_builder_cycles_both_ways_and_keeps_its_mode_after_reload() {
+        let mut settings = Settings::parse("graphicsPreset:\"fancy\"\nprioritizeChunkUpdates:0\n");
+        for (back, mode) in [(false, 1), (false, 2), (false, 0), (true, 2)] {
+            Opt::ChunkBuilder.cycle(&mut settings, back, [854, 480]);
+            settings = Settings::parse(&settings.serialize());
+            assert_eq!(settings.prioritize_chunk_updates, mode);
+            assert_eq!(settings.graphics_preset, "custom");
         }
     }
 
@@ -9667,7 +9659,7 @@ mod tests {
         // 2. Horizon Graphics page through OptionsUi:
         // Tab onto ChunkUpdates slider, ArrowRight adjusts value, Space toggles can_change_value
         ui.show(Page::Graphics);
-        ui.graphics.show(crate::graphics_ui::Page::Performance);
+        ui.graphics.show(crate::graphics_ui::Page::Advanced);
         s.horizon.chunk_updates = 10;
         let chunk_updates = crate::graphics_ui::Item::Horizon(crate::graphics_ui::H::ChunkUpdates);
         ui.size = size;
@@ -9887,36 +9879,27 @@ mod tests {
         let mut s = Settings::default();
         let atlas = atlas();
 
-        // 1. Focus a cycle button (e.g. Opt::ViewBobbing)
         ui.focus = Some(FocusId::Cycle(Opt::ViewBobbing));
-        let events = ui.key(&mut s, &atlas, KeyCode::Space, None);
-        assert!(
-            events.contains(&Event::ButtonClick),
-            "Space on FocusId::Cycle must emit Event::ButtonClick"
-        );
-        assert!(events.contains(&Event::Changed));
+        for key in [KeyCode::Space, KeyCode::Enter] {
+            let events = ui.key(&mut s, &atlas, key, None);
+            assert_eq!(events.first(), Some(&Event::ButtonClick), "{key:?}");
+            assert!(events.contains(&Event::Changed));
+        }
+        for key in [KeyCode::Space, KeyCode::Enter] {
+            ui.focus = Some(FocusId::Act(Act::Done));
+            let events = ui.key(&mut s, &atlas, key, None);
+            assert_eq!(events.first(), Some(&Event::ButtonClick), "{key:?}");
+            assert!(ui.focus.is_none());
+        }
 
+        ui.open(false);
+        ui.focus = Some(FocusId::Act(Act::Push(Page::Controls)));
+        ui.focus_from_keyboard = true;
         let events = ui.key(&mut s, &atlas, KeyCode::Enter, None);
-        assert!(
-            events.contains(&Event::ButtonClick),
-            "Enter on FocusId::Cycle must emit Event::ButtonClick"
-        );
-        assert!(events.contains(&Event::Changed));
-
-        // 2. Focus a default/action button (e.g. Act::Done)
-        ui.focus = Some(FocusId::Act(Act::Done));
-        let events = ui.key(&mut s, &atlas, KeyCode::Space, None);
-        assert!(
-            events.contains(&Event::ButtonClick),
-            "Space on FocusId::Act must emit Event::ButtonClick"
-        );
-
-        ui.focus = Some(FocusId::Act(Act::Done));
-        let events = ui.key(&mut s, &atlas, KeyCode::Enter, None);
-        assert!(
-            events.contains(&Event::ButtonClick),
-            "Enter on FocusId::Act must emit Event::ButtonClick"
-        );
+        assert_eq!(events, [Event::ButtonClick]);
+        assert_eq!(ui.page(), Page::Controls);
+        assert!(ui.focus.is_none());
+        assert!(!ui.focus_from_keyboard);
     }
 
     /// Browse Mods is on the Horizon settings page (the Mods footer has only Open Mods Folder

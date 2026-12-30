@@ -12,6 +12,8 @@ mod launcher_messages;
 mod launcher_play;
 mod launcher_render;
 mod launcher_setup;
+mod launcher_update;
+use launcher_update::{UpdateAction, UpdateNotice};
 mod widgets;
 pub(crate) use widgets::*;
 mod a11y;
@@ -30,6 +32,7 @@ mod export_page;
 mod frame;
 mod game_tools;
 mod gamepad;
+mod games_behind;
 mod gamescope;
 mod github_mods_page;
 mod glass_account;
@@ -105,6 +108,8 @@ mod test_lock;
 mod theme;
 mod themes_page;
 mod titlebar;
+mod version_picker;
+mod version_sizes;
 mod wardrobe_page;
 mod welcome;
 mod while_playing;
@@ -241,6 +246,12 @@ enum PrepareFix {
     Mojang(String),
 }
 
+enum ReleaseCheck {
+    Load,
+    Refresh,
+    Periodic,
+}
+
 enum Load<T> {
     Loading,
     Ready(T),
@@ -333,13 +344,6 @@ struct Launcher {
     manual_install_for: Option<instances::ManualInstallTarget>,
     /// Pending downloads retain the reason and instance that requested them.
     install_queue: VecDeque<QueuedInstall>,
-    /// The Stable build Home's Update is installing (`nightly::install_stable`).
-    stable_install: Option<Release>,
-    /// A Stable build whose download failed: not offered again until the release list is read
-    /// from the network (`backend::ReleaseSource::Network`).
-    stable_failed: Option<Release>,
-    /// Incremented on each Stable failure. An earlier list request cannot clear it.
-    stable_generation: u64,
     /// The install bar's previous and current fraction, so it moves rather than jumps.
     bar: (f32, f32),
     releases: Load<Vec<Release>>,
@@ -354,9 +358,7 @@ struct Launcher {
     /// nothing can launch, select or prepare it, and its row can't install or remove it again.
     /// More than one may run at once: a row's Remove stays usable while another version goes.
     removing: Vec<String>,
-    /// What each installed version takes on disk, measured on a thread for the Versions page, and
-    /// the installed list it was measured for.
-    disk: Vec<(String, u64)>,
+    disk: version_sizes::VersionSizes,
     storage_report: Option<storage::Report>,
     storage_pending: bool,
     /// The Settings visit (`storage_visit`) the last count or cleanup started in: a count that
@@ -381,9 +383,6 @@ struct Launcher {
     storage_revoke_error: Option<String>,
     /// The native update whose mods change with it: builds of its instance on its base use them.
     native_along: Option<native_build::Along>,
-    disk_for: Vec<String>,
-    /// What the installed versions take together, a file they share counted once.
-    disk_total: u64,
     install_error: Option<(String, String)>,
     /// Import a game build (`build_import`, on the Versions page): whether one is being copied in,
     /// and why the last one failed.
@@ -494,6 +493,14 @@ struct Launcher {
     wardrobe_marks: wardrobe_page::Marks,
     /// Ask the service again on the next draw of the Wardrobe (set by each visit).
     wardrobe_reload: bool,
+    /// Whose wish the shared Show my cosmetics switch holds, as this window last pointed
+    /// it (`wardrobe_page::mine_follows_selection`); None until it first does, when the
+    /// selected player's wish is the switch's.
+    mine_owner: Option<String>,
+    /// A wish that could not be parked on disk when its player was deselected: kept here
+    /// (player, wish) so pointing the switch at the next player does not destroy it, and
+    /// retried when its player is selected again.
+    mine_unparked: Option<(String, bool)>,
     /// The Shop page's basket and choices (`wardrobe_page/shop.rs`).
     shop: wardrobe_page::Shop,
     /// The cosmetics service's last word on the founder set's window (`GET /v1/shop`): whether
@@ -501,7 +508,7 @@ struct Launcher {
     shop_status: Option<horizon_launcher::wardrobe::Claim>,
     /// The selected account's own answer on it from its last Wardrobe visit, kept on disk (a
     /// preview the service grants it, its claim).
-    shop_kept: Option<horizon_launcher::wardrobe::Claim>,
+    shop_kept: Option<(String, horizon_launcher::wardrobe::Claim)>,
     /// Work the look out again on the next frame (a launcher theme put on or taken off).
     restyle: bool,
     /// Why the last picture for Home's background was refused.
@@ -527,6 +534,10 @@ struct Launcher {
     /// What `prepare_error`'s notice offers, when something can be done about it.
     prepare_fix: Option<PrepareFix>,
     client: Option<Running>,
+    /// The games running behind it (`games_behind.rs`).
+    clients_behind: Vec<games_behind::GameBehind>,
+    /// How many of them still have lines in the channel (`Msg::BehindLinesEnd`).
+    behind_lines: u32,
     client_error: Option<String>,
     /// When the running client started, to tell its crash report from older ones.
     client_started: Option<std::time::SystemTime>,
@@ -780,19 +791,28 @@ fn key_bindings() -> Vec<KeyBinding> {
 }
 
 impl Launcher {
-    /// Refreshes `self.installed` from disk, refreshes the cached `research-lock.json`
-    /// Minecraft versions for installed builds, and enriches any loaded release entries
-    /// missing Minecraft metadata.
-    pub(crate) fn refresh_installed(&mut self) {
-        self.installed = backend::installed();
-        self.installed_minecraft = self
-            .installed
+    fn installed_minecraft(installed: &[String]) -> HashMap<String, String> {
+        installed
             .iter()
             .filter_map(|tag| {
                 horizon_launcher::version_groups::installed_minecraft(&backend::version_dir(tag))
                     .map(|mc| (tag.clone(), mc))
             })
-            .collect();
+            .collect()
+    }
+
+    /// Refreshes `self.installed` from disk, refreshes the cached `research-lock.json`
+    /// Minecraft versions for installed builds, and enriches any loaded release entries
+    /// missing Minecraft metadata.
+    pub(crate) fn refresh_installed(&mut self) {
+        self.picker.builds.invalidate();
+        let installed = backend::installed();
+        // The list can change and change back without a Versions frame in between.
+        if self.installed != installed {
+            self.disk.invalidate();
+        }
+        self.installed = installed;
+        self.installed_minecraft = Self::installed_minecraft(&self.installed);
         if let Load::Ready(list) = &mut self.releases {
             for release in list.iter_mut().filter(|r| r.minecraft.is_none()) {
                 if let Some(mc) = self.installed_minecraft.get(&release.tag) {
@@ -823,7 +843,7 @@ impl Launcher {
                 .instances
                 .list
                 .iter()
-                .any(|i| i.java.is_none() && i.version.as_deref() == Some(tag))
+                .any(|i| i.required_version() == Some(tag))
     }
 
     /// Records an actionable version error and clears any explicit fold choice on that
@@ -1114,7 +1134,7 @@ mod tests {
     fn home_shows_running_and_starting_for_the_started_instance_only() {
         use super::frame::RowPhase;
         use super::{other_game_info, other_game_label, selected_game_state, SelectedGameState};
-        use horizon_launcher::instances::{Channel, Instance, Kind};
+        use horizon_launcher::instances::{Instance, Kind};
         use std::path::PathBuf;
         use std::time::{Duration, Instant};
 
@@ -1173,7 +1193,6 @@ mod tests {
             icon: None,
             group: None,
             version: None,
-            channel: Channel::Nightly,
             held: Default::default(),
             native_profile: Default::default(),
             played: Duration::ZERO,

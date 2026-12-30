@@ -1,6 +1,7 @@
 import io
 import json
 import subprocess
+import sys
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -11,12 +12,7 @@ from tools.ci import nightly_set as ns
 
 ROOT = Path(__file__).resolve().parents[1]
 NOW = datetime(2026, 10, 29, 12, tzinfo=timezone.utc)
-# Fixture accounts: the decision is by numeric ID, so each test login has one. Ludovic's real ID may not be filled in
-# yet (tools/ci/resolve_reviewer_ids.py), so tests use their own unless it is.
-LUDOVIC_ID = ns.OWNER_ID or 1
-ns.OWNER_ID = LUDOVIC_ID
-cc.ns.OWNER_ID = LUDOVIC_ID  # the script's own import of nightly_set
-IDS = {"ludovic111": LUDOVIC_ID, "kacpherek": 101, "rdbtcvs": 102, "levzzz5154": 104}
+IDS = {"member": 100, "kacpherek": 101, "rdbtcvs": 102, "levzzz5154": 104}
 
 
 def actor(login):
@@ -64,7 +60,8 @@ class Fake:
 
 def do(text, api=None, login="newcomer", reviewers=LIST, n=5):
     api = api or Fake()
-    return cc.run(api, cc.parse(text), actor(login), n, reviewers, NOW), api
+    with mock.patch.object(cc.ns, "COUNCIL_IDS", frozenset({IDS["member"]})):
+        return cc.run(api, cc.parse(text), actor(login), n, reviewers, NOW), api
 
 
 class ParseTests(unittest.TestCase):
@@ -164,7 +161,7 @@ class ClaimTests(unittest.TestCase):
         self.assertEqual(len(asked), 3)
 
     def test_team_has_no_limit_unless_paused(self):
-        do("/claim", Fake(claims=50), login="ludovic111")
+        do("/claim", Fake(claims=50), login="member")
         do("/claim", Fake(claims=50), login="RdbtCVS")
         with self.assertRaises(cc.Refused):
             do("/claim", Fake(claims=50), login="rdbtCVS", reviewers=listing("rdbtCVS", "paused"))
@@ -197,7 +194,7 @@ class GraceTests(unittest.TestCase):
         with self.assertRaises(cc.Refused):
             do("/claim", api)
         with self.assertRaises(cc.Refused):
-            do("/claim", Fake({5: thread(age=timedelta(minutes=59))}), login="ludovic111")
+            do("/claim", Fake({5: thread(age=timedelta(minutes=59))}), login="member")
         self.assertEqual(api.calls, [])
 
     def test_refusal_text(self):
@@ -240,7 +237,7 @@ class UnclaimTests(unittest.TestCase):
 
     def test_someone_who_holds_nothing(self):
         with self.assertRaisesRegex(cc.Refused, "`ghost` doesn't hold"):
-            do("/unclaim @ghost", login="ludovic111")
+            do("/unclaim @ghost", login="member")
 
 
 def node(number=7, holders=("dev",), events=(), closing=(), state="OPEN"):
@@ -425,6 +422,14 @@ class WorkflowTests(unittest.TestCase):
         for line in text.splitlines():
             if "github.event.comment" in line and "run:" in line:
                 self.fail(f"comment data in a shell line: {line}")
+
+    def test_every_command_waits_for_the_one_before_it(self):
+        # A run reads the claims, then assigns. Two at once could both find an issue free, or both find room for one
+        # more claim. `queue: max` keeps every waiting command; without it a third one would cancel the second.
+        with mock.patch("sys.path", [str(ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"), *sys.path]):
+            import yaml
+        workflow = yaml.safe_load((ROOT / ".github/workflows/claim-command.yml").read_text())
+        self.assertEqual(workflow["jobs"]["command"]["concurrency"], {"group": "claim-command", "queue": "max"})
 
 
 if __name__ == "__main__":

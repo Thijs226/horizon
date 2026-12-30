@@ -280,10 +280,85 @@ pub(super) struct Distances {
     pub simulation: i32,
 }
 
+/// A movement baseline changes at a collision or teleport boundary. The revision lets a
+/// completed tick detect whether another movement has already replaced its last report.
+#[derive(Default)]
+pub(super) struct MovementHistory {
+    pub(super) origin: MoveOrigin,
+    pub(super) boundary: Option<(MoveBoundary, [f64; 3])>,
+    revision: u32,
+}
+
+struct Displacement {
+    sequence: u64,
+    sent: u64,
+    delta: [f64; 3],
+}
+
+/// The ordered play stream acknowledges only its front translation. Travel invalidates
+/// outstanding translations, but never recycles this connection's sequence numbers.
+#[derive(Default)]
+pub(super) struct Displacements {
+    sequence: u64,
+    pending: VecDeque<Displacement>,
+}
+
+impl Displacements {
+    fn next_sequence(&self) -> Option<u64> {
+        const MAX_IN_FLIGHT: usize = 64;
+        if self.pending.len() >= MAX_IN_FLIGHT {
+            return None;
+        }
+        self.sequence.checked_add(1)
+    }
+
+    fn record(&mut self, sequence: u64, sent: u64, delta: [f64; 3]) {
+        debug_assert_eq!(sequence, self.sequence + 1);
+        self.sequence = sequence;
+        self.pending.push_back(Displacement {
+            sequence,
+            sent,
+            delta,
+        });
+    }
+
+    pub(super) fn expired(&self, tick: u64) -> bool {
+        self.pending
+            .front()
+            .is_some_and(|d| tick.saturating_sub(d.sent) > 20)
+    }
+
+    pub(super) fn in_flight(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub(super) fn rebase(&self, mut position: [f64; 3]) -> [f64; 3] {
+        for movement in &self.pending {
+            for (axis, delta) in position.iter_mut().zip(movement.delta) {
+                *axis += delta;
+            }
+        }
+        position
+    }
+
+    pub(super) fn acknowledge(&mut self, data: &[u8]) {
+        if self.pending.front().is_some_and(|d| {
+            player_displacement::decode_ack(data).is_ok_and(|ack| ack == d.sequence)
+        }) {
+            self.pending.pop_front();
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.pending.clear();
+    }
+}
 pub struct Guest {
     /// Identity generation and journal binding
     pub residency: crate::join_seq::residency::member::Member,
     pub kind: GuestKind,
+    /// Simulation choices of a connectionless player. Never changes network membership.
+    pub fake_presence: mod_api::FakePlayerPresence,
     pub conn: u32,
     /// The client's address (IP bans, `list`).
     pub address: std::net::SocketAddr,
@@ -319,8 +394,7 @@ pub struct Guest {
     /// A validated movement report the mods have not ruled on yet (`player_move`).
     pub pending_move: Option<super::hub::PendingMove>,
     /// Server translations the client has not echoed on the ordered play stream.
-    player_displacements: VecDeque<(u64, u64, [f64; 3])>,
-    player_displacement_sequence: u64,
+    pub(super) displacements: Displacements,
     /// Validated movement packets waiting to be told to `player_move_packet`, oldest first, and
     /// the hub tick with how many were told in it (the per-tick budget, `MOVE_PACKET_BUDGET`).
     pub move_packet_queue: VecDeque<super::hub::MovePacket>,
@@ -590,6 +664,8 @@ pub struct Guest {
     /// (`lan::chunk_watch`); empty while no mod listens.
     pub watched: crate::fast_hash::FxHashSet<(i32, i32)>,
     pub chunk_queue: Vec<(i32, i32)>,
+    /// The queue has run empty once since the player joined: every chunk of its view was sent.
+    pub view_sent: bool,
     /// The far ring's chunks still to send, past the view distance (`lan::far`), closest first.
     pub far_queue: Vec<(i32, i32)>,
     /// Where the bounded far-ring scan resumes; reset when the view changes.
@@ -781,21 +857,21 @@ pub struct Guest {
     /// What sent this guest back, and how often (diagnostics, `lan::pullback`).
     pub(super) pullbacks: super::pullback::Tally,
     pub ticks: u64,
-    /// The moves accepted since the game last looked, for ServerPlayer.doCheckFallDamage.
+    /// Moves accepted since the last body tick, for each packet's fall check.
     pub moves: Vec<GuestMove>,
+    /// Moves before the latest teleport still need their per-packet fall checks, but
+    /// `Entity.teleportSetPosition` cleared them from the body's block contact history.
+    pub moves_before_teleport: usize,
     /// Whether the guest was on the ground before the first of `moves`.
     pub moves_from_ground: bool,
     /// The bursts that reached the guest's body after `moves`, which vanilla has checked by then
     /// (`handlePlayerPositionChange`): whether each was a wind charge's, and where. They count
     /// once the moves are checked.
     pub bursts_after_moves: Vec<(bool, Vec3)>,
-    pub(super) moves_origin: MoveOrigin,
-    pub(super) movement_boundary: Option<(MoveBoundary, [f64; 3])>,
+    pub(super) movement: MovementHistory,
     /// `ServerPlayer.lastKnownClientMovement`: the last move accepted from
     /// their client, zero after a client tick without one.
     pub known_movement: [f64; 3],
-    /// Raised by each [`Self::set_known_movement`].
-    known_movements: u32,
     pub dead: bool,
     /// A cancelled die at non-positive health belongs to this body, across full restores.
     pub death_canceled: bool,
@@ -904,6 +980,8 @@ pub struct Guest {
     pub advancements_read_failed: bool,
     pub advancements_visible: Vec<bool>,
     pub advancements_changed: std::collections::BTreeSet<usize>,
+    /// Completions whose progress must reach this client without a toast.
+    pub quiet_advancements: std::collections::BTreeSet<usize>,
     /// The server's scoreboard as this player's client has it (lan/scoreboard.rs).
     pub scoreboard: super::scoreboard::View,
     /// Whether this guest has received its initial `updateEntireScoreboard` sync.
@@ -917,7 +995,7 @@ pub struct Guest {
 #[derive(Clone, Copy, Debug)]
 pub struct TickMovement {
     known: [f64; 3],
-    /// [`Guest::known_movements`] at its end.
+    /// The movement revision at its end.
     movements: u32,
 }
 
@@ -1046,7 +1124,7 @@ impl Guest {
             return false;
         }
         self.disconnect_pending = true;
-        self.clear_player_displacements();
+        self.displacements.clear();
         self.left_reason = text;
         self.sender.disconnect(reason);
         true
@@ -1067,6 +1145,17 @@ impl Guest {
     /// answers, and what may `perform_action`.
     pub fn is_fake(&self) -> bool {
         self.kind == GuestKind::Fake
+    }
+    /// Indexed separately so ordinary machines add no work to simulation queries.
+    pub(super) fn has_fake_presence(&self) -> bool {
+        self.is_fake() && self.fake_presence != mod_api::FakePlayerPresence::default()
+    }
+    pub(super) fn fake_present_in(&self, dimension: &str) -> bool {
+        self.is_fake()
+            && self.placed
+            && !self.dead
+            && !self.disconnect_pending
+            && self.dimension == dimension
     }
     /// Whether this guest is a dedicated-server virtual operator actor (`[virtual_operator]`).
     pub fn is_virtual_operator(&self) -> bool {
@@ -1127,6 +1216,7 @@ impl Guest {
         Self {
             residency: Default::default(),
             kind,
+            fake_presence: Default::default(),
             conn: j.conn,
             address: j.address,
             last_action_tick: 0,
@@ -1144,8 +1234,7 @@ impl Guest {
             left_reason: String::new(),
             logout_guard: None,
             pending_move: None,
-            player_displacements: VecDeque::new(),
-            player_displacement_sequence: 0,
+            displacements: Displacements::default(),
             disconnect_pending: false,
             leaving: false,
             personal_sidebar: false,
@@ -1257,6 +1346,7 @@ impl Guest {
             referenced: Default::default(),
             watched: Default::default(),
             chunk_queue: Vec::new(),
+            view_sent: false,
             far_queue: Vec::new(),
             far_cursor: 0,
             far_retry: None,
@@ -1342,12 +1432,11 @@ impl Guest {
             pullbacks: Default::default(),
             ticks: 0,
             moves: Vec::new(),
+            moves_before_teleport: 0,
             moves_from_ground: false,
             bursts_after_moves: Vec::new(),
-            moves_origin: MoveOrigin::default(),
-            movement_boundary: None,
+            movement: MovementHistory::default(),
             known_movement: [0.0; 3],
-            known_movements: 0,
             dead: false,
             death_canceled: false,
             after_arrival: None,
@@ -1388,6 +1477,7 @@ impl Guest {
             advancements_read_failed: false,
             advancements_visible: Vec::new(),
             advancements_changed: Default::default(),
+            quiet_advancements: Default::default(),
             scoreboard: Default::default(),
             scoreboard_synced: false,
             recipes_unlocked: Vec::new(),
@@ -1497,7 +1587,6 @@ impl Guest {
     }
     /// A connected, loaded player we can move without using a teleport.
     pub fn next_player_displacement(&self) -> Option<u64> {
-        const MAX_IN_FLIGHT: usize = 64;
         if !self.participates_online()
             || !self.placed
             || !self.client_loaded()
@@ -1508,7 +1597,6 @@ impl Guest {
             || self.vehicle.is_some()
             || self.watching
             || self.sleeping
-            || self.player_displacements.len() >= MAX_IN_FLIGHT
             || !crate::raw_payloads::negotiated(
                 self.sender.payload_transport(),
                 player_displacement::CHANNEL,
@@ -1516,7 +1604,7 @@ impl Guest {
         {
             return None;
         }
-        self.player_displacement_sequence.checked_add(1)
+        self.displacements.next_sequence()
     }
 
     /// Commit a displacement already sent to this client. The authoritative body and the
@@ -1529,11 +1617,8 @@ impl Guest {
         at: [f64; 3],
         grounded: bool,
     ) {
-        debug_assert_eq!(sequence, self.player_displacement_sequence + 1);
         let movement = std::array::from_fn(|i| at[i] - from[i]);
-        self.player_displacement_sequence = sequence;
-        self.player_displacements
-            .push_back((sequence, tick, movement));
+        self.displacements.record(sequence, tick, movement);
         self.previous_position = self.position;
         self.position = at;
         self.release_tickets();
@@ -1548,42 +1633,6 @@ impl Guest {
                 pending.report.to[i] += delta;
             }
         }
-    }
-
-    pub(super) fn displacement_expired(&self, tick: u64) -> bool {
-        self.player_displacements
-            .front()
-            .is_some_and(|(_, sent, _)| tick.saturating_sub(*sent) > 20)
-    }
-
-    pub(super) fn has_player_displacement(&self) -> bool {
-        !self.player_displacements.is_empty()
-    }
-
-    pub(super) fn rebase_player_position(&self, mut position: [f64; 3]) -> [f64; 3] {
-        for (_, _, movement) in &self.player_displacements {
-            for (axis, delta) in position.iter_mut().zip(movement) {
-                *axis += delta;
-            }
-        }
-        position
-    }
-
-    pub(super) fn acknowledge_player_displacement(&mut self, data: &[u8]) {
-        if self
-            .player_displacements
-            .front()
-            .is_some_and(|(sequence, _, _)| {
-                player_displacement::decode_ack(data).is_ok_and(|ack| ack == *sequence)
-            })
-        {
-            self.player_displacements.pop_front();
-        }
-    }
-
-    pub(super) fn clear_player_displacements(&mut self) {
-        // Sequence numbers are connection-local and never recycled after travel.
-        self.player_displacements.clear();
     }
 
     /// Passages to hold or forget (arismoko/horizon#3775), if the guest is on a Horizon client, the only
@@ -1714,7 +1763,7 @@ impl Guest {
     }
     /// A new player at `at` (`ChunkMap.addEntity`; the tickets start there).
     pub fn place(&mut self, at: [f64; 3]) {
-        self.movement_boundary = None;
+        self.movement.boundary = None;
         (
             self.position,
             self.previous_position,
@@ -1731,7 +1780,7 @@ impl Guest {
     pub fn set_known_movement(&mut self, moved: [f64; 3], received: bool) {
         self.known_movement = moved;
         self.movement_this_tick = received;
-        self.known_movements = self.known_movements.wrapping_add(1);
+        self.movement.revision = self.movement.revision.wrapping_add(1);
     }
     /// A client tick ends (`handleClientTickEnd`): what it leaves as the known movement, none
     /// without a move in that tick.
@@ -1743,12 +1792,12 @@ impl Guest {
             } else {
                 [0.0; 3]
             },
-            movements: self.known_movements,
+            movements: self.movement.revision,
         }
     }
     /// The known movement of a client tick that `end`ed, unless a move came since.
     pub fn leave_movement_tick(&mut self, end: TickMovement) {
-        if end.movements == self.known_movements {
+        if end.movements == self.movement.revision {
             self.known_movement = end.known;
         }
     }
@@ -3365,21 +3414,23 @@ fn encode_stack(
             ));
         }
         stack.added.extend(firework_components(d));
-        // A goat horn's instrument, by its `minecraft:instrument` id.
-        if let Some(id) = d
-            .other("minecraft:instrument")
-            .and_then(|t| crate::save::text(Some(t)))
-            .and_then(|name| {
+        // A direct instrument uses the shared holder codec. Keep references
+        // typed so the protocol can remap their registry id for this peer.
+        let instrument = "minecraft:instrument";
+        if let Some(value) = d.other(instrument) {
+            if matches!(value, horizon_core::nbt::Tag::Compound(_)) {
+                stack.added.extend(described(instrument, value));
+            } else if let Some(id) = tag_text(value).and_then(|name| {
                 synced_id(
-                    "minecraft:instrument",
+                    instrument,
                     &horizon_world::datafix::dynamic::namespaced(&name),
                 )
-            })
-        {
-            stack.added.push((
-                horizon_protocol::item::component::INSTRUMENT,
-                horizon_protocol::item::Component::Instrument(id),
-            ));
+            }) {
+                stack.added.push((
+                    horizon_protocol::item::component::INSTRUMENT,
+                    horizon_protocol::item::Component::Instrument(id),
+                ));
+            }
         }
         // The compass's lodestone target.
         if let Some(t) = d.other("minecraft:lodestone_tracker") {

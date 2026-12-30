@@ -44,6 +44,9 @@ def cases(cmd, setup):
                     (component('fireworks', '.flight_duration'), 3))
     ops += modified('written_book', 'type:"minecraft:set_book_cover",author:"Ada",title:"Notes",generation:1',
                     (component('written_book_content', '.generation'), 1))
+    # A cover on a stack with no book content fills the rest from the empty content, which is resolved.
+    ops += modified('paper', 'type:"minecraft:set_book_cover",author:"Ada"',
+                    (component('written_book_content', '.resolved'), 1))
     ops += modified('written_book', 'type:"minecraft:set_written_book_pages",pages:["one","two"],mode:"append"',
                     (component('written_book_content', '.pages'), 2))
     ops += modified('writable_book', 'type:"minecraft:set_writable_book_pages",pages:["one"],mode:"append"',
@@ -77,4 +80,22 @@ def cases(cmd, setup):
             cmd('/clear @s')]
     for function in ('type:"minecraft:set_random_dyes",number_of_dyes:1', 'type:"minecraft:set_item",item:"stone"'):
         ops += [cmd(f'/item modify {target} {{{function}}}'), cmd(held)]
+    # An exact filter compares decoded components.
+    for component, value, wanted in [
+            ('custom_model_data', '{floats:[0.1f]}', '{floats:[0.1]}'),
+            ('custom_model_data', '{floats:[0.1f]}', '{floats:[0.1001]}'),
+            ('custom_model_data', '{strings:["a"]}', '{strings:["a"],flags:[]}'),
+            ('custom_model_data', '{strings:["a"]}', '{strings:["a"],flags:[false]}'),
+            ('tooltip_display', '{}', '{hide_tooltip:false}'),
+            ('potion_contents', '{potion:"healing"}', '{potion:"healing",custom_effects:[]}'),
+            ('potion_contents', '{potion:"healing",custom_color:255}', '"healing"'),
+            ('bees', '[{entity_data:{id:"bee",k:1b},ticks_in_hive:1,min_ticks_in_hive:2}]',
+             '[{entity_data:{id:"bee",k:1},ticks_in_hive:1,min_ticks_in_hive:2}]'),
+            *(('bundle_contents', '[{id:"chest",components:{lock:{components:{custom_name:"x"}}}}]',
+               f'[{{id:"chest",components:{{lock:{{components:{{custom_name:"{name}"}}}}}}}}]')
+              for name in ('x', 'minecraft:x'))]:
+        ops += [cmd(f'/item replace {target} with minecraft:diamond[{component}={value}]'),
+                cmd(f'/item modify {target} {{type:"minecraft:filtered",item_filter:{{components:{{'
+                    f'"minecraft:{component}":{wanted}}}}},on_pass:{{type:"minecraft:set_count",count:2}},'
+                    'on_fail:{type:"minecraft:set_count",count:7}}'), cmd(f'{held}.count')]
     return ops + setup('/clear @s')

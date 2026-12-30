@@ -710,6 +710,11 @@ pub struct WasmMod {
 
 #[derive(Clone)]
 struct ModuleResources {
+    /// Load-time subscription metadata for this member, shared with its proxies.
+    client_packets: Option<Arc<[String]>>,
+    /// Also available to a proxy before it borrows the group's store so it
+    /// can lend only the host that this revision received.
+    revision: u32,
     released: Arc<Releases<Id>>,
     prepared_releases: Arc<Releases<(u32, u32)>>,
     prepared: Arc<Mutex<crate::prepared::Slots>>,
@@ -746,6 +751,10 @@ pub(crate) struct WeakWasmMod {
     resources: ModuleResources,
 }
 impl WeakWasmMod {
+    pub(crate) fn wire_revision(&self) -> u32 {
+        self.resources.revision
+    }
+
     pub(crate) fn equip_instance(&self) -> usize {
         Arc::as_ptr(&self.resources.prepared) as usize
     }
@@ -949,7 +958,8 @@ impl WasmHandler {
             note(call);
             return &[];
         }
-        let value = crate::boundary::subscriptions_of(owner, names);
+        let value =
+            crate::published_hooks::subscriptions(owner, names, self.module.wire_revision());
         self.module
             .resources
             .subscriptions
@@ -1180,6 +1190,18 @@ fn host_reply(mut caller: Caller<'_, State>, ptr: u32) -> wasmtime::Result<()> {
 }
 
 impl WasmMod {
+    pub(crate) fn wire_revision(&self) -> u32 {
+        self.resources.revision
+    }
+
+    pub(crate) fn selected_client_packets(&self) -> Option<&[String]> {
+        self.resources.client_packets.as_deref()
+    }
+
+    pub(crate) fn set_client_packets(&mut self, packets: Option<Arc<[String]>>) {
+        self.resources.client_packets = packets;
+    }
+
     pub(crate) fn check_prepared_hooks(&self, hooks: &[Option<HookId>]) -> Result<(), String> {
         // Asking a handler for its subscriptions can stop the mod (`refuse_changed`).
         if self.is_stopped() {
@@ -1420,7 +1442,7 @@ impl WasmMod {
                 .map_err(load)?
                 .call(&mut group.store, ())
                 .map_err(load)?;
-            let hashing = crate::calls::of_core(layout).ok_or(Refusal::Layout {
+            let (hashing, newest) = crate::calls::of_core(layout).ok_or(Refusal::Layout {
                 built: layout,
                 game: *mod_api::wire::LAYOUT,
             })?;
@@ -1433,7 +1455,7 @@ impl WasmMod {
             let mut table = calls_of(&mut group.store, group.memory, &input, &hook)
                 .map_err(|e| Refusal::Runtime(format!("{name}: its calls: {e:#}")))?;
             table.sort();
-            let (revision, game) = hashing.revision_of(&table);
+            let (revision, game) = hashing.revision_of(&table, newest);
             group.store.data_mut().revision = revision;
             let older = crate::calls::check(game, &table, &calls, &unlinked, uses)?;
             for call in &older.stale {
@@ -1459,6 +1481,7 @@ impl WasmMod {
             }
             exports.push((name, input, hook, Arc::new(prepared_entries), older));
         }
+        let revision = group.store.data().revision;
         let lending = group.store.data().lending.clone();
         let running = Arc::new(Running {
             lending,
@@ -1483,6 +1506,8 @@ impl WasmMod {
                 subscribed: &[],
                 listeners: &[],
                 resources: ModuleResources {
+                    client_packets: None,
+                    revision,
                     released: Arc::default(),
                     prepared_releases: Arc::default(),
                     prepared: Arc::default(),
@@ -1756,7 +1781,11 @@ impl WasmMod {
                 w.put(&handler);
             }
             args(&mut w);
-            if let Some(what) = w.take_left_out() {
+            // A call that can't be encoded never reaches the mod, so it gets no list at all.
+            let dropped = w.take_left_out();
+            if let Some(what) = dropped
+                && w.error().is_none()
+            {
                 left_out(store.data_mut(), &self.id, what);
             }
             self.invoke(&mut store, id, &w, &mut output)?;
@@ -1786,14 +1815,25 @@ impl WasmMod {
             }
             _ => None,
         };
-        // An export added after the mod was built: the mod has none, which is no failure.
-        let absent = matches!(result, Err(CallError::Refused(_)))
-            && self.resources.missing.binary_search(&id).is_ok();
-        if absent {
+        // An export added after the mod was built: the mod has none. An argument holding a case
+        // added after it was built (`WireError::Newer`): the mod can't be told of this call,
+        // which never reaches it. Neither is a failure.
+        let skipped = match &result {
+            Err(CallError::Refused(_)) if self.resources.missing.binary_search(&id).is_ok() => {
+                Some(format!("{} was built before export {id}", self.id))
+            }
+            Err(CallError::Refused(error)) => match error.downcast_ref::<WireError>() {
+                Some(newer @ WireError::Newer(_)) => {
+                    Some(format!("{} hook {id}: {newer}", self.id))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(why) = skipped {
             drop(panic_stop);
             drop(resources);
             drop(scope);
-            let why = format!("{} was built before export {id}", self.id);
             note(why.clone());
             return Ok(CallOutcome::Failed(why));
         }

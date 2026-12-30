@@ -22,7 +22,7 @@ pub mod level_checks;
 mod loot_tags;
 use horizon_core::identifier::full;
 use horizon_core::random::{InvalidBound, LegacyRandom, RandomSource};
-pub use loot_tags::LootTags;
+pub use loot_tags::{BoundTag, LootTags};
 use serde_json::Value;
 use std::{
     cell::RefCell,
@@ -1334,12 +1334,17 @@ fn nbt_path_get(root: &Tag, segs: &[PathSeg]) -> Vec<Tag> {
 /// `NbtPath.getOrCreate`/`set` walking: intermediate compounds and lists
 /// are created as the segments demand, a filter with no match gains an
 /// empty compound element, and `leaf` runs at every selected location.
-/// Returns whether the leaf applied at any selected location. An existing
+/// Returns whether the leaf applied or APPEND created a list parent. An existing
 /// value of the wrong type is never coerced here (a freshly created
 /// `End` placeholder may become the compound or list the next segment
 /// needs); a segment that cannot be reached makes the walk fail without
 /// having committed the leaf, and the caller restores its snapshot.
-fn nbt_path_edit(node: &mut Tag, segs: &[PathSeg], leaf: &mut dyn FnMut(&mut Tag) -> bool) -> bool {
+fn nbt_path_edit(
+    node: &mut Tag,
+    segs: &[PathSeg],
+    append: bool,
+    leaf: &mut dyn FnMut(&mut Tag) -> bool,
+) -> bool {
     match segs.first() {
         None => leaf(node),
         Some(PathSeg::Key(key)) => {
@@ -1350,11 +1355,16 @@ fn nbt_path_edit(node: &mut Tag, segs: &[PathSeg], leaf: &mut dyn FnMut(&mut Tag
                 return false;
             };
             let child = map.entry(key.as_str().into()).or_insert(Tag::End);
-            nbt_path_edit(child, &segs[1..], leaf)
+            nbt_path_edit(child, &segs[1..], append, leaf)
         }
         Some(PathSeg::Index(index)) => {
             if matches!(node, Tag::End) {
                 *node = Tag::List(Vec::new());
+                // APPEND calls NbtPath.getOrCreate. The parent list is
+                // created even though IndexedElementNode finds no element.
+                if append {
+                    return true;
+                }
             }
             let Tag::List(values) = node else {
                 return false;
@@ -1368,20 +1378,28 @@ fn nbt_path_edit(node: &mut Tag, segs: &[PathSeg], leaf: &mut dyn FnMut(&mut Tag
                 return false;
             }
             let at = at as usize;
-            if at == values.len() {
+            if !append && at == values.len() {
                 values.push(Tag::End);
-            } else if at > values.len() {
-                return false;
             }
-            nbt_path_edit(&mut values[at], &segs[1..], leaf)
+            values
+                .get_mut(at)
+                .is_some_and(|child| nbt_path_edit(child, &segs[1..], append, leaf))
         }
         Some(PathSeg::AllElements) => {
+            if append && matches!(node, Tag::End) {
+                *node = Tag::List(Vec::new());
+            }
             let Tag::List(values) = node else {
                 return false;
             };
+            // AllElementsNode.getOrCreateTag supplies one child for an
+            // empty list. The next node (or APPEND itself) chooses its type.
+            if append && values.is_empty() {
+                values.push(Tag::End);
+            }
             let mut applied = false;
             for value in values.iter_mut() {
-                applied |= nbt_path_edit(value, &segs[1..], leaf);
+                applied |= nbt_path_edit(value, &segs[1..], append, leaf);
             }
             applied
         }
@@ -1408,7 +1426,7 @@ fn nbt_path_edit(node: &mut Tag, segs: &[PathSeg], leaf: &mut dyn FnMut(&mut Tag
             }
             let mut applied = false;
             for at in matched {
-                applied |= nbt_path_edit(&mut values[at], &segs[1..], leaf);
+                applied |= nbt_path_edit(&mut values[at], &segs[1..], append, leaf);
             }
             applied
         }
@@ -1449,8 +1467,8 @@ fn tag_merge_into(target: &mut horizon_core::nbt::Compound, source: &horizon_cor
 
 /// `CopyCustomDataFunction`'s operations over a target compound:
 /// `source`/`target` NBT paths with `replace` (the last source tag wins),
-/// `append` (the elements of each found list join the target list; a
-/// found scalar adds nothing) or `merge` (each source compound merges
+/// `append` (each match becomes one element of the target list,
+/// including a list matched as a whole) or `merge` (each source compound merges
 /// into the target compound). Returns whether any operation found a
 /// source tag, which is when vanilla writes the component at all.
 pub fn apply_copy_ops(target: &mut horizon_core::nbt::Compound, source: &Tag, ops: &Value) -> bool {
@@ -1462,33 +1480,28 @@ pub fn apply_copy_ops(target: &mut horizon_core::nbt::Compound, source: &Tag, op
             continue;
         }
         let segs = parse_nbt_path(op["target"].as_str().unwrap_or(""));
-        // One operation commits whole or not at all: a target that cannot
-        // be reached, or that exists with a type the operation cannot use,
-        // leaves the destination as it was.
+        // Roll back a refused edit. APPEND can create a list parent even
+        // when an index selects no element in it.
         let before = root.clone();
         let applied = match op["op"].as_str().unwrap_or("") {
             "replace" => {
                 let value = found.last().cloned().unwrap_or(Tag::End);
-                nbt_path_edit(&mut root, &segs, &mut |node| {
+                nbt_path_edit(&mut root, &segs, false, &mut |node| {
                     *node = value.clone();
                     true
                 })
             }
-            "append" => nbt_path_edit(&mut root, &segs, &mut |node| {
+            "append" => nbt_path_edit(&mut root, &segs, true, &mut |node| {
                 if matches!(node, Tag::End) {
                     *node = Tag::List(Vec::new());
                 }
                 let Tag::List(values) = node else {
                     return false;
                 };
-                for tag in &found {
-                    if let Tag::List(elements) = tag {
-                        values.extend(elements.iter().cloned());
-                    }
-                }
+                values.extend_from_slice(&found);
                 true
             }),
-            "merge" => nbt_path_edit(&mut root, &segs, &mut |node| {
+            "merge" => nbt_path_edit(&mut root, &segs, false, &mut |node| {
                 if matches!(node, Tag::End) {
                     *node = Tag::Compound(Default::default());
                 }
@@ -1804,7 +1817,7 @@ mod load_resources;
 #[path = "loot/stack_components.rs"]
 mod stack_components;
 use crate::item_predicate::{ItemLookup, int_of, matches_stack, tag_str, unsigned_byte_of};
-pub use stack_components::same_text;
+pub use stack_components::{same_component, same_text};
 pub mod nesting;
 pub mod number_math;
 #[cfg(test)]
@@ -1843,6 +1856,18 @@ impl LootData {
         defaults: &crate::item_defaults::ItemDefaults,
         damage_types: Option<crate::damage_source::Catalog>,
     ) -> io::Result<Self> {
+        Self::load_with_registries(root, overlay, defaults, damage_types, None)
+    }
+
+    /// `MinecraftServer.reloadResources` replaces loot tables and tags while
+    /// enchantments keep the definitions selected when the world opened.
+    pub fn load_with_registries(
+        root: &Path,
+        overlay: &PackOverlay,
+        defaults: &crate::item_defaults::ItemDefaults,
+        damage_types: Option<crate::damage_source::Catalog>,
+        enchantment_entries: Option<&BTreeMap<String, Value>>,
+    ) -> io::Result<Self> {
         let all = root.join("data");
         let tables = shared_tables(root, overlay)?;
         let global_loot_modifiers = modifiers::load(root, overlay, &tables);
@@ -1869,35 +1894,37 @@ impl LootData {
                 )
             })
             .collect();
-        // Every namespace's, as the item tables read them: a content mod's
-        // `data/<ns>/enchantment/` lands in the root beside vanilla's.
-        let mut raw_enchantments = HashMap::new();
-        load_kind(&all, "enchantment", &mut raw_enchantments, overlay)?;
-        overlay_map(overlay, "enchantment", &mut raw_enchantments);
-        let mut names: Vec<&String> = raw_enchantments.keys().collect();
-        names.sort();
-        let enchantments: Vec<Enchantment> = names
-            .into_iter()
-            .map(|name| {
-                let e = &raw_enchantments[name];
-                Enchantment {
-                    name: name.clone(),
-                    supported: e["supported_items"].clone(),
-                    primary: e.get("primary_items").cloned(),
-                    exclusive: e.get("exclusive_set").cloned().unwrap_or(Value::Null),
-                    max_level: e["max_level"].as_i64().unwrap_or(1) as i32,
-                    weight: e["weight"].as_i64().unwrap_or(1) as i32,
-                    min_cost: cost(&e["min_cost"]),
-                    max_cost: cost(&e["max_cost"]),
-                    slots: e["slots"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect(),
-                    effects: crate::enchantment_ids::effects(&e["effects"]),
-                }
+        // Standalone loads have no owning world. Read all namespaces in
+        // the same identifier order as the world's enchantment registry.
+        let loaded;
+        let entries = if let Some(entries) = enchantment_entries {
+            entries
+        } else {
+            let mut raw = HashMap::new();
+            load_kind(&all, "enchantment", &mut raw, overlay)?;
+            overlay_map(overlay, "enchantment", &mut raw);
+            loaded = raw.into_iter().collect::<BTreeMap<_, _>>();
+            &loaded
+        };
+        let enchantments: Vec<Enchantment> = entries
+            .iter()
+            .map(|(name, e)| Enchantment {
+                name: name.clone(),
+                supported: e["supported_items"].clone(),
+                primary: e.get("primary_items").cloned(),
+                exclusive: e.get("exclusive_set").cloned().unwrap_or(Value::Null),
+                max_level: e["max_level"].as_i64().unwrap_or(1) as i32,
+                weight: e["weight"].as_i64().unwrap_or(1) as i32,
+                min_cost: cost(&e["min_cost"]),
+                max_cost: cost(&e["max_cost"]),
+                slots: e["slots"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
+                effects: crate::enchantment_ids::effects(&e["effects"]),
             })
             .collect();
         let mut binding = holder_sets::Binding::load(root, overlay, &items, &enchantments)?;
@@ -1917,7 +1944,7 @@ impl LootData {
             .map(|id| &recipes[id])
             .filter(|r| r["type"] == "minecraft:smelting")
             .filter_map(|r| {
-                let result = recipe_result_id(&r["result"])?.to_owned();
+                let result = recipe_result_id(&r["result"])?;
                 let count = r["result"]["count"].as_i64().unwrap_or(1) as i32;
                 Some((canonical_ingredient(&r["ingredient"]), result, count))
             })
@@ -3451,10 +3478,18 @@ impl<'a, R: RandomSource> Context<'a, '_, R> {
             // earlier function's) with its pages and resolved flag. The title is
             // a `Filterable` (raw text, filtered when a server filtered it), so
             // it is kept as it came; a non-book item takes the component too, as
-            // any component may sit on any stack.
+            // any component may sit on any stack. A stack without the component
+            // starts from `WrittenBookContent.EMPTY`: a blank title and author,
+            // already resolved.
             "minecraft:set_book_cover" => {
                 let id = "minecraft:written_book_content";
                 let mut content = data.compound(&stack, id);
+                if data.component(&stack, id).is_none() {
+                    let blank = Tag::String("".into());
+                    content.insert("title".into(), Tag::compound([("raw", blank.clone())]));
+                    content.insert("author".into(), blank);
+                    content.insert("resolved".into(), Tag::Byte(1));
+                }
                 {
                     let map = &mut content;
                     for field in ["title", "author"] {
@@ -5066,6 +5101,53 @@ mod namespace_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// `SetBookCoverFunction` starts from `WrittenBookContent.EMPTY` when the
+    /// stack has no content: blank title and author, and resolved. Content that
+    /// is there and unresolved stays so.
+    #[test]
+    fn set_book_cover_starts_from_resolved_empty_content() {
+        let root = std::env::temp_dir().join(format!("horizon-loot-cover-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let table = r#"{"pools": [
+            {"rolls": 1, "entries": [{"type": "minecraft:item", "name": "minecraft:written_book",
+                "modifier": [{"type": "minecraft:set_book_cover", "author": "Ada"}]}]},
+            {"rolls": 1, "entries": [{"type": "minecraft:item", "name": "minecraft:paper",
+                "modifier": [
+                    {"type": "minecraft:set_written_book_pages", "mode": "append", "pages": [{"raw": "page one"}]},
+                    {"type": "minecraft:set_book_cover", "title": {"raw": "Notes"}}
+                ]}]}
+        ]}"#;
+        let files = [
+            (
+                "items.json",
+                r#"{"minecraft:written_book": {}, "minecraft:paper": {}}"#,
+            ),
+            ("data/minecraft/loot_table/chests/cover.json", table),
+        ];
+        write_test_pack(&root, &files);
+        let data = load_test_loot(&root);
+        let filled = data.fill("minecraft:chests/cover", 7, 27, None);
+        let content = |item: &str| {
+            let stack = filled.iter().flatten().find(|s| s.item() == item);
+            let tag = stack
+                .expect("the item")
+                .components
+                .iter()
+                .find(|(k, _)| k == "minecraft:written_book_content")
+                .and_then(|(_, v)| v.clone())
+                .expect("written book content");
+            horizon_core::json_nbt::tag_to_json(&tag).unwrap()
+        };
+        let fresh = content("minecraft:written_book");
+        assert_eq!(fresh["resolved"], 1, "{fresh}");
+        assert_eq!(fresh["title"]["raw"], "", "{fresh}");
+        assert_eq!(fresh["author"], "Ada", "{fresh}");
+        let paged = content("minecraft:paper");
+        assert!(paged.get("resolved").is_none(), "{paged}");
+        assert_eq!(paged["title"]["raw"], "Notes", "{paged}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// `SetWrittenBookPagesFunction`: the function's pages go through its
     /// `ListOperation` over the written book content an earlier function
     /// wrote, keeping the title and author; the item layer reads the content
@@ -6054,6 +6136,22 @@ mod native_kinds_tests {
         }
     }
 
+    #[test]
+    fn append_to_an_empty_wildcard_creates_one_destination_list() {
+        let source = Tag::compound([("n", Tag::Int(2))]);
+        let ops = serde_json::json!([{"op":"append", "source":"n", "target":"a[]"}]);
+        for start in ["{}", "{a:[]}"] {
+            let Tag::Compound(mut target) = horizon_core::nbt::parse_snbt(start).unwrap().0 else {
+                unreachable!()
+            };
+            apply_copy_ops(&mut target, &source, &ops);
+            assert!(matches!(
+                target.get(&"a".into()),
+                Some(Tag::List(entries)) if matches!(entries.as_slice(), [Tag::List(_)])
+            ));
+        }
+    }
+
     /// `CopyNameFunction` from the entity and from the block entity; an
     /// unnamed entity clears the name a previous function set.
     #[test]
@@ -6127,15 +6225,15 @@ mod native_kinds_tests {
 
     /// `CopyCustomDataFunction`: replace, append and merge over the
     /// entity's carried save, into the `custom_data` the stack has.
-    /// Append splices the elements of found lists (`MergeStrategy.APPEND`)
-    /// and adds nothing for a found scalar.
+    /// `MergeStrategy.APPEND` adds a list as one tag. Only a source path
+    /// ending in `[]` selects its elements individually.
     #[test]
     fn copy_custom_data_copies_by_operations() {
         let data = table(
             "copy_data",
             r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stick",
                 "modifier":[
-                    {"type":"minecraft:set_custom_data","tag":{"existing":9}},
+                    {"type":"minecraft:set_custom_data","tag":{"existing":9,"keep":[8]}},
                     {"type":"minecraft:copy_custom_data",
                      "source":{"type":"minecraft:context","target":"this"},
                      "ops":[
@@ -6143,6 +6241,7 @@ mod native_kinds_tests {
                         {"source":"birth","target":"nested","op":"merge"},
                         {"source":"birth.x","target":"xs","op":"append"},
                         {"source":"extra","target":"list2","op":"append"},
+                        {"source":"extra[]","target":"keep","op":"append"},
                         {"source":"missing","target":"never","op":"replace"}
                      ]}
                 ]}]}]}"#,
@@ -6165,7 +6264,10 @@ mod native_kinds_tests {
             .expect("custom_data");
         assert_eq!(
             horizon_core::json_nbt::tag_to_json(&tag).unwrap(),
-            serde_json::json!({"existing": 9, "list": [1, 2], "nested": {"x": 1}, "xs": [], "list2": [1, 2]})
+            serde_json::json!({
+                "existing": 9, "list": [1, 2], "nested": {"x": 1},
+                "xs": [1], "list2": [[1, 2]], "keep": [8, 1, 2]
+            })
         );
     }
 
@@ -8305,7 +8407,7 @@ impl LootData {
     pub fn item_matches(&self, p: &Value, stack: &LootStack) -> bool {
         p.is_null()
             || (p["items"].is_null() || self.item_in(stack.item(), &p["items"]))
-                && matches!(json_tag(p), Some(Tag::Compound(p)) if matches_stack(self, &p, stack, 0))
+                && json_tag(p).is_some_and(|p| matches_stack(self, &p, stack, 0))
     }
 }
 

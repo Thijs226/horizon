@@ -13,14 +13,13 @@ pub(super) mod mesh_shader;
 use std::sync::Arc;
 use winit::window::Window;
 
-/// Video memory the allocator shares out in blocks of 4-16 MiB (Vulkan and DirectX 12); a
-/// buffer or texture larger than a block gets a block of exactly its size, which is freed
-/// with it. With blocks of 8-64 MiB (`MemoryHints::MemoryUsage`) the size grew with each
-/// block opened, and the few small buffers that live all session (section tests, clouds,
-/// the staging belt) each kept a 32 or 64 MiB block from being freed: some 140 of 540 MB
-/// reserved were empty in a loaded world at render distance 12 (#15723).
+/// Vulkan and DirectX 12 share small allocations in 4 MiB blocks. A larger buffer
+/// or texture gets its own block, freed with it. When shared blocks could grow to
+/// 16 MiB, a few small allocations (clouds, HUD, section tests) kept whole blocks
+/// alive after a shader pack's targets were freed (#15723, #29413).
+/// wgpu reads the two endpoints as the initial and maximum block sizes.
 pub(super) const MEMORY_HINTS: wgpu::MemoryHints = wgpu::MemoryHints::Manual {
-    suballocated_device_memory_block_size: 4 << 20..16 << 20,
+    suballocated_device_memory_block_size: 4 << 20..4 << 20,
 };
 
 /// Sets the window surface up on `device`: the swapchain format (`surface_format`), the
@@ -209,12 +208,11 @@ impl super::output::FrameRequest {
 /// offscreen). An adapter the surface offers no format on fails before its device opens.
 pub(super) async fn open_adapter(
     name: &str,
-    window: &Arc<Window>,
-    surface: Option<&wgpu::Surface<'static>>,
+    output: Option<(&wgpu::Surface<'static>, &Arc<Window>)>,
     adapter: &wgpu::Adapter,
     needs: DeviceNeeds,
 ) -> std::result::Result<Adapted, AdapterFailure> {
-    let caps = surface.map(|surface| surface.get_capabilities(adapter));
+    let caps = output.map(|(surface, _)| surface.get_capabilities(adapter));
     if caps.as_ref().is_some_and(|caps| caps.formats.is_empty()) {
         return Err(AdapterFailure::NoFormat);
     }
@@ -231,7 +229,8 @@ pub(super) async fn open_adapter(
     // (`MC_GL_KHR_shader_subgroup_*`); storage buffers in vertex shaders, clearing and
     // atomics on images: their buffers and images. Filtering 32-bit float textures: shader
     // packs' RGBA32F buffers, which GL filters and mipmaps. Atomics on floats: native packs'
-    // `atomic<f32>` buffers. Count draws: GPU culling's (`gpu_culling`).
+    // `atomic<f32>` buffers. Count draws: GPU culling's (`gpu_culling`). Component
+    // swizzles let native packs read a linear world with alpha 1 without a copy.
     let features = timing::GpuTimer::features(adapter)
         | pack_timing::PassTiming::features(adapter)
         | cull::Cull::features(adapter)
@@ -248,6 +247,7 @@ pub(super) async fn open_adapter(
                 | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
                 | wgpu::Features::MAPPABLE_PRIMARY_BUFFERS
                 | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
+                | wgpu::Features::TEXTURE_COMPONENT_SWIZZLE
                 | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
                 | wgpu::Features::RG11B10UFLOAT_RENDERABLE
                 | wgpu::Features::SUBGROUP
@@ -304,8 +304,8 @@ pub(super) async fn open_adapter(
     device.set_device_lost_callback(move |reason, message| {
         device_loss(&lost, &driver, reason, &message);
     });
-    let configured = match (surface, caps) {
-        (Some(surface), Some(caps)) => Some(
+    let configured = match (output, caps) {
+        (Some((surface, window)), Some(caps)) => Some(
             set_up_surface(
                 surface,
                 adapter,

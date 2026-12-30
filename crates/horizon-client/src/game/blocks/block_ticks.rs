@@ -163,9 +163,6 @@ impl Game<'_> {
                     .data(BlockStateId(v))
                     .is(horizon_world::level::classes::Class::BigDripleaf)
         });
-        let any_sensing = scratch.sensing_sections.any(&self.world.chunks, |v| {
-            (v as usize) < state_count && behaviours.senses_entities(BlockStateId(v))
-        });
         if any_dripleaf {
             if let Some(p) = triggering_player {
                 standing_feet(
@@ -255,6 +252,11 @@ impl Game<'_> {
             for pos in scratch.boat_cells.drain(..) {
                 b.boat_inside(level, ticks, pos);
             }
+            // A boat can break a lily pad and trigger updates, so check the
+            // sensing palettes only after those contacts.
+            let state_count = b.table.state_count();
+            let senses = |v| (v as usize) < state_count && b.senses_entities(BlockStateId(v));
+            let any_sensing = scratch.sensing_sections.any(&level.world.chunks, senses);
             // The mobs and the other entities (items, orbs, projectiles...) too.
             // With no entity-sensing block in any loaded palette nothing they
             // touch can act, so the boxes are not walked at all.
@@ -292,8 +294,32 @@ impl Game<'_> {
                     touch(bounds);
                 }
             }
-            for pos in scratch.inside.drain(..) {
-                b.entity_inside(level, ticks, pos);
+            let bottom_y = level.world.bottom_y();
+            let top_section = level.world.layout().sections() as i32 - 1;
+            let mut memo = None;
+            let mut may_sense = |chunks: &_, pos| {
+                block_may_hold(
+                    &mut scratch.sensing_sections,
+                    chunks,
+                    bottom_y,
+                    top_section,
+                    &mut memo,
+                    pos,
+                    senses,
+                )
+            };
+            // Keep the players, carts and projectiles in contact order. An
+            // empty section cannot change during a skipped run. For a possible
+            // hit, each contact reads the live state and the next run checks
+            // its mask again in case a neighbour update added a sensor.
+            if any_sensing {
+                for run in scratch.inside.chunk_by(|a, b| a.section() == b.section()) {
+                    if may_sense(&level.world.chunks, run[0]) {
+                        for &pos in run {
+                            b.entity_inside(level, ticks, pos);
+                        }
+                    }
+                }
             }
             // The touched blocks go once each, in (x, y, z) order. Only an
             // entity-sensing block does anything there, so the others are
@@ -304,23 +330,9 @@ impl Game<'_> {
             let key = |p: &BlockPos| (p.x, p.y, p.z);
             scratch.sensing.clear();
             scratch.rest.clear();
-            let bottom_y = level.world.bottom_y();
-            let top_section = level.world.layout().sections() as i32 - 1;
-            let state_count = b.table.state_count();
-            let mut memo = None;
             for pos in scratch.touched.drain(..) {
-                // A section whose palette holds no sensing block holds none at
-                // `pos`: it is a rest block without reading the block. The
-                // memo asks once per chunk; the reads above changed nothing.
-                if block_may_hold(
-                    &mut scratch.sensing_sections,
-                    &level.world.chunks,
-                    bottom_y,
-                    top_section,
-                    &mut memo,
-                    pos,
-                    |v| (v as usize) < state_count && b.senses_entities(BlockStateId(v)),
-                ) && b.senses_entities(level.world.block(pos.x, pos.y, pos.z))
+                if may_sense(&level.world.chunks, pos)
+                    && b.senses_entities(level.world.block(pos.x, pos.y, pos.z))
                 {
                     scratch.sensing.push(pos);
                 } else {
@@ -574,9 +586,7 @@ impl Game<'_> {
         laps.lap("tb_broadcast");
         self.save_chunks_eagerly();
         if !self.block_ticks.block_events.is_empty() {
-            self.with_level(|b, level, ticks| {
-                b.run_block_events(level, ticks);
-            });
+            self.run_queued_block_events();
         }
         laps.lap("tb_block_events");
         // `ServerLevel`: `handlingTick = false` right after `runBlockEvents`
@@ -678,8 +688,7 @@ impl Game<'_> {
         }
         for &key in removed {
             self.random_tick_sections.remove(&key);
-            self.portals.sections.remove(&key);
-            self.portals.travel_sections.remove(&key);
+            self.portals.level.forget_chunk(&key);
             self.tick_scratch.sensing_sections.remove(&key);
             self.tick_scratch.dripleaf_sections.remove(&key);
             self.end.gateway_sections.remove(&key);
@@ -854,34 +863,42 @@ impl Game<'_> {
     }
 }
 
+/// A sensor or leaf tilt can change blocks between contacts in the same chunk.
+/// Reuse the last mask only until the map is touched.
+struct LastSectionMask {
+    key: (i32, i32),
+    cursor: (u64, u64),
+    mask: horizon_client::section_mask::SectionMask,
+}
+
 /// Whether the section holding `pos` may hold a state `pred` matches, by its
-/// palette (unused entries included). `memo` keeps the last chunk's mask:
-/// the sweeps ask about neighbouring blocks of one entity after another, and
-/// nothing is written between the asks of one sweep, so a memoised chunk
-/// cannot have changed under it.
+/// palette (unused entries included).
 fn block_may_hold(
     cache: &mut horizon_client::portal_sections::PortalSections,
     chunks: &horizon_client::chunk_map::ChunkMap,
     bottom_y: i32,
     top_section: i32,
-    memo: &mut Option<((i32, i32), horizon_client::section_mask::SectionMask)>,
+    memo: &mut Option<LastSectionMask>,
     pos: BlockPos,
     mut pred: impl FnMut(u32) -> bool,
 ) -> bool {
-    let section = (pos.y - bottom_y) >> 4;
+    let section = pos.y.wrapping_sub(bottom_y) >> 4;
     if !(0..=top_section).contains(&section) {
         return false;
     }
     let key = (pos.x >> 4, pos.z >> 4);
-    let mask = match *memo {
-        Some((held, mask)) if held == key => mask,
+    let cursor = chunks.touch_cursor();
+    let mask = match memo {
+        Some(last) if last.key == key && last.cursor == cursor => last.mask,
         _ => {
-            let mask = chunks
-                .get(&key)
-                .map_or(horizon_client::section_mask::SectionMask::EMPTY, |chunk| {
-                    cache.get(key, chunk, &mut pred)
-                });
-            *memo = Some((key, mask));
+            let mask = chunks.get(&key).map_or(
+                horizon_client::section_mask::SectionMask::EMPTY,
+                |chunk| {
+                    // Cache once under the stored key that chunk removal prunes.
+                    cache.get(chunks.canonical(key), chunk, &mut pred)
+                },
+            );
+            *memo = Some(LastSectionMask { key, cursor, mask });
             mask
         }
     };
@@ -903,6 +920,11 @@ pub(in crate::game) fn standing_feet(
 ) {
     let epsilon = f64::from(1.0e-5_f32);
     let y = (at[1] + epsilon).floor_i32();
+    // Every cell in this layer has the same answer. Nothing else reads
+    // the standing list, even if earlier contacts change the blocks.
+    if !horizon_world::level::feet_can_tilt_big_dripleaf(on_ground, at[1], y) {
+        return;
+    }
     for x in (at[0] - w + epsilon).floor_i32()..=(at[0] + w - epsilon).floor_i32() {
         for z in (at[2] - w + epsilon).floor_i32()..=(at[2] + w - epsilon).floor_i32() {
             out.push((BlockPos::new(x, y, z), on_ground, at[1], entity));
@@ -912,6 +934,37 @@ pub(in crate::game) fn standing_feet(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn next_contact_sees_a_new_leaf_in_the_same_chunk() {
+        use horizon_client::chunk::{Chunk, MIN_Y, SECTIONS};
+        use horizon_client::chunk_map::ChunkMap;
+        use horizon_core::position::BlockPos;
+        use std::sync::Arc;
+
+        let mut chunks = ChunkMap::default();
+        let mut chunk = Chunk::empty(0, 0);
+        chunk.set(0, MIN_Y, 0, 7);
+        chunks.insert((0, 0), Arc::new(chunk));
+        let mut cache = horizon_client::portal_sections::PortalSections::default();
+        let mut memo = None;
+        let mut holds = |chunks: &ChunkMap, y| {
+            super::block_may_hold(
+                &mut cache,
+                chunks,
+                MIN_Y,
+                SECTIONS as i32 - 1,
+                &mut memo,
+                BlockPos::new(0, y, 0),
+                |id| id == 7,
+            )
+        };
+        assert!(holds(&chunks, MIN_Y));
+        assert!(!holds(&chunks, MIN_Y + 16));
+        // A hook during a tilt can add a leaf in a previously empty section.
+        Arc::make_mut(chunks.get_mut(&(0, 0)).unwrap()).set(0, MIN_Y + 16, 0, 7);
+        assert!(holds(&chunks, MIN_Y + 16));
+    }
+
     #[test]
     fn removed_chunk_machine_pruning_matches_per_key_retains() {
         use super::retain_removed_chunk_machines;
@@ -1134,7 +1187,7 @@ mod tests {
         );
         let hub = &mut game.lan.as_mut().unwrap().hub;
         assert!(hub.set_node_hidden(2, Some(node)));
-        let registry = game.pack.assets.registry;
+        let registry = &game.pack.assets.registry.clone();
         let wire = registry.default_state("minecraft:tripwire").unwrap();
         game.world.set(8, 100, 8, wire).unwrap();
         game.tick_blocks().unwrap();
@@ -1160,7 +1213,7 @@ mod tests {
         );
         let hub = &mut game.lan.as_mut().unwrap().hub;
         assert!(hub.set_node_hidden(2, Some(node)));
-        let registry = game.pack.assets.registry;
+        let registry = &game.pack.assets.registry.clone();
         let plate = registry
             .default_state("minecraft:light_weighted_pressure_plate")
             .unwrap();

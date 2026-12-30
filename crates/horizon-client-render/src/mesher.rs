@@ -69,7 +69,7 @@ pub fn greedy_meshing() -> bool {
 
 static DISTANT_MERGING: AtomicBool = AtomicBool::new(false);
 
-/// Whether Simple Distant Chunks is on, whose sections merge their faces.
+/// Whether Simplify Chunks Past or Simplify Lighting Past is on, whose sections merge their faces.
 pub fn set_distant_merging(on: bool) {
     DISTANT_MERGING.store(on, Ordering::Relaxed);
 }
@@ -569,7 +569,8 @@ impl TerrainSource {
 
 /// What a shader pack's terrain inputs need beside the vertex, whose colour holds vanilla's
 /// product of them: one per quad while the running pack takes them (`Mesher::looks`), and in the
-/// arena one per slot (a compact record's, or each of a quad's four vertices).
+/// arena either one per slot (a compact record's, or each of a quad's four vertices) or
+/// shared by narrow records (`narrow::with_looks`).
 ///
 /// - word 0: the tint (0xBBGGRR, as the vertex colour holds it), bits 24..27 the face's shade
 ///   (`SHADES`' index + 1; 0: no look), bits 27..30 the face (`Direction` order);
@@ -644,19 +645,22 @@ pub struct SectionMesh {
     pub narrow: bool,
     /// The narrow records carry each quad's source (`narrow::source_quads`).
     pub narrow_sourced: bool,
+    /// The solid quads' looks in the narrow records' palette (`narrow::with_looks`).
+    pub(crate) narrow_looks: Vec<QuadLook>,
     /// The translucent quads as records (`fluid_records`), where they are smaller.
+    /// These carry their sources whenever `translucent_sources` is nonempty.
     pub translucent_packed: Vec<[u32; 6]>,
     /// Pre-built sub-section meshlets (`meshlet`) when hardware mesh shaders are enabled
     /// (`meshlet::packing_meshlets()`), built on the meshing worker thread in `sort_solid`.
     pub meshlets: Vec<meshlet::MeshletDesc>,
-    /// The tint of each solid quad as the mesher multiplied it (`packed::UNKNOWN_TINT` where
-    /// it does not say), for `packed`; dropped once that is made.
+    /// Each solid quad's RGB tint and, in the high byte, its baked corner order
+    /// (`packed::CubeHint`), or `packed::UNKNOWN_TINT` where unknown. Dropped after packing.
     pub(crate) solid_tints: Vec<u32>,
     /// Per-quad `[size_u, size_w]` dimensions for greedy-merged solid quads; empty when no
     /// quads were merged.
     pub(crate) solid_greedy: Vec<[u8; 2]>,
     /// Merge this mesh's faces in `sort_solid` without the Greedy Meshing option: a distant
-    /// section of Simple Distant Chunks.
+    /// section of Simplify Chunks Past.
     pub(crate) merge: bool,
     /// VisGraph: bit `a * 6 + b` is set when faces `a` and `b` (Direction
     /// order) are connected through non-opaque blocks.
@@ -695,6 +699,7 @@ impl Default for SectionMesh {
             packed_far: false,
             narrow: false,
             narrow_sourced: false,
+            narrow_looks: Vec::new(),
             translucent_packed: Vec::new(),
             solid_tints: Vec::new(),
             solid_greedy: Vec::new(),
@@ -816,6 +821,7 @@ impl SectionMesh {
         self.packed_far = false;
         self.narrow = false;
         self.narrow_sourced = false;
+        self.narrow_looks.clear();
         self.translucent_packed.clear();
         self.solid_tints.clear();
         self.solid_greedy.clear();
@@ -834,7 +840,9 @@ impl SectionMesh {
             + self.translucent.capacity() * std::mem::size_of::<TerrainVertex>()
             + (self.solid_sources.capacity() + self.translucent_sources.capacity())
                 * std::mem::size_of::<TerrainSource>()
-            + (self.solid_looks.capacity() + self.translucent_looks.capacity())
+            + (self.solid_looks.capacity()
+                + self.translucent_looks.capacity()
+                + self.narrow_looks.capacity())
                 * std::mem::size_of::<QuadLook>()
             + (self.packed.capacity() + self.translucent_packed.capacity())
                 * std::mem::size_of::<[u32; 6]>()
@@ -849,9 +857,21 @@ impl SectionMesh {
     /// leave out those facing away from the eye (`sides`).
     /// Then lays them out compactly (`packed`) while the renderer reads that.
     pub fn sort_solid(&mut self) {
+        self.sort_solid_for_frame(!self.solid_looks.is_empty());
+    }
+    /// Only the raster passes use the look palette. A ray scene takes its looks
+    /// directly from `solid_looks` and needs no room for them on the arena page.
+    pub(crate) fn sort_solid_for_frame(&mut self, raster_looks: bool) {
         self.solid_greedy.clear();
         if (self.merge || greedy_meshing()) && packed::packing() && packed::greedy_decodable() {
-            self.greedy_merge_solid_inner(narrow::narrowing());
+            // A pack here leaves solid terrain to Horizon. Block layer routing has
+            // already used the sources, and merged faces have no single owner.
+            if narrow::sourcing() {
+                self.solid_sources.clear();
+            }
+            // Keep the same merged faces a pack's vertex and material stages saw before
+            // narrow records could carry their separate shading inputs.
+            self.greedy_merge_solid_inner(narrow::narrowing() && !raster_looks);
         }
         let quads = self.solid.len() / 4;
         // Quads past the last block's have none; the sort needs one a quad.
@@ -872,6 +892,7 @@ impl SectionMesh {
         self.packed_far = false;
         self.narrow = false;
         self.narrow_sourced = false;
+        self.narrow_looks.clear();
         if packed::packing() && quads > 0 && self.solid_tints.len() == quads {
             packed::layout_into_with_greedy(
                 &self.solid,
@@ -904,13 +925,25 @@ impl SectionMesh {
             } else {
                 &[]
             };
-            self.narrow = narrow::narrow(&mut self.packed, quads, sources);
+            self.narrow = if sources.is_empty() && raster_looks {
+                narrow::with_looks(
+                    &mut self.packed,
+                    quads,
+                    &self.solid_looks,
+                    &mut self.narrow_looks,
+                )
+            } else {
+                narrow::narrow(&mut self.packed, quads, sources)
+            };
             self.narrow_sourced = self.narrow && !sources.is_empty();
         }
         self.translucent_packed.clear();
-        // A shader pack draws translucent vertices.
-        if narrow::narrowing() && !narrow::sourcing() {
-            fluid_records::pack(&self.translucent, &mut self.translucent_packed);
+        if narrow::narrowing() {
+            fluid_records::pack_sourced(
+                &self.translucent,
+                &self.translucent_sources,
+                &mut self.translucent_packed,
+            );
         }
     }
 
@@ -949,6 +982,7 @@ impl SectionMesh {
         self.packed_far = false;
         self.narrow = false;
         self.narrow_sourced = false;
+        self.narrow_looks.clear();
         self.translucent_packed.clear();
     }
 
@@ -1752,7 +1786,7 @@ struct InfoKey(
     [u8; 6],
     [u32; 6],
 );
-/// Whether Simple Distant Chunks leaves the state out: grass, ferns, flowers, bushes, saplings,
+/// Whether Simplify Chunks Past leaves the state out: grass, ferns, flowers, bushes, saplings,
 /// mushrooms and nether plants, by vanilla class. Nothing with a block entity, light, fluid or
 /// full collision, and no crop, stem, cane, vine or tall flower.
 fn small_plant(s: &StateFacts, fluid: FluidState, tint_count: u8) -> bool {
@@ -1917,6 +1951,9 @@ pub struct MeshTables {
     lava_flow: u16,
     /// Each mod fluid's sprites, in registration order; none draws it as water.
     mod_fluids: Vec<Option<ModFluidLayers>>,
+    /// Vanilla's water and lava, where a mod restyles them.
+    vanilla_water: Option<ModFluidLayers>,
+    vanilla_lava: Option<ModFluidLayers>,
     animated_layers: Vec<bool>,
     /// The layers of the states mods colour (`register_block_tint_sources`).
     mod_tints: mod_tint::ModTints,
@@ -1928,7 +1965,7 @@ pub struct MeshTables {
     colormaps: Vec<Arc<crate::environment::Colormap>>,
     water_colormap: Option<u16>,
 }
-/// What a mod's fluid draws with ([`crate::fluid_models`]).
+/// What a mod's fluid, or a vanilla fluid a mod restyles, draws with ([`crate::fluid_models`]).
 #[derive(Clone, Copy)]
 struct ModFluidLayers {
     still: u16,
@@ -1936,6 +1973,8 @@ struct ModFluidLayers {
     overlay: Option<u16>,
     /// `0xRRGGBB`, or none for the biome's water colour.
     tint: Option<u32>,
+    /// Whether its quads go with the translucent ones, as water's always do.
+    translucent: bool,
 }
 /// Vanilla's four biome colour functions (`BiomeColors`) with what the packs replace them by:
 /// `biome_colors` (a colormap or a flat colour), else the colormap a block modifier gives
@@ -2095,9 +2134,46 @@ impl MeshTables {
                         crate::fluid_models::FluidTint::Biome => None,
                         crate::fluid_models::FluidTint::Fixed(tint) => Some(tint),
                     },
+                    translucent: true,
                 })
             })
             .collect();
+        // Vanilla's fluid with a mod's changes: each sprite the mod leaves out, or no pack has,
+        // stays vanilla's.
+        let restyled = |ids, still: u16, flow: u16, overlay: Option<u16>| {
+            let over = crate::fluid_models::vanilla_override(ids)?;
+            // (a name can hold a layer that is only the missing texture's)
+            let sprite = |name: Option<String>| {
+                name.filter(|name| !render.missing_sprites.contains(name))
+                    .and_then(|name| layer(&name).ok())
+            };
+            let still = sprite(over.still).unwrap_or(still);
+            let flow = sprite(over.flowing).unwrap_or(flow);
+            let overlay = sprite(over.overlay).or(overlay);
+            let translucent = [Some(still), Some(flow), overlay]
+                .into_iter()
+                .flatten()
+                .any(|layer| render.translucent_layers.get(usize::from(layer)) == Some(&true));
+            Some(ModFluidLayers {
+                still,
+                flow,
+                overlay,
+                tint: over.tint,
+                translucent,
+            })
+        };
+        let vanilla_water = restyled(
+            crate::fluid_models::VANILLA_WATER,
+            layer("minecraft:block/water_still")?,
+            layer("minecraft:block/water_flow")?,
+            Some(layer("minecraft:block/water_overlay")?),
+        );
+        let vanilla_lava = restyled(
+            crate::fluid_models::VANILLA_LAVA,
+            layer("minecraft:block/lava_still")?,
+            layer("minecraft:block/lava_flow")?,
+            None,
+        );
         let max_animated = render.animations.iter().map(|a| a.layer).max().unwrap_or(0);
         let mut animated_layers = vec![false; max_animated as usize + 1];
         for animation in &render.animations {
@@ -2234,19 +2310,21 @@ impl MeshTables {
             lava_still: layer("minecraft:block/lava_still")?,
             lava_flow: layer("minecraft:block/lava_flow")?,
             mod_fluids,
+            vanilla_water,
+            vanilla_lava,
             animated_layers,
             colormaps: Vec::new(),
             water_colormap: None,
             mod_tints: mod_tint::ModTints::default(),
             section_geometry: mod_geometry::registered(),
             face_pickers: mod_sprites::FacePickers::new(
-                assets.registry,
+                &assets.registry,
                 &render.sprite_layers,
                 mod_sprites::registered(),
             ),
         };
         if let Some(registered) = mod_tint::registered() {
-            tables.apply_tint_layers(assets.registry, registered, mod_tint_values)?;
+            tables.apply_tint_layers(&assets.registry, registered, mod_tint_values)?;
         } else if !tables.section_geometry.is_empty() || !tables.face_pickers.is_empty() {
             tables.mod_tints.values =
                 Some(mod_tint_values.ok_or(
@@ -2378,7 +2456,7 @@ impl MeshTables {
             ModLayer::Source(source) => Some(
                 source.color(
                     &self.mod_tints.values().states[state.0 as usize],
-                    self.mod_tints.values().metadata,
+                    self.mod_tints.values().metadata.as_ref(),
                 ) & 0xFF_FFFF,
             ),
         }
@@ -2403,7 +2481,7 @@ impl MeshTables {
             ModLayer::Source(source) => Some(TintSource::Fixed(
                 source.color(
                     &self.mod_tints.values().states[state.0 as usize],
-                    self.mod_tints.values().metadata,
+                    self.mod_tints.values().metadata.as_ref(),
                 ) & 0xFF_FFFF,
             )),
         }
@@ -2540,11 +2618,11 @@ impl MeshTables {
     /// drawn as the only block at `pos`, as `MovingBlockRenderState` gives
     /// it: `light` is the world's stored light (sky << 4 | block) at a
     /// position. For block models drawn outside the chunk mesh.
-    pub fn flat_light(
+    pub fn flat_light<M>(
         &self,
         state: BlockStateId,
         pos: [i32; 3],
-        quad: &horizon_assets::bake::ModelQuad,
+        quad: &horizon_assets::bake::ModelQuad<M>,
         light: impl Fn([i32; 3]) -> u8,
     ) -> u32 {
         let own = self.info.get(state.0 as usize);
@@ -3919,13 +3997,14 @@ impl Mesher<'_> {
                             && blocks[cell + 1] == id;
                         if !submerged_same {
                             let start = [out.solid.len(), out.translucent.len()];
-                            let shade = (
-                                self.nether_shading,
-                                self.shader_pack_lighting,
-                                self.separate_ao,
-                                self.shader_pack,
-                                self.looks,
-                            );
+                            let shade = fluid::Shading {
+                                nether: self.nether_shading,
+                                shader_pack_lighting: self.shader_pack_lighting,
+                                separate_ao: self.separate_ao,
+                                shader_pack: self.shader_pack,
+                                looks: self.looks,
+                                smooth_lighting: self.smooth_lighting,
+                            };
                             fluid::tesselate(
                                 self.tables,
                                 self.part_tables,
@@ -4464,7 +4543,8 @@ impl Mesher<'_> {
         match pick {
             Pick::Keep => {
                 let v = vertices(face_colors, uv_fixed);
-                self.quad(out, force_solid, own, v, tint, look)
+                let tagged = shape.cube.with_tint(tint.unwrap_or(packed::WHITE));
+                self.quad(out, force_solid, own, v, Some(tagged), look)
             }
             Pick::Tile(t) => {
                 let v = vertices(face_colors, uv_fixed);

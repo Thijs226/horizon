@@ -275,6 +275,11 @@ pub struct Native {
     /// declaration grants it, so users and reviewers can see which mods talk beyond the game server.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub udp_socket: bool,
+    /// Whether the mod may read and change the player's saved servers (`saved_servers`, `add_saved_server`,
+    /// `remove_saved_server`); default off. Only this mod's own declaration grants it, so users and reviewers can
+    /// see which mods read the addresses.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub saved_servers: bool,
 }
 
 /// One declared game internal, as listed in the pinned game's `internals.json`.
@@ -746,22 +751,24 @@ impl Manifest {
     pub fn owned_namespaces(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.id.as_str()).chain(self.namespaces.iter().map(String::as_str))
     }
-    /// The refusal of a `side = "server"` mod whose code declares registry content (one of
-    /// `declared`, each its registry kind and id, in a namespace it owns), naming the mod, the
-    /// kind and the id: every client must have that content.
+    /// The refusal of a `side = "server"` or `side = "both_optional"` mod whose code declares
+    /// registry content (one of `declared`, each its registry kind and id, in a namespace it
+    /// owns), naming the mod, the kind and the id: every client must have that content.
     pub fn server_only_declaration<'a>(
         &self,
         mut declared: impl Iterator<Item = (&'a str, &'a str)>,
     ) -> Option<String> {
-        if self.side != Side::Server {
-            return None;
-        }
+        let label = match self.side {
+            Side::Server => "server",
+            Side::BothOptional => "both_optional",
+            _ => return None,
+        };
         let (kind, id) = declared.find(|(_, id)| {
             let ns = id.split_once(':').map_or("", |(ns, _)| ns);
             self.owned_namespaces().any(|owned| owned == ns)
         })?;
         Some(format!(
-            "{}: a side = \"server\" mod declares the {kind} {id}, which every client must have; \
+            "{}: a side = \"{label}\" mod declares the {kind} {id}, which every client must have; \
              declare side = \"both\"",
             self.id
         ))

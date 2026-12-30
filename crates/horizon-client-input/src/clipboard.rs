@@ -35,6 +35,7 @@ pub fn shortcut_letter(logical: &Key, physical: PhysicalKey) -> Option<char> {
     };
     Some(match code {
         KeyCode::KeyA => 'a',
+        KeyCode::KeyB => 'b',
         KeyCode::KeyC => 'c',
         KeyCode::KeyV => 'v',
         KeyCode::KeyX => 'x',
@@ -130,6 +131,8 @@ pub trait Clipboard {
 /// It reads and writes through `&self`, as a mod's `ClientHost` reaches it.
 #[derive(Default)]
 pub struct SystemClipboard {
+    /// A private game instance never connects to the desktop, even on paste.
+    memory_only: bool,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     system: RefCell<Option<arboard::Clipboard>>,
     /// The text Horizon last copied (`horizon-ctl status`).
@@ -137,6 +140,13 @@ pub struct SystemClipboard {
 }
 
 impl SystemClipboard {
+    /// Restrict both game and mod clipboard operations to this instance's copy.
+    pub fn for_session(isolated_desktop: bool) -> Self {
+        Self {
+            memory_only: isolated_desktop,
+            ..Self::default()
+        }
+    }
     /// The text last copied by the game.
     pub fn copied(&self) -> Option<String> {
         self.copied.borrow().clone()
@@ -152,6 +162,9 @@ impl SystemClipboard {
     }
     /// `KeyboardHandler.getClipboard`: empty when there is no text.
     pub fn text(&self) -> String {
+        if self.memory_only {
+            return self.copied().unwrap_or_default();
+        }
         #[cfg(any(target_os = "android", target_os = "ios"))]
         return self.copied().unwrap_or_default();
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -177,6 +190,9 @@ impl SystemClipboard {
             return;
         }
         *self.copied.borrow_mut() = Some(text.to_owned());
+        if self.memory_only {
+            return;
+        }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             let mut system = self.system();
@@ -196,6 +212,21 @@ impl Clipboard for SystemClipboard {
     fn set(&mut self, text: &str) {
         self.set_text(text);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn private_clipboards_never_share_a_copy_with_other_sessions() {
+    let mut first = SystemClipboard::for_session(true);
+    let mut second = SystemClipboard::for_session(true);
+    assert_eq!(first.get(), "");
+    first.set("typed in one game");
+    assert_eq!(second.get(), "");
+    second.set_text("copied by a mod");
+    assert_eq!(first.text(), "typed in one game");
+    assert_eq!(second.get(), "copied by a mod");
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    assert!(first.system.borrow().is_none() && second.system.borrow().is_none());
 }
 
 #[cfg(all(test, any(target_os = "android", target_os = "ios")))]
@@ -407,6 +438,10 @@ mod tests {
         let c = PhysicalKey::Code(KeyCode::KeyC);
         assert_eq!(shortcut_letter(&Key::Character("с".into()), c), Some('c'));
         assert_eq!(shortcut_letter(&Key::Character("C".into()), q), Some('c'));
+        // The narrator shortcut uses B's position on a Russian layout.
+        let b = PhysicalKey::Code(KeyCode::KeyB);
+        assert_eq!(shortcut_letter(&Key::Character("и".into()), b), Some('b'));
+        assert_eq!(shortcut_letter(&Key::Character("x".into()), b), Some('x'));
     }
 
     #[test]

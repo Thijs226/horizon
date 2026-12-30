@@ -101,6 +101,9 @@ impl EntityHolderCache {
 #[derive(Default)]
 pub(super) struct ScoreState {
     pub board: Scoreboard,
+    /// Last received world assignment under a temporary presentation. Keep only the identity:
+    /// removing the original objective or replacing the connection cannot revive it by name.
+    covered_slots: std::collections::BTreeMap<String, u64>,
     /// `/data ... storage`.
     pub storage: horizon_client::command_storage::CommandStorage,
     pub stopwatches: horizon_client::stopwatches::Stopwatches,
@@ -108,6 +111,9 @@ pub(super) struct ScoreState {
     recorded: Recorded,
     entity_holders: EntityHolderCache,
 }
+
+#[path = "client_snapshot.rs"]
+mod client_snapshot;
 
 impl ScoreState {
     pub(in crate::game) fn entity_holder_uuids(&mut self) -> &HashSet<[i32; 4]> {
@@ -241,13 +247,13 @@ impl Game<'_> {
     ) {
         self.score.loaded = true;
         if let Some(b) = board
-            && self.score.board != *b
+            && !self.score.board.same_snapshot(b)
         {
             self.score.board.clone_from(b);
             self.sync_hub_teams();
         }
         if let Some(s) = storage
-            && !self.score.storage.same_contents(s)
+            && !self.score.storage.same_snapshot(s)
         {
             self.score.storage.clone_from(s);
         }
@@ -1121,9 +1127,23 @@ impl Game<'_> {
             (downloads.take_ready(), downloads.take_drawn())
         };
         self.skin_slots.next_frame(drawn);
+        self.lend_map_slots();
         for (location, rgba) in ready {
             self.store_skin(location, rgba);
         }
+        let room = self.skin_slots.room();
+        self.skin_downloads.borrow_mut().set_room(room);
+    }
+    /// Skins use the map slots no map has taken. True when a map just took one that held skins,
+    /// which then have no slot until they are stored again.
+    pub(super) fn lend_map_slots(&mut self) -> bool {
+        use horizon_client::hud::{MAP_SLOTS, SKINS_PER_MAP_SLOT};
+        let unused = MAP_SLOTS - self.maps.slots.taken();
+        let lost = self.skin_slots.lend(unused * SKINS_PER_MAP_SLOT);
+        for location in &lost {
+            self.gui.atlas.sprites.remove(location);
+        }
+        !lost.is_empty()
     }
 
     pub(super) fn flush_skin_slots(&mut self) {

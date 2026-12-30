@@ -31,7 +31,9 @@ use horizon_client::block_entity_anim::EndGateway;
 use horizon_client::fast_hash::FxHashMap;
 use horizon_client::{items::ItemStack, world::BlockEntityExtras};
 use horizon_client_render::block_entities::TickerRegistration;
+use horizon_core::{position::BlockPos, ticks::TickPriority};
 use horizon_mod_runtime::attachments::{Attachments, Holder};
+use horizon_world::{fluid::FluidKind, level::states::BlockId};
 use mod_api::{Transaction, TransactionLifecycle, TransactionSeal};
 use std::collections::HashMap;
 
@@ -136,7 +138,7 @@ pub(super) struct Level {
     /// Composter-local random streams before this depth first evaluated their layers.
     composter_randoms: ComposterRandoms,
     /// Each quart cell before this transaction first wrote it.
-    biomes: HashMap<Pos, u16>,
+    biomes: HashMap<Pos, horizon_client_render::chunk::BiomeCell>,
     /// Each player's inventory before this transaction first wrote it, by UUID.
     players: HashMap<u128, KeptPlayer>,
     /// Synced player health and its unpublished update events before set_health.
@@ -292,7 +294,10 @@ pub(super) enum After {
     /// Reserved raw bytes publish only when their connection incarnation is still live.
     Payload(super::payload_transport::Deferred),
     /// A mod's validated vanilla packet, bound to its physical protocol incarnation.
-    Packet(horizon_client::net::PreparedPacket),
+    Packet(
+        horizon_client::net::PreparedPacket,
+        Option<Box<horizon_protocol::packets::play::Serverbound>>,
+    ),
     Cauldron(super::cauldron_interactions::Effects),
     Composter(super::composter::Effects),
     /// A mod's world pickup or placement of fluid, its block already set: what is left of it
@@ -311,6 +316,9 @@ pub(super) enum After {
     BreakProgress(i32, [i32; 3], i32),
     /// The block's new state, set with its updates (`Level.setBlock`).
     Block(Pos, i32),
+    /// `Level.scheduleTick` in the level that received the request.
+    BlockTick(BlockPos, BlockId, i32),
+    FluidTick(BlockPos, FluidKind, i32),
     /// Save, remesh and resend a changed biome column.
     Biome((i32, i32)),
     /// Deferred interaction effects, replayed in the same root-commit order.
@@ -480,6 +488,11 @@ impl Game<'_> {
     /// Refused when `seal` names no open transaction: only whoever opened one ends it, never a
     /// handler lent its `Transaction` (a hopper's move lends the game's own).
     pub(in crate::game) fn transaction_close(&mut self, seal: &TransactionSeal, commit: bool) {
+        self.try_transaction_close(seal, commit);
+    }
+    /// [`Self::transaction_close`], saying whether the changes stand: a listener can still refuse
+    /// the outermost commit (`validate_menu_changes`).
+    fn try_transaction_close(&mut self, seal: &TransactionSeal, commit: bool) -> bool {
         let (token, close) = mod_api::__private::seal_tokens(seal);
         let Some(at) = self
             .transactions
@@ -487,7 +500,7 @@ impl Game<'_> {
             .position(|level| level.token == token && level.close_token == close)
         else {
             log::warn!("Horizon: refused to close a transaction the seal does not end");
-            return;
+            return false;
         };
         if self.transactions.len() > at + 1 {
             log::warn!("Horizon: aborted a transaction left open inside the one being closed");
@@ -498,6 +511,72 @@ impl Game<'_> {
         // Listener writes must join the outer journal before it becomes irreversible.
         let commit = commit && (at != 0 || self.validate_menu_changes(seal.transaction()));
         self.close_storage_transaction(commit);
+        if commit && at == 0 {
+            self.notice_entity_menu_commit();
+        }
+        commit
+    }
+    /// A paired inventory transfer is the last operation of its own local transaction.
+    /// Its seal must still name the only frame here, including after the charge and menus.
+    pub(in crate::game) fn owns_transfer_root(&self, seal: &TransactionSeal) -> bool {
+        let [root] = self.transactions.as_slice() else {
+            return false;
+        };
+        self.transactions.closing.is_empty()
+            && root.dimension == Some(self.dim)
+            && (root.token, root.close_token) == mod_api::__private::seal_tokens(seal)
+    }
+
+    /// Finish the parked half only once the local half has passed every menu listener.
+    /// On failure the caller's guard still owns the seal and aborts the local journal.
+    pub(in crate::game) fn commit_transfer_root(
+        &mut self,
+        seal: &TransactionSeal,
+        finish: impl FnOnce(&mut Self) -> Result<(), mod_api::BlockTransferError>,
+    ) -> Result<(), mod_api::BlockTransferError> {
+        let mut refusal = mod_api::BlockTransferError::Refused;
+        if !self.validate_menu_changes_then(seal.transaction(), |game| {
+            if !game.owns_transfer_root(seal) {
+                refusal = mod_api::BlockTransferError::Busy;
+                return false;
+            }
+            if let Err(error) = finish(game) {
+                refusal = error;
+                return false;
+            }
+            true
+        }) {
+            return Err(refusal);
+        }
+        self.close_storage_transaction(true);
+        self.notice_entity_menu_commit();
+        Ok(())
+    }
+
+    /// Runs `f` in a transaction that commits on `Some`. None when `f` gave it or the commit was
+    /// refused, with everything `f` changed in the transaction put back.
+    pub(in crate::game) fn commit_or_undo<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Option<T>,
+    ) -> Option<T> {
+        /// Aborts when `f` unwinds.
+        struct Open<'a, 'g> {
+            game: &'a mut Game<'g>,
+            seal: Option<TransactionSeal>,
+        }
+        impl Drop for Open<'_, '_> {
+            fn drop(&mut self) {
+                if let Some(seal) = self.seal.take() {
+                    self.game.transaction_close(&seal, false);
+                }
+            }
+        }
+        let seal = Some(self.transaction_open());
+        let mut open = Open { game: self, seal };
+        let result = f(open.game);
+        let seal = open.seal.take()?;
+        let committed = open.game.try_transaction_close(&seal, result.is_some());
+        result.filter(|_| committed)
     }
     /// Whether `tx` names an open transaction: a write given any other changes nothing, so none
     /// happens outside the journal.
@@ -743,6 +822,8 @@ impl Game<'_> {
                     for after in level.after {
                         match after {
                             bound @ (After::Block(..)
+                            | After::BlockTick(..)
+                            | After::FluidTick(..)
                             | After::Changed(_)
                             | After::CauldronData(_)
                             | After::Capabilities(_)
@@ -1278,13 +1359,17 @@ impl Game<'_> {
         true
     }
     /// Keep the original cell without publishing the tentative write.
-    pub(in crate::game) fn journal_biome(&mut self, pos: [i32; 3], old: u16) {
+    pub(in crate::game) fn journal_biome(&mut self, pos: [i32; 3]) {
         let dim = self.dim;
-        if let Some(level) = entities::open_in(&mut self.transactions, dim) {
+        let (qx, qy, qz) = (pos[0] >> 2, pos[1] >> 2, pos[2] >> 2);
+        let bottom_quart = self.world.bottom_y() >> 2;
+        if let Some(level) = entities::open_in(&mut self.transactions, dim)
+            && let Some(chunk) = self.world.chunks.get(&(qx >> 2, qz >> 2))
+        {
             level
                 .biomes
-                .entry((pos[0] >> 2, pos[1] >> 2, pos[2] >> 2))
-                .or_insert(old);
+                .entry((qx, qy, qz))
+                .or_insert_with(|| chunk.biome_cell(qx & 3, qy - bottom_quart, qz & 3));
         }
     }
     /// Queue a reusable interaction effect for the outermost successful commit.
@@ -1323,7 +1408,13 @@ impl Game<'_> {
     fn run_after(&mut self, after: After) {
         match after {
             After::Payload(payload) => payload.publish(),
-            After::Packet(packet) => packet.publish(),
+            After::Packet(packet, moved) => {
+                if packet.publish()
+                    && let Some(moved) = moved
+                {
+                    self.note_sent_movement(&moved);
+                }
+            }
             After::Cauldron(effects) => self.commit_cauldron_effects(effects),
             After::Composter(effects) => self.commit_composter_effects(effects),
             After::FluidWrite(written) => self.commit_fluid_write(*written),
@@ -1337,6 +1428,19 @@ impl Game<'_> {
             }
             After::BreakProgress(breaker, pos, progress) => {
                 self.server_destroy_block_progress(breaker, pos, progress);
+            }
+            After::BlockTick(at, block, delay) => {
+                self.block_ticks.schedule_block(
+                    self.world.game_time,
+                    at,
+                    block,
+                    delay,
+                    TickPriority::Normal,
+                );
+            }
+            After::FluidTick(at, fluid, delay) => {
+                self.block_ticks
+                    .schedule_fluid(self.world.game_time, at, fluid, delay);
             }
             After::Biome(key) => {
                 self.commit_biome_columns(&std::collections::HashSet::from([key]), &[key]);
@@ -1700,13 +1804,13 @@ impl Game<'_> {
             }
         }
         let bottom_quart = self.world.bottom_y() >> 2;
-        for ((qx, qy, qz), biome) in level.biomes {
+        for ((qx, qy, qz), cell) in level.biomes {
             self.world.chunks.mutate_chunk((qx >> 2, qz >> 2), |chunk| {
-                std::sync::Arc::make_mut(chunk).set_biome_cell(
+                std::sync::Arc::make_mut(chunk).restore_biome_cell(
                     qx & 3,
                     qy - bottom_quart,
                     qz & 3,
-                    biome,
+                    &cell,
                 );
             });
         }

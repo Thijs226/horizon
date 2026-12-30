@@ -98,6 +98,9 @@ fn queried_context_and_ability_reach_native_adapter() {
             modify_default_components: |_, _, _| {},
             loot_function: |_, _, _, _, _| {},
             loot_condition: |kind, _, ctx, holds, _| {
+                if kind == "test:without_entity" {
+                    *holds = ctx.entity.is_none();
+                }
                 if kind == "test:query" {
                     OBSERVED_CONTEXT.with(|v| {
                         *v.borrow_mut() =
@@ -119,6 +122,36 @@ fn queried_context_and_ability_reach_native_adapter() {
         })
         .is_ok()
     );
+    // A death or advancement table has THIS_ENTITY for vanilla predicates.
+    // Existing items-engine condition hooks still see the documented absence.
+    let rewards = data(vec![(
+        "test:reward",
+        json!({"pools":[{"rolls":1,"condition":{"type":"test:without_entity"},
+            "entries":[{"type":"minecraft:item","name":"minecraft:emerald"}]}]}),
+    )]);
+    let player = horizon_world::loot::LootEntity::new("minecraft:player");
+    let mut random = LegacyRandom::new(7);
+    for drops in [
+        rewards.loot_table_with_target(
+            "test:reward",
+            false,
+            None,
+            &player,
+            &|_, _| true,
+            &mut random,
+        ),
+        rewards.entity_drops_with_target(
+            "test:reward",
+            false,
+            None,
+            &player,
+            &|_, _| true,
+            &mut random,
+            false,
+        ),
+    ] {
+        assert_eq!(drops, [ItemStack::new("minecraft:emerald", 1)]);
+    }
     let stack = || {
         super::loot_of(&ItemStack {
             stack_id: horizon_core::provenance::StackId::NONE,
@@ -356,6 +389,7 @@ fn queried_ability_tags_use_prepared_item_sets() {
         entity_levels: None,
         block_levels: None,
         target: None,
+        target_nbt: None,
         interact_target: None,
         interact_actor: None,
         location: None,
@@ -587,6 +621,41 @@ fn an_id_without_a_namespace_is_minecrafts() {
     assert!(!data.matches_block_state(&glass, "minecraft:dirt", &props));
 }
 
+/// `ItemStack.getComponents` of an empty stack is empty, so the color doesn't come back with
+/// the count.
+#[test]
+fn a_potion_set_on_an_emptied_stack_drops_the_old_contents() {
+    let data = data(vec![]);
+    let roll = |modifier: Value| {
+        let table = json!({"pools":[{"rolls":1,"entries":[
+            {"type":"minecraft:item","name":"minecraft:potion","modifier":modifier}]}]});
+        let mut random = LegacyRandom::new(7);
+        let mut drops = data.inline_loot_table_with_tool(&table, None, &mut random);
+        assert_eq!(drops.len(), 1);
+        drops.remove(0)
+    };
+    let count = |count: i32| json!({"type":"minecraft:set_count","count":count});
+    let color = json!({"type":"minecraft:set_components",
+        "components":{"minecraft:potion_contents":{"custom_color":255}}});
+    for potion in [
+        json!({"type":"minecraft:set_potion","id":"minecraft:swiftness"}),
+        json!({"type":"minecraft:set_random_potion","options":["minecraft:swiftness"]}),
+    ] {
+        let colored = roll(json!([color, potion]));
+        let emptied = roll(json!([color, count(0), potion, count(1)]));
+        assert_eq!(colored.potion(), Some("minecraft:swiftness"));
+        let color = &colored.data().unwrap().potion_extra;
+        assert_eq!(color.len(), 1);
+        assert_eq!(color[0].0, "custom_color");
+        assert_eq!(
+            horizon_world::item_predicate::int_of(&color[0].1),
+            Some(255)
+        );
+        assert_eq!(emptied.potion(), Some("minecraft:swiftness"));
+        assert_eq!(emptied.data().unwrap().potion_extra, []);
+    }
+}
+
 /// `LootPool.addRandomItems`: base `rolls` draws before `bonus_rolls`
 /// (`rolls.getInt(context) + Mth.floor(bonusRolls.getFloat(context) * context.getLuck())`).
 #[test]
@@ -614,6 +683,7 @@ fn pool_draws_base_rolls_before_bonus_rolls() {
         entity_levels: None,
         block_levels: None,
         target: None,
+        target_nbt: None,
         interact_target: None,
         interact_actor: None,
         location: None,
@@ -684,6 +754,7 @@ fn luck_context<'a>(
         entity_levels: None,
         block_levels: None,
         target: None,
+        target_nbt: None,
         interact_target: None,
         interact_actor: None,
         location: None,
@@ -1004,4 +1075,85 @@ fn aborted_add_table_keeps_pre_abort_stacks_and_skips_later_modifiers() {
     assert_eq!(ids, ["minecraft:obsidian", "minecraft:stone"]);
     assert_eq!(rng.next_long(), LegacyRandom::new(3).next_long());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// LootPool.addRandomItems floors the bonus even for negative luck. The
+/// nested pool's two entries change places at luck 1, without a weight draw.
+#[test]
+fn named_roll_luck_reaches_nested_bonus_rolls_and_quality() {
+    let items = data(vec![
+        (
+            "test:outer",
+            json!({"pools":[{"rolls":1,"entries":[
+                {"type":"minecraft:loot_table","value":"test:inner"}
+            ]}]}),
+        ),
+        (
+            "test:inner",
+            json!({"pools":[{"rolls":2,"bonus_rolls":0.75,"entries":[
+                {"type":"minecraft:item","name":"minecraft:flint","weight":1,"quality":-1},
+                {"type":"minecraft:item","name":"minecraft:diamond","weight":0,"quality":1}
+            ]}]}),
+        ),
+    ]);
+    for (luck, name, count) in [
+        (-0.5, "minecraft:flint", 1),
+        (0.0, "minecraft:flint", 2),
+        (2.5, "minecraft:diamond", 3),
+    ] {
+        let mut random = LegacyRandom::new(7);
+        let drops = items
+            .roll_loot_table_with(
+                "test:outer",
+                LootTableRoll {
+                    luck,
+                    ..Default::default()
+                },
+                &mut random,
+            )
+            .unwrap();
+        assert_eq!(drops, vec![ItemStack::new(name, 1); count]);
+        assert_eq!(random.next_long(), LegacyRandom::new(7).next_long());
+    }
+}
+
+/// ExplosionCondition and ApplyExplosionDecay on Java Random(7). The first
+/// float exceeds 1/2, then only draws 4, 5 and 6 survive. A present radius
+/// of zero or one still consumes all nine draws, while absence consumes none.
+#[test]
+fn named_roll_distinguishes_absent_and_present_explosion_radius() {
+    let items = data(vec![(
+        "test:blast",
+        json!({"pools":[
+            {"rolls":1,"condition":{"type":"minecraft:survives_explosion"},
+             "entries":[{"type":"minecraft:item","name":"minecraft:flint"}]},
+            {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stick",
+             "modifier":[{"type":"minecraft:set_count","count":8},{"type":"minecraft:explosion_decay"}]}]}
+        ]}),
+    )]);
+    for (explosion_radius, survives, sticks, next) in [
+        (None, true, 8, 12_259_095),
+        (Some(0.0), true, 8, 9_548_746),
+        (Some(1.0), true, 8, 9_548_746),
+        (Some(2.0), false, 3, 9_548_746),
+    ] {
+        let mut random = LegacyRandom::new(7);
+        let drops = items
+            .roll_loot_table_with(
+                "test:blast",
+                LootTableRoll {
+                    explosion_radius,
+                    ..Default::default()
+                },
+                &mut random,
+            )
+            .unwrap();
+        let mut expected = Vec::new();
+        if survives {
+            expected.push(ItemStack::new("minecraft:flint", 1));
+        }
+        expected.push(ItemStack::new("minecraft:stick", sticks));
+        assert_eq!(drops, expected);
+        assert_eq!(random.next_int_bound(1 << 24).unwrap(), next);
+    }
 }

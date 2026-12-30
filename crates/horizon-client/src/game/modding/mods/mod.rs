@@ -472,6 +472,7 @@ fn collect_fluid_models(
                 still: model.still,
                 flowing: model.flowing,
                 overlay: model.overlay,
+                tint: model.tint,
             })
             .collect(),
     )
@@ -996,23 +997,33 @@ pub(super) fn content_overlay(
         .chain(types.iter().map(|t| ("block entity type", t.id.as_str())))
         .chain(fluids.iter().map(|f| ("fluid", f.id.as_str())));
     for m in packages.iter().map(|s| s.manifest) {
-        if m.side != horizon_mod_package::manifest::Side::Both
-            && mod_api::__private::subscribes_to(&m.id, mod_api::HookId::PowderSnowWalkable)
-        {
-            return Err(format!(
-                "{}: powder_snow_walkable changes predicted movement and requires side = \"both\"",
-                m.id
-            )
-            .into());
+        if m.side != horizon_mod_package::manifest::Side::Both {
+            for (hook, name) in [
+                (mod_api::HookId::PowderSnowWalkable, "powder_snow_walkable"),
+                (mod_api::HookId::EntityGravity, "entity_gravity"),
+            ] {
+                if mod_api::__private::subscribes_to(&m.id, hook) {
+                    return Err(format!(
+                        "{}: {name} changes predicted movement and requires side = \"both\"",
+                        m.id
+                    )
+                    .into());
+                }
+            }
         }
         if let Some(e) = m.server_only_declaration(declared_ids.clone()) {
             return Err(e.into());
         }
-        if m.side == horizon_mod_package::manifest::Side::Server
+        let side_label = match m.side {
+            horizon_mod_package::manifest::Side::Server => Some("server"),
+            horizon_mod_package::manifest::Side::BothOptional => Some("both_optional"),
+            _ => None,
+        };
+        if let Some(label) = side_label
             && vanilla_shapes.iter().any(|(id, _)| *id == m.id)
         {
             return Err(format!(
-                "{}: a side = \"server\" mod declares vanilla block shapes, which every client                  must have; declare side = \"both\"",
+                "{}: a side = \"{label}\" mod declares vanilla block shapes, which every client                  must have; declare side = \"both\"",
                 m.id
             )
             .into());
@@ -1022,6 +1033,15 @@ pub(super) fn content_overlay(
         {
             return Err(format!(
                 "{}: a side = \"server\" mod {requirement}; declare side = \"both\"",
+                m.id
+            )
+            .into());
+        }
+        if m.side == horizon_mod_package::manifest::Side::BothOptional
+            && let Some(requirement) = mod_api::__private::required_payload(&m.id)
+        {
+            return Err(format!(
+                "{}: a side = \"both_optional\" mod {requirement}; make the payload optional",
                 m.id
             )
             .into());
@@ -1191,6 +1211,28 @@ mod particle_registry_reload_tests {
     }
 }
 
+/// What the mods' `without_mod` fields name, as declared: the resources' load keeps the ones
+/// whose vanilla id exists (`level_mods::Replacements::resolve`). A block's own item follows
+/// its block.
+fn declared_replacements(
+    mods: &[horizon_client::mod_content::ContentMod],
+) -> horizon_client::save::level_mods::Replacements {
+    let mut declared = horizon_client::save::level_mods::Replacements::default();
+    for content in mods.iter().map(|m| &m.content) {
+        declared.blocks.extend(content.blocks_without_mod.clone());
+        declared.items.extend(content.items_without_mod.clone());
+        declared.items.extend(
+            (content.blocks.iter())
+                .filter(|block| block.item)
+                .filter_map(|block| {
+                    let to = content.blocks_without_mod.get(&block.id)?;
+                    Some((block.id.clone(), to.clone()))
+                }),
+        );
+    }
+    declared
+}
+
 /// The content root with everything the mods declare registered against the
 /// process: block entities, mob effects, entity and menu types, fluid looks,
 /// and the protocol's local mod list, each set once.
@@ -1231,6 +1273,7 @@ fn register_content(
     // What every level.dat saved from here on records, and what a world is checked against
     // before it opens (`level_mods`).
     horizon_client::save::level_mods::set_content_mods(Some(overlay.content_mods));
+    horizon_client::save::level_mods::set_replacements(Some(declared_replacements(&overlay.mods)));
     if overlay.root.prepared() != root {
         log::info!(
             "Horizon: content from {} mod(s) in {}",
@@ -1313,7 +1356,8 @@ pub(in crate::game) fn register_iterated_registries(
     let path = Builtin::require(root)?;
     let builtin = Builtin::load(&path)?;
     if let Some(ids) = builtin.get("minecraft:entity_type") {
-        let general_ids = mod_api::__private::general_entity_type_declarations()
+        let general = mod_api::__private::general_entity_type_declarations();
+        let general_ids = general
             .iter()
             .map(|decl| decl.id.as_str())
             .filter(|id| !ids.names.iter().any(|existing| existing == id));
@@ -1516,7 +1560,7 @@ fn known_attribute_ids(
         .iter()
         .filter_map(|entry| entry["id"].as_str().map(str::to_owned))
         .collect();
-    for declared in mod_api::__private::attribute_declarations() {
+    for declared in mod_api::__private::attribute_declarations().iter() {
         ids.insert(declared.id.clone());
     }
     Ok(ids)
@@ -1825,6 +1869,25 @@ fn live_switch_of(
     }
 }
 
+/// The built-in version of a mod replaces its package row. Keep warnings for
+/// that id, including dependency notices already added before a page refresh.
+pub(super) fn list_package_info(
+    info: &mut BTreeMap<String, mod_list::ModInfo>,
+    manifest: &horizon_mod_package::Manifest,
+    icon: Option<&horizon_mod_package::icon::Icon>,
+) {
+    let id = &manifest.id;
+    let mut row = mod_list::ModInfo::of(manifest, icon);
+    row.warnings = match info.get_mut(id) {
+        Some(previous) => std::mem::take(&mut previous.warnings),
+        None => mod_api::__private::registration_warnings(id)
+            .into_iter()
+            .map(|w| (w.key().to_owned(), w.args().to_vec()))
+            .collect(),
+    };
+    info.insert(id.clone(), row);
+}
+
 /// Lists the native mods installed in `dir` but not compiled into this executable, each with a
 /// row saying so.
 pub(super) fn not_built(
@@ -2001,27 +2064,17 @@ impl Game<'_> {
                     &mut content_ids,
                     &mut live_ids,
                 );
-                info.insert(
-                    m.id.clone(),
-                    mod_list::ModInfo::of(m, package.icon.as_ref()),
-                );
+                list_package_info(&mut info, m, package.icon.as_ref());
                 Installed {
                     id: m.id.clone(),
                     title: format!("{} {}", m.name, m.version),
                     description: m.description.clone(),
-                    problem: refused
-                        .map(|why| lang::tr("horizon.mods.screen.not_loaded", &[&why])),
+                    problem: refused.map(|why| lang::tr("horizon.mods.screen.not_loaded", &[&why])),
                     dev: self.mods.dev.contains(path),
                     native: None,
                 }
             })
             .collect();
-        for (id, info) in &mut info {
-            info.warnings = mod_api::__private::registration_warnings(id)
-                .into_iter()
-                .map(|w| (w.key().to_owned(), w.args().to_vec()))
-                .collect();
-        }
         self.settings.mods.info = info;
         (self.mods.content_ids, self.mods.live_ids) = (content_ids, live_ids);
         if self.mods.applied.is_none() {
@@ -2167,7 +2220,9 @@ impl Game<'_> {
         self.prepared_world_texts
             .borrow_mut()
             .retire_disabled(&disabled);
+        self.audio.stop_disabled_mod_streams(&disabled);
         self.close_udp_sockets_of_disabled(&disabled);
+        self.native_lifecycle.websocket.retire_disabled(&disabled);
         self.mods.apply_code_switches(&disabled);
     }
 }
@@ -2266,7 +2321,7 @@ pub(in crate::game) fn collect_poi_extensions(
     let Some(metadata) = mod_api::__private::block_definitions() else {
         return (Vec::new(), Vec::new());
     };
-    let mut extensions = mod_api::PoiTypeExtensionRegistry::new(metadata);
+    let mut extensions = mod_api::PoiTypeExtensionRegistry::new(metadata.as_ref());
     Game::native_extend_poi_types(&RegistrationContext::new(), &mut extensions);
     let mut additions = Vec::new();
     let mut refusals = Vec::new();
@@ -2282,7 +2337,7 @@ pub(in crate::game) fn collect_poi_extensions(
             }
         };
         // The predicate was built on this metadata, so its block is known.
-        let Ok(name) = mod_api::BlockMetadata::name(metadata, block) else {
+        let Ok(name) = mod_api::BlockMetadata::name(metadata.as_ref(), block) else {
             continue;
         };
         for index in 0..registry.len() {
@@ -3021,7 +3076,7 @@ mod tests {
         let modifications = mod_api::__private::entity_attribute_modifications();
         assert_eq!(modifications.len(), 1);
         let added = Arc::new(
-            super::super::resource_load::with_mod_attribute_additions(&catalog, modifications)
+            super::super::resource_load::with_mod_attribute_additions(&catalog, &modifications)
                 .unwrap(),
         );
         let mut types: std::collections::HashMap<_, _> = living_mod_types()
@@ -3031,7 +3086,7 @@ mod tests {
         super::super::resource_load::take_modified_attribute_rows(
             &mut types,
             &added,
-            modifications,
+            &modifications,
         );
 
         let zombie = Mob::new(
@@ -3333,8 +3388,9 @@ mod tests {
         );
     }
 
-    /// A `side = "server"` content package goes through the real loader: a registry
-    /// declaration fails the load by name even when it would not parse, and assets load.
+    /// A `side = "server"` or `side = "both_optional"` content package goes through the real
+    /// loader: a registry declaration fails the load by name even when it would not parse, and
+    /// assets load.
     #[test]
     #[ignore = "daily"]
     fn a_server_package_is_refused_at_load_for_registry_files_and_loads_with_assets() {
@@ -3347,49 +3403,55 @@ mod tests {
             return;
         }
         let f = Fixture::new("server-package");
-        let package = f.0.join("srv");
-        let write = |file: &str, text: &str| {
-            let path = package.join(file);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, text).unwrap();
-        };
-        write(
-            "horizon-mod.toml",
-            "id='srv'\nname='srv'\nversion='1'\napi='0.2'\nside='server'\ncapabilities=['registries']\n",
-        );
-        write("data/srv/horizon/item/gem.json", "{ not json");
         // Applying a content package reads the prepared items and facts.
         let base = PathBuf::from(
             std::env::var_os("HORIZON_TEST_RESOURCES")
                 .expect("set HORIZON_TEST_RESOURCES to prepared resources"),
         );
-        let mut sources = ModsState {
-            dev: vec![package.clone()],
-            ..Default::default()
-        };
         let enabled = Default::default();
-        sources.select(&f.0, &enabled);
-        let error = content_overlay(&base, &sources, &f.0.join("jars"))
-            .err()
-            .unwrap()
-            .to_string();
-        assert_eq!(
-            error,
-            "srv: a side = \"server\" mod carries data/srv/horizon/item/gem.json, which every \
-             client must have; declare side = \"both\""
-        );
-        std::fs::remove_dir_all(package.join("data")).unwrap();
-        write("assets/srv/lang/en_us.json", "{}");
-        sources.select(&f.0, &enabled);
-        let overlay = content_overlay(&base, &sources, &f.0.join("jars")).unwrap();
-        assert_eq!(
-            overlay
-                .mods
-                .iter()
-                .map(|m| m.id.as_str())
-                .collect::<Vec<_>>(),
-            ["srv"]
-        );
+        for (id, side) in [("srv", "server"), ("opt", "both_optional")] {
+            let package = f.0.join(id);
+            let write = |file: &str, text: &str| {
+                let path = package.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            };
+            write(
+                "horizon-mod.toml",
+                &format!(
+                    "id='{id}'\nname='{id}'\nversion='1'\napi='0.2'\nside='{side}'\ncapabilities=['registries']\n"
+                ),
+            );
+            write(&format!("data/{id}/horizon/item/gem.json"), "{ not json");
+            let mut sources = ModsState {
+                dev: vec![package.clone()],
+                ..Default::default()
+            };
+            sources.select(&f.0, &enabled);
+            let error = content_overlay(&base, &sources, &f.0.join("jars"))
+                .err()
+                .unwrap()
+                .to_string();
+            assert_eq!(
+                error,
+                format!(
+                    "{id}: a side = \"{side}\" mod carries data/{id}/horizon/item/gem.json, \
+                     which every client must have; declare side = \"both\""
+                )
+            );
+            std::fs::remove_dir_all(package.join("data")).unwrap();
+            write(&format!("assets/{id}/lang/en_us.json"), "{}");
+            sources.select(&f.0, &enabled);
+            let overlay = content_overlay(&base, &sources, &f.0.join("jars")).unwrap();
+            assert_eq!(
+                overlay
+                    .mods
+                    .iter()
+                    .map(|m| m.id.as_str())
+                    .collect::<Vec<_>>(),
+                [id]
+            );
+        }
     }
 
     /// A content mod whose block names an unknown sound block or template is refused with
@@ -3748,6 +3810,50 @@ mod tests {
     }
 
     #[test]
+    fn a_rejected_setting_is_visible_on_its_native_mods_page() {
+        use mod_api::{Hooks, Registrar, SettingSpec};
+
+        struct Settings;
+        #[mod_api::__subscriptions]
+        impl Hooks for Settings {
+            fn register(&self, r: &mut dyn Registrar, cx: &RegistrationContext) {
+                let _ = r.register_setting(SettingSpec::range(
+                    "speed",
+                    "sample.speed",
+                    0.0,
+                    1.0,
+                    0.0,
+                    0.5,
+                ));
+                r.register_setting(SettingSpec::toggle("on", "sample.on", true))
+                    .unwrap();
+                cx.warn("sample.optional", &["other"]);
+            }
+        }
+        let entries = [ModEntry::new("machine_sample", Box::new(Settings))];
+        mod_platform::__private::part_tests::install_parts_fixture(&entries).unwrap();
+        let f = Fixture::new("setting-warning");
+        hmod(&f.0, "machine_sample");
+        let runtime = f.runtime();
+        let mut mods = mod_list::ModList::default();
+        crate::game::startup_menu::list_menu_mods(&mut mods, &f.0, &runtime);
+
+        assert!(mods.is_on(0));
+        assert!(mod_api::__private::setting("machine_sample", "speed").is_none());
+        assert!(mod_api::__private::setting("machine_sample", "on").is_some());
+        assert_eq!(
+            mods.info["machine_sample"].warnings,
+            [
+                (
+                    "horizon.mods.warning.setting.step".into(),
+                    vec!["speed".into()]
+                ),
+                ("sample.optional".into(), vec!["other".into()]),
+            ]
+        );
+    }
+
+    #[test]
     fn a_potion_with_an_unknown_effect_is_refused() {
         use horizon_client::mod_content::ContentMod;
         let f = Fixture::new("unknown-potion-effect");
@@ -3982,9 +4088,53 @@ mod server_side_tests {
                 .play_to_client(PayloadId("quiet:hint".into()), None);
         }
     }
+    struct Accept;
+    impl IPayloadHandler for Accept {
+        fn handle(
+            &self,
+            _: PayloadBytes,
+            _: &mut dyn IPayloadContext,
+        ) -> Result<(), PayloadHandleError> {
+            Ok(())
+        }
+    }
+    struct Asks;
+    #[mod_api::__subscriptions]
+    impl Hooks for Asks {
+        fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+            let mut payloads = r.payload_handlers();
+            let mut required = payloads.registrar("1");
+            required.play_to_server(PayloadId("asks:up".into()), std::sync::Arc::new(Accept));
+            required
+                .optional()
+                .play_to_server(PayloadId("asks:hint".into()), std::sync::Arc::new(Accept));
+        }
+    }
+
+    #[test]
+    fn a_both_optional_mod_stays_out_of_the_join_list_in_every_direction() {
+        use horizon_protocol::mod_list::{self, compare, encode};
+        let optional = [super::announced_entry("jade", "0.1.4", Side::BothOptional)];
+        assert_eq!(optional[0].side, mod_list::Side::Client);
+        assert!(mod_list::decode(&encode(&optional)).unwrap().is_empty());
+        assert!(compare(&optional, &[]).is_empty());
+        assert!(compare(&[], &optional).is_empty());
+        assert!(
+            compare(
+                &optional,
+                &[super::announced_entry("jade", "0.2.0", Side::BothOptional)]
+            )
+            .is_empty()
+        );
+        let both = super::announced_entry("shared", "1", Side::Both);
+        assert_eq!(both.side, mod_list::Side::Both);
+        assert_eq!(mod_list::decode(&encode(&[both])).unwrap().len(), 1);
+    }
 
     /// What a joining client must have is named for its own mod only: a client hook, a part
     /// listening to one, the first required clientbound payload. An optional payload is not.
+    /// A mod that runs on both sides with no other half is also refused for any required
+    /// payload direction.
     #[test]
     fn what_a_client_must_have_is_named_for_its_mod_only() {
         let mods: Mods = vec![
@@ -3992,6 +4142,7 @@ mod server_side_tests {
             ModEntry::new("hides_logs", Box::new(HidesLogs)),
             ModEntry::new("pings", Box::new(Pings)),
             ModEntry::new("quiet", Box::new(Quiet)),
+            ModEntry::new("asks", Box::new(Asks)),
         ]
         .into();
         mod_platform::__private::part_tests::install_parts_fixture(&mods).unwrap();
@@ -4012,6 +4163,15 @@ mod server_side_tests {
                 "sends the required payload pings:ping to clients"
             );
             assert_eq!(mod_api::__private::client_requirement("quiet"), None);
+            assert_eq!(
+                mod_api::__private::required_payload("pings").unwrap(),
+                "sends the required payload pings:ping to clients"
+            );
+            assert_eq!(
+                mod_api::__private::required_payload("asks").unwrap(),
+                "sends the required payload asks:up to servers"
+            );
+            assert_eq!(mod_api::__private::required_payload("quiet"), None);
         });
     }
 }

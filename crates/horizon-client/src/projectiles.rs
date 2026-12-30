@@ -282,6 +282,17 @@ impl ProjectileKind {
     pub fn is_item_fireball(&self) -> bool {
         matches!(self, Self::SmallFireball | Self::LargeFireball { .. })
     }
+    /// Whether the game draws the kind as `ThrownItemRenderer`'s item billboard,
+    /// with its quad (`thrown_item_quad` of the game's projectile drawing) raised
+    /// 0.125 blocks: a snowball, an egg, an ender pearl and an ice ball. Llama spit
+    /// shares this quad but `LlamaSpitRenderer` is a model, with its own offset, and
+    /// a fireball's item is drawn as the item model that carries the lift itself.
+    pub fn is_item_billboard(&self) -> bool {
+        matches!(
+            self,
+            Self::Snowball | Self::Egg | Self::EnderPearl | Self::IceBall
+        )
+    }
     /// `EntityType.Builder.eyeHeight`: 0.13 for arrows and tridents, 0 for
     /// wind charges, else the default 0.85 of the box height.
     pub fn eye_height(&self) -> f64 {
@@ -1405,6 +1416,22 @@ impl Projectile {
         let at = [self.position.x, self.position.y, self.position.z];
         Some(water_bubble_at(at, movement))
     }
+    /// `Projectile.getMovementToShoot`: also used by a firework rocket,
+    /// whose spread follows the motion and lifetime on its own stream.
+    pub fn movement_to_shoot(
+        random: &mut horizon_core::random::EntityRandom,
+        dir: [f64; 3],
+        speed: f32,
+        uncertainty: f32,
+    ) -> Vec3 {
+        let dir = Vec3::new(dir[0], dir[1], dir[2]).normalize();
+        let spread = 0.017_227_5 * f64::from(uncertainty);
+        Vec3::new(
+            (dir.x + random.triangle(0.0, spread)) * f64::from(speed),
+            (dir.y + random.triangle(0.0, spread)) * f64::from(speed),
+            (dir.z + random.triangle(0.0, spread)) * f64::from(speed),
+        )
+    }
     /// Projectile.shoot: normalized direction plus triangular noise, times speed.
     pub fn shoot(
         &mut self,
@@ -1413,14 +1440,7 @@ impl Projectile {
         speed: f32,
         uncertainty: f32,
     ) {
-        let dir = Vec3::new(dir[0], dir[1], dir[2]).normalize();
-        let spread = 0.017_227_5 * f64::from(uncertainty);
-        let v = [
-            (dir.x + random.triangle(0.0, spread)) * f64::from(speed),
-            (dir.y + random.triangle(0.0, spread)) * f64::from(speed),
-            (dir.z + random.triangle(0.0, spread)) * f64::from(speed),
-        ];
-        self.velocity = Vec3::new(v[0], v[1], v[2]);
+        self.velocity = Self::movement_to_shoot(random, dir, speed, uncertainty);
         self.needs_sync = true;
         self.update_rotation();
     }

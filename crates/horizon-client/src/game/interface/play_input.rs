@@ -18,7 +18,7 @@ fn release_export_modifiers(
     });
 }
 
-fn mouse_hold_index(button: MouseButton) -> Option<usize> {
+pub(super) fn mouse_hold_index(button: MouseButton) -> Option<usize> {
     match button {
         MouseButton::Left => Some(0),
         MouseButton::Right => Some(1),
@@ -330,12 +330,19 @@ impl Game<'_> {
                 self.shader_pack_key_press(name);
             }
         }
+        // This path translates virtual keys as well. Keep ownership so that
+        // a stop, timeout or cancelled task releases every virtual mapping.
+        let source = if self.options.agent_session.is_some() {
+            Source::Agent
+        } else {
+            Source::Keyboard
+        };
         for mapped in self.settings.keys.translate_all(key) {
             match mapped {
                 Ok(k) => {
                     // One physical press can feed several mappings. An open
                     // container handles it once, like Screen.keyPressed.
-                    if self.dispatch_mapped_key(k, pressed, repeat, key, Source::Keyboard)? {
+                    if self.dispatch_mapped_key(k, pressed, repeat, key, source)? {
                         break;
                     }
                 }
@@ -355,7 +362,7 @@ impl Game<'_> {
                     ) {
                         if self.shared_default_acts(button, horizon_client::keybinds::key_name(key))
                         {
-                            self.apply_mouse_mapping(button, pressed, Source::Keyboard)?;
+                            self.apply_mouse_mapping(button, pressed, source)?;
                         }
                     } else if container_key_clones(button, action) {
                         self.inventory_pick_key();
@@ -603,6 +610,21 @@ impl Game<'_> {
         if pressed && matches!(source, Source::Keyboard | Source::Agent) {
             self.pressed_in_play(Played::KeyboardMouse);
         }
+        // A single pull can arrive as both a trigger and a mouse button.
+        // Overlapping holds share the first press as well as the last release.
+        if pressed
+            && self.settings.controller.mixed_input
+            && matches!(source, Source::Keyboard | Source::Pad)
+            && match button {
+                // In toggle mode the first press may have just turned the action off.
+                MouseButton::Left => self.left || self.settings.toggle_attack,
+                MouseButton::Right => self.right || self.settings.toggle_use,
+                _ => false,
+            }
+            && self.mouse_mapping_held_elsewhere(button, source)
+        {
+            return Ok(());
+        }
         self.apply_mouse_mapping(button, pressed, source)
     }
     /// `mouse_mapping`, for a key bound to it too: that one repeats while held.
@@ -711,6 +733,7 @@ impl Game<'_> {
     /// A mouse button while playing (window or control socket).
     pub(super) fn play_mouse(&mut self, button: MouseButton, pressed: bool) -> Result<()> {
         if pressed {
+            self.extras_click(button);
             self.pvp_click(button);
         }
         if self.sleeping.is_some() {

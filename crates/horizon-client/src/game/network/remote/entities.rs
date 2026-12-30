@@ -45,14 +45,8 @@ impl Game<'_> {
             self.detach_replaced_rider(id);
         }
         // ClientLevel.addEntity removes the entity under this id first
-        // (removeEntity, DISCARDED): a camera on the entity it replaces
-        // returns to the local player, with its spectator chain cleared.
-        if self.remote.as_ref().is_some_and(|r| r.camera == Some(id)) {
-            if let Some(r) = self.remote.as_mut() {
-                r.camera = None;
-            }
-            self.check_entity_post_effect(true);
-        }
+        // (removeEntity, DISCARDED): a camera on it does not move to the new one.
+        self.keep_leaving_camera(id);
         let [yaw, pitch, head] = rotation;
         let at = Vec3::new(position[0], position[1], position[2]);
         let mob_type = if kind == "minecraft:player" {
@@ -105,6 +99,7 @@ impl Game<'_> {
                 r.entity_uuids.remove(&old.uuid);
             }
             r.entity_uuids.insert(uuid, id);
+            r.entities_left = false;
             r.entities.insert(
                 id,
                 Tracked {
@@ -145,6 +140,7 @@ impl Game<'_> {
                     velocity: Vec3::ZERO,
                     rotation: [yaw, pitch],
                     previous_rotation: [yaw, pitch],
+                    on_ground: false,
                     age: 0,
                     dimensions_override: None,
                     render_bounds_override: None,
@@ -276,7 +272,7 @@ impl Game<'_> {
                 let entity = PosRot {
                     position: [a.position.x, a.position.y, a.position.z],
                     yaw: a.yaw,
-                    pitch: 0.0,
+                    pitch: a.pitch,
                 };
                 let pace = interpolation_pace(r.session.server_version());
                 let handler = r.stepped.entry(id).or_insert_with(|| {
@@ -285,6 +281,7 @@ impl Game<'_> {
                     SteppedInterpolation::paced(interval as i32, pace)
                 });
                 if let Some(at) = stepped_move(handler, packet, entity, position, path, rotation) {
+                    a.pitch = interpolated_pitch(a.pitch, at.pitch);
                     a.snap(
                         Vec3::new(at.position[0], at.position[1], at.position[2]),
                         at.yaw,
@@ -462,12 +459,14 @@ impl Game<'_> {
             let rows = &mut self.resident_entities.general.rows;
             if let Some(i) = rows.iter().position(|row| row.id == id as u32) {
                 rows.update(i, |row| {
+                    row.on_ground = on_ground;
                     if path.is_some() {
                         row.position = at;
                         row.previous = at;
                     }
                     if let Some((yaw, pitch)) = rotation {
                         row.rotation = [yaw, pitch];
+                        row.previous_rotation = row.rotation;
                     }
                 });
                 return;
@@ -518,7 +517,7 @@ impl Game<'_> {
             }
         }
         self.turn_remote_object(id, rotation.map(|(yaw, _)| yaw), on_ground);
-        self.move_remote_text_display(id, position, rotation);
+        self.move_remote_text_display(id, path.is_some().then_some(position), rotation);
         self.turn_remote_projectile(id, rotation);
     }
     pub(super) fn detach_remote_tracking_entity_body(&mut self, id: i32) {

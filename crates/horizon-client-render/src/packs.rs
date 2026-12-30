@@ -6,7 +6,7 @@
 mod cache;
 mod import;
 mod leaf_overrides;
-use crate::resource_source::stays_inside;
+use crate::resource_source::{LeafCullingSupport, stays_inside};
 use crate::text::Style;
 use crate::text::Text;
 pub use horizon_client_core::pattern;
@@ -665,7 +665,7 @@ pub fn polytone_configs(source: &Source) -> horizon_polytone::pack::Configs {
     let Ok(source) = source.open() else {
         return configs;
     };
-    for name in source.list("assets/") {
+    for name in source.list_under("assets", &["polytone/config_entries"]) {
         if let Some(id) = id_of(&name)
             && let Ok(bytes) = source.read(&name)
             && let Ok(json) = serde_json::from_slice(&bytes)
@@ -1088,36 +1088,41 @@ fn resolve(packs: &[Pack]) -> io::Result<ResolvedPacks> {
 }
 
 /// [`resolve`] over pack layers already opened. With `leaf_overrides`, the
-/// same listing also answers whether a pack overrides leaves
+/// same listing also answers whether a pack prevents leaf culling
 /// ([`packs_override_leaves`]), so a caller asking both opens and lists each
 /// pack once instead of twice.
 fn resolve_opened(
     packs: &[Pack],
     sources: &[crate::resource_source::ResourceSource],
     leaf_overrides: bool,
-) -> io::Result<(ResolvedPacks, bool)> {
+) -> io::Result<(ResolvedPacks, LeafCullingSupport)> {
     // Final owner of every overridden file.
     let mut files: BTreeMap<String, (usize, Provided)> = BTreeMap::new();
     // Lower-pack copies shadowed by a later pack in `packs`, lowest first.
     let mut shadowed: BTreeMap<String, Vec<crate::resource_source::Resource>> = BTreeMap::new();
     // Every pack's copy of the files vanilla reads as a resource stack.
     let mut stacks: BTreeMap<String, Vec<(usize, Provided)>> = BTreeMap::new();
-    let mut overrides_leaves = false;
+    let mut support = LeafCullingSupport::Compatible;
     for (i, (p, source)) in packs.iter().zip(sources).enumerate() {
         // A pack's filter hides what the packs below it provide.
         files.retain(|name, _| !p.filter.iter().any(|f| f.blocks(name)));
         shadowed.retain(|name, _| !p.filter.iter().any(|f| f.blocks(name)));
         stacks.retain(|name, _| !p.filter.iter().any(|f| f.blocks(name)));
-        if leaf_overrides && !overrides_leaves {
-            overrides_leaves = leaf_overrides::pack_header_overrides_leaves(p);
-        }
         let listed = pack_files(p, source)?;
-        if leaf_overrides && !overrides_leaves {
-            overrides_leaves = leaf_overrides::listed_files_override_leaves(
-                listed
-                    .iter()
-                    .map(|(name, (_, source, inner))| (name.as_str(), source, inner.as_str())),
-            );
+        if leaf_overrides
+            && support == LeafCullingSupport::Compatible
+            && let Some(reason) = leaf_overrides::header_override(p).or_else(|| {
+                leaf_overrides::listed_override(
+                    listed
+                        .iter()
+                        .map(|(name, (_, source, inner))| (name.as_str(), source, inner.as_str())),
+                )
+            })
+        {
+            support = LeafCullingSupport::Blocked {
+                pack: p.id.as_str().into(),
+                reason,
+            };
         }
         for (name, provided) in listed {
             if merge_kind(&name).is_some() {
@@ -1182,7 +1187,7 @@ fn resolve_opened(
             stacks,
             hidden,
         },
-        overrides_leaves,
+        support,
     ))
 }
 
@@ -1204,20 +1209,20 @@ pub fn resources(
     ))
 }
 
-/// [`resources`] and whether any active pack overrides or filters leaf assets
+/// [`resources`] and whether any active pack prevents leaf culling
 /// ([`packs_override_leaves`]): both from one open and listing of each pack
 /// layer, where a caller asking for the two separately did it twice.
 pub fn resources_with_leaf_overrides(
     base: crate::resource_source::ResourceSource,
     packs: &[Pack],
-) -> io::Result<(crate::resource_source::ResourceSource, bool)> {
+) -> io::Result<(crate::resource_source::ResourceSource, LeafCullingSupport)> {
     if packs.is_empty() {
-        return Ok((base, false));
+        return Ok((base, LeafCullingSupport::Compatible));
     }
     let sources = open_layers(packs)?;
-    let (resolved, overrides_leaves) = resolve_opened(packs, &sources, true)?;
+    let (resolved, support) = resolve_opened(packs, &sources, true)?;
     let source = resolved_source(base, packs, resolved);
-    Ok((source, overrides_leaves))
+    Ok((source, support))
 }
 
 /// The layered source of an already resolved selection.
@@ -1408,10 +1413,10 @@ fn build_overlay_uncached(
         &mut hidden,
         // A sheet edited in place shows through its link; the sprites cut from it don't.
         &mut |file, name| match file {
-            Some((Some(path), _, _)) => dependencies.file(path),
+            Some((Some(path), _, _)) => dependencies.sheet(path),
             // In a zip, whose bytes the cache checks already.
             Some(_) => {}
-            None => dependencies.file(&vanilla.join(name)),
+            None => dependencies.sheet(&vanilla.join(name)),
         },
     );
     merged.extend(cut);
@@ -1970,6 +1975,38 @@ pub fn server_pack(id: u128, path: &Path) -> Option<Pack> {
         Text::translate("resourcePack.server.name", &[]),
         Source::Zip(path.to_path_buf()),
     )
+}
+/// `pack` as though it had no shaders: nothing under `assets/<namespace>/shaders/` or
+/// `post_effect/`, in its base or an overlay, is listed or read.
+pub fn without_shaders(mut pack: Pack) -> io::Result<Pack> {
+    let source = pack.source.open()?;
+    let files = source
+        .list("")
+        .into_iter()
+        .filter(|name| !is_shader_file(name, &pack.overlays))
+        .map(|name| {
+            let file = crate::resource_source::Resource::file(source.clone(), name.clone());
+            (name, file)
+        })
+        .collect();
+    pack.source = Source::Opened(crate::resource_source::ResourceSource::indexed(files));
+    Ok(pack)
+}
+/// `[<overlay>/]assets/<namespace>/shaders/...` or `.../post_effect/...`, where `<overlay>` is
+/// one of the pack's `overlays`.
+fn is_shader_file(name: &str, overlays: &[String]) -> bool {
+    let in_root = |path: &str| {
+        let mut parts = path.split('/');
+        parts.next() == Some("assets")
+            && parts.next().is_some()
+            && matches!(parts.next(), Some("shaders" | "post_effect"))
+            && parts.next().is_some()
+    };
+    // An overlay may itself be named `assets`: a path is tried as the base's and as an overlay's.
+    in_root(name)
+        || name.split_once('/').is_some_and(|(dir, rest)| {
+            overlays.iter().any(|overlay| overlay == dir) && in_root(rest)
+        })
 }
 /// The packs to apply for an options.txt `resourcePacks` list (bottom first).
 pub fn enabled(all: &[Pack], ids: &[String]) -> Vec<Pack> {
@@ -3382,16 +3419,17 @@ mod tests {
         // So is one that appears in a vanilla folder the overlay only links.
         let late = out.join("assets/m/textures/item/late.png");
         assert!(!late.exists());
-        let sheet = encode_png(&(1, 2, vec![0, 255, 0, 255, 0, 0, 255, 255])).unwrap();
-        write(
-            vanilla.join("assets/minecraft/textures/item/new_sheet.png"),
-            &sheet,
-        );
-        build_overlay(&vanilla, &packs, &out).unwrap();
-        assert_eq!(
-            crate::hud::decode_bytes(&fs::read(late).unwrap()).ok(),
-            Some((1, 1, vec![0, 0, 255, 255]))
-        );
+        let source = vanilla.join("assets/minecraft/textures/item/new_sheet.png");
+        // On the second build the same vanilla sheet supplies different pixels.
+        for bottom in [[0, 0, 255, 255], [255, 0, 0, 255]] {
+            let rgba = [[0, 255, 0, 255], bottom].concat();
+            write(source.clone(), &encode_png(&(1, 2, rgba)).unwrap());
+            build_overlay(&vanilla, &packs, &out).unwrap();
+            assert_eq!(
+                crate::hud::decode_bytes(&fs::read(&late).unwrap()).ok(),
+                Some((1, 1, bottom.to_vec()))
+            );
+        }
         let _ = fs::remove_dir_all(base);
     }
     #[test]
@@ -3663,6 +3701,50 @@ mod tests {
             "polytone_condition":"config('example:fog') == 'ON'"
         }]}});
         assert_eq!(overlays_of(&meta, &layer.polytone_configs), ["fog"]);
+    }
+
+    #[test]
+    fn a_pack_without_shaders_lists_and_reads_everything_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = [
+            "pack.mcmeta",
+            "assets/demo/textures/item/a.png",
+            "assets/demo/shaders.txt",
+            "later/assets/demo/lang/en_us.json",
+            // A texture of the namespace `assets`, not a shader of an overlay named `assets`.
+            "assets/assets/textures/shaders/a.png",
+        ];
+        let dropped = [
+            "assets/minecraft/shaders/core/entity.fsh",
+            "assets/demo/post_effect/blur.json",
+            "later/assets/minecraft/shaders/core/entity.vsh",
+        ];
+        for name in kept.into_iter().chain(dropped) {
+            let file = dir.path().join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, name).unwrap();
+        }
+        let mut pack = Pack::mod_layer("server".into(), Source::Dir(dir.path().to_path_buf()));
+        pack.overlays.push("later".into());
+        let source = without_shaders(pack.clone())
+            .unwrap()
+            .source
+            .open()
+            .unwrap();
+        for name in kept {
+            assert_eq!(source.read(name).unwrap(), name.as_bytes(), "{name}");
+        }
+        for name in dropped {
+            assert!(source.read(name).is_err(), "{name}");
+        }
+        // An overlay folder named `assets`.
+        let name = "assets/assets/minecraft/shaders/core/entity.fsh";
+        let file = dir.path().join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, name).unwrap();
+        pack.overlays.push("assets".into());
+        let source = without_shaders(pack).unwrap().source.open().unwrap();
+        assert!(source.read(name).is_err(), "{name}");
     }
 
     #[test]

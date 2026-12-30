@@ -57,7 +57,7 @@ type RegistryCache = BTreeMap<&'static str, (OnceLock<Option<RegistryNames>>, Re
 /// Seed-independent generation resources, loaded once and shared by every
 /// generator. Biome identities are indices into the sorted biome registry.
 pub struct GeneratorData {
-    pub(super) registry: &'static BlockRegistry,
+    pub(super) registry: BlockRegistry,
     pub(super) states: GenBlockStates,
     pub(super) integers: BTreeSet<(String, String)>,
     pub(super) noises: BTreeMap<String, String>,
@@ -297,13 +297,13 @@ impl GeneratorData {
     /// `feature_tags`, `fluid_tags`, `state_providers` and the Java-exported
     /// block behavior files in `blocks/` (see `generator_blocks`). Integer block properties are derived from
     /// the registry: properties whose every value is a decimal integer.
-    pub fn load(dir: &Path, registry: &'static BlockRegistry) -> Result<Arc<Self>, GeneratorError> {
+    pub fn load(dir: &Path, registry: &BlockRegistry) -> Result<Arc<Self>, GeneratorError> {
         Self::load_with(dir, registry, &WorldgenOverrides::default())
     }
     /// `load` with a world's data packs over the bundles (see `overrides`).
     pub fn load_with(
         dir: &Path,
-        registry: &'static BlockRegistry,
+        registry: &BlockRegistry,
         ov: &WorldgenOverrides,
     ) -> Result<Arc<Self>, GeneratorError> {
         let mut warnings = Vec::new();
@@ -334,11 +334,12 @@ impl GeneratorData {
         // threads of their own.
         let (ground_askers_tx, ground_askers_rx) = std::sync::mpsc::channel();
         let behaviours = loading({
+            let registry = registry.clone();
             let root = dir.parent().map(Path::to_owned);
             move || {
                 let behaviours = root
                     .filter(|root| root.join("block-behaviours.json").exists())
-                    .and_then(|root| crate::level::Behaviours::load(registry, &root).ok())
+                    .and_then(|root| crate::level::Behaviours::load(&registry, &root).ok())
                     .map(Arc::new);
                 let askers = behaviours
                     .as_deref()
@@ -352,6 +353,7 @@ impl GeneratorData {
         // one map instead of each deep-cloning it.
         let shared_block_tags = Arc::new(block_tags);
         let blocks = loading({
+            let registry = registry.clone();
             let (dir, tags, fluids) = (
                 dir.join("blocks"),
                 Arc::clone(&shared_block_tags),
@@ -360,11 +362,12 @@ impl GeneratorData {
             move || {
                 let askers = ground_askers_rx.recv().unwrap_or_default();
                 super::super::generator_blocks::BlockBehavior::load(
-                    &dir, registry, &tags, &fluids, askers,
+                    &dir, &registry, &tags, &fluids, askers,
                 )
             }
         })?;
         let structures = loading({
+            let registry = registry.clone();
             let (dir, tags, ov) = (dir.to_owned(), Arc::clone(&shared_block_tags), ov.clone());
             move || -> Result<_, GeneratorError> {
                 let Ok(json) = fs::read_to_string(dir.join("blocks/structure-blocks.json")) else {
@@ -372,7 +375,7 @@ impl GeneratorData {
                 };
                 Ok(Some(Arc::new(
                     super::super::structure::StructureResources::new(
-                        registry,
+                        &registry,
                         super::super::structure::StateTransforms::from_json(&json, registry.len())?,
                         &dir.join("structure"),
                         read_optional_bundle(&dir, &ov, "processor_lists")?.unwrap_or_default(),
@@ -535,7 +538,7 @@ impl GeneratorData {
             behaviours,
             structure_resources,
             structures,
-            registry,
+            registry: registry.clone(),
             states: GenBlockStates(states.into()),
             integers,
             noises,
@@ -656,8 +659,8 @@ impl GeneratorData {
     pub fn tectonic_settings(&self) -> TectonicWorldgenSettings {
         self.tectonic_settings
     }
-    pub fn registry(&self) -> &'static BlockRegistry {
-        self.registry
+    pub fn registry(&self) -> &BlockRegistry {
+        &self.registry
     }
     /// What loading the data packs' entries left out (tags naming what is
     /// missing), for the log.
@@ -844,17 +847,17 @@ impl GeneratorData {
     /// state sets are bound once and shared: each binding held 5 MB of them.
     pub(in crate::worldgen) fn feature_block_bindings(
         &self,
-    ) -> Result<super::super::block_feature::FeatureBlockBindings<'static>, DecodeError> {
+    ) -> Result<super::super::block_feature::FeatureBlockBindings, DecodeError> {
         use super::super::block_feature::{FeatureBlockBindings, MultifaceClasses};
         let bound = match self.bound_block_tags.get() {
             Some(bound) => bound.clone(),
             None => {
-                let bound = FeatureBlockBindings::bind_tags(self.registry, &self.block_tags)?;
+                let bound = FeatureBlockBindings::bind_tags(&self.registry, &self.block_tags)?;
                 self.bound_block_tags.get_or_init(|| bound).clone()
             }
         };
         let bindings =
-            FeatureBlockBindings::with_bound_tags(self.registry, self.integers.clone(), bound)?;
+            FeatureBlockBindings::with_bound_tags(&self.registry, self.integers.clone(), bound)?;
         // Class answers exist only where the block behaviours were loaded.
         Ok(match &self.behaviours {
             Some(behaviours) => bindings.with_multiface_classes(MultifaceClasses::new(behaviours)),
@@ -864,6 +867,15 @@ impl GeneratorData {
 }
 
 impl GeneratorData {
+    /// `dimension`'s level stem in world preset `preset`, null if the preset has none.
+    pub fn preset_stem(&self, preset: &str, dimension: &str) -> Result<Value, GeneratorError> {
+        let preset: Value = serde_json::from_str(
+            self.world_presets
+                .get(preset)
+                .ok_or_else(|| GeneratorError::Missing("world preset", preset.to_owned()))?,
+        )?;
+        Ok(preset["dimensions"][dimension].clone())
+    }
     /// The loaded worldgen registry's retained table, not files present in a resource pack.
     /// Lazily retain successful codec results. Raw bundles are resources, not registry entries.
     fn named_registry(&self, registry: &str) -> Option<&RegistryNames> {
@@ -926,7 +938,8 @@ impl GeneratorData {
     fn decode_rule_names(&self) -> Option<RegistryNames> {
         let densities = DensityRegistry::from_json(&self.noises, &self.densities).ok()?;
         let codec =
-            crate::registry::BlockStateJsonCodec::new(self.registry, self.integers.clone()).ok()?;
+            crate::registry::BlockStateJsonCodec::new(&self.registry, self.integers.clone())
+                .ok()?;
         let rules = MaterialRuleLibrary::from_json(
             &self.rules,
             &self.conditions,

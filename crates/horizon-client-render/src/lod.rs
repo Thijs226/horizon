@@ -516,6 +516,14 @@ impl Spans {
     pub fn as_slice(&self) -> &[Span] {
         &self.0
     }
+    /// Storage in addition to the spans that fit in a `Column` itself.
+    pub(crate) fn spill_bytes(&self) -> usize {
+        if self.0.spilled() {
+            self.0.capacity() * std::mem::size_of::<Span>()
+        } else {
+            0
+        }
+    }
 }
 impl std::ops::Deref for Spans {
     type Target = [Span];
@@ -3077,6 +3085,9 @@ enum Job {
     Sample(TileKey),
     /// Summarize the chunk `Shared::observed` holds for this column.
     Observe((i32, i32)),
+    /// A sampling thread took the snapshot work. Keep its place so the
+    /// coordinator still stores edits and answers detail requests in order.
+    Preparing((i32, i32), mpsc::Receiver<Observation>),
     RequestDetail {
         chunks: Vec<(i32, i32)>,
         center: [i32; 2],
@@ -3162,6 +3173,9 @@ struct Wanted {
     level: u8,
 }
 struct Shared {
+    /// The bounded sample queue first, then observations and detail requests.
+    /// Each group is FIFO. Samplers can check for a tile in constant time
+    /// even when a distance change queues tens of thousands of observations.
     jobs: Mutex<VecDeque<Job>>,
     /// Tile meshes, nearest and most urgent first.
     mesh_jobs: Mutex<std::collections::BinaryHeap<MeshQueued>>,
@@ -3202,6 +3216,8 @@ struct Shared {
     /// (`horizon_threads::far_terrain_behind`) and, on macOS, come back once
     /// it is in.
     near_loading: AtomicBool,
+    /// Let the frame catch up before helping with more unloaded columns.
+    summaries_backlogged: AtomicBool,
 }
 /// Pops the next far-terrain mesh job from `shared.mesh_jobs`, waiting up to
 /// `poll` when none is ready or meshing is held, and calling `release` only
@@ -3234,23 +3250,56 @@ fn take_mesh_job(
     }
 }
 
+impl Shared {
+    fn can_help_observe(&self) -> bool {
+        !self.near_loading.load(Ordering::Relaxed)
+            && !self.summaries_backlogged.load(Ordering::Relaxed)
+    }
+}
+
+enum SampleJob {
+    Tile(TileKey),
+    Observe((i32, i32), mpsc::SyncSender<Observation>),
+}
+
+/// A large render distance drop can leave tens of thousands of full-detail
+/// columns drawn until their summaries reach the far tiles. Idle samplers
+/// help the coordinator with the next few, never overtaking a grid sample.
+/// Limit the lookahead even if a slow store holds up the coordinator.
+fn help_observe(jobs: &mut VecDeque<Job>) -> Option<SampleJob> {
+    if jobs.len() <= OBSERVE_AHEAD {
+        return None;
+    }
+    for job in jobs.iter_mut().take(OBSERVE_AHEAD) {
+        if let Job::Observe(key) = *job {
+            let (send, receive) = mpsc::sync_channel(1);
+            *job = Job::Preparing(key, receive);
+            return Some(SampleJob::Observe(key, send));
+        }
+    }
+    None
+}
+
 /// Pops the next sample job from `shared.jobs`, releasing the queue lock
 /// before calling `release` on a wait return (#19332).
 fn take_sample_job(
     shared: &Shared,
     poll: std::time::Duration,
     mut release: impl FnMut() -> bool,
-) -> Option<TileKey> {
+) -> Option<SampleJob> {
     let mut jobs = shared.jobs.lock().unwrap();
     loop {
         if shared.stop.load(Ordering::Relaxed) {
             return None;
         }
-        if let Some(index) = jobs.iter().position(|job| matches!(job, Job::Sample(_))) {
-            let Some(Job::Sample(key)) = jobs.remove(index) else {
-                unreachable!()
-            };
-            return Some(key);
+        if let Some(&Job::Sample(key)) = jobs.front() {
+            jobs.pop_front();
+            return Some(SampleJob::Tile(key));
+        }
+        if shared.can_help_observe()
+            && let Some(job) = help_observe(&mut jobs)
+        {
+            return Some(job);
         }
         let guard = shared.wake.wait_timeout(jobs, poll).unwrap().0;
         drop(guard);
@@ -3285,7 +3334,16 @@ fn take_worker_job(
     // whole queue of samples where no sampling threads take them.
     let other = jobs.iter().position(|job| !matches!(job, Job::Sample(_)));
     Ok(if let Some(index) = other {
-        jobs.remove(index)
+        let job = jobs.remove(index);
+        if jobs.len() > OBSERVE_AHEAD
+            && matches!(job, Some(Job::Preparing(..) | Job::Observe(..)))
+            && shared.can_help_observe()
+        {
+            // A slot opened, or sampling can resume after a backlog. Without
+            // a wake here idle samplers can wait a full release poll (5 s).
+            shared.wake.notify_one();
+        }
+        job
     } else if !has_samplers {
         jobs.pop_front()
     } else {
@@ -3303,25 +3361,29 @@ fn step_behind(shared: &Shared, behind: &mut bool) {
     }
 }
 
-fn summarize_observed(
-    shared: &Shared,
-    sampler: &mut dyn LodSampler,
-    key: (i32, i32),
-) -> Option<Done> {
-    let observed = shared.observed.lock().unwrap().remove(&key)?;
-    let kinds = shared.kinds.get()?;
-    // Release the snapshot's section handles before I/O or pyramid reduction
-    // extends their lifetime.
-    let columns = {
-        let observed = observed;
-        summarize_sections(observed.min_y, &observed.sections, kinds)
-    };
-    sampler.observed(key, &columns);
-    Some(Done::Observed(
-        key,
-        ReducedColumns::new(columns).warm(shared.detail_widths.load(Ordering::Relaxed)),
-    ))
+struct Observation {
+    columns: Arc<[Column; 256]>,
+    reduced: ReducedColumns,
 }
+
+impl Observation {
+    fn prepare(shared: &Shared, key: (i32, i32)) -> Option<Self> {
+        let observed = shared.observed.lock().unwrap().remove(&key)?;
+        let kinds = shared.kinds.get()?;
+        // Release the snapshot's section handles before reduction or storage.
+        let columns = summarize_sections(observed.min_y, &observed.sections, kinds);
+        drop(observed);
+        let reduced =
+            ReducedColumns::new(columns.clone()).warm(shared.detail_widths.load(Ordering::Relaxed));
+        Some(Self { columns, reduced })
+    }
+
+    fn finish(self, sampler: &mut dyn LodSampler, key: (i32, i32)) -> Done {
+        sampler.observed(key, &self.columns);
+        Done::Observed(key, self.reduced)
+    }
+}
+
 /// A background worker, sampling and meshing threads, and a bounded queue of
 /// sample jobs (`sample_jobs`). Only the current view's quadtree and a
 /// bounded set of visited summaries are retained.
@@ -3555,6 +3617,7 @@ impl Lod {
             detail_widths: std::sync::atomic::AtomicU8::new(0),
             mesh_held: AtomicBool::new(false),
             near_loading: AtomicBool::new(false),
+            summaries_backlogged: AtomicBool::new(false),
         });
         let worker = shared.clone();
         let (tx, results) = mpsc::channel();
@@ -3686,7 +3749,7 @@ impl Lod {
                                         horizon_threads::far_terrain_current();
                                         let mut behind = true;
                                         loop {
-                                            let Some(key) = take_sample_job(
+                                            let Some(job) = take_sample_job(
                                                 &shared,
                                                 horizon_threads::RELEASE_POLL,
                                                 horizon_threads::release_if_asked,
@@ -3694,6 +3757,18 @@ impl Lod {
                                                 return;
                                             };
                                             step_behind(&shared, &mut behind);
+                                            let key = match job {
+                                                SampleJob::Tile(key) => key,
+                                                SampleJob::Observe(key, send) => {
+                                                    if let Some(observation) =
+                                                        Observation::prepare(&shared, key)
+                                                    {
+                                                        let _ = send.send(observation);
+                                                    }
+                                                    horizon_threads::release_if_asked();
+                                                    continue;
+                                                }
+                                            };
                                             let [x, _, z] = key.origin();
                                             sample.set_approximate(
                                                 shared.approximate.load(Ordering::Relaxed),
@@ -3741,12 +3816,17 @@ impl Lod {
                             step_behind(&worker, &mut behind);
                             let done = match job {
                                 Job::Observe(key) => {
-                                    let Some(done) =
-                                        summarize_observed(&worker, sampler.as_mut(), key)
+                                    let Some(observation) = Observation::prepare(&worker, key)
                                     else {
                                         continue;
                                     };
-                                    done
+                                    observation.finish(sampler.as_mut(), key)
+                                }
+                                Job::Preparing(key, receive) => {
+                                    let Ok(observation) = receive.recv() else {
+                                        continue;
+                                    };
+                                    observation.finish(sampler.as_mut(), key)
                                 }
                                 Job::RequestDetail {
                                     chunks,
@@ -3786,6 +3866,7 @@ impl Lod {
             );
         }
 
+        let ram = horizon_threads::memory_budget::cache_ram_bytes(horizon_system::ram_bytes());
         Self {
             shared,
             source: source_for_status,
@@ -3850,10 +3931,7 @@ impl Lod {
             saved: Saved::default(),
             reduced: Reduced::default(),
             saved_order: VecDeque::new(),
-            kept: kept::KeptTiles::new(
-                kept::KEPT_FOR,
-                kept::kept_bytes_for_ram(horizon_system::ram_bytes()),
-            ),
+            kept: kept::KeptTiles::new(kept::KEPT_FOR, kept::kept_bytes_for_ram(ram)),
             returning: Vec::new(),
             returned_at: std::time::Instant::now(),
             keeps_observed,
@@ -5231,6 +5309,10 @@ impl Lod {
                 }
             }
         }
+        self.shared.summaries_backlogged.store(
+            self.detail_backlog.len() >= DETAIL_REQUEST,
+            Ordering::Relaxed,
+        );
     }
     /// Applies a summary while the frame has budget and nothing is already
     /// waiting, else leaves it for a later frame.
@@ -5313,7 +5395,12 @@ impl Lod {
             self.retiring.retain(|column| !full.contains(column));
             self.summary_asks.retain(|column| !full.contains(column));
             self.full = full;
-            self.leave_out();
+            // Departures just move from full to retiring, so their disjoint
+            // union can only grow here. A returning column was still covered.
+            if self.full.len() + self.retiring.len() > self.covered.len() {
+                let added: Vec<_> = self.full.difference(&self.covered).copied().collect();
+                self.change_coverage(&added, &[]);
+            }
         }
     }
     /// Releases retiring columns whose replacement is ready, then leaves out
@@ -5323,37 +5410,41 @@ impl Lod {
             return;
         }
         let (plan, ready, masks) = (&self.plan, &self.ready, &self.detail_masks);
-        let keep: FxHashSet<_> = self
-            .retiring
-            .iter()
-            .copied()
-            .filter(|&column| {
+        let mut retiring = std::mem::take(&mut self.retiring);
+        let released: Vec<_> = retiring
+            .extract_if(|&column| {
                 // Keep a retiring column while its observed summary is still
                 // pending for a planned far tile, even if an earlier visit
                 // left a complete detail mask behind. A saved summary alone is
                 // not detail: the tile may still be the empty covered stand-in.
-                (plan.planned_leaf(column).is_some() && self.summary_on_its_way(column))
-                    || !plan.replaces(column, ready, |key| masks.get(&key) == Some(&[u64::MAX; 4]))
+                if self.summary_on_its_way(column) && plan.planned_leaf(column).is_some() {
+                    return false;
+                }
+                plan.replaces(column, ready, |key| masks.get(&key) == Some(&[u64::MAX; 4]))
             })
             .collect();
-        if keep.len() != self.retiring.len() {
-            self.retiring = keep;
-            self.leave_out();
+        self.retiring = retiring;
+        if !released.is_empty() {
+            self.change_coverage(&[], &released);
         }
     }
-    fn leave_out(&mut self) {
-        let covered: FxHashSet<_> = self.full.union(&self.retiring).copied().collect();
-        if *self.covered == covered {
-            return;
+    /// Update the cutout from the columns that crossed its edge. Mesh jobs
+    /// keep their old snapshots; the pending cutout is superseded below.
+    fn change_coverage(&mut self, added: &[(i32, i32)], released: &[(i32, i32)]) {
+        self.cutout_pending = None;
+        let covered = Arc::make_mut(&mut self.covered);
+        for column in released {
+            covered.remove(column);
         }
-        let added: Vec<_> = covered.difference(&self.covered).copied().collect();
-        let changes: Vec<_> = self
-            .covered
-            .symmetric_difference(&covered)
-            .copied()
-            .collect();
-        self.covered = Arc::new(covered);
-        self.covered_bounds = self.covered.iter().fold(None, |bounds, &(x, z)| {
+        covered.extend(added.iter().copied());
+        // After a render distance drop, avoid copying and walking tables
+        // sized for the old view every time a few columns change.
+        for columns in [&mut *covered, &mut self.retiring] {
+            if columns.capacity() > 4096 && columns.capacity() > columns.len() * 4 {
+                columns.shrink_to(256);
+            }
+        }
+        let include = |bounds: Option<[i32; 4]>, &(x, z): &(i32, i32)| {
             Some(match bounds {
                 None => [x * 16, z * 16, (x + 1) * 16, (z + 1) * 16],
                 Some([x0, z0, x1, z1]) => [
@@ -5363,13 +5454,19 @@ impl Lod {
                     z1.max((z + 1) * 16),
                 ],
             })
-        });
-        for &(x, z) in &changes {
+        };
+        self.covered_bounds = if released.is_empty() {
+            added.iter().fold(self.covered_bounds, include)
+        } else {
+            covered.iter().fold(None, include)
+        };
+        let changes = added.iter().chain(released);
+        for &(x, z) in changes.clone() {
             self.invalidate_chunk(x, z);
         }
         let mut standins = Vec::new();
         let mut empty_standin: Option<Arc<TileColumns>> = None;
-        for &(x, z) in &added {
+        for &(x, z) in added {
             let key = TileKey { x, z, level: 0 };
             if self.plan.nodes.contains(&key) && !self.ready.contains_key(&key) {
                 let standin = empty_standin.get_or_insert_with(TileColumns::empty).clone();
@@ -5380,7 +5477,7 @@ impl Lod {
         for key in standins {
             self.refresh_path(key);
         }
-        for &(x, z) in &changes {
+        for &(x, z) in changes {
             self.refresh_path(TileKey { x, z, level: 0 });
         }
         self.cutout_pending = Some(self.covered.clone());
@@ -5733,6 +5830,10 @@ impl Lod {
             Err(std::sync::TryLockError::WouldBlock) => return,
             Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
         };
+        let queued = jobs
+            .iter()
+            .take_while(|job| matches!(job, Job::Sample(_)))
+            .count();
         while issued < free {
             let Some(std::cmp::Reverse(wanted)) = self.wanted.pop() else {
                 break;
@@ -5753,7 +5854,7 @@ impl Lod {
                 continue;
             }
             self.pending.insert(key);
-            jobs.push_back(Job::Sample(key));
+            jobs.insert(queued + issued, Job::Sample(key));
             issued += 1;
         }
         drop(jobs);
@@ -6575,9 +6676,54 @@ mod tests {
             section,
             released: false,
         };
-        assert!(summarize_observed(&lod.shared, &mut sampler, key).is_some());
+        Observation::prepare(&lod.shared, key)
+            .unwrap()
+            .finish(&mut sampler, key);
         assert!(sampler.released);
     }
+    #[test]
+    fn far_columns_still_age_in_visit_order_when_samplers_finish_in_reverse() {
+        let mut lod = Lod::scheduler_for_test();
+        lod.shared.kinds.set(vec![0, KEPT, KEPT]).unwrap();
+        let facts = no_block_facts();
+        for x in 0..=OBSERVE_AHEAD as i32 {
+            let mut chunk = Chunk::empty(x, 0);
+            chunk.set(0, 70, 0, if x == 0 { 1 } else { 2 });
+            lod.observe(&chunk, &facts);
+        }
+
+        // Two idle sampling threads take work. The newer column finishes first.
+        let take = || {
+            let Some(SampleJob::Observe(key, send)) =
+                take_sample_job(&lod.shared, std::time::Duration::ZERO, || {
+                    panic!("idle sampler missed the unload backlog")
+                })
+            else {
+                panic!("no column to summarize");
+            };
+            (send, Observation::prepare(&lod.shared, key).unwrap())
+        };
+        let (first, older) = take();
+        let (second, newer) = take();
+        second.send(newer).unwrap();
+        first.send(older).unwrap();
+
+        for _ in 0..2 {
+            let Ok(Some(Job::Preparing(key, receive))) =
+                take_worker_job(&lod.shared, true, std::time::Duration::ZERO, || false)
+            else {
+                panic!("lost a column");
+            };
+            lod.finish_observed(key, receive.try_recv().unwrap().reduced);
+        }
+        // On cache pressure the last column visited is the one kept.
+        lod.trim_saved(1);
+        assert_eq!(
+            lod.saved[&(1, 0)].surface(0).unwrap().state,
+            BlockStateId(2)
+        );
+    }
+
     /// Re-observing one column replaces the queued snapshot and keeps one
     /// completion: the worker summarizes only the latest handoff once.
     #[test]
@@ -8088,7 +8234,7 @@ mod tests {
     fn far_faces_give_off_their_blocks_light_level() -> crate::Result<()> {
         let (context, facts) = test_context()?;
         let kinds = state_kinds(&facts);
-        let registry = context.assets.registry;
+        let registry = &context.assets.registry;
         let state = |name: &str, properties: &[(&str, &str)]| {
             let mut state = registry
                 .state(registry.default_state(name).unwrap())
@@ -8203,7 +8349,7 @@ mod tests {
         let (context, facts) = test_context()?;
         let assets = Arc::clone(&context.assets);
         let biomes = Arc::clone(&context.biomes);
-        let source = Arc::new(TestTerrain::new(assets.registry, &biomes)?);
+        let source = Arc::new(TestTerrain::new(&assets.registry, &biomes)?);
         let stone = assets.registry.default_state("minecraft:stone").unwrap();
         let water = assets.registry.default_state("minecraft:water").unwrap();
         // A shallow stream and falling water over a source have different
@@ -9240,8 +9386,7 @@ mod tests {
         assert!(lod.take_cutout().is_some());
         assert!(lod.dirty.contains_key(&key), "the detail is still meshed");
         // A cutout of other columns does not start to wait for it.
-        lod.full.insert((900, 900));
-        lod.leave_out();
+        lod.cover(Some([(900, 900)].into_iter().collect()));
         lod.publish_cutout_if_ready();
         assert!(lod.take_cutout().is_some());
     }
@@ -9397,6 +9542,10 @@ mod tests {
         lod.set_near_loading(true);
         assert_eq!(queued(&lod), after[..SAMPLE_JOBS]);
         assert_eq!(pending(&lod), sorted(after[..SAMPLE_JOBS].to_vec()));
+        let first = take_sample_job(&lod.shared, std::time::Duration::ZERO, || {
+            panic!("the older observation blocked the next tile")
+        });
+        assert!(matches!(first, Some(SampleJob::Tile(key)) if key == after[0]));
     }
 
     #[test]
@@ -9651,6 +9800,30 @@ mod tests {
         assert!(!lod.cutout_waiting.contains(&fine));
         lod.publish_cutout_if_ready();
         assert!(lod.take_cutout().is_some());
+    }
+
+    #[test]
+    fn cutout_keeps_a_returning_column_when_its_neighbour_retires() {
+        let mut lod = Lod::scheduler_for_test();
+        let (a, b, c) = ((-1, 0), (0, 0), (1, 0));
+        Arc::make_mut(&mut lod.plan.nodes).insert(TileKey {
+            x: a.0,
+            z: a.1,
+            level: 0,
+        });
+        lod.cover(Some([a, b].into_iter().collect()));
+        lod.cover(Some([b, c].into_iter().collect()));
+        lod.publish_cutout_if_ready();
+        assert_eq!(lod.take_cutout(), Some([a, b, c].into_iter().collect()));
+
+        // A returns while its summary is pending. Only B may leave now.
+        lod.prune_retiring();
+        lod.cover(Some([a, c].into_iter().collect()));
+        lod.publish_cutout_if_ready();
+        assert_eq!(lod.take_cutout(), None);
+        lod.prune_retiring();
+        lod.publish_cutout_if_ready();
+        assert_eq!(lod.take_cutout(), Some([a, c].into_iter().collect()));
     }
 
     #[test]
@@ -9955,17 +10128,17 @@ mod tests {
         let assets = Arc::new(Assets::load(&root)?);
         let resource_root = crate::resource_source::ResourceRoot::directory(root.clone());
         let render = Arc::new(assets.reload(&resource_root)?);
-        let facts = BlockFacts::load(&root, assets.registry)?;
+        let facts = BlockFacts::load(&root, &assets.registry)?;
         let biomes = Arc::new(Biomes::load(&resource_root)?);
         let tables = Arc::new(MeshTables::new(
             &assets,
             &render,
             &facts,
-            crate::models::load_visibility(&root, assets.registry)?,
+            crate::models::load_visibility(&root, &assets.registry)?,
             None,
         )?);
         let context = Arc::new(WorkerContext {
-            light: Arc::new(LightTables::load(&root, assets.registry, &facts)?),
+            light: Arc::new(LightTables::load(&root, &assets.registry, &facts)?),
             tables,
             assets,
             render,
@@ -10605,13 +10778,12 @@ mod tests {
         };
         Arc::make_mut(&mut lod.plan.nodes).extend([parent, k0, k1]);
         Arc::make_mut(&mut lod.plan.split).insert(parent);
-        lod.full = [(5, 5), (2, -1)].into_iter().collect();
-        lod.leave_out();
+        lod.cover(Some([(5, 5), (2, -1)].into_iter().collect()));
         assert!(
             lod.cutout_pending
                 .as_ref()
                 .is_some_and(|pending| Arc::ptr_eq(pending, &lod.covered)),
-            "leave_out should share covered Arc with cutout_pending"
+            "the pending cutout should share the covered snapshot"
         );
 
         let visited_tile = TileColumns::empty();
@@ -10662,8 +10834,9 @@ mod tests {
 
         // Subsequent live mutations must not affect the in-flight job's snapshot.
         lod.saved.remove(&(3, 4));
-        lod.full.insert((9, 9));
-        lod.leave_out();
+        let mut full = lod.full.clone();
+        full.insert((9, 9));
+        lod.cover(Some(full));
         assert!(job.snapshot.saved.contains_key(&(3, 4)));
         assert!(!job.covered.contains(&(9, 9)));
         assert!(lod.covered.contains(&(9, 9)));
@@ -11368,7 +11541,7 @@ mod tests {
             queue.push_back(Job::Sample(key));
             true
         });
-        assert_eq!(sample, Some(key));
+        assert!(matches!(sample, Some(SampleJob::Tile(tile)) if tile == key));
 
         let observed = take_worker_job(shared, true, poll, || {
             let mut queue = shared

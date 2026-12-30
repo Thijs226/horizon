@@ -141,6 +141,8 @@ fn proto(chunk: Chunk) -> NamedTag {
             entities: Vec::new(),
             noise_biomes: None,
             retrogen: None,
+            terrain_pending: false,
+            item_registry: None,
         },
         context.registry,
         context.biomes,
@@ -340,6 +342,15 @@ fn native_world_savedir_round_trip_and_simultaneous_open() {
             .save_later(&[Arc::clone(&expected)], context.registry, &biomes)
             .unwrap();
         first.flush().unwrap();
+        assert_eq!(other.saved_chunk_modified(second.x, second.z), None);
+        let modified = fs::metadata(root.join(STORE_DIR).join("r.-1.0.sr"))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let stamp = other.saved_chunk_modified(expected.x, expected.z).unwrap();
+        assert!(stamp >= modified.as_secs() as i64);
         load(&other, &expected);
         other
             .save_later(&[Arc::clone(&second)], context.registry, &biomes)
@@ -358,6 +369,7 @@ fn native_world_savedir_round_trip_and_simultaneous_open() {
     let reopened = SaveDir::for_world(&world, dimension, SHAPE).unwrap();
     load(&reopened, &expected);
     load(&reopened, &second);
+    assert!(reopened.saved_chunk_modified(second.x, second.z).is_some());
     assert_eq!(fs::read(world.join("level.dat")).unwrap(), guard);
     assert!(!world.join("level.dat_old").exists());
     drop(reopened);
@@ -779,7 +791,7 @@ fn persistent(save: Arc<SaveDir>) -> Persistent<StartsProbe> {
         inner: Arc::default(),
         save,
         registry: Arc::new(Assets {
-            registry: context.registry,
+            registry: context.registry.clone(),
             properties: Properties::for_tests(&[
                 (true, false, false, false),
                 (false, false, true, true),
@@ -2132,7 +2144,7 @@ fn carrier_recovery_round_trips_assemble_disassemble_and_write_failure_on_native
 
     let ctx = conversion::tables();
     let tables = Arc::new(SaveTables::new(&Assets {
-        registry: ctx.registry,
+        registry: ctx.registry.clone(),
         properties: Properties::for_tests(&[
             (true, false, false, false),
             (false, false, true, true),
@@ -2469,7 +2481,7 @@ fn carrier_recovery_preserves_mixed_block_biomes_and_provenance_stack_ids() {
 
     let (registry, _) = fixture_tables();
     let tables = Arc::new(SaveTables::new(&Assets {
-        registry,
+        registry: registry.clone(),
         properties: Properties::for_tests(&[
             (true, false, false, false),
             (false, false, true, true),

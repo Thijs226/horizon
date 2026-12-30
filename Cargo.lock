@@ -2331,6 +2331,14 @@ name = "horizon-addresses"
 version = "0.1.0"
 
 [[package]]
+name = "horizon-agent-session-game"
+version = "0.1.0"
+dependencies = [
+ "horizon-game",
+ "horizon-mod-api",
+]
+
+[[package]]
 name = "horizon-anticheat"
 version = "0.1.0"
 dependencies = [
@@ -2454,6 +2462,7 @@ dependencies = [
  "horizon-bench",
  "horizon-chat-filter",
  "horizon-client-core",
+ "horizon-client-debug",
  "horizon-client-gameplay",
  "horizon-client-input",
  "horizon-client-lib",
@@ -2528,6 +2537,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "horizon-client-debug"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "horizon-client-core",
+ "horizon-client-input",
+ "horizon-client-perf",
+ "horizon-client-render",
+ "horizon-core",
+ "horizon-mod-vocab",
+ "horizon-protocol",
+ "horizon-threads",
+ "horizon-world",
+ "log",
+ "serde_json",
+]
+
+[[package]]
 name = "horizon-client-gameplay"
 version = "0.1.0"
 dependencies = [
@@ -2565,7 +2592,6 @@ dependencies = [
  "cap-std",
  "chrono",
  "crc32fast",
- "dunce",
  "flate2",
  "fs4",
  "getrandom 0.3.4",
@@ -2575,12 +2601,13 @@ dependencies = [
  "horizon-assets",
  "horizon-bench",
  "horizon-client-core",
+ "horizon-client-debug",
  "horizon-client-input",
  "horizon-client-perf",
  "horizon-client-render",
+ "horizon-client-services",
  "horizon-command",
  "horizon-core",
- "horizon-engine-slots",
  "horizon-game-discovery",
  "horizon-guest-stack",
  "horizon-hooks",
@@ -2612,7 +2639,6 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
- "open",
  "png",
  "pollster",
  "rayon",
@@ -2720,6 +2746,23 @@ dependencies = [
  "winit",
  "zip",
  "zune-jpeg",
+]
+
+[[package]]
+name = "horizon-client-services"
+version = "0.1.0"
+dependencies = [
+ "dunce",
+ "flate2",
+ "horizon-client-core",
+ "horizon-core",
+ "horizon-mod-vocab",
+ "horizon-protocol",
+ "horizon-threads",
+ "log",
+ "open",
+ "serde_json",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -3143,7 +3186,6 @@ dependencies = [
  "bytemuck",
  "glam",
  "horizon-client-render",
- "horizon-engine-slots",
  "horizon-mod-api",
  "horizon-mod-api-gen",
  "horizon-mod-api-macros",
@@ -3365,6 +3407,7 @@ dependencies = [
  "prost-build",
  "prost-types",
  "protox",
+ "serde",
 ]
 
 [[package]]
@@ -3528,6 +3571,7 @@ dependencies = [
  "ab_glyph",
  "base64 0.22.1",
  "chrono",
+ "dunce",
  "getrandom 0.3.4",
  "horizon-addresses",
  "horizon-chunk-codec",
@@ -3546,6 +3590,7 @@ dependencies = [
  "sha1 0.10.7",
  "sha2 0.10.9",
  "toml",
+ "tungstenite",
  "ureq",
  "windows-sys 0.61.2",
  "xxhash-rust",
@@ -3598,6 +3643,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "toml",
+ "unicode-ident",
  "zip",
 ]
 

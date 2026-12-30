@@ -434,13 +434,10 @@ impl Launcher {
                     .map(|line| text_in(13., pal.ink).child(line)),
             );
         if back_up {
-            body = body.child(text_in(13., pal.warn).child(
-                if check.along.iter().any(|a| !a.mods.trials.is_empty()) {
-                    native_mods::fit::trial_worlds(&check.worlds)
-                } else {
-                    native_mods::fit::update_worlds(&check.worlds)
-                },
-            ));
+            body = body.child(text_in(13., pal.warn).child(match &check.along {
+                Some(along) => held_update::worlds_text(along),
+                None => native_mods::fit::update_worlds(&check.worlds),
+            }));
         }
         // The default choice first.
         let choices = div().flex().flex_wrap().gap(px(8.));
@@ -836,9 +833,30 @@ impl Launcher {
         })
     }
 
+    /// Capture the failed build before starting the system installer. A
+    /// version change can start between drawing this card and handling the
+    /// press: leave the failure and its retry intact in that case.
+    pub(super) fn begin_tools_install(&mut self) -> bool {
+        if self.picker.builds.busy() {
+            return false;
+        }
+        // Resume this instance, base and back-up choice even if the player
+        // selects another instance while the installer runs.
+        self.native_tools_install = self.native_failed_request.clone().or_else(|| {
+            self.native_for
+                .clone()
+                .map(|id| (id, None, native_mods::BackUp::Ask))
+        });
+        self.native_error = Some(tr("Installing the build tools…").into());
+        true
+    }
+
     /// Linux lacks the system's build tools: Install adds them with the distribution's package
     /// manager (the system asks for the password), then builds again.
     fn install_tools_button(&self, error: &str, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        if self.picker.builds.busy() {
+            return None;
+        }
         let command = horizon_launcher::rust_toolchain::tools_install_command(error)?.to_owned();
         Some(
             button(
@@ -848,19 +866,11 @@ impl Launcher {
                 &self.theme,
             )
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if !this.begin_tools_install() {
+                    return;
+                }
                 let command = command.clone();
-                // The build that failed: this button is its card's, for the instance it is
-                // for. Captured now, so the end resumes it (its instance, base and back-up
-                // choice) rather than whatever is selected when the install ends.
-                let request = match &this.native_failed_request {
-                    Some(request) => Some(request.clone()),
-                    None => this
-                        .native_for
-                        .clone()
-                        .map(|id| (id, None, native_mods::BackUp::Ask)),
-                };
-                this.native_tools_install = request.clone();
-                this.native_error = Some(tr("Installing the build tools…").into());
+                let request = this.native_tools_install.clone();
                 let work = cx.background_executor().spawn(async move {
                     horizon_launcher::rust_toolchain::install_tools(&command)
                 });
