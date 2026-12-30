@@ -84,6 +84,10 @@ override SPRITE_SPLIT: u32 = 2048u;
 // branch never taken costs Apple GPUs ~15% of a solid pixel's time (gfx.rs's
 // `SolidPipeline`).
 override HDR_LIGHTING: bool = true;
+// Whether the vertex shaders look for emissive overlays: OpenGL's go without until a pack or a
+// mod has some, since old Intel drivers run the loop very slowly even with an empty table
+// (native_emissive.rs's `wanted`).
+override EMISSIVE_LAYERS: bool = true;
 // A sprite sampled with the given gradients, from whichever array holds its layer.
 fn sprite_grad(uv: vec2<f32>, layer: u32, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
     let l = i32(layer % SPRITE_SPLIT);
@@ -305,14 +309,19 @@ fn faded(code: u32, local: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> bool {
     // Sixty-fourths of the fade: 1 to 63 fading in, 65 to 128 fading out.
     let step = (code - 1u) % 129u;
     let out = step >= 64u;
-    let progress = f32(select(step, step - 64u, out)) / 64.0;
+    // The fade spans half the timeline. In 1/1024 units of visibility,
+    // each step advances 32 units and the cell's start offset is exact.
+    let progress = select(step, step - 64u, out) * 32u;
     let size = exp2(f32(max((code - 1u) / 129u, 4u)));
     let cell = bitcast<vec2<u32>>(vec2<i32>(floor(local.xz / size)));
     var h = cell.x * 73856093u ^ cell.y * 19349663u;
     h = (h ^ (h >> 13u)) * 0x5bd1e995u;
-    let start = f32((h ^ (h >> 15u)) & 1023u) / 2048.0;
-    let ramp = clamp((progress - start) * 2.0, 0.0, 1.0);
-    let shown = select(ramp, 1.0 - ramp, out);
+    let start = (h ^ (h >> 15u)) & 1023u;
+    let ramp = i32(progress) - i32(start);
+    let shown = select(ramp, 1024 - ramp, out);
+    // Bayer thresholds are 32, 96, ..., 992. Outside this transition
+    // the whole cell agrees, even without clamping shown to [0, 1024].
+    if shown <= 32 || shown > 992 { return shown <= 32; }
     let n = abs(cross(dx, dy));
     var plane = local.xy;
     if n.x >= n.y && n.x >= n.z {
@@ -328,7 +337,7 @@ fn faded(code: u32, local: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> bool {
     // Adreno's Vulkan compiler, build 0676.41, fails to link).
     let rows = select(0x6e4ca280u, 0x5d7f91b3u, p.y >= 2u);
     let bayer = (rows >> (((p.y & 1u) * 4u + p.x) * 4u)) & 0xfu;
-    return (f32(bayer) + 0.5) / 16.0 >= shown;
+    return i32(bayer * 64u + 32u) >= shown;
 }
 // A fading tile or section is drawn a hair toward the camera (depth is
 // reversed: nearer is larger), the newer the more, so it wins where it draws
@@ -553,6 +562,34 @@ fn mul_div_255(g: u32, ch: u32) -> u32 {
     // in the mesh shader into `v_dot4_u32_u8 .., 8`, which is `2x + 8`, and the tint's blue is lost.
     return ((g * ch + 1u) * 257u) >> 16u;
 }
+fn shaded_rgb(t: u32, g: u32) -> u32 {
+    return mul_div_255(g, (t >> 16u) & 255u)
+        | (mul_div_255(g, (t >> 8u) & 255u) << 8u)
+        | (mul_div_255(g, t & 255u) << 16u);
+}
+fn face_offset(axis: u32, plane: u32, along_u: u32, along_w: u32) -> vec3<u32> {
+    // No dynamic component stores: FXC (DirectX 12) rejects them (X3500). Scalar selects only:
+    // a vector select becomes GLSL's mix(uvec3, uvec3, bvec3), which old AMD OpenGL drivers
+    // (Radeon HD 7400M, driver 15.301) resolve to the float overload and reject.
+    // axis 0 -> (plane, along_u, along_w), axis 1 -> (along_w, plane, along_u),
+    // axis 2 -> (along_u, along_w, plane).
+    let a0 = axis == 0u;
+    let a1 = axis == 1u;
+    return vec3(
+        select(select(along_u, along_w, a1), plane, a0),
+        select(select(along_w, plane, a1), along_u, a0),
+        select(select(plane, along_u, a1), along_w, a0),
+    );
+}
+fn face_uv(word: u32, corner: u32) -> u32 {
+    let sel = word >> (24u + 2u * corner);
+    let u = (word >> (6u * (sel & 1u))) & 63u;
+    let v = (word >> (12u + 6u * ((sel >> 1u) & 1u))) & 63u;
+    return (u << 10u) | (v << 26u);
+}
+fn face_light(light: u32) -> u32 {
+    return ((light & 63u) << 2u) | (((light >> 6u) & 63u) << 10u);
+}
 // `packed::packed_vertex`: corner `corner` of the record whose words are lo (0 to 2) and
 // hi (3 to 5).
 fn packed_corner(lo: vec3<u32>, hi: vec3<u32>, corner: u32) -> ArenaCorner {
@@ -579,18 +616,7 @@ fn packed_corner(lo: vec3<u32>, hi: vec3<u32>, corner: u32) -> ArenaCorner {
         along_w = ((lo.y >> 18u) & 511u) + dw * (((hi.z >> 16u) & 15u) + 1u);
         scale = select(0.0625, 1.0, greedy);
     }
-    // No dynamic component stores: FXC (DirectX 12) rejects them (X3500). Scalar selects only:
-    // a vector select becomes GLSL's mix(uvec3, uvec3, bvec3), which old AMD OpenGL drivers
-    // (Radeon HD 7400M, driver 15.301) resolve to the float overload and reject.
-    // axis 0 -> (plane, along_u, along_w), axis 1 -> (along_w, plane, along_u),
-    // axis 2 -> (along_u, along_w, plane).
-    let a0 = axis == 0u;
-    let a1 = axis == 1u;
-    let offset = vec3(
-        select(select(along_u, along_w, a1), plane, a0),
-        select(select(along_w, plane, a1), along_u, a0),
-        select(select(plane, along_u, a1), along_w, a0),
-    );
+    let offset = face_offset(axis, plane, along_u, along_w);
     let pos = vec3<f32>(base + offset) * scale;
     let sel = lo.z >> 24u;
     let us = (sel >> (2u * corner)) & 1u;
@@ -610,8 +636,7 @@ fn packed_corner(lo: vec3<u32>, hi: vec3<u32>, corner: u32) -> ArenaCorner {
     } else if corner == 2u {
         light = hi.y >> select(12u, 16u, rect);
     }
-    let cube_light = ((light & 63u) << 2u) | (((light >> 6u) & 63u) << 10u);
-    let packed_light = select(cube_light, light & 65535u, rect);
+    let packed_light = select(face_light(light), light & 65535u, rect);
     let g = (lo.y >> (8u * corner)) & 255u;
     let t = lo.x;
     // Corners 1 to 3's own alpha (`packed::ALPHA_STEP` times the code; 0: word 0's).
@@ -624,11 +649,7 @@ fn packed_corner(lo: vec3<u32>, hi: vec3<u32>, corner: u32) -> ArenaCorner {
         code = (hi.y >> 27u) & 7u;
     }
     let alpha = select((code * 51u) << 24u, t & 0xff000000u, code == 0u);
-    let tinted = mul_div_255(g, (t >> 16u) & 255u)
-        | (mul_div_255(g, (t >> 8u) & 255u) << 8u)
-        | (mul_div_255(g, t & 255u) << 16u)
-        | alpha;
-    let color = select(tinted, t, rect);
+    let color = select(shaded_rgb(t, g) | alpha, t, rect);
     let packed_uv = select((u << 10u) | (v << 26u), u | (v << 16u), greedy);
     return ArenaCorner(bitcast<vec3<u32>>(pos),
         vec3(packed_uv, (hi.x & 0xffffu) | (packed_light << 16u), color), greedy,
@@ -644,9 +665,6 @@ fn box_corner(lo: vec3<u32>, hi: vec3<u32>, lower: vec3<u32>, upper: vec3<u32>,
         select(lower.y, upper.y, (sides & 2u) != 0u),
         select(lower.z, upper.z, (sides & 4u) != 0u),
     );
-    let sel = lo.z >> 24u;
-    let u = (lo.z >> (6u * ((sel >> (2u * corner)) & 1u))) & 63u;
-    let v = (lo.z >> (12u + 6u * ((sel >> (2u * corner + 1u)) & 1u))) & 63u;
     var light = (hi.x >> 16u) & 0xfffu;
     if corner == 1u {
         light = hi.y & 0xfffu;
@@ -655,17 +673,13 @@ fn box_corner(lo: vec3<u32>, hi: vec3<u32>, lower: vec3<u32>, upper: vec3<u32>,
     } else if corner == 3u {
         light = ((hi.x >> 28u) << 8u) | (hi.y >> 24u);
     }
-    let packed_light = ((light & 63u) << 2u) | (((light >> 6u) & 63u) << 10u);
     var color = lo.x;
     if (hi.z & 0x20000000u) != 0u {
         let g = (lo.y >> (8u * corner)) & 255u;
-        color = mul_div_255(g, (lo.x >> 16u) & 255u)
-            | (mul_div_255(g, (lo.x >> 8u) & 255u) << 8u)
-            | (mul_div_255(g, lo.x & 255u) << 16u)
-            | (lo.x & 0xff000000u);
+        color = shaded_rgb(lo.x, g) | (lo.x & 0xff000000u);
     }
-    return ArenaCorner(p, vec3((u << 10u) | (v << 26u),
-        (hi.x & 0xffffu) | (packed_light << 16u), color), false, vec3(0.0));
+    return ArenaCorner(p, vec3(face_uv(lo.z, corner),
+        (hi.x & 0xffffu) | (face_light(light) << 16u), color), false, vec3(0.0));
 }
 // Corner `corner` of a quad whose record at `slot` (words lo and hi) has `packed::FULL`: a
 // box quad's (`packed::BOX`), or its own vertex, word 0 slots on.
@@ -741,12 +755,23 @@ fn narrow_palette(w: vec3<u32>, slot: u32) -> vec4<u32> {
     return vec4(material.x, select(grays.x, grays.y, (gray_at & 1u) != 0u),
         material.y, material.z);
 }
+// With FULL in its first word the narrow record holds the box's flags, sides and
+// four lights. Only the material needs fetching, two pairs of words.
+fn narrow_indirect(w: vec3<u32>, slot: u32) -> Record {
+    if (w.x & 0x80000000u) == 0u {
+        return slot_record(slot + w.x);
+    }
+    let at = 3u * slot + ((w.z >> 16u) & 0x7fffu);
+    let a = arena_page[at];
+    let b = arena_page[at + 1u];
+    return Record(vec3(a, b.x), vec3(b.y | (w.z << 16u), w.y, w.x), slot);
+}
 // `narrow::wide_record`: the page's `r`th 12-byte record.
 fn narrow_record(r: u32) -> Record {
     let w = arena_three(3u * r);
     let slot = r >> 1u;
     if (w.z & 0x80000000u) != 0u {
-        return slot_record(slot + w.x);
+        return narrow_indirect(w, slot);
     }
     let palette = narrow_palette(w, slot);
     let hi = vec3(
@@ -826,21 +851,23 @@ struct SectionCorner {
     slot: u32,
     packed: bool,
 }
-// A direct narrow record is always a cube face. Select just this corner's
-// light, shade and UV pair and start the winding here. Passing corner zero
-// to packed_corner then needs neither the other lights nor their alpha codes.
+// Direct narrow records are unit cube faces with a single alpha. Decode the corner
+// in place so the vertex needn't rebuild a wide record or handle rectangles.
 fn narrow_corner(w: vec3<u32>, slot: u32, corner: u32) -> ArenaCorner {
     let palette = narrow_palette(w, slot);
-    let light = (select(w.x, w.y, corner >= 2u) >> (12u * (corner & 1u))) & 0xfffu;
     let step = ((w.z >> 15u) + select(corner, 4u - corner, (w.z & 0x20000u) != 0u)) & 3u;
-    let orient = (w.z & 0x7fffu) | (step << 15u);
-    let uv = (palette.z & 0xffffffu) | ((palette.z >> (2u * corner)) & 0xff000000u);
-    let lo = vec3(palette.x, palette.y >> (8u * corner), uv);
-    let hi = vec3(palette.w | (light << 16u), 0u, orient << 12u);
-    return packed_corner(lo, hi, 0u);
+    let dw = step >> 1u;
+    let du = (step ^ dw) & 1u;
+    let block = vec3(w.z, w.z >> 4u, w.z >> 8u) & vec3(15u);
+    let offset = face_offset((w.z >> 12u) & 3u, (w.z >> 14u) & 1u, du, dw);
+    let light = select(w.x, w.y, corner >= 2u) >> (12u * (corner & 1u));
+    let g = (palette.y >> (8u * corner)) & 255u;
+    let color = shaded_rgb(palette.x, g) | (palette.x & 0xff000000u);
+    return ArenaCorner(bitcast<vec3<u32>>(vec3<f32>(block + offset)),
+        vec3(face_uv(palette.z, corner), palette.w | (face_light(light) << 16u), color),
+        false, vec3(0.0));
 }
-fn slot_corner(slot: u32, corner: u32) -> SectionCorner {
-    let q = slot_record(slot);
+fn slot_corner(q: Record, corner: u32) -> SectionCorner {
     // `packed::FULL`: a box quad, or the quad's four vertices.
     if (q.hi.z & 0x80000000u) != 0u {
         return SectionCorner(full_corner(q.slot, q.lo, q.hi, corner), q.slot, true);
@@ -883,11 +910,11 @@ fn section_corner(vertex: u32) -> SectionCorner {
         let w = arena_three(3u * r);
         let slot = r >> 1u;
         if (w.z & 0x80000000u) != 0u {
-            return slot_corner(slot + w.x, corner);
+            return slot_corner(narrow_indirect(w, slot), corner);
         }
         return SectionCorner(narrow_corner(w, slot, corner), slot, true);
     }
-    return slot_corner((vertex - PACKED_BASE) >> 2u, corner);
+    return slot_corner(slot_record((vertex - PACKED_BASE) >> 2u), corner);
 }
 // The colour as the vertex fetch converts a Unorm8x4 attribute, bit for bit (Apple's M1:
 // times 1/255; `unpack4x8unorm` and the correctly rounded c / 255 each differ from it for
@@ -955,36 +982,52 @@ fn corner_vertex(c: ArenaCorner, origin: vec4<f32>) -> TerrainOut {
 fn terrain_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color: vec4<f32>,
     light: vec2<u32>, origin: vec3<f32>, w: f32) -> TerrainOut {
     let pos = position + origin;
-    let clip = fade_depth(globals.view_proj * vec4(world_warp_point(pos), 1.0), w);
-    var emissive_layer = 0xffffffffu;
-    // The pairs are sorted by base layer: stop at the first past this one.
-    let sprite_layer = layer & 0x7fffu;
-    for (var i = 0u; i < min(globals.emissive_count.x, 128u); i++) {
-        let pair = globals.emissive_layers[i];
-        if pair.x == sprite_layer {
-            emissive_layer = pair.y;
-            break;
-        }
-        if pair.x > sprite_layer {
-            break;
+    var clip = globals.view_proj * vec4(world_warp_point(pos), 1.0);
+    // A fully visible section carries just its UV step (section_instance). Compare the
+    // bits because OpenGL can lose the last bit of the fade in a float comparison.
+    // A mod's world view still needs its clip-plane calculation at depth scale one.
+    var visibility = 1.0;
+    var code = 0u;
+    if bitcast<u32>(w) != bitcast<u32>(1.0 / 32768.0) || globals.world_view.z != 0.0 {
+        clip = fade_depth(clip, w);
+        code = fade_code(w);
+        const CHUNK_FULLY_VISIBLE_RANGE: f32 = 16.0;
+        let vis = instance_visibility(w);
+        if vis < 1.0 {
+            visibility = mix(1.0, vis,
+                clamp((length(pos) - CHUNK_FULLY_VISIBLE_RANGE) / CHUNK_FULLY_VISIBLE_RANGE, 0.0, 1.0));
         }
     }
-    let block = max(f32(light.y), dynamic_block_light(pos));
+    // Let the whole draw skip loop setup when there are no overlays or dynamic lights.
+    var emissive_layer = 0xffffffffu;
+    if EMISSIVE_LAYERS {
+        if globals.emissive_count.x != 0u {
+            // The pairs are sorted by base layer: stop at the first past this one.
+            let sprite_layer = layer & 0x7fffu;
+            for (var i = 0u; i < min(globals.emissive_count.x, 128u); i++) {
+                let pair = globals.emissive_layers[i];
+                if pair.x == sprite_layer {
+                    emissive_layer = pair.y;
+                    break;
+                }
+                if pair.x > sprite_layer {
+                    break;
+                }
+            }
+        }
+    }
+    var block = f32(light.y);
+    if globals.time.z != 0.0 {
+        block = max(block, dynamic_block_light(pos));
+    }
     var lit = vec4(color.rgb, 1.0) * sample_lightmap(f32(light.x) / 16.0, block / 16.0);
     if globals.colored_count.x > 0u {
         lit = vec4(min(lit.rgb + color.rgb * native_colored_light(pos), vec3(1.0)), lit.a);
     }
     let emission = 7u - (u32(round(color.a * 255.0)) & 7u);
     let eye = pos - globals.view_origin.xyz;
-    const CHUNK_FULLY_VISIBLE_RANGE: f32 = 16.0;
-    let vis = instance_visibility(w);
-    var visibility = 1.0;
-    if vis < 1.0 {
-        visibility = mix(1.0, vis,
-            clamp((length(pos) - CHUNK_FULLY_VISIBLE_RANGE) / CHUNK_FULLY_VISIBLE_RANGE, 0.0, 1.0));
-    }
     return TerrainOut(clip, uv, layer, lit, length(eye), max(length(eye.xz), abs(eye.y)),
-        emission, fade_code(w), position, visibility, pos.y, emissive_layer);
+        emission, code, position, visibility, pos.y, emissive_layer);
 }
 fn linear_fog(d: f32, start: f32, end: f32) -> f32 {
     if d <= start { return 0.0; }

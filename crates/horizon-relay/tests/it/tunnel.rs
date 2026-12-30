@@ -51,20 +51,30 @@ fn generous() -> Config {
 }
 
 fn start(relay: Option<&str>, path: PathMode) -> Host {
-    Host::start(HostConfig {
-        lan: echo_server(),
-        protocol: PROTOCOL,
-        game: "26.3".into(),
-        relay: relay.map(str::to_owned),
-        path,
-        port: 0,
-        reach: reach::Options {
-            map_port: false,
-            stun: Vec::new(),
-            loopback: true,
+    Host::start_with_java(
+        HostConfig {
+            lan: echo_server(),
+            protocol: PROTOCOL,
+            game: "26.3".into(),
+            relay: relay.map(str::to_owned),
+            path,
+            port: 0,
+            reach: reach::Options {
+                map_port: false,
+                stun: Vec::new(),
+                loopback: true,
+            },
         },
-    })
+        java_id,
+    )
     .unwrap()
+}
+
+/// Stands in for the game's reader of handshakes: what follows `_id=`, up to the next `&`.
+fn java_id(packet: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(packet);
+    let (_, id) = text.split_once("_id=")?;
+    id.split('&').next().map(str::to_owned)
 }
 
 thread_local! {
@@ -587,4 +597,112 @@ fn slow_first_lines_and_too_many_connections_are_closed() {
         "the slow first line held on for {closed:?}"
     );
     drop(held);
+}
+
+/// A code that went too far is replaced: it opens nothing any more, the new one does, and a
+/// friend already in plays on. The relay's short code changes with it.
+#[test]
+fn a_new_code_ends_the_old_one_and_keeps_the_guests() {
+    let host = start(None, PathMode::DirectOnly);
+    let (old, _) = invite_of(&host, false);
+    let playing = join(&old, None, PathMode::DirectOnly).unwrap();
+    // In: a guest still on the way as the code changes is refused.
+    wait_event(&host, |e| {
+        matches!(e, HostEvent::Connected { .. }).then_some(())
+    });
+    host.renew().unwrap();
+    let (new, _) = invite_of(&host, false);
+    assert_ne!(old, new);
+    assert!(join(&old, None, PathMode::DirectOnly).is_err());
+    round_trip(
+        join(&new, None, PathMode::DirectOnly).unwrap(),
+        &payload(1000),
+    );
+    round_trip(playing, &payload(1000));
+}
+
+#[test]
+fn a_new_code_changes_the_relays_short_code() {
+    let (_relay, address) = relay(generous());
+    let host = start(Some(&address), PathMode::RelayOnly);
+    let (_, old) = invite_of(&host, true);
+    let old = old.unwrap().to_string();
+    host.renew().unwrap();
+    let (_, new) = invite_of(&host, true);
+    let new = new.unwrap().to_string();
+    assert_ne!(old, new);
+    assert!(join(&old, Some(&address), PathMode::RelayOnly).is_err());
+    round_trip(
+        join(&new, Some(&address), PathMode::RelayOnly).unwrap(),
+        &payload(1000),
+    );
+    assert_eq!(host.state().relay_problem, None);
+}
+
+/// The official game's first packet after typing `address` (`[<key>@]<ip>:<port>`).
+fn java_handshake(address: &str) -> Vec<u8> {
+    let (host, port) = address.rsplit_once(':').unwrap();
+    let host = match host.split_once('@') {
+        Some((key, ip)) => format!("{ip}?_id={key}&_o={ip}%3A{port}"),
+        None => host.to_owned(),
+    };
+    // Packet 0, protocol 777 as a VarInt, the host, the port, intent 2 (login).
+    let mut packet = vec![0, 0x89, 0x06, host.len() as u8];
+    packet.extend(host.bytes());
+    packet.extend(port.parse::<u16>().unwrap().to_be_bytes());
+    packet.push(2);
+    let mut framed = vec![packet.len() as u8];
+    framed.extend(packet);
+    framed
+}
+
+/// What the (echo) server answers a Java player whose handshake is for `address`: none when the
+/// host closes the connection.
+fn java_join(port: u16, address: &str) -> Option<TcpStream> {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let handshake = java_handshake(address);
+    // In two parts, as a slow connection brings it.
+    s.write_all(&handshake[..14]).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    let _ = s.write_all(&handshake[14..]);
+    let mut answer = vec![0; handshake.len()];
+    s.read_exact(&mut answer).ok()?;
+    assert_eq!(
+        answer, handshake,
+        "the server reads the handshake as it was sent"
+    );
+    Some(s)
+}
+
+/// Friends without Horizon: the typed address gets them to the integrated server, and nobody
+/// without its key, or with one a new code ended.
+#[test]
+fn the_java_address_lets_in_who_has_its_key() {
+    let host = start(None, PathMode::DirectOnly);
+    let (code, _) = invite_of(&host, false);
+    let address = host.java_address().unwrap();
+    let (key, at) = address.split_once('@').unwrap();
+    let port = host.state().port;
+    assert!(at.ends_with(&format!(":{port}")));
+
+    let mut playing = java_join(port, &address).unwrap();
+    playing.write_all(&payload(5000)).unwrap();
+    let mut got = vec![0; 5000];
+    playing.read_exact(&mut got).unwrap();
+    assert!(got == payload(5000), "echo differs");
+
+    assert!(java_join(port, at).is_none(), "no key");
+    let wrong = format!("{}@{at}", "A".repeat(key.len()));
+    assert!(java_join(port, &wrong).is_none(), "a wrong key");
+    // The key is no part of the code, nor the other way round.
+    assert!(!code.replace('-', "").contains(key));
+
+    host.renew().unwrap();
+    let new = host.java_address().unwrap();
+    assert!(java_join(port, &address).is_none(), "an ended key");
+    assert!(java_join(port, &new).is_some());
+    playing.write_all(b"still here").unwrap();
+    playing.read_exact(&mut got[..10]).unwrap();
+    assert_eq!(&got[..10], b"still here");
 }

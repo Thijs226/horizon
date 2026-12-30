@@ -51,6 +51,10 @@ pub trait Rules {
     fn slot_rules(&self) -> Option<&dyn crate::menu::SlotRules> {
         None
     }
+    /// The authoritative map service and this guest click's crafted count.
+    fn map_handouts(&self) -> Option<(&dyn crate::menu::Maps, &std::cell::Cell<u32>)> {
+        None
+    }
 }
 
 /// An open block container.
@@ -184,7 +188,7 @@ impl Menu {
 
 /// What a guest did with a native mod's menu (`Slots::Native`), for the game
 /// to tell the mod once the hub is back in its hands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum NativeMenuEvent {
     /// A click (`ServerboundContainerClickPacket`): the menu's slot (its own
     /// first, then the player's 36; -999 outside), the button and the mode.
@@ -197,10 +201,28 @@ pub enum NativeMenuEvent {
     },
     /// The menu closed: by the player, by the server, another opened, or
     /// the player left.
-    Closed { uuid: u128, window: i32 },
+    Closed {
+        uuid: u128,
+        window: i32,
+        /// The menu's own slots, moved out before a replacement can reuse them.
+        items: Vec<Option<ItemStack>>,
+    },
     /// The storage a mod backed the menu's slots with was written (the game's notice): its
     /// slots are looked at again once the write is done.
     PlacesChanged { uuid: u128, window: i32 },
+}
+
+impl NativeMenuEvent {
+    /// Keep the final stacks with this close notification, including on disconnect.
+    /// Counts drawn over icons are presentation only.
+    pub(super) fn closed(g: &mut Guest, window: i32) -> Self {
+        g.native_menu_counts.clear();
+        Self::Closed {
+            uuid: g.uuid,
+            window,
+            items: std::mem::take(&mut g.native_menu),
+        }
+    }
 }
 
 /// The y of the key a chest minecart's or chest boat's items are kept under
@@ -780,13 +802,33 @@ impl crate::menu::SlotView for HostedSlotView<'_, '_> {
     ) -> bool {
         let initial = self.item();
         let previous = self.staged.replace(initial);
-        let accepted = edit(self);
+        let rules = self.rules;
+        let accepted = if let Some((maps, count)) = rules.map_handouts() {
+            let before = count.get();
+            let accepted = maps.with_staged(&mut |_| edit(self));
+            if !accepted {
+                count.set(before);
+            }
+            accepted
+        } else {
+            edit(self)
+        };
         let value = self.staged.take().expect("a staged slot");
         self.staged = previous;
         if accepted {
             self.set(value);
         }
         accepted
+    }
+    fn handout_maps(&self, _: bool) -> Option<&dyn crate::menu::Maps> {
+        self.rules.map_handouts().map(|(maps, _)| maps)
+    }
+    fn record_handout(&mut self, _: &ItemStack, amount: u32) {
+        let (_, count) = self
+            .rules
+            .map_handouts()
+            .expect("map service admitted the stack");
+        count.set(count.get() + amount);
     }
     fn items(&self) -> &crate::items::Items {
         self.rules.items()

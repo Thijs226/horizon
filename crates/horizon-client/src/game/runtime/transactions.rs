@@ -31,7 +31,9 @@ use horizon_client::block_entity_anim::EndGateway;
 use horizon_client::fast_hash::FxHashMap;
 use horizon_client::{items::ItemStack, world::BlockEntityExtras};
 use horizon_client_render::block_entities::TickerRegistration;
+use horizon_core::{position::BlockPos, ticks::TickPriority};
 use horizon_mod_runtime::attachments::{Attachments, Holder};
+use horizon_world::{fluid::FluidKind, level::states::BlockId};
 use mod_api::{Transaction, TransactionLifecycle, TransactionSeal};
 use std::collections::HashMap;
 
@@ -136,9 +138,11 @@ pub(super) struct Level {
     /// Composter-local random streams before this depth first evaluated their layers.
     composter_randoms: ComposterRandoms,
     /// Each quart cell before this transaction first wrote it.
-    biomes: HashMap<Pos, u16>,
+    biomes: HashMap<Pos, horizon_client_render::chunk::BiomeCell>,
     /// Each player's inventory before this transaction first wrote it, by UUID.
     players: HashMap<u128, KeptPlayer>,
+    /// Like the player's slots, visible to nested writes but not shared with other regions.
+    maps: Vec<super::cartography::MadeMap>,
     /// Synced player health and its unpublished update events before set_health.
     player_health: HashMap<u128, KeptPlayerHealth>,
     /// Mob health and synchronization dirtiness before set_health.
@@ -292,7 +296,10 @@ pub(super) enum After {
     /// Reserved raw bytes publish only when their connection incarnation is still live.
     Payload(super::payload_transport::Deferred),
     /// A mod's validated vanilla packet, bound to its physical protocol incarnation.
-    Packet(horizon_client::net::PreparedPacket),
+    Packet(
+        horizon_client::net::PreparedPacket,
+        Option<Box<horizon_protocol::packets::play::Serverbound>>,
+    ),
     Cauldron(super::cauldron_interactions::Effects),
     Composter(super::composter::Effects),
     /// A mod's world pickup or placement of fluid, its block already set: what is left of it
@@ -311,6 +318,9 @@ pub(super) enum After {
     BreakProgress(i32, [i32; 3], i32),
     /// The block's new state, set with its updates (`Level.setBlock`).
     Block(Pos, i32),
+    /// `Level.scheduleTick` in the level that received the request.
+    BlockTick(BlockPos, BlockId, i32),
+    FluidTick(BlockPos, FluidKind, i32),
     /// Save, remesh and resend a changed biome column.
     Biome((i32, i32)),
     /// Deferred interaction effects, replayed in the same root-commit order.
@@ -323,6 +333,10 @@ pub(super) enum After {
     PlayerEquipment(u128),
     /// `Player.drop(stack, false)` by the player with this UUID: what no longer fits.
     PlayerDrop(u128, ItemStack),
+    CraftedMap(u128, u32),
+    /// `item_toss` has accepted this entity. Its original identity, motion and
+    /// listener edits wait here, outside the live item list, until root commit.
+    DropCraftedMap(super::Dim, Box<horizon_client::entities::ItemEntity>),
     GivePickup(u128, ItemStack),
     InventoryTrigger(u128),
     GiveRest(
@@ -480,6 +494,11 @@ impl Game<'_> {
     /// Refused when `seal` names no open transaction: only whoever opened one ends it, never a
     /// handler lent its `Transaction` (a hopper's move lends the game's own).
     pub(in crate::game) fn transaction_close(&mut self, seal: &TransactionSeal, commit: bool) {
+        self.try_transaction_close(seal, commit);
+    }
+    /// [`Self::transaction_close`], saying whether the changes stand: a listener can still refuse
+    /// the outermost commit (`validate_menu_changes`).
+    fn try_transaction_close(&mut self, seal: &TransactionSeal, commit: bool) -> bool {
         let (token, close) = mod_api::__private::seal_tokens(seal);
         let Some(at) = self
             .transactions
@@ -487,7 +506,7 @@ impl Game<'_> {
             .position(|level| level.token == token && level.close_token == close)
         else {
             log::warn!("Horizon: refused to close a transaction the seal does not end");
-            return;
+            return false;
         };
         if self.transactions.len() > at + 1 {
             log::warn!("Horizon: aborted a transaction left open inside the one being closed");
@@ -498,6 +517,72 @@ impl Game<'_> {
         // Listener writes must join the outer journal before it becomes irreversible.
         let commit = commit && (at != 0 || self.validate_menu_changes(seal.transaction()));
         self.close_storage_transaction(commit);
+        if commit && at == 0 {
+            self.notice_entity_menu_commit();
+        }
+        commit
+    }
+    /// A paired inventory transfer is the last operation of its own local transaction.
+    /// Its seal must still name the only frame here, including after the charge and menus.
+    pub(in crate::game) fn owns_transfer_root(&self, seal: &TransactionSeal) -> bool {
+        let [root] = self.transactions.as_slice() else {
+            return false;
+        };
+        self.transactions.closing.is_empty()
+            && root.dimension == Some(self.dim)
+            && (root.token, root.close_token) == mod_api::__private::seal_tokens(seal)
+    }
+
+    /// Finish the parked half only once the local half has passed every menu listener.
+    /// On failure the caller's guard still owns the seal and aborts the local journal.
+    pub(in crate::game) fn commit_transfer_root(
+        &mut self,
+        seal: &TransactionSeal,
+        finish: impl FnOnce(&mut Self) -> Result<(), mod_api::BlockTransferError>,
+    ) -> Result<(), mod_api::BlockTransferError> {
+        let mut refusal = mod_api::BlockTransferError::Refused;
+        if !self.validate_menu_changes_then(seal.transaction(), |game| {
+            if !game.owns_transfer_root(seal) {
+                refusal = mod_api::BlockTransferError::Busy;
+                return false;
+            }
+            if let Err(error) = finish(game) {
+                refusal = error;
+                return false;
+            }
+            true
+        }) {
+            return Err(refusal);
+        }
+        self.close_storage_transaction(true);
+        self.notice_entity_menu_commit();
+        Ok(())
+    }
+
+    /// Runs `f` in a transaction that commits on `Some`. None when `f` gave it or the commit was
+    /// refused, with everything `f` changed in the transaction put back.
+    pub(in crate::game) fn commit_or_undo<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Option<T>,
+    ) -> Option<T> {
+        /// Aborts when `f` unwinds.
+        struct Open<'a, 'g> {
+            game: &'a mut Game<'g>,
+            seal: Option<TransactionSeal>,
+        }
+        impl Drop for Open<'_, '_> {
+            fn drop(&mut self) {
+                if let Some(seal) = self.seal.take() {
+                    self.game.transaction_close(&seal, false);
+                }
+            }
+        }
+        let seal = Some(self.transaction_open());
+        let mut open = Open { game: self, seal };
+        let result = f(open.game);
+        let seal = open.seal.take()?;
+        let committed = open.game.try_transaction_close(&seal, result.is_some());
+        result.filter(|_| committed)
     }
     /// Whether `tx` names an open transaction: a write given any other changes nothing, so none
     /// happens outside the journal.
@@ -623,6 +708,7 @@ impl Game<'_> {
                 let unjournaled_blocks = std::mem::take(&mut level.unjournaled_blocks);
                 let surviving_chunks = std::mem::take(&mut level.surviving_chunks);
                 self.transactions[outer_idx].actions.merge(level.actions);
+                self.transactions[outer_idx].maps.extend(level.maps);
                 for (chunk, randoms) in level.composter_randoms {
                     let kept = self.transactions[outer_idx]
                         .composter_randoms
@@ -743,6 +829,8 @@ impl Game<'_> {
                     for after in level.after {
                         match after {
                             bound @ (After::Block(..)
+                            | After::BlockTick(..)
+                            | After::FluidTick(..)
                             | After::Changed(_)
                             | After::CauldronData(_)
                             | After::Capabilities(_)
@@ -1232,6 +1320,148 @@ impl Game<'_> {
             }
         }
     }
+
+    pub(super) fn pending_map(&self, id: i32) -> Option<&super::maps::MapData> {
+        self.transactions
+            .iter()
+            .rev()
+            .flat_map(|level| level.maps.iter().rev())
+            .find(|map| map.reservation.id == id)
+            .map(|map| &map.data)
+    }
+
+    /// The caller owns the reservation until it knows how many items the destination took.
+    /// Refusals drop it here; aborts drop it with the journal. Nothing rewinds a level counter.
+    pub(super) fn accept_map_handout(
+        &mut self,
+        player: u128,
+        maps: Vec<super::cartography::MadeMap>,
+        count: u32,
+    ) {
+        if count == 0 || maps.is_empty() {
+            return;
+        }
+        self.stage_made_maps(maps);
+        self.after_commit(After::CraftedMap(player, count));
+    }
+
+    fn stage_made_maps(&mut self, maps: Vec<super::cartography::MadeMap>) {
+        if let Some(level) = self.transactions.last_mut() {
+            level.maps.extend(maps);
+        } else {
+            self.register_made_maps(maps);
+        }
+    }
+
+    /// Resolve the cancellable part before `insert` returns. An already inserted
+    /// portion owns the copy even if the spill is refused; otherwise the reservation
+    /// stays private until something is accepted.
+    pub(super) fn spill_map_handout(
+        &mut self,
+        uuid: u128,
+        mut maps: Vec<super::cartography::MadeMap>,
+        total: u32,
+        mut stack: ItemStack,
+        owner: Option<[i32; 4]>,
+    ) -> u32 {
+        let inserted = total - stack.count;
+        let finish = maps[0].restore_preview(&mut stack);
+        if inserted != 0 {
+            self.stage_made_maps(std::mem::take(&mut maps));
+        }
+        let (delivered, crafted) = self.deliver_map_overflow(uuid, stack, owner, |game, stack| {
+            if finish(stack) {
+                return true;
+            }
+            // A listener can replace the entire stack, including the requested map.
+            maps = game.prepare_map_handout(stack);
+            !maps.is_empty()
+        });
+        if crafted != 0 {
+            self.stage_made_maps(maps);
+        }
+        if inserted + crafted != 0 {
+            self.after_commit(After::CraftedMap(uuid, inserted + crafted));
+        }
+        inserted + delivered
+    }
+
+    /// The listener sees the source map. Only a surviving toss or a requested
+    /// refund is processed. A refund with no room drops once without asking again.
+    fn deliver_map_overflow(
+        &mut self,
+        uuid: u128,
+        stack: ItemStack,
+        owner: Option<[i32; 4]>,
+        finish: impl FnOnce(&Self, &mut ItemStack) -> bool,
+    ) -> (u32, u32) {
+        if self.entity_ids_exhausted() {
+            return (0, 0);
+        }
+        let eye = if owner.is_some() {
+            self.give_origin()
+        } else if let Some(eye) = self.drop_origin(&stack) {
+            eye
+        } else {
+            return (0, 0);
+        };
+        let (at, v) = self.throw_path(eye, false);
+        let requested = stack.count;
+        let (id, crafted, delivered, refund) = match self.admit_item_toss(stack, at, v, None) {
+            Err(None) => return (0, 0),
+            Err(Some(mut back)) => {
+                let crafted = finish(self, &mut back);
+                let count = back.count.min(requested);
+                let mut flash = back.clone();
+                flash.count = 1;
+                let Some(rest) = self.add_stack_to_inventory_with_instabuild(back, false) else {
+                    self.after_commit(After::GivePickup(uuid, flash));
+                    return (count, if crafted { count } else { 0 });
+                };
+                if self.entity_ids_exhausted() {
+                    let placed = count.saturating_sub(rest.count);
+                    return (placed, if crafted { placed } else { 0 });
+                }
+                let rest_count = rest.count;
+                let (id, _) = self
+                    .try_push_item_entity(rest, at, Some(v), 0, None)
+                    .unwrap();
+                (id, crafted, count, Some(count.saturating_sub(rest_count)))
+            }
+            Ok(id) => {
+                // With no journal, a join listener can still reject the drop now.
+                // Keep the source identity until that decision, just as on direct drops.
+                if self.transactions.is_empty() {
+                    self.join_item_entity(id, at);
+                }
+                let Some(item) = self.dropped_item_mut(id) else {
+                    return (0, 0);
+                };
+                let mut actual = item.stack.clone();
+                let crafted = finish(self, &mut actual);
+                let count = actual.count.min(requested);
+                self.dropped_item_mut(id).unwrap().stack = actual;
+                (id, crafted, count, None)
+            }
+        };
+        let item = self.dropped_item_mut(id).unwrap();
+        if owner.is_some() {
+            item.pickup_delay = 0;
+            item.target = owner;
+        }
+        let join = item.join;
+        if !self.transactions.is_empty() {
+            let item = self.dropped.extract(join).unwrap();
+            self.after_commit(After::DropCraftedMap(self.dim, Box::new(item)));
+        } else if let Some(refunded) = refund {
+            self.join_item_entity(id, at);
+            if self.dropped_item_mut(id).is_none() {
+                return (refunded, if crafted { refunded } else { 0 });
+            }
+        }
+        (delivered, if crafted { delivered } else { 0 })
+    }
+
     /// Sets the block at `pos` to `state`. In a transaction, stored only, keeping the old
     /// state, and set with its updates at the root commit; otherwise at once
     /// (`Level.setBlock`).
@@ -1278,13 +1508,17 @@ impl Game<'_> {
         true
     }
     /// Keep the original cell without publishing the tentative write.
-    pub(in crate::game) fn journal_biome(&mut self, pos: [i32; 3], old: u16) {
+    pub(in crate::game) fn journal_biome(&mut self, pos: [i32; 3]) {
         let dim = self.dim;
-        if let Some(level) = entities::open_in(&mut self.transactions, dim) {
+        let (qx, qy, qz) = (pos[0] >> 2, pos[1] >> 2, pos[2] >> 2);
+        let bottom_quart = self.world.bottom_y() >> 2;
+        if let Some(level) = entities::open_in(&mut self.transactions, dim)
+            && let Some(chunk) = self.world.chunks.get(&(qx >> 2, qz >> 2))
+        {
             level
                 .biomes
-                .entry((pos[0] >> 2, pos[1] >> 2, pos[2] >> 2))
-                .or_insert(old);
+                .entry((qx, qy, qz))
+                .or_insert_with(|| chunk.biome_cell(qx & 3, qy - bottom_quart, qz & 3));
         }
     }
     /// Queue a reusable interaction effect for the outermost successful commit.
@@ -1323,7 +1557,13 @@ impl Game<'_> {
     fn run_after(&mut self, after: After) {
         match after {
             After::Payload(payload) => payload.publish(),
-            After::Packet(packet) => packet.publish(),
+            After::Packet(packet, moved) => {
+                if packet.publish()
+                    && let Some(moved) = moved
+                {
+                    self.note_sent_movement(&moved);
+                }
+            }
             After::Cauldron(effects) => self.commit_cauldron_effects(effects),
             After::Composter(effects) => self.commit_composter_effects(effects),
             After::FluidWrite(written) => self.commit_fluid_write(*written),
@@ -1337,6 +1577,19 @@ impl Game<'_> {
             }
             After::BreakProgress(breaker, pos, progress) => {
                 self.server_destroy_block_progress(breaker, pos, progress);
+            }
+            After::BlockTick(at, block, delay) => {
+                self.block_ticks.schedule_block(
+                    self.world.game_time,
+                    at,
+                    block,
+                    delay,
+                    TickPriority::Normal,
+                );
+            }
+            After::FluidTick(at, fluid, delay) => {
+                self.block_ticks
+                    .schedule_fluid(self.world.game_time, at, fluid, delay);
             }
             After::Biome(key) => {
                 self.commit_biome_columns(&std::collections::HashSet::from([key]), &[key]);
@@ -1373,6 +1626,12 @@ impl Game<'_> {
             After::Drop(pos, stack) => {
                 self.spawn_item(stack, pos.map(|p| f64::from(p) + 0.5), [0.0; 3], 10);
             }
+            After::DropCraftedMap(dim, item) => self.settle_map_drop(dim, *item, true),
+            After::CraftedMap(uuid, count) => {
+                self.native_as_player_allowing_dead(uuid, |g| {
+                    g.award_stat("crafted", "minecraft:filled_map", count as i32);
+                });
+            }
             After::GivePickup(uuid, stack) => {
                 self.native_as_player(uuid, |g| g.give_pickup(stack));
             }
@@ -1382,7 +1641,9 @@ impl Game<'_> {
                 });
             }
             After::GiveRest(uuid, stack, owner, issuer) => {
-                self.native_as_player(uuid, |g| g.give_remainder(stack, owner, issuer));
+                self.native_as_player(uuid, |g| {
+                    g.give_remainder(stack, owner, issuer);
+                });
             }
             After::ProvenanceModWrite(uuid) => {
                 if let Some(host) = self.lan.as_mut() {
@@ -1479,6 +1740,7 @@ impl Game<'_> {
             );
             return;
         }
+        self.register_made_maps(level.maps);
         self.commit_block_effects(
             &level.blocks,
             &level.removed_block_entities,
@@ -1572,6 +1834,34 @@ impl Game<'_> {
             }
         }
     }
+    fn settle_map_drop(
+        &mut self,
+        dim: super::Dim,
+        item: horizon_client::entities::ItemEntity,
+        commit: bool,
+    ) {
+        // A guest's inventory can be written from another dimension. Both the
+        // extracted residency and the saved UUID belong to the level of the toss.
+        let back = self.enter_command_level(dim);
+        let id = item.id;
+        if commit {
+            let at = [item.position.x, item.position.y, item.position.z];
+            let index = self
+                .dropped
+                .iter()
+                .rposition(|d| d.join < item.join)
+                .map_or(0, |i| i + 1);
+            self.dropped.put_back(index, item);
+            self.join_item_entity(id, at);
+        } else {
+            self.dropped.retire_extracted(id, item.join);
+            self.forget_entity(id);
+        }
+        if let Some(back) = back {
+            self.enter_command_level(back);
+        }
+    }
+
     fn roll_back(&mut self, mut level: Level) {
         if level.dimension != Some(self.dim) {
             log::warn!(
@@ -1583,8 +1873,12 @@ impl Game<'_> {
         }
         self.roll_back_in_flight(&mut level);
         self.scratch_roll_back(std::mem::take(&mut level.scratch_kept));
-        // Discard deferred effects before undoing tentative action storage.
-        level.after.clear();
+        // Extracted drops are not in the live lists the entity journal just walked.
+        for effect in level.after.drain(..) {
+            if let After::DropCraftedMap(dim, item) = effect {
+                self.settle_map_drop(dim, *item, false);
+            }
+        }
         // Each mob's equipment goes back as it was, and the attribute map is
         // made over it again (arismoko/horizon#932).
         let equipment = std::mem::take(&mut level.equipment);
@@ -1700,13 +1994,13 @@ impl Game<'_> {
             }
         }
         let bottom_quart = self.world.bottom_y() >> 2;
-        for ((qx, qy, qz), biome) in level.biomes {
+        for ((qx, qy, qz), cell) in level.biomes {
             self.world.chunks.mutate_chunk((qx >> 2, qz >> 2), |chunk| {
-                std::sync::Arc::make_mut(chunk).set_biome_cell(
+                std::sync::Arc::make_mut(chunk).restore_biome_cell(
                     qx & 3,
                     qy - bottom_quart,
                     qz & 3,
-                    biome,
+                    &cell,
                 );
             });
         }

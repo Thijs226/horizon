@@ -65,6 +65,15 @@ pub trait MenusServerHost {
     #[access(WorldOnly)]
     fn menu(&self, uuid: u128, window: i32) -> Option<MenuRef>;
     /// Side: server.
+    /// Read the final slots of the native menu this `menu_closed` callback names.
+    /// Use its `uuid` and `window` even if the player has already left. Outside that
+    /// callback or for another pair the result is `None`. Only the menu's own slots
+    /// are included, in order, with `None` for empty ones. The player's inventory,
+    /// cursor and counts drawn over icons are excluded. This is a read-only snapshot.
+    /// Reading it again never moves a stack or looks up a replacement menu.
+    #[access(WorldOnly)]
+    fn closed_menu_contents(&self, uuid: u128, window: i32) -> Option<Vec<Option<ItemStack>>>;
+    /// Side: server.
     /// Closes the player's native menu (a `menu_closed` follows).
     #[access(WorldOnly)]
     fn close_menu(&mut self, uuid: u128);
@@ -299,6 +308,17 @@ pub trait MenusClientBackendMut {
     /// can still be kept by a `screen_opening` `Cancel`.
     #[access(WorldOnly)]
     fn menu_close(&mut self, menu: MenuRef) -> bool;
+    /// Side: client.
+    /// Middle-click slot `slot` of the local player's live menu, in every game mode but spectator,
+    /// as a screen that sends the click does: a `ContainerClick` of the clone type with button 2.
+    /// Vanilla's own screens send it in creative only, but server menus read it as a third button.
+    /// [`MenuClick::Clone`] stays creative-only. The client predicts what vanilla's menu would do:
+    /// in creative with nothing carried, a full stack of the slot's item is carried; otherwise no
+    /// stack changes. `slot` is in the menu order of `MenuRef::slot`. The server's corrections win.
+    /// Sends nothing when it refuses.
+    #[access(WorldOnly)]
+    fn menu_middle_click(&mut self, menu: MenuRef, slot: usize)
+    -> Result<(), MenuMiddleClickError>;
     /// Side: client.
     /// Press button `button` of the local player's open menu as a click on
     /// one of its buttons does (`MultiPlayerGameMode.handleInventoryButtonClick`,

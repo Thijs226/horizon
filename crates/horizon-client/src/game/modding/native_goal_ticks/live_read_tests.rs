@@ -32,6 +32,7 @@ fn scoped_host_reads_live_other_mob_before_stale_snapshot() {
         ];
         other.yaw = 37.0;
         other.head_pitch = -12.0;
+        other.extra.model_scale = 2.0;
         other.attrs.max_health = 73.0;
         other.last_hurt_mob = Some((actor.id, 23));
         actor.last_hurt_mob = Some((other.id, 29));
@@ -49,6 +50,11 @@ fn scoped_host_reads_live_other_mob_before_stale_snapshot() {
         };
         assert_eq!(entity.rotation(&context), Some([37.0, -12.0]));
         assert_eq!(LivingRef::new(entity).max_health(&context), Some(73.0));
+        let seat = EntityAttachment::Passenger;
+        for (mob, height) in [(entity, 4.025), (context.mob_handle().entity(), 2.0125)] {
+            let [_, y, _] = mob.attachment_point(&context, seat, 0).unwrap();
+            assert_eq!(y as f32, height);
+        }
         let own = context.mob_handle().entity();
         assert_eq!(
             LivingRef::new(own).last_hurt_mob(&context),
@@ -552,5 +558,76 @@ fn scoped_host_crouch_and_anger_follow_the_types_that_answer_for_themselves() {
         let mut panda = mob("minecraft:panda");
         panda.extra.variant = horizon_client::mobs::panda::AGGRESSIVE;
         assert_eq!(reads(panda), (false, true));
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn goal_can_plan_for_its_own_mob_but_not_for_a_snapshot() {
+    with_game(|game| {
+        use horizon_client::chunk::Chunk;
+        use std::sync::Arc;
+        game.world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        let kind = game.res.mob_types()["minecraft:parrot"].clone();
+        let mut actor = Mob::new(9001, kind.clone(), Vec3::new(2.5, 65., 3.5), 0.);
+        let other = Mob::new(9002, kind, Vec3::new(2.5, 65., 5.5), 0.);
+        let snapshot = [crate::game::creatures::seen(&other, None, game.items())];
+        let mut world = game.mob_world_base(&snapshot);
+        world.goal_host = Some(game);
+        let mut cx = GoalCx {
+            m: &mut actor,
+            w: &world,
+            host: game,
+            blows: None,
+        };
+        let own = cx.mob_handle();
+        let target = [7, 65, 3];
+        let path = own.find_path(&cx, target, 0).unwrap().unwrap();
+        assert!(path.can_reach);
+        assert_eq!(own.current_path(&cx), Ok(None));
+        cx.move_to_path(path.nodes.clone(), 1.).unwrap();
+        assert_eq!(own.current_path(&cx), Ok(Some(path)));
+        let seen = MobRef::new(cx.lookup_entity(9002).unwrap());
+        assert_eq!(
+            seen.current_path(&cx),
+            Err(mod_api::PathQueryError::Unavailable)
+        );
+        assert_eq!(
+            seen.find_path(&cx, target, 0),
+            Err(mod_api::PathQueryError::Unavailable)
+        );
+    });
+}
+
+/// A goal reads how far its own creeper and another one have swollen, as the game does.
+#[test]
+#[ignore = "daily"]
+fn scoped_host_reads_creeper_swelling() {
+    with_game(|game| {
+        let kind = game.res.mob_types()["minecraft:creeper"].clone();
+        let zombie_kind = game.res.mob_types()["minecraft:zombie"].clone();
+        let mut actor = Mob::new(9001, kind.clone(), Vec3::ZERO, 0.0);
+        let mut other = Mob::new(9002, kind, Vec3::ZERO, 0.0);
+        let zombie = Mob::new(9003, zombie_kind, Vec3::ZERO, 0.0);
+        (other.max_swell, other.previous_swell, other.swell) = (30, 13, 15);
+        let epoch = game.native_lifecycle.epoch().unwrap();
+        for (live, expected) in [(&other, Some(0.5)), (&zombie, None)] {
+            let found = OneMob(live);
+            let mut world = game.mob_world_base(&[]);
+            world.goal_host = Some(game);
+            world.live_mobs = Some(&found);
+            let context = GoalCx {
+                m: &mut actor,
+                w: &world,
+                host: game,
+                blows: None,
+            };
+            let own = context.mob_handle().entity();
+            assert_eq!(own.creeper_swelling(&context, 1.0), Some(0.0));
+            let entity = EntityRef::new(epoch, live.id);
+            assert_eq!(entity.creeper_swelling(&context, 0.5), expected);
+        }
     });
 }

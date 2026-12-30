@@ -1,6 +1,5 @@
-//! Interrupt an integrated autosave between file commits. A child exits without
-//! running Drop (in particular, without draining either writer). The parent
-//! opens both dimensions from disk, never from the writer's pending map.
+//! Interrupt a save between file commits. A child exits without running Drop
+//! or draining the writers. The parent reopens the files from disk.
 use super::backend_tests::{biomes, registry};
 use super::together::{EntityEdit, Together, faults};
 use super::*;
@@ -157,6 +156,23 @@ fn check_tree(save: &SaveDir, position: [f64; 3]) -> usize {
     1
 }
 
+fn snapshot(test: &str, cut: &str) -> tempfile::TempDir {
+    let scratch = tempfile::tempdir().unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--include-ignored",
+            "--exact",
+            &format!("save::cross_file_tests::{test}"),
+            "--nocapture",
+        ])
+        .current_dir(scratch.path())
+        .env(CUT, cut)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(INTERRUPTED), "{cut}");
+    scratch
+}
+
 #[test]
 #[ignore = "daily"]
 fn autosave_across_dimensions() {
@@ -176,19 +192,7 @@ fn autosave_across_dimensions() {
         ("metadata-first", 0, (0, 0), NETHER, "after"),
         ("complete", 1, (0, 1), NETHER, "after"),
     ] {
-        let scratch = tempfile::tempdir().unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--include-ignored",
-                "--exact",
-                "save::cross_file_tests::autosave_across_dimensions",
-                "--nocapture",
-            ])
-            .current_dir(scratch.path())
-            .env(CUT, cut)
-            .status()
-            .unwrap();
-        assert_eq!(status.code(), Some(INTERRUPTED), "{cut}");
+        let scratch = snapshot("autosave_across_dimensions", cut);
         let root = scratch.path().join("world");
         let (source, destination) = levels(&root);
         let chunk = destination.load(0, 0, registry(), biomes()).unwrap();
@@ -233,6 +237,97 @@ fn queue_cross_file_move(save: &SaveDir, entities: HashMap<(i32, i32), EntityEdi
         None,
     )
     .unwrap();
+}
+
+// Keep both records populated so a missing or unreadable record can never
+// pass as an empty chunk. In an external record the cow alone needs a .mcc.
+fn resident(x: i32, external: Option<i32>) -> Tag {
+    use horizon_core::random::{RandomSource, XoroshiroRandom};
+    let mut random = XoroshiroRandom::new(1);
+    let len = if Some(x) == external { 300_000 } else { 0 };
+    Tag::compound([
+        ("id", string("minecraft:cow")),
+        ("UUID", uuid_tag([0, 0, 0, 4 + x])),
+        (
+            "data",
+            Tag::IntArray((0..len).map(|_| random.next_int()).collect()),
+        ),
+    ])
+}
+
+fn interrupt_move(cut: &str, to: i32, external: Option<i32>, arrival: [f64; 3]) -> ! {
+    let root = Path::new("world");
+    fs::create_dir(root).unwrap();
+    let save = SaveDir::new(root.into(), LevelShape::OVERWORLD);
+    save.save_entities(vec![
+        ((0, 0), vec![resident(0, external), cart(ENTRY)]),
+        ((to, 0), vec![resident(to, external)]),
+    ])
+    .unwrap();
+    if let Some(x) = external {
+        assert!(root.join(format!("entities/c.{x}.0.mcc")).is_file());
+    }
+
+    if cut != "complete" {
+        faults::set(
+            root,
+            Some(Arc::new(move |_, kind, key| {
+                let stop = match external {
+                    // The .mcc was replaced, but the region header still
+                    // points at the old inline record in the other chunk.
+                    Some(x) => kind == faults::RECORD && key == (x, 0),
+                    // The source committed. The other file is about to be written.
+                    None => kind == "entities" && key == (to >> 5, 0),
+                };
+                if stop {
+                    exit(INTERRUPTED);
+                }
+                false
+            })),
+        );
+    }
+    let mut edits = HashMap::<_, EntityEdit>::new();
+    edits
+        .entry((0, 0))
+        .or_default()
+        .remove
+        .extend([CART, RIDER]);
+    edits.entry((to, 0)).or_default().add.push(cart(arrival));
+    queue_cross_file_move(&save, edits, false);
+    save.flush_durable().unwrap();
+    assert_eq!(cut, "complete", "missed interruption");
+    exit(INTERRUPTED);
+}
+
+/// Record the mixed generations seen on restart (#25473). Losing the source
+/// first loses both UUIDs. An external destination can instead expose the new
+/// tree while the old one is still present, with the rider on both carts.
+#[test]
+#[ignore = "daily"]
+fn restart_during_a_cart_move() {
+    let cases = [
+        ("between-files", 32, None, (false, false)),
+        ("external-source", 1, Some(0), (false, false)),
+        ("external-destination", 1, Some(1), (true, true)),
+        ("complete", 32, None, (false, true)),
+    ];
+    let arrival = |x: i32| [f64::from(x) * 16.0 + 1.5, 70.0, 1.5];
+    if let Ok(cut) = std::env::var(CUT) {
+        let (_, to, external, _) = cases.into_iter().find(|c| c.0 == cut).unwrap();
+        interrupt_move(&cut, to, external, arrival(to));
+    }
+    for (cut, to, external, (source, destination)) in cases {
+        let scratch = snapshot("restart_during_a_cart_move", cut);
+        let disk = SaveDir::new(scratch.path().join("world"), LevelShape::OVERWORLD);
+        for (x, position, present) in [(0, ENTRY, source), (to, arrival(to), destination)] {
+            let trees = disk.try_load_entities(x, 0).unwrap();
+            assert_eq!(trees.len(), 1 + usize::from(present), "{cut}, chunk {x}");
+            assert!(trees.contains(&resident(x, external)), "{cut}, chunk {x}");
+            if present {
+                assert!(trees.contains(&cart(position)), "{cut}, chunk {x}");
+            }
+        }
+    }
 }
 
 /// The writer gets a reported error and can recover before flush returns.
@@ -794,4 +889,203 @@ fn a_refused_transfer_survives_a_save_of_the_source_alone() {
     save.flush().unwrap();
     assert_eq!(read().load_entities(0, 0), [other]);
     assert_eq!(read().load_entities(32, 0), [cart(EXIT)]);
+}
+
+#[test]
+fn pending_entity_data_is_copied_on_each_read_while_the_writer_is_held() {
+    // Equal String hashes. IOWorker.PendingStore.copyData and NbtIo.read
+    // each rebuild the map once before Entity.load and saveAsPassenger.
+    let bytes = |order: [i32; 16]| {
+        let mut bytes = b"\x0a\0\0".to_vec();
+        for i in order {
+            bytes.extend(b"\x03\0\x08");
+            for bit in 0..4 {
+                bytes.extend(if i & (1 << bit) == 0 { b"Aa" } else { b"BB" });
+            }
+            bytes.extend(i.to_be_bytes());
+        }
+        bytes.push(0);
+        bytes
+    };
+    let input = bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+    let (payload, _) = nbt::read_saved_tag(&input, Limits::saved()).unwrap();
+    let payload = Arc::new(payload);
+    let actor = |owner| {
+        Tag::compound([
+            ("id", string("minecraft:armor_stand")),
+            ("UUID", uuid_tag(owner)),
+            ("data", payload.value().clone()),
+        ])
+    };
+    let mut orders = EntityData::default();
+    orders.insert(Some([1; 4]), payload.clone());
+    orders.insert(Some([2; 4]), payload.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let open = || SaveDir::new(dir.path().into(), LevelShape::OVERWORLD);
+    let save = open();
+    let resume = hold_after_terrain(&save, Chunk::empty(0, 0), vec![]);
+    // The full record and an addition to another chunk are visible before
+    // either has reached the disk. Reading either twice must leave it intact.
+    save.save_entity_snapshot(
+        vec![((0, 0), vec![actor([1; 4])])],
+        HashMap::new(),
+        false,
+        None,
+        None,
+        &EntitySnapshot::new(orders.clone()),
+    )
+    .unwrap();
+    let add = EntityEdit {
+        remove: HashSet::new(),
+        add: vec![actor([2; 4])],
+    };
+    save.save_together_with_data(
+        Together {
+            entities: HashMap::from([((1, 0), add)]),
+            apart: false,
+            done: None,
+        },
+        None,
+        orders,
+    )
+    .unwrap();
+    let read = |save: &SaveDir| {
+        [0, 1].map(|x| {
+            let mut chunk = Chunk::empty(x, 0);
+            save.read_chunk_entities(&mut chunk);
+            chunk
+        })
+    };
+    let first = read(&save);
+    let second = read(&save);
+    drop(resume);
+    save.flush().unwrap();
+    for mut chunk in [first, second, read(&open())].into_iter().flatten() {
+        let owner = [chunk.x + 1; 4];
+        let mut orders = chunk.take_entity_data();
+        let value = chunk.entities[0].get("data").unwrap();
+        let raw = orders.matching(Some(owner), Some(value), &mut 0).unwrap();
+        let mut out = Vec::new();
+        raw.write(Limits::saved(), &mut out).unwrap();
+        assert_eq!(
+            out,
+            bytes([1, 0, 8, 2, 3, 11, 13, 4, 12, 5, 9, 6, 10, 14, 7, 15])
+        );
+        let loaded = orders.take_loaded(Some(owner), value).unwrap();
+        out.clear();
+        loaded.write(Limits::saved(), &mut out).unwrap();
+        assert_eq!(
+            out,
+            bytes([12, 6, 1, 0, 8, 2, 4, 14, 10, 3, 11, 7, 15, 13, 5, 9])
+        );
+    }
+}
+
+#[test]
+fn redirected_failure_restores_old_payload_order_and_retries_the_new_order() {
+    // All four values compare equal. Their maps have different collision
+    // chains. The uncommitted move must keep the original and the incoming
+    // actor separately, including the rider in a different slot on disk.
+    let with_data = |at, reverse: bool| {
+        let mut tag = cart(at);
+        let mut data = EntityData::default();
+        let mut attach = |entity: &mut Tag, id, reverse| {
+            let input = if reverse { "{a:2,q:1}" } else { "{q:1,a:2}" };
+            let payload = nbt::parse_saved_snbt(input).unwrap().0;
+            let Tag::Compound(fields) = entity else {
+                panic!()
+            };
+            fields.insert("data".into(), payload.value().clone());
+            data.insert(Some(id), Arc::new(payload));
+        };
+        attach(&mut tag, CART, reverse);
+        let Some(Tag::List(passengers)) = tag.get_mut("Passengers") else {
+            panic!()
+        };
+        attach(&mut passengers[0], RIDER, !reverse);
+        (tag, data)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(dir.path().into(), LevelShape::OVERWORLD);
+    let (old, orders) = with_data(ENTRY, false);
+    save.save_entity_snapshot(
+        vec![((0, 0), vec![old])],
+        HashMap::new(),
+        true,
+        None,
+        None,
+        &EntitySnapshot::new(orders),
+    )
+    .unwrap();
+    let disk = |x: i32, reverse: bool| {
+        let mut file =
+            RegionFile::open(dir.path().join(format!("entities/r.{}.0.mca", x >> 5))).unwrap();
+        let record = file.read(ChunkPos::new(x, 0)).unwrap().unwrap();
+        let bytes = record
+            .compression
+            .decode(&record.compressed, Limits::saved().max_bytes)
+            .unwrap();
+        let find = |payload: &[u8]| {
+            bytes
+                .windows(payload.len())
+                .position(|v| v == payload)
+                .unwrap()
+        };
+        let qa = find(b"\x0a\0\x04data\x03\0\x01q\0\0\0\x01\x03\0\x01a\0\0\0\x02\0");
+        let aq = find(b"\x0a\0\x04data\x03\0\x01a\0\0\0\x02\x03\0\x01q\0\0\0\x01\0");
+        let riders = find(b"\x09\0\x0aPassengers");
+        let (root, rider) = if reverse { (aq, qa) } else { (qa, aq) };
+        assert!(root < riders && riders < rider);
+    };
+    disk(0, false);
+    let (moved, live) = with_data(EXIT, true);
+    let mut snapshot = EntitySnapshot::new(live);
+    let prior = save.try_load_entity_data(0, 0, &mut snapshot).unwrap();
+    refuse_region(&save, 1);
+    assert!(
+        save.save_entity_snapshot(
+            vec![((0, 0), vec![cow()]), ((32, 0), vec![moved])],
+            HashMap::from([((0, 0), prior)]),
+            true,
+            None,
+            None,
+            &snapshot,
+        )
+        .is_err()
+    );
+    disk(0, false);
+
+    refuse_region(&save, 2);
+    let (new, live) = with_data([1025.5, 65., 8.5], true);
+    let remove = EntityEdit {
+        remove: HashSet::from([CART, RIDER]),
+        add: vec![],
+    };
+    let add = EntityEdit {
+        remove: HashSet::new(),
+        add: vec![new.clone()],
+    };
+    save.save_together_with_data(
+        Together {
+            entities: HashMap::from([((32, 0), remove), ((64, 0), add)]),
+            apart: true,
+            done: None,
+        },
+        None,
+        live,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        save.flush().unwrap();
+        disk(0, false);
+        assert!(on_disk(&save, 32).is_empty());
+        assert!(on_disk(&save, 64).is_empty());
+        save.write_refused(true).unwrap();
+    }
+    save.flush().unwrap();
+    retry_unblocked(&save);
+    assert_eq!(on_disk(&save, 0), [cow()]);
+    assert!(on_disk(&save, 32).is_empty());
+    assert_eq!(on_disk(&save, 64), [new]);
+    disk(64, true);
 }

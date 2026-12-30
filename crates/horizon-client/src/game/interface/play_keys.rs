@@ -204,11 +204,11 @@ impl Game<'_> {
                 // an active use in the same tick.
                 self.release_use_for_keybind_screen();
             }
-            // key.socialInteractions (Gui.handleKeybinds): only on a server; in single player
+            // key.otherPlayers (Gui.handleKeybinds): only on a server; in single player
             // the action bar says so, and the narrator.
             KeyCode::KeyP if self.screen == Screen::Playing && !self.is_multiplayer_server() => {
                 let message = horizon_client::text::Text::translate(
-                    "multiplayer.socialInteractions.not_available",
+                    "multiplayer.other_players.not_available",
                     &[],
                 );
                 self.titles.set_overlay(message.clone(), false);
@@ -348,8 +348,8 @@ impl Game<'_> {
     }
 
     /// Handle a hotbar number key (`0..9`) while playing. Physical/gamepad presses queue into
-    /// `physical_hotbar_presses` (ascending `0..9`, once per key per tick), while a mod's
-    /// `ClientHost::click_mapping` (`mod_hotbar_click`) queues into `hotbar_presses` (FIFO,
+    /// the physical queue (ascending `0..9`, once per key per tick), while a mod's
+    /// `ClientHost::click_mapping` queues mod presses (FIFO,
     /// 64/drain, 1,024 max).
     fn press_hotbar_slot(&mut self, slot: usize) {
         // Minecraft.handleKeybinds: a spectator's number keys drive
@@ -361,16 +361,8 @@ impl Game<'_> {
             self.spectator_hotbar_key(slot as i32);
         } else if self.creative && (load || self.mapped_key_down("key.saveToolbarActivator")) {
             self.hotbar_load_or_save(slot, load);
-        } else if self.mod_hotbar_click {
-            self.hotbar_presses.push((self.hotbar_seq, slot));
-            self.hotbar_seq += 1;
         } else {
-            let before = self.physical_hotbar_presses.count(slot);
-            self.physical_hotbar_presses.push(slot);
-            if self.physical_hotbar_presses.count(slot) > before {
-                self.physical_hotbar_stamps[slot].push_back(self.hotbar_seq);
-                self.hotbar_seq += 1;
-            }
+            self.hand_input.hotbar.press(slot);
         }
     }
     /// handlePlayerAction SWAP_ITEM_WITH_OFFHAND for the window's own player

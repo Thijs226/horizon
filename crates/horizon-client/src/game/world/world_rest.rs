@@ -97,7 +97,7 @@ pub(super) fn load_world_rest(
     let facts = resources.facts();
     let biomes = resources.biomes();
     let threads = resources.threads();
-    let registry = assets.registry;
+    let registry = &assets.registry;
     // The world tables of this root tick this registry: it takes the root's own mod owners.
     crate::game::code_block_owners::bind(registry, root);
     let files = content_files(resource_root.data_changes());
@@ -225,7 +225,7 @@ pub(super) fn load_world_rest(
         // the live attribute map's catalog took in core (the template's with
         // the declared set on top) — as their attribute map and spawn
         // fields, so a mob of the type spawns with what the map answers.
-        for declaration in mod_api::__private::entity_attribute_declarations() {
+        for declaration in mod_api::__private::entity_attribute_declarations().iter() {
             let row = catalog.entity_row(&declaration.id).map(std::sync::Arc::new);
             match (types.types.get_mut(&declaration.id), row) {
                 (Some(kind), Some(row)) => kind.take_attribute_row(row, catalog),
@@ -244,7 +244,7 @@ pub(super) fn load_world_rest(
         resource_load::take_modified_attribute_rows(
             &mut types.types,
             catalog,
-            mod_api::__private::entity_attribute_modifications(),
+            &mod_api::__private::entity_attribute_modifications(),
         );
         let mob_types: HashMap<_, _> = types
             .types
@@ -255,7 +255,7 @@ pub(super) fn load_world_rest(
         // arismoko/horizon#847: the mods' spawn rules (`RegisterSpawnPlacementsEvent`) take
         // their types' placement, heightmap and predicate here, once, so a
         // spawn check reads one table with no pass over the mods.
-        for declaration in mod_api::__private::spawn_placement_declarations() {
+        for declaration in mod_api::__private::spawn_placement_declarations().iter() {
             if !mob_types.contains_key(&declaration.id) {
                 return Err(format!(
                     "mod spawn placement of {} names no loaded entity type",
@@ -274,7 +274,7 @@ pub(super) fn load_world_rest(
             horizon_client::mobs::cem::CemModels::default()
         }));
         horizon_client::mobs::trial_spawner::load_registry(root);
-        Ok((mob_types, mob_data))
+        Ok((mob_types, mob_data, types.raid_waves.map(Arc::from)))
     };
     let load_transformers = || -> Result<_> {
         let _step = startup::step("rest.transformers_models");
@@ -411,7 +411,7 @@ pub(super) fn load_world_rest(
     };
     let (items, recipes, stations, recipes_use_class_tags) = items?;
     let (animate, fog) = animate?;
-    let (mob_types, mob_data) = mobs?;
+    let (mob_types, mob_data, raid_waves) = mobs?;
     let (transformers, (player_type, player_arm, player_arm_slim, spin_attack)) = transformers?;
     let nether_environment = nether_environment?;
     let end_environment = end_environment?;
@@ -429,7 +429,7 @@ pub(super) fn load_world_rest(
             root: root.to_owned(),
             content: resource_root.data_changes().clone(),
             conditions: conditions.recipes,
-            registry,
+            registry: registry.clone(),
             recipes_use_class_tags,
             mods_shape_recipes: shaped_before || super::world_entry::mods_shape_recipe_tables(),
         },
@@ -437,6 +437,7 @@ pub(super) fn load_world_rest(
         items: Arc::new(items),
         recipes: Arc::new(recipes),
         transformers,
+        dispense_behaviors: horizon_client::dispense_behavior::load(root)?,
         providers,
         block_entity_render: block_entity_render?,
         animate,
@@ -461,6 +462,7 @@ pub(super) fn load_world_rest(
             })
             .collect(),
         mob_types,
+        raid_waves,
         mob_data,
         player_type,
         player_arm,

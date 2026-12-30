@@ -26,13 +26,15 @@ handling. These are CPU budgets, not the GPU atlas size or limits for optional
 LabPBR maps.
 
 Sound effects are limited to 4 MiB encoded Ogg, 16 MiB of decoded samples, and
-90 seconds. Entries marked `stream` in `sounds.json` are limited to 24 MiB
-encoded Ogg, 384 MiB of decoded samples, and 20 minutes, including the vanilla
-End music. Each sound must meet its mode's encoded-size, decoded-size, and
-duration limits. An output admits two stream decodes at a time and holds up to
-640 MiB of stream samples across decoding and playback. A sound that exceeds a
-limit does not start; use `stream` for long music instead of buffering it as an
-ordinary effect.
+90 seconds. Entries marked `stream` in `sounds.json` (music, records) are
+limited to 24 MiB encoded Ogg and a 192 kHz sample rate, and are decoded while
+they play, keeping about four seconds of samples each; they have no duration
+limit. An output admits eight live streams per player sharing it. A sound that
+exceeds its size or duration limit does not start, and the log names it, once
+until the packs are reloaded; a stream over its size or sample rate is named the
+same way. Use `stream` for long music instead of buffering it as an ordinary
+effect. Vanilla has no such limits. An ordinary effect in stereo at 44.1 kHz
+reaches 16 MiB after 47 seconds.
 
 Vanilla 26.4.1's reload listeners (`Minecraft.<init>`, `Gui`, `Hud`): languages, textures, shaders, sounds, atlases,
 fonts, grass / foliage / dry foliage colour maps, models (block states, block models, item definitions), equipment
@@ -55,7 +57,7 @@ harness named checks that loader against vanilla).
 | Feature | Files | State | Proof |
 | --- | --- | --- | --- |
 | Pack metadata: description, icon, `min_format`/`max_format`, old `supported_formats`, compatibility warning | `pack.mcmeta`, `pack.png` | works | `test_pack_screen_parity`, `test_pack_selection_parity` |
-| Overlays per format | `pack.mcmeta` `overlays` | works | `test_resource_pack_parity` (an overlay for 26.3 applied, an older one not) |
+| Overlays per format | `pack.mcmeta` `overlays` | works | `test_resource_pack_parity` (an overlay for 26.4.1 applied, an older one not) |
 | Filters | `pack.mcmeta` `filter` | works | `test_resource_pack_parity` (`horizon-client-core/src/pattern.rs` regex subset) |
 | Folder and zip packs, order, built-in packs | `resourcepacks/` | works | `test_resource_pack_parity`, `test_pack_selection_parity` |
 | Server resource packs: the prompt, the server list's Server Resource Packs setting, download (250 MiB, SHA-1, `downloads/` keeps 20), download toasts, a progress screen while the packs reload, applied on top of the player's packs, removed on leaving | the server's `resource_pack_push`/`_pop` | works | `tools/server_pack_e2e.py` (against vanilla's server and Horizon's), unit tests in `server_packs.rs`; `test_server_resource_pack_parity` for Horizon's server |
@@ -63,7 +65,7 @@ harness named checks that loader against vanilla).
 | Block states: variants, multipart, weights, rotations, uvlock | `blockstates/` | works | `test_blockstate_model_parity`, `test_model_choice_parity`, `test_blockstate_transform_parity` |
 | Block models: parents, elements, rotations, faces, cullface, tint, shade, light emission, ambient occlusion | `models/block/` | works | `test_model_resolution_parity`, `test_model_baking_parity`, `test_section_mesh_parity` |
 | Item definitions and item models (all model types, display transforms, tints) | `items/`, `models/item/` | works | `test_item_model_parity` |
-| Custom entity models (OptiFine/EMF): a `.jem` reshapes a mob's model layer, with its animations and texture, and the model draws with it (a texture beside the model under `optifine/cem/` or `emf/cem/`, numbered variants' files too, is packed into the entity atlas), or a block entity's model (chests, shulker boxes, banners, heads, bells, books, conduits, decorated pots) with its texture but no animations yet; Entity Model Features' files win over OptiFine's; random models: a `<name>.properties` beside the `.jem` picks one of its numbered files (`<name>2.jem`) per mob by `models.<n>` rules, with random textures' conditions and weights | `optifine/cem/`, `emf/cem/` | partly | `mobs::cem`, `mobs::cem_anim`, `block_entity_cem` and `block_entity_render` unit tests, `random` tests for `models.<n>`, `horizon-optifine` `cem::files` (which file wins); trapped and ender chests read only their own files and copper chests keep vanilla's model; no sign, hanging sign or bed models, no per-bone textures (vanilla's own entity models are code in 26.3, which `test_entity_model_parity` checks); a model texture over 1024x512, or one past the entity atlas's budget, stays out of the atlas and that model draws vanilla's, and an animated strip packs its first frame only |
+| Custom entity models (OptiFine/EMF): a `.jem` reshapes a mob's model layer, with its animations and texture, and the model draws with it (a texture beside the model under `optifine/cem/` or `emf/cem/`, numbered variants' files too, is packed into the entity atlas), or a block entity's model (chests, shulker boxes, banners, heads, bells, books, conduits, decorated pots) with its texture but no animations yet; Entity Model Features' files win over OptiFine's; random models: a `<name>.properties` beside the `.jem` picks one of its numbered files (`<name>2.jem`) per mob by `models.<n>` rules, with random textures' conditions and weights | `optifine/cem/`, `emf/cem/` | partly | `mobs::cem`, `mobs::cem_anim`, `block_entity_cem` and `block_entity_render` unit tests, `random` tests for `models.<n>`, `horizon-optifine` `cem::files` (which file wins); trapped and ender chests read only their own files and copper chests keep vanilla's model; no sign, hanging sign or bed models, no per-bone textures (vanilla's own entity models are code in 26.4.1, which `test_entity_model_parity` checks); a model texture over 1024x512, or one past the entity atlas's budget, stays out of the atlas and that model draws vanilla's, and an animated strip packs its first frame only |
 | Random entity textures (OptiFine/ETF): numbered variants and their rules (biome, height, name, profession, colour, baby, health, moon, time, weather, size, blocks, `nbt.<n>.<path>` against the mob's save), chosen per entity from its UUID and rechecked once a second | `optifine/random/`, `optifine/mob/`, `mcpatcher/mob/`, `etf/random/`, `textures/entity/` with a `.properties` | partly | `horizon-optifine` `random` and `random_textures` tests, `mobs::random_textures` tests; no ETF extra conditions (teams, items...), no block entities |
 | Connected textures (OptiFine/Continuity): every method (`ctm`, `ctm_compact` with `ctm.N`, `horizontal`, `vertical`, `horizontal+vertical`, `vertical+horizontal`, `top`, `random`, `repeat`, `fixed`, `overlay`, `overlay_ctm`/`_random`/`_repeat`/`_fixed`, and Continuity's `overlay_horizontal`/`_vertical`/`_h+v`/`_v+h`), `matchTiles`/`matchBlocks` and the file-name forms, `tiles` (ranges, names, paths, `<skip>`, `<default>`), `weight`, `faces`, `biomes`, `heights` (and the old `minHeight`/`maxHeight`), `connect`, `connectTiles`/`connectBlocks`, Horizon's own `horizon.connectBlocks` (a non-overlay method joins the blocks it lists, so a mod's casing and its valve read as one wall) and `horizon.connectHeight` (join neighbours by exact or relative cached collision height and `above`/`side`/`above_or_side`/`side_above` clauses), `innerSeams`, `weights`, `randomLoops`, `symmetry`, `linked`, `width`/`height`, `tintIndex`/`tintBlock`, `layer`; Continuity's `orient`, `prioritize`, `optifineOnly` and its stacked-pane culling; tiles a rule picked matched again by another; panes drawn with OptiFine's unmirrored UVs | `optifine/ctm/**/*.properties` (and `mcpatcher/ctm/`) in any namespace, with their tiles | partly | `horizon-optifine` `ctm` and `ctm::connect` tests (the tile tables read off OptiFine's template images), `connected` and `mesher::quarter_tests` tests; `name=` rules are not loaded (the client meshing chunks never receives block entities' custom names, so they could never match); `random` picks from its own fixed hash, so random tiles land in other places than in OptiFine (same weights); tiles glow with their `_e` overlays, sharing the emissive row's table and limits (block overlays come first) |
 | Emissive textures (OptiFine/ETF): `<texture>_e.png` (or the pack's `suffix.emissive`) drawn full bright over mobs, their layers and armour, armour stands, the elytra, the dragon, thrown tridents, block entities, placed blocks and connected-texture tiles | `<texture>_e.png` beside its texture (also random variants', CEM textures' under `optifine/cem/` and `emf/cem/`, and blink frames'); the suffix from `optifine/emissive.properties`, `etf/emissive.properties` or `textures/emissive.properties` | partly | `horizon-optifine` `emissive` tests, `hud` CEM companion tests, `mobs::render::emissive_tests`, `block_entity_render` and `native_emissive` tests; at most 96 block overlays (native mods keep 32 more), cutout; none on translucent faces, nor on blocks whose texture is pixel-identical to another's (they share a layer); not over items, armour trims, other projectiles, minecarts or end crystals |
@@ -106,9 +108,9 @@ harness named checks that loader against vanilla).
 | [OptiFine lightmaps](https://optifine.readthedocs.io/custom_lightmaps.html): sky and torch colours by dimension, optional Overworld rain and thunder variants, and optional night vision rows. Fullbright and core lightmap shaders take priority. | `optifine/lightmap/world0.png`, `world0_rain.png`, `world0_thunder.png`, `world-1.png`, `world1.png` (also `mcpatcher/lightmap/`) | works | `gfx::lightmap_tests` |
 | GPU warn list, regional compliance | `gpu_warnlist.json`, `regional_compliancies.json` | n/a | OpenGL driver warnings and play-time notices for some regions; not used |
 
-Summary: 51 rows; 43 work, 7 partly (OptiFine/EMF entity models, random entity textures, connected textures,
-emissive textures, CIT, GUI sprite scaling, core shaders), 1 doesn't apply. Every vanilla loader in the list above
-reads the pack; what is left is the GUI scaling types and the core shaders, plus the OptiFine-format extras.
+Summary: 51 rows; 42 work, 7 partly (OptiFine/EMF entity models, random entity textures, connected textures,
+emissive textures, CIT, GUI sprite scaling, core shaders), 1 no (villager hats), 1 doesn't apply. Every vanilla loader in the list above
+reads the pack; what is left is villager hats, the GUI scaling types and the core shaders, plus the OptiFine-format extras.
 
 ## Gaps and their work
 
@@ -175,7 +177,7 @@ A pack's files live under `assets/<namespace>/polytone/` (one pack may use sever
 | `item_modifiers/**.json` (+ `_bar.png`) | Durability bar colours by damage. |
 | `overlay_modifiers/**.json` | Screen (GUI) sprites moved, resized, recoloured, re-UV'd or replaced, with overlays. |
 | `creative_tab_modifiers/**.json` | A creative tab's icon and name, and the items it drops or gains. |
-| `post_chains/**.json`, `post_targets/**.json` | Vanilla `post_effect` chains run while an `activation_condition` holds, with expression uniforms, `PolyGlobals`, and persistent targets of their own. |
+| `post_chains/**.json`, `post_shaders/**.json`, `post_targets/**.json` | Vanilla `post_effect` chains run while an `activation_condition` holds, with expression uniforms, `PolyGlobals`, and persistent targets of their own. |
 
 Beyond that folder, a pack's `pack.mcmeta` overlay entries and `sounds.json` entries may carry a
 `polytone_condition`, and files may set `polytone_ignore`. Not every file kind honours it: fluid fog,

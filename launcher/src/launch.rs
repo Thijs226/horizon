@@ -278,30 +278,7 @@ impl Launch {
     }
 }
 
-fn valid_key(key: &str) -> bool {
-    let mut chars = key.chars();
-    chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-/// `KEY=value KEY2="two words"` (one line, or one per line) as variables.
-pub fn parse_env(text: &str) -> Result<BTreeMap<String, String>, String> {
-    let mut env = BTreeMap::new();
-    for word in split_args(text) {
-        let (key, value) = word
-            .split_once('=')
-            .ok_or_else(|| format!("{word}: write it as NAME=value"))?;
-        if !valid_key(key) {
-            return Err(format!(
-                "{key}: a variable's name is letters, digits and _, not starting with a digit"
-            ));
-        }
-        env.insert(key.to_string(), value.to_string());
-    }
-    Ok(env)
-}
+pub use horizon_server_launch::launch::parse_env;
 
 /// The variables as [`parse_env`] reads them back.
 pub fn env_line(env: &BTreeMap<String, String>) -> String {
@@ -399,21 +376,10 @@ pub fn run_after_exit(launch: &Launch, dir: &std::path::Path, vars: &[(&'static 
 
 /// The Unix script: the pre-launch command (in a subshell, so its `exit` doesn't end the script
 /// before the message), then the rest of the arguments as the program.
-fn script(pre_launch: &str, report: bool) -> String {
-    // A caller without a terminal can distinguish a failed pre-launch command
-    // from a game exiting with the same status. Keep the path out of shell text
-    // and restore the original positional arguments before running either.
-    let (setup, ready) = if report {
-        (
-            "horizon_ready=$1; shift\n",
-            ": > \"$horizon_ready\" || exit 1\n",
-        )
-    } else {
-        ("", "")
-    };
+fn script(pre_launch: &str) -> String {
     format!(
-        "{setup}(\n{pre_launch}\n) || {{ s=$?; echo \"The pre-launch command failed (exit $s), so the \
-         game did not start.\" >&2; exit $s; }}\n{ready}exec \"$@\""
+        "(\n{pre_launch}\n) || {{ s=$?; echo \"The pre-launch command failed (exit $s), so the \
+         game did not start.\" >&2; exit $s; }}\nexec \"$@\""
     )
 }
 
@@ -503,16 +469,6 @@ pub enum Plan {
 /// The plan for `words` (the game's program and arguments) with `launch`, on Windows or not,
 /// with what the computer has for the switches.
 pub fn plan(launch: &Launch, words: Vec<OsString>, windows: bool, found: &Found) -> Plan {
-    plan_with_report(launch, words, windows, found, false)
-}
-
-fn plan_with_report(
-    launch: &Launch,
-    words: Vec<OsString>,
-    windows: bool,
-    found: &Found,
-    report: bool,
-) -> Plan {
     let mut all = switch_programs(launch, found);
     all.extend(split_args(&launch.wrapper).into_iter().map(OsString::from));
     all.extend(words);
@@ -520,7 +476,7 @@ fn plan_with_report(
     match (pre.is_empty(), windows) {
         (true, _) => Plan::Direct(all),
         (false, false) => Plan::Shell {
-            script: script(pre, report),
+            script: script(pre),
             words: all,
         },
         (false, true) => Plan::Cmd {
@@ -540,15 +496,10 @@ pub fn wrap(cmd: Command, launch: &Launch) -> Result<Command, String> {
 
 /// [`wrap`] for a start the window can stop: setting `stop` ends a pre-launch command still
 /// running, with what it started.
-pub fn wrap_stoppable(cmd: Command, launch: &Launch, stop: &AtomicBool) -> Result<Command, String> {
-    wrap_with_report(cmd, launch, stop, None)
-}
-
-pub(crate) fn wrap_with_report(
+pub fn wrap_stoppable(
     mut cmd: Command,
     launch: &Launch,
     stop: &AtomicBool,
-    ready: Option<&std::path::Path>,
 ) -> Result<Command, String> {
     crate::run_leases::snapshot(&mut cmd);
     #[cfg(windows)]
@@ -586,15 +537,11 @@ pub(crate) fn wrap_with_report(
         out.envs(switch_env(launch, &found));
         apply_environment(out, launch);
     };
-    let mut out = match plan_with_report(launch, words, cfg!(windows), &found, ready.is_some()) {
+    let mut out = match plan(launch, words, cfg!(windows), &found) {
         Plan::Direct(words) => direct(&words),
         Plan::Shell { script, words } => {
             let mut c = Command::new("/bin/sh");
-            c.arg("-c").arg(script).arg("horizon");
-            if let Some(path) = ready {
-                c.arg(path);
-            }
-            c.args(words);
+            c.arg("-c").arg(script).arg("horizon").args(words);
             c
         }
         Plan::Cmd { line, words } => {

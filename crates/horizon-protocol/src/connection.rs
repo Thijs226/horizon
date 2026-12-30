@@ -18,6 +18,8 @@ use std::{
 };
 
 mod dial;
+mod forward;
+pub use forward::ForwardScratch;
 mod memory;
 pub use memory::Pipe;
 
@@ -494,8 +496,28 @@ impl ConnReader {
     /// Read exactly `len` bytes as they are, with no framing.
     pub fn read_raw(&mut self, len: usize) -> Result<Vec<u8>> {
         let mut out = vec![0u8; len];
-        self.stream.read_exact(&mut out)?;
+        let mut got = 0;
+        while got < len {
+            self.wait_within_deadline()?;
+            match self.stream.read(&mut out[got..]) {
+                Ok(0) => return Err(Error::end_of_stream()),
+                Ok(n) => got += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(read_failed(e)),
+            }
+        }
         Ok(out)
+    }
+    /// The next read of the socket waits no longer than what is left of [`Self::set_deadline`].
+    fn wait_within_deadline(&self) -> Result<()> {
+        if let Some((at, read)) = self.deadline {
+            let left = at.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Error::timed_out());
+            }
+            self.stream.set_read_timeout(Some(left.min(read)))?;
+        }
+        Ok(())
     }
     /// Whether this reader uses the engine's in-memory transport.
     pub fn is_memory(&self) -> bool {
@@ -517,12 +539,26 @@ impl ConnReader {
 
     /// Block until a whole packet arrives: (id, payload).
     pub fn recv(&mut self) -> Result<(i32, Vec<u8>)> {
-        self.recv_with(false).map(|(id, payload, _)| (id, payload))
+        self.recv_with(false, &mut Vec::new())
+            .map(|(id, payload, _)| (id, payload))
+    }
+    /// Like [`Self::recv`], replacing the caller's owned payload and returning
+    /// the id. Reuse small allocations for plain packets. On error the payload
+    /// is empty.
+    pub fn recv_into(&mut self, payload: &mut Vec<u8>) -> Result<i32> {
+        // Don't keep a large packet per idle connection while waiting for input.
+        if payload.capacity() > 4096 || self.adapter.is_some() || self.older_client.is_some() {
+            *payload = Vec::new();
+        }
+        payload.clear();
+        let (id, bytes, _) = self.recv_with(false, payload)?;
+        *payload = bytes;
+        Ok(id)
     }
     /// [`Self::recv`], with the frame: read, inflated and checked as `recv`
     /// does, and counted the same.
     pub fn recv_framed(&mut self) -> Result<Framed> {
-        self.recv_with(true).map(Framed::from)
+        self.recv_with(true, &mut Vec::new()).map(Framed::from)
     }
     /// [`Self::buffered`], with the frame.
     pub fn buffered_framed(&mut self) -> Result<Option<Framed>> {
@@ -530,7 +566,7 @@ impl ConnReader {
     }
     /// [`Self::recv`], keeping a compressed frame's contents when `keep_frame`
     /// is set and no adapter renumbers what arrives.
-    fn recv_with(&mut self, keep_frame: bool) -> Result<Packet> {
+    fn recv_with(&mut self, keep_frame: bool, spare: &mut Vec<u8>) -> Result<Packet> {
         if let Some((id, payload)) = self.adapter.as_ref().and_then(|a| a.next_incoming()) {
             return Ok((id, payload, None));
         }
@@ -543,7 +579,7 @@ impl ConnReader {
         }
         let keep_frame = keep_frame && self.adapter.is_none() && self.older_client.is_none();
         loop {
-            match self.next(keep_frame)? {
+            match self.next(keep_frame, spare)? {
                 Next::Packet((id, payload, _)) if self.older_client.is_some() => {
                     let client = self.older_client.as_ref().expect("checked");
                     if let Some((id, payload)) = client.serverbound(id, payload)? {
@@ -586,7 +622,7 @@ impl ConnReader {
         }
         let keep_frame = keep_frame && self.older_client.is_none();
         loop {
-            match self.next(keep_frame)? {
+            match self.next(keep_frame, &mut Vec::new())? {
                 Next::Packet((id, payload, _)) if self.older_client.is_some() => {
                     let client = self.older_client.as_ref().expect("checked");
                     if let Some((id, payload)) = client.serverbound(id, payload)? {
@@ -615,7 +651,7 @@ impl ConnReader {
     }
     /// Take the next frame off the buffer, if it is whole; with `keep_frame`, a
     /// compressed frame's contents come out with its packet.
-    fn next(&mut self, keep_frame: bool) -> Result<Next> {
+    fn next(&mut self, keep_frame: bool, spare: &mut Vec<u8>) -> Result<Next> {
         // Read the VarInt21 length once; the same prefix is used to locate
         // the payload and to determine whether the full frame is available.
         let Some((prefix, len)) = self.next_header()? else {
@@ -627,7 +663,7 @@ impl ConnReader {
         }
         let frame = self.start + prefix..self.start + wanted;
         self.start = frame.end;
-        let packet = self.packet(frame, keep_frame)?;
+        let packet = self.packet(frame, keep_frame, spare)?;
         if self.start == self.end && self.buffer.capacity() > RELEASE_CAPACITY {
             // Drained after a burst: give the peak-sized buffer back. The packet owns
             // its bytes, so nothing unconsumed is lost by resetting to empty.
@@ -652,6 +688,7 @@ impl ConnReader {
         &mut self,
         frame: std::ops::Range<usize>,
         keep_frame: bool,
+        spare: &mut Vec<u8>,
     ) -> Result<Option<Packet>> {
         let frame = &self.buffer[frame];
         match if self.memory {
@@ -666,7 +703,14 @@ impl ConnReader {
                 }
                 let mut r = Reader::new(body);
                 let id = r.varint()?;
-                Ok(Some((id, body[r.position()..].to_vec(), None)))
+                let bytes = &body[r.position()..];
+                let payload = if spare.capacity() >= bytes.len() {
+                    spare.extend_from_slice(bytes);
+                    std::mem::take(spare)
+                } else {
+                    bytes.to_vec()
+                };
+                Ok(Some((id, payload, None)))
             }
             frame::Body::Inflated(mut body) => {
                 let mut r = Reader::new(&body);
@@ -680,13 +724,7 @@ impl ConnReader {
     /// Read once from the stream into the buffer, with room for at least
     /// `frame` bytes of unconsumed data (a whole frame, once its length is known).
     fn fill(&mut self, frame: usize) -> Result<()> {
-        if let Some((at, read)) = self.deadline {
-            let left = at.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(Error::timed_out());
-            }
-            self.stream.set_read_timeout(Some(left.min(read)))?;
-        }
+        self.wait_within_deadline()?;
         let mut stream = std::mem::replace(&mut self.stream, Stream::Detached);
         let read = self.fill_from(&mut stream, frame);
         self.stream = stream;
@@ -697,17 +735,7 @@ impl ConnReader {
             // before any byte came: nothing is wrong with the connection, the
             // caller reads again.
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ok(()),
-            // The read timeout passed: Windows reports TimedOut, Unix
-            // WouldBlock.
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                ) =>
-            {
-                Err(Error::timed_out())
-            }
-            Err(e) => Err(e.into()),
+            Err(e) => Err(read_failed(e)),
         }
     }
     /// [`Self::fill`] from `source`: the bytes read, decrypted into the buffer.
@@ -757,6 +785,15 @@ impl ConnReader {
             self.stream.set_read_timeout(Some(read))?;
         }
         Ok(())
+    }
+}
+/// A read of the socket that failed. The read timeout passing is [`Error::timed_out`]: Windows
+/// reports it as TimedOut, Unix as WouldBlock.
+fn read_failed(e: std::io::Error) -> Error {
+    use std::io::ErrorKind::{TimedOut, WouldBlock};
+    match e.kind() {
+        TimedOut | WouldBlock => Error::timed_out(),
+        _ => e.into(),
     }
 }
 /// Immutable post-login packet framing for a connection.

@@ -140,6 +140,7 @@ mod creaking;
 mod falling;
 mod feature_world;
 pub mod flip;
+mod fluid_interactions;
 mod fluids;
 mod growth;
 mod hooks;
@@ -165,6 +166,7 @@ mod survive;
 mod tick;
 mod timeline;
 mod update;
+mod upgrade_data;
 mod weather;
 
 #[cfg(test)]
@@ -203,6 +205,7 @@ pub use fluids::{
     fluid_can_be_replaced_with, fluid_drip_particle, fluid_explosion_resistance,
     fluid_randomly_ticks, fluid_tick_delay,
 };
+pub use hooks::feet_can_tilt_big_dripleaf;
 
 /// A write a block's part asks for when an entity is inside it (`Block.entityInside`'s
 /// own `setBlockAndUpdate` or `destroyBlock`), at the block the entity touched. The
@@ -243,6 +246,7 @@ pub use portal::PortalShape;
 pub use states::{BlockId, PropKey, StateTable};
 pub use tick::{Precipitation, PrecipitationKind, RandomTickMask, RandomTickMaskUpdate};
 pub use ticks::Ticks;
+pub use upgrade_data::UpgradeData;
 
 /// `Block.UPDATE_*` flags accepted by [`Behaviours::set_block`].
 pub mod flags {
@@ -523,6 +527,8 @@ pub enum LevelEvent {
         state: BlockStateId,
         a: i32,
         b: i32,
+        /// A part that handled the event already replaced the local behavior.
+        run_local: bool,
     },
     /// A player-side effect of [`Behaviours::use_without_item`].
     Player {
@@ -605,6 +611,10 @@ pub trait LevelAccess: BlockEntityNeighbors {
     /// The default allows.
     fn allow_fluid_tick(&self, _pos: BlockPos, _fluid: &'static str) -> bool {
         true
+    }
+    /// Which neighbouring face is down for this scheduled fluid tick and its spread.
+    fn fluid_gravity(&self, _pos: BlockPos, _fluid: &'static str) -> Direction {
+        Direction::Down
     }
     fn allow_fluid_level_change(
         &self,
@@ -1188,6 +1198,14 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn golem_heads(&self) -> Option<&data::BlockSet> {
         None
     }
+    /// Membership in this world's loaded tags. An absent tag in a loaded
+    /// registry answers false. None uses the bundled block or fluid tags.
+    fn block_tag_contains(&self, _tag: &str, _block: &str) -> Option<bool> {
+        None
+    }
+    fn fluid_tag_contains(&self, _tag: &str, _fluid: &str) -> Option<bool> {
+        None
+    }
     /// The level's dimension type.
     fn dimension_type(&self) -> &DimensionFacts {
         DimensionFacts::of_level(self.level_key())
@@ -1568,6 +1586,21 @@ pub trait LevelAccess: BlockEntityNeighbors {
     /// placed at `pos` (`BlockEntity.loadWithComponents`): a bee nest a grown
     /// tree placed gets its bees. Levels without block entities drop it.
     fn load_block_entity(&mut self, _pos: BlockPos, _nbt: horizon_core::nbt::Compound) {}
+    /// Residency and level policy, before committing any of a mod feature's edits.
+    fn can_write_mod_feature(&self, pos: BlockPos) -> bool {
+        self.is_loaded(pos)
+    }
+    /// A validated feature payload for the state at this edit, even if a later edit
+    /// replaces it. Notify viewers even for an entity-only update.
+    fn load_feature_block_entity(
+        &mut self,
+        pos: BlockPos,
+        _state: BlockStateId,
+        nbt: horizon_core::nbt::Compound,
+    ) {
+        self.load_block_entity(pos, nbt);
+        self.send_block_updated(pos);
+    }
     fn create_feature_spawner(&mut self, _pos: BlockPos, _nbt: horizon_core::nbt::Compound) {}
     /// Biome identifier at `pos` (`minecraft:plains`), for features placed by
     /// block behaviour (bone meal flowers). None when unknown.
@@ -1687,6 +1720,8 @@ pub struct Behaviours {
     pub(crate) item_tags: HashMap<String, HashSet<String>>,
     potted_by_content: HashMap<BlockId, BlockId>,
     liquid_blocks: FluidBlockBindings,
+    /// The mods' declared fluid reactions; never part of a snapshot.
+    fluid_interactions: fluid_interactions::FluidInteractions,
     /// Uncached (position- or block-entity-dependent) collision shapes.
     dynamic: HashMap<BlockStateId, crate::dynamic_support::DynamicSupport>,
     occlusion_cache: RwLock<HashMap<(i32, i32, u8), bool>>,
@@ -1723,7 +1758,7 @@ impl Behaviours {
     pub fn load_with_shapes(
         registry: &BlockRegistry,
         resources_dir: &Path,
-        shapes: &crate::collision::CachedCollisionRegistry<'_>,
+        shapes: &crate::collision::CachedCollisionRegistry,
         read: Option<&data::snapshots::SourceStamps>,
     ) -> io::Result<Self> {
         data::load_with_shapes(registry, resources_dir, shapes, read)
@@ -1736,7 +1771,7 @@ impl Behaviours {
         resources_dir: &Path,
         behaviour: &serde_json::Value,
         gameplay: &[G],
-        shapes: &crate::collision::CachedCollisionRegistry<'_>,
+        shapes: &crate::collision::CachedCollisionRegistry,
         read: Option<&data::snapshots::SourceStamps>,
     ) -> io::Result<Self> {
         data::load_with_gameplay_and_shapes(
@@ -2305,6 +2340,20 @@ impl Behaviours {
     ) {
         self.sim(level, ticks).boat_inside(pos);
     }
+    /// Whether a falling block breaks a block of `state` it is inside
+    /// ([`Self::falling_block_inside`]): frogspawn.
+    pub fn breaks_for_falling_block(&self, state: BlockStateId) -> bool {
+        self.data(state).is(classes::Class::Frogspawn)
+    }
+    /// `FrogspawnBlock.entityInside` for a falling block whose box is inside `pos`.
+    pub fn falling_block_inside<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        pos: BlockPos,
+    ) {
+        self.sim(level, ticks).falling_block_inside(pos);
+    }
     /// `DaylightDetectorBlock.tickEntity` of the daylight detector at `pos`:
     /// its signal follows the sky every 20 game ticks. The detector's ticker
     /// exists only where the dimension has sky light.
@@ -2447,6 +2496,8 @@ pub(crate) struct Sim<'a, L: LevelAccess + ?Sized> {
     pub(crate) companion: Option<BlockPos>,
     /// Set while a placement a caller reviews is resolved (`Behaviours::review_placement`).
     pub(crate) resolving: Option<place::Resolving>,
+    /// Local directions for the current scheduled fluid tick. Block updates stay in world space.
+    fluid_gravity: fluids::Gravity,
 }
 /// A read-only view of a level for the queries that change nothing: `SignalGetter`,
 /// and the block, shape and moving-piston reads its wire connections ask. `Sim`
@@ -2503,6 +2554,7 @@ impl Behaviours {
             scaffolding_too_high: false,
             companion: None,
             resolving: None,
+            fluid_gravity: fluids::Gravity(Direction::Down),
         }
     }
     /// [`sim`](Self::sim) for a dry run: signals are read from `live`, ticks are scheduled in

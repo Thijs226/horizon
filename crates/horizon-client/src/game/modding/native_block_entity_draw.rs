@@ -26,7 +26,7 @@ use horizon_client::{
 use horizon_world::registry::BlockStateId;
 #[cfg(test)]
 use mod_api::prelude::*;
-use mod_api::{Identifier, ModelError, ModelPart, ModelRef};
+use mod_api::{Identifier, LivingDrawError, ModelError, ModelPart, ModelRef};
 
 /// High bit of a `ModelRef` slot distinguishing a block-state model from a standalone slot.
 pub(super) const BLOCK_STATE_SLOT_BIT: u32 = 1 << 31;
@@ -622,6 +622,11 @@ impl BlockEntityDraw {
         self.animation = time;
         self
     }
+    /// Quads keep their normals for the shader when another pose turns this draw afterwards.
+    pub(super) fn lit_after(mut self, posed_later: bool) -> Self {
+        self.shader_lit |= posed_later;
+        self
+    }
     /// The pose of the entity this draw belongs to, for
     /// `BlockEntityDrawContext::entity_transform`.
     pub(super) fn with_entity_transform(
@@ -872,6 +877,23 @@ impl BlockEntityDraw {
         }
         self.vertices.len() - start
     }
+    /// Adds a mob's `vertices`, drawn around its feet, under the current pose
+    /// (`native_draw_living`). Refused, with nothing added, when they don't all fit or that pose
+    /// takes some of them out of all numbers.
+    pub(super) fn append_living(&mut self, vertices: &[Vertex]) -> Result<(), LivingDrawError> {
+        let room = super::draw_boundary::MAX_DRAW_VERTICES.saturating_sub(self.vertices.len());
+        if vertices.len() > room {
+            return Err(LivingDrawError::CapacityExceeded);
+        }
+        let start = self.vertices.len();
+        if self.append_posed(vertices) < vertices.len() {
+            self.vertices.truncate(start);
+            return Err(LivingDrawError::BadPose);
+        }
+        self.shade_from(start);
+        self.unlit_from(start);
+        Ok(())
+    }
     pub(super) fn vertices_mut(&mut self) -> &mut Vec<Vertex> {
         &mut self.vertices
     }
@@ -883,12 +905,22 @@ impl BlockEntityDraw {
     /// (`native_draw_set_glint`): `ARMOR_GLINT` at their own texture coordinates, as
     /// `armorCutoutNoCullGlint` draws over a model on its atlas.
     pub(super) fn glint_from(&mut self, start: usize) {
-        if !self.glint {
-            return;
-        }
+        self.model_overlay_from(start, false);
+    }
+    /// Only the faces just submitted get this draw's overlay. Both effects share the low
+    /// 16 bits, so a glinting model needs the hurt variant of the armour glint.
+    pub(super) fn model_overlay_from(&mut self, start: usize, hurt: bool) {
+        let overlay = match (hurt, self.glint) {
+            (false, false) => return,
+            (true, false) => horizon_client::overlay::living(0.0, true),
+            (false, true) => horizon_client::mobs::render::ARMOR_GLINT,
+            (true, true) => horizon_client::overlay::HURT_ARMOR_GLINT,
+        };
         for v in self.vertices.iter_mut().skip(start) {
-            v.layer = (v.layer & !0xFFFF) | horizon_client::mobs::render::ARMOR_GLINT;
-            v.glint_uv = v.uv;
+            v.layer = (v.layer & !0xFFFF) | overlay;
+            if self.glint {
+                v.glint_uv = v.uv;
+            }
         }
     }
     /// The vertices from `start` on are lit as text is when shading is off
@@ -1228,7 +1260,7 @@ impl Game<'_> {
     /// (`native_block_entity_view_distance`) the first time they're needed, and kept.
     fn view_distances(&self) -> &ViewDistances {
         self.mod_view_distances.get_or_init(|| {
-            let registry = self.pack.assets.registry;
+            let registry = &self.pack.assets.registry;
             let states = (0..registry.len() as u32).filter_map(|i| {
                 registry
                     .state(BlockStateId(i))
@@ -1883,7 +1915,8 @@ impl Game<'_> {
         let mut faces = Vec::new();
         for (_, model) in models {
             for face in &model.faces {
-                let mut quad = face.quad.clone();
+                let mut copy = face.clone();
+                let quad = &mut copy.quad;
                 if quad.tint_index >= 0
                     && let Some(rgb) = self.default_block_tint(state, quad.tint_index)
                 {
@@ -1894,13 +1927,7 @@ impl Game<'_> {
                     let a = (base >> 24) & 0xff;
                     quad.color = Some(((a << 24) | (r << 16) | (g << 8) | b) as i32);
                 }
-                faces.push(horizon_client::models::catalog::BakedFace::new(
-                    quad,
-                    face.layer,
-                    face.opaque,
-                    face.translucent,
-                    face.fusion,
-                ));
+                faces.push(copy);
             }
         }
         let translucent = faces.iter().any(|face| {
@@ -2010,13 +2037,14 @@ impl Game<'_> {
         part: &ModelPart,
         sprite: &str,
         tint: u32,
+        hurt: bool,
     ) -> bool {
         let Some(rect) = self.gui.atlas.sprites.get(sprite).copied() else {
             return false;
         };
         let start = draw.vertices.len();
         draw_model_part(draw, part, rect, tint);
-        draw.glint_from(start);
+        draw.model_overlay_from(start, hurt);
         draw.unlit_from(start);
         true
     }
@@ -3784,7 +3812,8 @@ mod tests {
                 .bake_layer("golem_mod:golem#main")
                 .expect("the mod's layer bakes");
             let mut d = draw();
-            assert!(game.native_draw_model_part(&mut d, &part, "entity/zombie/zombie", 0xFF_FFFF));
+            let mut ctx = GameBlockEntityDrawContext::new(game, &mut d);
+            assert!(ctx.model_part(&part, "entity/zombie/zombie", 0xFF_FFFF));
             d.into_vertices().iter().map(|v| v.pos).collect::<Vec<_>>()
         };
         let face = [

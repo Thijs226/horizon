@@ -1,5 +1,6 @@
 // Test module extracted without changing its logical path.
 use super::*;
+use crate::game::Audio;
 
 include!("position_load_tests.rs");
 
@@ -256,7 +257,6 @@ fn resident_other_and_fangs_load_tick_and_reset() {
 #[test]
 #[ignore = "daily"]
 fn comparator_and_hopper_live_state_survives_chunk_reload() {
-    use super::super::{Audio, Options, Progress, Settings, load_resources};
     use horizon_client::{containers::BlockEntity, items::ItemStack, save};
     fn cooldown(game: &Game<'_>) -> i32 {
         match game
@@ -269,22 +269,7 @@ fn comparator_and_hopper_live_state_survives_chunk_reload() {
         }
     }
     let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-    let settings = Settings::default();
-    let loaded = load_resources(
-        horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-        Vec::new(),
-        None,
-        &root,
-        &settings,
-        std::time::Instant::now(),
-        false,
-        crate::game::execution_role::ExecutionRole::IntegratedServer,
-        &Progress::new(),
-        &mut |_, _| unreachable!("no menu handoff"),
-    )
-    .unwrap();
-    let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-    options.resources = root.clone();
+    let (loaded, settings, mut options) = crate::game::resource_load::test_server_setup(&root);
     options.headless = true;
     options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
     let mut game = Game::new(
@@ -422,12 +407,17 @@ fn comparator_and_hopper_live_state_survives_chunk_reload() {
         .block_entities
         .insert(barrel, BlockEntity::Chest(vec![None; 27]));
     let batch = game.with_entities(game.world.chunks.values());
-    let encoded = save::encode(&batch[0], game.pack.assets.registry, world_biomes!(game));
+    let encoded = save::encode(&batch[0], &game.pack.assets.registry, world_biomes!(game));
     // Streaming removes the resident chunk before preparing its save.
     let resident = game.world.chunks.remove(&(0, 0)).unwrap();
     let unloaded = game.with_entities([&resident]);
     assert_eq!(
-        save::encode(&unloaded[0], game.pack.assets.registry, world_biomes!(game)).tag,
+        save::encode(
+            &unloaded[0],
+            &game.pack.assets.registry,
+            world_biomes!(game)
+        )
+        .tag,
         encoded.tag
     );
     game.world.chunks.insert((0, 0), resident);
@@ -466,7 +456,7 @@ fn comparator_and_hopper_live_state_survives_chunk_reload() {
             .get("TransferCooldown"),
         Some(&Tag::Int(22))
     );
-    let restored = save::decode(&encoded, game.pack.assets.registry, world_biomes!(game)).unwrap();
+    let restored = save::decode(&encoded, &game.pack.assets.registry, world_biomes!(game)).unwrap();
     game.world.block_entities.clear();
     for (p, entity) in &restored.block_entities {
         game.world.block_entities.insert(*p, entity.clone());
@@ -553,14 +543,14 @@ fn deferred_zombie_finalization_keeps_unknown_profession_through_save_and_cure()
             zombie,
             [0; 4],
             None,
-            Some(game.pack.assets.registry),
+            Some(&game.pack.assets.registry),
             |_| None,
         );
         let restored = entity_nbt::mob_from_nbt(
             &saved,
             game.res.mob_types(),
             id,
-            Some(game.pack.assets.registry),
+            Some(&game.pack.assets.registry),
         )
         .unwrap();
         let mut cured = horizon_client::mobs::Mob::new(
@@ -885,24 +875,8 @@ fn saved_attachments_read_over_a_constructed_map_but_not_a_live_one() {
 #[test]
 #[ignore = "daily"]
 fn an_older_save_loads_its_entities_attachments_back_onto_them() {
-    use super::super::{Audio, Game, Options, Progress, Settings, load_resources};
     let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-    let settings = Settings::default();
-    let loaded = load_resources(
-        horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-        Vec::new(),
-        None,
-        &root,
-        &settings,
-        std::time::Instant::now(),
-        false,
-        crate::game::execution_role::ExecutionRole::IntegratedServer,
-        &Progress::new(),
-        &mut |_, _| unreachable!("no menu handoff"),
-    )
-    .unwrap();
-    let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-    options.resources = root.clone();
+    let (loaded, settings, mut options) = crate::game::resource_load::test_server_setup(&root);
     options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
     let mut game = Game::new(
         &loaded.resources,
@@ -1032,24 +1006,8 @@ fn an_older_save_loads_its_entities_attachments_back_onto_them() {
 #[test]
 #[ignore = "daily"]
 fn a_lingering_cloud_leaves_with_its_chunk() {
-    use super::super::{Audio, Game, Options, Progress, Settings, load_resources};
     let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-    let settings = Settings::default();
-    let loaded = load_resources(
-        horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-        Vec::new(),
-        None,
-        &root,
-        &settings,
-        std::time::Instant::now(),
-        false,
-        crate::game::execution_role::ExecutionRole::IntegratedServer,
-        &Progress::new(),
-        &mut |_, _| unreachable!("no menu handoff"),
-    )
-    .unwrap();
-    let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-    options.resources = root.clone();
+    let (loaded, settings, mut options) = crate::game::resource_load::test_server_setup(&root);
     options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
     let mut game = Game::new(
         &loaded.resources,
@@ -1166,24 +1124,8 @@ fn a_fresh_add_is_told_apart_from_a_load_and_unmarked() {
 #[test]
 #[ignore = "daily"]
 fn anger_at_a_mob_not_saved_yet_names_it() {
-    use crate::game::{Audio, Options, Progress, Settings, load_resources};
     let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-    let settings = Settings::default();
-    let loaded = load_resources(
-        horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-        Vec::new(),
-        None,
-        &root,
-        &settings,
-        std::time::Instant::now(),
-        false,
-        crate::game::execution_role::ExecutionRole::IntegratedServer,
-        &Progress::new(),
-        &mut |_, _| unreachable!(),
-    )
-    .unwrap();
-    let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-    options.resources = root.clone();
+    let (loaded, settings, mut options) = crate::game::resource_load::test_server_setup(&root);
     options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
     let mut game = Game::new(
         &loaded.resources,
@@ -1444,271 +1386,104 @@ fn a_discarded_failure_after_a_limbo_merge_does_not_skip_the_save() {
     assert_eq!(open().try_load_entities(0, 0).unwrap(), [raw, cow]);
 }
 
-/// A one-chunk save, a multi-chunk batch, and the single-chunk
-/// `with_entities` path eager saves use encode identically with comparators,
-/// hoppers and moving pistons across chunk borders.
+include!("tests/save_bytes.rs");
+
 #[test]
-#[ignore = "daily"]
-fn save_bytes_match_single_batch_and_eager_paths_across_chunk_borders() {
-    use crate::game::machines::HopperState;
-    use horizon_client::{containers::BlockEntity, save};
-    use horizon_core::{geometry::Direction, nbt::Limits};
-    use horizon_mod_runtime::attachments::Attachments;
-    use horizon_world::level::MovingPiston;
-    use sha2::{Digest, Sha256};
+fn paintings_cushions_and_crystals_keep_their_first_saved_uuid() {
+    use crate::game::dragon::Crystal;
+    use horizon_client::{
+        entities::Painting,
+        save::{LevelShape, SaveDir},
+    };
 
-    super::super::native_entity_refs::tests::with_game(|game| {
-        game.world.game_time = 1234;
-        let registry = game.pack.assets.registry;
-        let comparator = registry.default_state("minecraft:comparator").unwrap().0;
-        let hopper = registry.default_state("minecraft:hopper").unwrap().0;
-        let barrel = registry.default_state("minecraft:barrel").unwrap().0;
-        let stone = registry.default_state("minecraft:stone").unwrap().0;
-        let stone_state = registry.default_state("minecraft:stone").unwrap();
-        let raw = |id: &str, p: (i32, i32, i32), key: &str, value: i32| {
-            Tag::compound([
-                ("id", Tag::String(id.into())),
-                ("x", Tag::Int(p.0)),
-                ("y", Tag::Int(p.1)),
-                ("z", Tag::Int(p.2)),
-                (key, Tag::Int(value)),
-                (
-                    "components",
-                    Tag::compound([(
-                        "minecraft:custom_data",
-                        Tag::compound([("mark", Tag::String("preserved".into()))]),
-                    )]),
-                ),
-            ])
-        };
-        let unknown = |p: (i32, i32, i32), mark: &str| {
-            Tag::compound([
-                ("id", Tag::String("example:kept".into())),
-                ("x", Tag::Int(p.0)),
-                ("y", Tag::Int(p.1)),
-                ("z", Tag::Int(p.2)),
-                ("mark", Tag::String(mark.into())),
-            ])
-        };
-        let set = |chunk: &mut Chunk, state: u32, (x, y, z): (i32, i32, i32)| {
-            assert_eq!((x >> 4, z >> 4), (chunk.x, chunk.z));
-            chunk.set(x & 15, y, z & 15, state);
-        };
-
-        let keys = [(0, 0), (1, 0), (0, 1), (1, 1)];
-        let mut chunks = Vec::new();
-        for &(cx, cz) in &keys {
-            let mut chunk = Chunk::empty(cx, cz);
-            chunk.lit = true;
-            match (cx, cz) {
-                (0, 0) => {
-                    for p in [(14, 64, 15), (15, 64, 15)] {
-                        set(&mut chunk, comparator, p);
-                    }
-                    set(&mut chunk, hopper, (15, 65, 15));
-                    set(&mut chunk, stone, (5, 64, 5));
-                    set(&mut chunk, stone, (5, 65, 5));
-                    let mut extras = ChunkExtras::default();
-                    extras
-                        .block_entities
-                        .push(raw("minecraft:comparator", (14, 64, 15), "OutputSignal", 1));
-                    extras
-                        .block_entities
-                        .push(raw("minecraft:comparator", (15, 64, 15), "OutputSignal", 2));
-                    extras
-                        .block_entities
-                        .push(unknown((2, 60, 2), "kept"));
-                    extras.block_entities.push(unknown((14, 66, 15), "piston replaced"));
-                    extras.block_entity_sources.push((
-                        (15, 65, 15),
-                        raw("minecraft:hopper", (15, 65, 15), "TransferCooldown", 30),
-                    ));
-                    chunk.saved = Some(Arc::new(extras));
-                }
-                (1, 0) => {
-                    for p in [(16, 64, 15), (17, 64, 15)] {
-                        set(&mut chunk, comparator, p);
-                    }
-                    for p in [(16, 65, 15), (17, 65, 15)] {
-                        set(&mut chunk, hopper, p);
-                    }
-                    let mut extras = ChunkExtras::default();
-                    extras
-                        .block_entities
-                        .push(raw("minecraft:comparator", (17, 64, 15), "OutputSignal", 4));
-                    extras.block_entities.push(unknown((1, 62, 2), "kept"));
-                    extras.block_entity_sources.push((
-                        (17, 65, 15),
-                        raw("minecraft:hopper", (17, 65, 15), "TransferCooldown", 31),
-                    ));
-                    extras.block_entity_sources.push((
-                        (16, 65, 15),
-                        raw("minecraft:hopper", (16, 65, 15), "TransferCooldown", 32),
-                    ));
-                    chunk.saved = Some(Arc::new(extras));
-                }
-                (0, 1) => {
-                    set(&mut chunk, comparator, (15, 64, 16));
-                    set(&mut chunk, hopper, (15, 65, 16));
-                    let mut extras = ChunkExtras::default();
-                    extras
-                        .block_entities
-                        .push(unknown((2, 61, 2), "before comparator"));
-                    extras.block_entity_sources.push((
-                        (15, 65, 16),
-                        raw("minecraft:hopper", (15, 65, 16), "TransferCooldown", 33),
-                    ));
-                    chunk.saved = Some(Arc::new(extras));
-                }
-                (1, 1) => {
-                    set(&mut chunk, comparator, (16, 64, 16));
-                    set(&mut chunk, hopper, (16, 65, 16));
-                    let mut extras = ChunkExtras::default();
-                    extras
-                        .block_entities
-                        .push(raw("minecraft:comparator", (16, 64, 16), "OutputSignal", 6));
-                    extras.block_entity_sources.push((
-                        (16, 65, 16),
-                        raw("minecraft:hopper", (16, 65, 16), "TransferCooldown", 34),
-                    ));
-                    chunk.saved = Some(Arc::new(extras));
-                }
-                _ => unreachable!(),
-            }
-            set(&mut chunk, barrel, (cx * 16 + 3, 63, cz * 16 + 3));
-            chunks.push(Arc::new(chunk));
-        }
-
-        let hopper_positions = [
-            (15, 65, 15),
-            (16, 65, 15),
-            (17, 65, 15),
-            (15, 65, 16),
-            (16, 65, 16),
-            (5, 65, 5),
+    let dir = tempfile::tempdir().unwrap();
+    let open = || SaveDir::new(dir.path().into(), LevelShape::OVERWORLD);
+    let painting = Painting {
+        id: 1,
+        pos: [2, 64, 1],
+        variant: "minecraft:kebab".into(),
+        facing: 0,
+        width: 1,
+        height: 1,
+        join: Default::default(),
+        attachment_lifetime: Default::default(),
+        check_interval: 0,
+        size_answer: None,
+    };
+    let cushion = entity_nbt::cushion_from_nbt(
+        &Tag::compound([(
+            "Pos",
+            Tag::List(
+                [4.5_f64, 64., 6.5]
+                    .map(|v| Tag::Double(v.to_bits()))
+                    .to_vec(),
+            ),
+        )]),
+        2,
+    )
+    .unwrap();
+    let crystal = Crystal::new(3, Vec3::new(3.5, 64., 4.5), true, 0);
+    let save = |memory: &mut EntityMemory| {
+        let tags = vec![
+            memory.painting_tag(&painting),
+            memory.cushion_tag(&cushion),
+            memory.crystal_tag(&crystal),
         ];
-        for &p in &hopper_positions {
-            game.world
-                .block_entities
-                .insert(p, BlockEntity::Chest(vec![None; 27]));
-        }
-        for (index, &(cx, cz)) in keys.iter().enumerate() {
-            let p = (cx * 16 + 3, 63, cz * 16 + 3);
-            game.world
-                .block_entities
-                .insert(p, BlockEntity::Chest(vec![None; 27]));
-            let saved = Tag::compound([(
-                "save_tick_test",
-                Tag::compound([(
-                    "counter",
-                    Tag::compound([("value", Tag::Int(index as i32 + 7))]),
-                )]),
-            )]);
-            let Tag::Compound(saved) = saved else {
-                unreachable!()
-            };
-            game.world
-                .block_entities
-                .restore_attachments(p, Attachments::from_nbt(saved));
-        }
-
-        let comparator_entries = [
-            ((14, 64, 15), 15),
-            ((15, 64, 15), 7),
-            ((16, 64, 15), 3),
-            ((17, 64, 15), 11),
-            ((15, 64, 16), 9),
-            ((16, 64, 16), 13),
-            ((5, 64, 5), 4),
-        ];
-        for &((x, y, z), output) in &comparator_entries {
-            game.block_ticks
-                .comparator_outputs
-                .insert(BlockPos::new(x, y, z), output);
-        }
-        for (index, &(x, y, z)) in hopper_positions.iter().enumerate() {
-            game.hoppers.insert(
-                (x, y, z),
-                HopperState::with_cooldown(index as i32 * 5 + 1),
-            );
-        }
-        let pistons = [
-            ((16, 66, 15), Direction::East, 1),
-            ((15, 66, 15), Direction::West, 2),
-            ((16, 66, 16), Direction::South, 3),
-            ((15, 66, 16), Direction::North, 4),
-            ((17, 66, 15), Direction::Up, 5),
-            ((14, 66, 15), Direction::Down, 6),
-        ];
-        for &((x, y, z), direction, id) in &pistons {
-            game.block_ticks.moving_pistons.push((
-                BlockPos::new(x, y, z),
-                MovingPiston {
-                    moved_state: stone_state,
-                    direction,
-                    extending: id % 2 == 0,
-                    source: id % 3 == 0,
-                    progress: 0.25 * id as f32,
-                    progress_o: 0.25 * id as f32,
-                    last_ticked: id,
-                    death_ticks: 0,
-                    id: id as u64,
-                },
-            ));
-        }
-
-        let encode = |chunk: &Chunk| -> Vec<u8> {
-            let root = save::encode(chunk, registry, world_biomes!(game));
-            horizon_core::nbt::write_named(&root, Limits::saved()).unwrap()
-        };
-        let single: Vec<Vec<u8>> = chunks
-            .iter()
-            .map(|chunk| {
-                let mut saved = horizon_client::save::chunks_with_revised_block_entities(
-                    [chunk],
-                    &game.world.block_entities,
-                    &game.world.block_names,
-                )
-                .pop()
-                .unwrap();
-                game.attach_save_data(&mut saved);
-                encode(&saved)
-            })
-            .collect();
-        let eager: Vec<Vec<u8>> = chunks
-            .iter()
-            .map(|chunk| {
-                let saved = game.with_entities([chunk]);
-                assert_eq!(saved.len(), 1);
-                encode(&saved[0])
-            })
-            .collect();
-        let batch = game.with_entities(&chunks);
-        assert_eq!(batch.len(), chunks.len());
-        let batched: Vec<Vec<u8>> = batch.iter().map(|chunk| encode(chunk)).collect();
-
-        for (index, key) in keys.iter().enumerate() {
-            assert_eq!(single[index], eager[index], "{key:?} single vs eager");
-            assert_eq!(single[index], batched[index], "{key:?} single vs batch");
-        }
-        let digest = |bytes: &[Vec<u8>]| {
-            let mut hasher = Sha256::new();
-            for chunk in bytes {
-                hasher.update(chunk);
-                hasher.update((chunk.len() as u64).to_le_bytes());
-            }
-            hasher
-                .finalize()
+        open().save_entities(vec![((0, 0), tags)]).unwrap();
+        let stored = open().try_load_entities(0, 0).unwrap();
+        assert_eq!(stored.len(), 3);
+        [
+            "minecraft:painting",
+            "minecraft:cushion",
+            "minecraft:end_crystal",
+        ]
+        .map(|kind| {
+            let tag = stored
                 .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>()
-        };
-        let single_hash = digest(&single);
-        assert_eq!(
-            single_hash, "c7a7ec3cfdbe914a91e8d2236a0d42705b112ee000c015e3e0fd1de4609c12e1",
-            "saved bytes hash"
-        );
-        assert_eq!(single_hash, digest(&eager), "eager saved bytes hash");
-        assert_eq!(single_hash, digest(&batched), "batch saved bytes hash");
-    });
+                .find(|t| entity_nbt::kind(t).as_deref() == Some(kind))
+                .unwrap();
+            entity_nbt::uuid(tag).unwrap()
+        })
+    };
+
+    let mut memory = EntityMemory::default();
+    let first = save(&mut memory);
+    assert_eq!(HashSet::from(first).len(), 3);
+    assert_eq!(save(&mut memory), first);
+
+    // A world saved before this change already has UUIDs on disk.
+    let mut loaded = EntityMemory::default();
+    for (id, uuid) in (1..).zip(first) {
+        loaded.uuids.insert(id, uuid);
+    }
+    assert_eq!(save(&mut loaded), first);
+}
+
+#[test]
+fn crystal_rider_keeps_the_uuid_written_inside_its_vehicle() {
+    let mut memory = EntityMemory::default();
+    let crystal = crate::game::dragon::Crystal::new(4, Vec3::new(2.5, 65., 3.5), false, 0);
+    // A vehicle can write its riders before the chunk writer considers roots.
+    let mut boat = Tag::compound([("id", Tag::String("minecraft:oak_boat".into()))]);
+    add_passengers(&mut boat, vec![memory.crystal_tag(&crystal)]);
+    let first = entity_nbt::uuid(entity_nbt::riders(&boat).next().unwrap()).unwrap();
+    assert_eq!(entity_nbt::uuid(&memory.crystal_tag(&crystal)), Some(first));
+}
+
+#[test]
+fn crystal_saves_each_rider_once_even_with_a_cached_passenger_list() {
+    let mut memory = EntityMemory::default();
+    let crystal = crate::game::dragon::Crystal::new(5, Vec3::new(2.5, 65., 3.5), false, 0);
+    let rider = Tag::compound([
+        ("id", Tag::String("minecraft:pig".into())),
+        ("UUID", Tag::IntArray(vec![1, 2, 3, 4])),
+    ]);
+    let raw = Tag::compound([("Passengers", Tag::List(vec![rider.clone()]))]);
+    memory.anon.insert(
+        anon_key("minecraft:end_crystal", crystal.position),
+        (crystal.position, raw),
+    );
+    let mut tag = memory.crystal_tag(&crystal);
+    add_passengers(&mut tag, vec![rider.clone()]);
+    assert_eq!(entity_nbt::riders(&tag).collect::<Vec<_>>(), vec![&rider]);
 }

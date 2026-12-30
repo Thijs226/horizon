@@ -38,7 +38,7 @@ impl Launcher {
             return false;
         };
         if self.native_step.is_some()
-            || self.client.is_some()
+            || self.running_instances().contains(&instance.id.as_str())
             || self.starting_client.is_some()
             || held_update::unchanged(&instance).is_err()
         {
@@ -214,7 +214,7 @@ impl Launcher {
         base: Option<String>,
         back_up: BackUp,
     ) {
-        if self.native_step.is_some() {
+        if self.picker.builds.busy() || self.native_step.is_some() {
             return;
         }
         // A build starting now owns the card: an Install still running for an earlier
@@ -263,6 +263,12 @@ impl Launcher {
         // attempt's (`native_log_page`).
         self.native_log_reset();
         self.native_for = Some(instance.id.clone());
+        if base.is_none() && instance.held.on.is_some() {
+            if let Some(tag) = instance.missing_pin(&self.installed) {
+                self.refuse_native_build(instance.id.clone(), backend::version_gone(tag));
+                return;
+            }
+        }
         let plays = self.version_of(&instance).cloned();
         let base = base.or_else(|| native_mods::base_for(plays.as_deref(), &self.installed, false));
         let Some(base) = base else {

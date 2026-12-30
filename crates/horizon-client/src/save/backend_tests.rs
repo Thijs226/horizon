@@ -47,6 +47,7 @@ fn tables() -> SaveTables {
         component_registry: None,
         component_items: HashSet::new(),
         component_item_tags: Default::default(),
+        saved_items: Default::default(),
     }
 }
 
@@ -464,7 +465,7 @@ pub(super) fn streaming(save: Arc<SaveDir>) -> crate::streaming::Streaming {
     )
     .unwrap();
     let assets = Arc::new(crate::assets::Assets {
-        registry: registry(),
+        registry: registry().clone(),
         properties: tables().heightmaps,
         material_states: [BlockStateId(0); 6],
         blocks_fluid_flow: Default::default(),
@@ -512,6 +513,120 @@ pub(super) fn streaming(save: Arc<SaveDir>) -> crate::streaming::Streaming {
     streaming
 }
 
+#[test]
+fn loaded_columns_share_uniform_sections_without_relighting() {
+    let dir = tempfile::tempdir().unwrap();
+    let save = Arc::new(SaveDir::new(
+        dir.path().to_path_buf(),
+        LevelShape::OVERWORLD,
+    ));
+    assert!(save.tables.set(Arc::new(tables())).is_ok());
+    let chunks = [0, 1].map(|x| {
+        let mut chunk = Chunk::empty(x, 0);
+        chunk.lit = true;
+        Arc::make_mut(&mut chunk.sections[0]).light = Light::Uniform(0x20);
+        Arc::new(chunk)
+    });
+    save.save(&chunks, registry(), biomes()).unwrap();
+
+    let mut world = crate::world::World::new(BlockStateId(0), 0);
+    let mut streaming = streaming(save);
+    for x in [0, 1] {
+        assert!(streaming.set_forced_loaded(&mut world, x, 0, true));
+        let chunk = &world.chunks[&(x, 0)];
+        assert!(chunk.light_loaded);
+        assert_eq!(chunk.sections[0].light(0), 0x20);
+        assert_eq!(chunk.sections[1].light(0), 0xF0);
+        let mut census = crate::chunk::ColumnCensus::default();
+        chunk.census(&mut census, &mut Default::default());
+        assert_eq!(census.unique_sections, 2);
+    }
+
+    // A tentative write and its rollback must leave the other air sections
+    // and a snapshot taken between the two writes alone.
+    assert!(world.set_stored(0, 64, 0, BlockStateId(1)));
+    assert_eq!(world.block(0, 80, 0), BlockStateId(0));
+    assert_eq!(world.block(16, 64, 0), BlockStateId(0));
+    let snapshot = Arc::clone(&world.chunks[&(0, 0)]);
+    assert!(world.set_stored(0, 64, 0, BlockStateId(0)));
+    assert_eq!(world.block(0, 64, 0), BlockStateId(0));
+    assert_eq!(snapshot.get(0, 64, 0), 1);
+}
+
+/// `SerializableChunkData.read`: a record that names another chunk is that slot's chunk, so the
+/// area around it still loads.
+#[test]
+fn a_record_naming_another_chunk_loads_in_its_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut other = Chunk::empty(5, 3);
+    other.set(1, 64, 2, 1);
+    let bytes = nbt::write_named(&encode(&other, registry(), biomes()), Limits::chunks()).unwrap();
+    let record = ChunkRecord::from_bytes(&bytes, Compression::Zlib, 1).unwrap();
+    fs::create_dir_all(dir.path().join("region")).unwrap();
+    let mut region =
+        RegionFile::open_writable(region_path(dir.path(), "region", 0, 0), true).unwrap();
+    region.write(ChunkPos::new(0, 0), &record).unwrap();
+    region.sync().unwrap();
+    drop(region);
+
+    let save = Arc::new(SaveDir::new(
+        dir.path().to_path_buf(),
+        LevelShape::OVERWORLD,
+    ));
+    assert!(save.tables.set(Arc::new(tables())).is_ok());
+    let mut world = crate::world::World::new(BlockStateId(0), 0);
+    let mut streaming = streaming(save);
+    streaming.mesh = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !(-1..=1).all(|z| (-1..=1).all(|x| streaming.is_lit(x, z))) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the area never loaded"
+        );
+        let _ = streaming.update(&mut world);
+        streaming.wait(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(world.block(1, 64, 2), BlockStateId(1));
+}
+
+/// `SerializableChunkData.parse` filters the ticks by the position in the record, before `read`
+/// moves the chunk: a tick inside the slot is dropped, and one in the named chunk isn't in the slot.
+#[test]
+fn a_record_naming_another_chunk_schedules_no_ticks_in_its_slot() {
+    let tick = |id: &str, x: i32, z: i32| {
+        let mut tick = Tag::Compound(Default::default());
+        put(&mut tick, "i", Tag::String(id.into()));
+        for (key, value) in [("x", x), ("y", 64), ("z", z), ("t", 7), ("p", 0)] {
+            put(&mut tick, key, Tag::Int(value));
+        }
+        tick
+    };
+    // One tick in chunk (0, 0), the slot, and one in chunk (5, 3).
+    let ticks = |id: &str| Tag::List(vec![tick(id, 3, 4), tick(id, 81, 50)]);
+    let loaded = |x: i32, z: i32| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut root = encode(&Chunk::empty(x, z), registry(), biomes());
+        put(&mut root.tag, "block_ticks", ticks("minecraft:bell"));
+        put(&mut root.tag, "fluid_ticks", ticks("minecraft:water"));
+        let bytes = nbt::write_named(&root, Limits::chunks()).unwrap();
+        let record = ChunkRecord::from_bytes(&bytes, Compression::Zlib, 1).unwrap();
+        fs::create_dir_all(dir.path().join("region")).unwrap();
+        let mut region =
+            RegionFile::open_writable(region_path(dir.path(), "region", 0, 0), true).unwrap();
+        region.write(ChunkPos::new(0, 0), &record).unwrap();
+        region.sync().unwrap();
+        drop(region);
+        let save = SaveDir::new(dir.path().to_path_buf(), LevelShape::OVERWORLD);
+        assert!(save.tables.set(Arc::new(tables())).is_ok());
+        let chunk = save.load(0, 0, registry(), biomes()).unwrap();
+        assert_eq!((chunk.x, chunk.z), (0, 0));
+        let extras = chunk.saved.unwrap();
+        (extras.block_ticks.len(), extras.fluid_ticks.len())
+    };
+    assert_eq!(loaded(0, 0), (1, 1), "the slot's own record keeps its tick");
+    assert_eq!(loaded(5, 3), (0, 0));
+}
+
 /// The chunks a pregeneration is past reach the generator of a saved world.
 #[test]
 fn a_saved_world_forgets_what_its_generator_keeps() {
@@ -540,7 +655,7 @@ fn a_saved_world_forgets_what_its_generator_keeps() {
             LevelShape::OVERWORLD,
         )),
         registry: Arc::new(crate::assets::Assets {
-            registry: registry(),
+            registry: registry().clone(),
             properties: tables().heightmaps,
             material_states: [BlockStateId(0); 6],
             blocks_fluid_flow: Default::default(),
@@ -648,6 +763,8 @@ fn a_generated_chunk_takes_the_entities_saved_in_it_once() {
             entities: Vec::new(),
             noise_biomes: None,
             retrogen: None,
+            terrain_pending: false,
+            item_registry: None,
         }],
         registry(),
         biomes(),
@@ -1034,7 +1151,7 @@ fn native_backend_chunks_feed_far_loads_and_lod() {
         1
     );
     let assets = crate::assets::Assets {
-        registry: registry(),
+        registry: registry().clone(),
         properties: tables().heightmaps,
         material_states: [BlockStateId(0); 6],
         blocks_fluid_flow: Default::default(),
@@ -1384,6 +1501,26 @@ fn a_26_4_proto_is_never_loaded_as_a_completed_chunk() {
 }
 
 #[test]
+fn block_biome_saves_accept_legacy_quart_words_but_reject_bad_storage() {
+    let biomes = section_nbt::tests::test_biomes(&["plains", "forest"]);
+    let load = |words| {
+        let tag = Tag::compound([
+            (
+                "palette",
+                Tag::List(vec![string("minecraft:plains"), string("minecraft:forest")]),
+            ),
+            ("data", Tag::LongArray(words)),
+        ]);
+        biome_palette(&tag, &biomes, true)
+    };
+    let legacy = load(vec![i64::MIN]).unwrap();
+    assert_eq!(legacy.strategy(), BIOME_STRATEGY);
+    assert_eq!(legacy.get(63), u32::from(biomes.id("minecraft:forest")));
+    assert!(load(vec![0; 63]).is_none());
+    assert!(load(vec![0; 65]).is_none());
+}
+
+#[test]
 fn mixed_quart_sections_are_saved_as_4096_block_biomes() {
     let biomes = section_nbt::tests::test_biomes(&["plains", "forest"]);
     let mut chunk = Chunk::empty(0, 0);
@@ -1671,7 +1808,7 @@ fn a_records_bytes_are_its_tag() {
         extras.root.insert("block_ticks".into(), Tag::Int(1));
         chunk.saved = Some(Arc::new(extras));
         let encoding = Encoding {
-            registry: registry(),
+            registry: registry().clone(),
             biomes: biomes().clone(),
             tables: Some(Arc::new(tables())),
             shape: LevelShape::OVERWORLD,
@@ -1682,7 +1819,11 @@ fn a_records_bytes_are_its_tag() {
         let record = Record::Chunk(Arc::new(chunk), Arc::new(encoding), None);
         let tag = record.tag().unwrap();
         let limits = Limits::saved();
-        let bytes = |limits| record.with_bytes(limits, |bytes| Ok(bytes.to_vec()));
+        let bytes = |limits| {
+            record.with_bytes(limits, crate::save::Folder::Region, |bytes| {
+                Ok(bytes.to_vec())
+            })
+        };
         let written = bytes(limits).unwrap().unwrap();
         assert_eq!(nbt::read_named(&written, limits).unwrap().0, *tag);
         let whole = nbt::write_named(&tag, limits).unwrap();

@@ -21,7 +21,8 @@ resources, you can also use `cargo horizon-mod run`.
 
 - `new <path> [--name "Name"]` writes the content template. `--template native` writes
   a flat native mod instead, and `--template wasm` a wasm one: `horizon-mod.toml`, root `Cargo.toml`
-  and `src/lib.rs`, and empty `assets/` and `data/` directories. The mod is pinned to the build of the current
+  and `src/lib.rs`, the greeting in `assets/<id>/lang/en_us.json` and an empty `data/` directory.
+  The mod is pinned to the build of the current
   Nightly (players have it), or to `--horizon`'s: `nightly-<YYYY-MM-DD>`, or a commit sha (7 hex digits are enough when
   they name one build). A native mod pins it in `[native] horizon`, a wasm mod in `Cargo.toml`'s
   `[package.metadata.horizon] sdk`. `Cargo.toml` names the API by path,
@@ -84,6 +85,35 @@ No declaration conversion runs per tick.
 
 ### Choosing what remains after removal
 
+A player who removes your mod loses its blocks and items, unless each block and item file
+names the vanilla one to become with `without_mod`:
+
+```json
+{ "template": "minecraft:barrel", "without_mod": "minecraft:barrel" }
+```
+
+While your mod is loaded the game records these names in the world's `level.dat`
+(`horizon.WithoutMod`). When the mod's namespace is not loaded, a saved state of the block is
+read as that vanilla block, with the property values both have, and its block entity data
+stays. A saved item stack becomes the named item, with its count and components. A block's own
+item follows its block. Use a block that keeps the same data: a barrel's contents stay in a
+`minecraft:barrel`, not in a `minecraft:stone`. A target with another kind of block entity
+keeps the data in the save but cannot use it: the game logs a warning at load, and the missing-mod
+prompt does not say your blocks keep what they hold.
+
+- The names are recorded when the world is saved with the mod, so a world not saved since you
+  added them still loses the blocks.
+- The conversion is one way: what is loaded and saved without the mod stays vanilla when the
+  mod returns. Chunks not loaded meanwhile come back as yours.
+- Blocks and items only. Your own block entity types, entities, custom components, potions and
+  other registered content are not converted, and blocks declared in code have no
+  `without_mod`.
+- The question before such a world opens (and a dedicated server's refusal, see
+  [saved-world mod mismatches](../reference/saved-world-mod-mismatch.md)) says which mods'
+  content becomes vanilla.
+
+#### When your mod removes a block in play
+
 Implement `BlockPart::remove_block` for a block that leaves a support or another
 state behind when removed. This server-only replacement receives the dimension,
 position, removed state and `moved_by_piston`. Answer `Some(state)` to choose the
@@ -124,7 +154,7 @@ characters; the others are plain text. The screen has no switch: a mod runs or n
 `horizon-mods.txt` say.
 
 Unknown keys are refused, so a typo is an error, not a silently ignored permission. The shared manifest
-uses exactly `api = "0.2"` and `capabilities = ["registries"]`, with `side = "client"` (the default), `"both"` or `"server"`.
+uses exactly `api = "0.2"` and `capabilities = ["registries"]`, with `side = "client"` (the default), `"both"`, `"server"` or `"both_optional"`.
 Code mods add `[native]` for exact build pins; their id and version come only
 from this manifest, not Cargo metadata ([Native mods](native-mods/02-the-package.md)). Both content and code mods support `[dependencies]`: use `base = "^1.2"` for a required dependency or
 `extra = { version = "^2", optional = true }` for an optional one. Missing required dependencies, incompatible installed versions and cycles refuse startup. Content layers load after their dependencies; an absent optional dependency is ignored. Both kinds may include a fixed-name `icon.png` at the top level, with no
@@ -145,10 +175,12 @@ From a content or native mod's project folder:
 cargo horizon-mod use-jar /path/to/original-mod.jar
 ```
 
-The command reads NeoForge or Fabric metadata and appends a `[[jar]]` table to `horizon-mod.toml` with the original
+The command reads NeoForge, Fabric or Forge metadata and appends a `[[jar]]` table to `horizon-mod.toml` with the original
 `id`, `version` and the exact file's `sha512` (128 lowercase hexadecimal characters). It does not infer identity
 from the filename, rename the Java mod to the Horizon mod's namespace, or run Java code. An unknown jar, invalid
 identity, unresolved version or file larger than the shared 512 MiB hash limit is refused without changing the manifest.
+For older Forge metadata (`META-INF/mods.toml`), `${file.jarVersion}` is resolved only from the jar manifest's main
+`Implementation-Version` attribute, retaining its full value.
 
 The original manifest text, comments and existing list order are preserved. Listing the same hash and identity again
 leaves the file byte-for-byte unchanged; a hash already listed with another ID or version is an error to correct,
@@ -198,9 +230,55 @@ takes `tick_delay` (1 or more, default 5), `drop_off` (1 to 7, default 1), `slop
 `source_conversion` (default false) and `bucket` (default true). The fluid is in no vanilla fluid tag, so entities don't
 swim in it or get pushed by it. In the world it draws its `sprite`, a block atlas texture such as `mymod:block/oil`, times
 its `tint`; with neither it looks like water, and a `tint` alone colours water's textures. A client mod's
-`register_fluid_models` hook collects `mod_api::FluidModel` values with separate flowing and overlay sprites.
+`register_fluid_models` hook collects `mod_api::FluidModel` values with separate flowing and overlay sprites and a
+`tint` (`0xRRGGBB`) that replaces the look's.
 It is collected again before each resource bake, so a resource reload can change model identifiers as well as textures. Far terrain (LOD) omits mod fluids. LAN and dedicated server players play with them when they run the same mods: a client whose mods add different
 content is refused when it joins, with the reason.
+
+A fluid turns blocks into others through `fluid_interaction/`, one reaction per file. With this
+`data/mymod/horizon/fluid_interaction/lava_oil.json`, lava that touches oil becomes obsidian where it is a source and
+basalt where it flows, as cobblestone generators work with water:
+
+```json
+{
+  "source": "minecraft:lava",
+  "contact": "side",
+  "fluid": "mymod:oil",
+  "result": "minecraft:obsidian",
+  "flowing_result": "minecraft:basalt"
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `source` | The fluid that reacts, still or flowing: `minecraft:water`, `minecraft:lava` or a mod's world fluid. |
+| `contact` | `side`: the other block is beside or above the source fluid, and the source fluid's own block changes, at once. `down`: the other block is below, and it changes when the source fluid's tick would flow down, before the fluid replaces it. |
+| `fluid` or `block` | What it touches, one of the two: a fluid, still or flowing, or a block in any state, solid ones too. A waterlogged block counts as its fluid beside `source`, but a `down` reaction with a fluid leaves it alone. |
+| `result` | The block the changed cell becomes, in its default state. It can't be a fluid. |
+| `flowing_result` | For `side`, what it becomes where the source fluid flows; `result` when absent. |
+
+A reaction hisses as lava's do, and the `fluid_place_block` hook can change or cancel its block. Vanilla's own reactions
+come first and can't be declared: between water and lava, and of either beside blue ice. The same `source`, `contact`
+and `fluid` or `block` can be declared once: a mod that repeats one of its own or of a mod loaded before it does not get
+its content loaded. A reaction that names a fluid or block the game doesn't have is left out with a warning.
+
+A model may also name `minecraft:water` or `minecraft:lava` to restyle vanilla's fluid: `still`, `flowing`,
+`overlay` and `tint`, each absent one staying vanilla's. Replaced lava is see-through when a sprite it uses has
+translucent pixels, so this draws lava as red water that you can see into:
+
+```rust
+fn register_fluid_models(&self, _: &RegistrationContext, event: &mut RegisterFluidModelsEvent<'_>) {
+    let mut lava = mod_api::FluidModel::default();
+    lava.fluid = "minecraft:lava".into();
+    lava.still = Some("minecraft:block/water_still".into());
+    lava.flowing = Some("minecraft:block/water_flow".into());
+    lava.tint = Some(0xE0_5010);
+    event.models.push(lava);
+}
+```
+
+Only the near terrain and fluid items change. Flow, damage, fire, light, the fog and screen overlay inside the fluid,
+particles, cauldrons and far terrain (LOD) stay vanilla's.
 
 Every Horizon server checks loaded mods in the configuration phase (`horizon_protocol::mod_list`, channel
 `horizon:mod_list`), including when its own list is empty. Only the ids and versions of `side = "both"` mods cross
@@ -212,7 +290,13 @@ server), but it is never compared at join, so players joining need not have it. 
 load when it carries what every joining client must know: registry declarations (`data/<id>/horizon/`, or blocks,
 items, block entity types, fluids and vanilla block shapes its code declares), a listener on a client-side hook, a part that listens to one,
 or a required payload the server sends to clients. Assets, lang and data vanilla syncs itself (recipes, loot, tags)
-are allowed. Where a hook runs is still the hook's own side: the manifest says what a client must have, not where a
+are allowed. `side = "both_optional"` runs on both installations, including the integrated server's data load, but
+neither half requires the other: its id and version are never compared at join, so a missing other half or another
+version still joins. Its optional payloads are still negotiated at join: if both halves declare the same channel
+with different payload versions, the join is refused, so keep the payload version unchanged or use a new channel id
+for an incompatible format. It is refused by name at load when it declares registry content, vanilla block shapes
+or a required payload in either direction, and `powder_snow_walkable` still requires `side = "both"`; client-side
+hooks and parts are allowed. Where a hook runs is still the hook's own side: the manifest says what a client must have, not where a
 hook runs. A vanilla or other
 non-Horizon client is refused when the server needs both-side mods, with their names and versions and an English
 fallback for clients without Horizon translations.
@@ -971,6 +1055,32 @@ only for attributes the template has; one it lacks stops the content root's buil
 { "template": "minecraft:zombie", "attributes": { "minecraft:max_health": 40.0, "minecraft:movement_speed": 0.3 } }
 ```
 
+To add a custom raider to particular waves, set `raid_waves` on its entity type.
+This example in `data/guards/horizon/entity_type/sentry.json` adds two sentries to
+the second wave and one to the bonus wave.
+
+```json
+{
+  "template": "minecraft:vindicator",
+  "attributes": { "minecraft:max_health": 40.0 },
+  "raid_waves": { "2": 2, "bonus": 1 }
+}
+```
+
+Only `minecraft:vindicator`, `minecraft:pillager`, `minecraft:evoker`, `minecraft:illusioner`,
+`minecraft:witch` and `minecraft:ravager` templates can declare `raid_waves`. Use one or more
+distinct keys `"1"` through `"7"` or `"bonus"`, each with an integer count from 1 to 16.
+Regular waves stop at 3 on Easy, 5 on Normal and 7 on Hard. Only `"bonus"` applies to the extra
+wave at omen level 2 or higher, even when that wave is number 4 or 6. Omitted waves get no
+additional spawns. Omitting `raid_waves` leaves the type out of wave composition.
+
+After the vanilla group spawns, the server adds these raiders in entity type ID order at
+the wave's spawn point with spawn reason `Event`. They keep their own type, attributes and AI.
+They can lead under their template's rules, count toward the raid bar and victory, and save
+their raid and wave with the mob. Cancelled spawns add no members or health. The existing
+`raid_spawn_wave` listener sees the joined members through `RaidRef`. Use a packer and game
+that support this field, as older API 0.2 readers reject it.
+
 A living type can declare its own box, `width` and `height` in blocks, as NeoForge's
 `EntityType.Builder.sized(width, height)` does. They come together, each finite and above 0, or the content root's
 build stops naming the file and the field. Its eyes are then vanilla's default for that box, `0.85 * height`. Left out,
@@ -1006,6 +1116,22 @@ rejects the package's content, so test the package against that build or newer.
 A living type can set optional `allowed_in_peaceful` to `true` or `false` (`EntityType.isAllowedInPeaceful`). Left out,
 it inherits its template's Peaceful eligibility; `null` and non-booleans are refused, and thrown types cannot set the
 key. The flag governs ordinary spawning, Peaceful despawn, spawn egg use/dispensing/prediction, `/summon`, and tooltips.
+
+A living type can change how it pushes against other entities. Each option takes a boolean.
+Omit either one to keep the template's rule. Thrown types reject both options.
+
+- `is_pushable` gives a constant answer to `Entity.isPushable`. Set it to `false` to
+  keep the mob out of other entities' push queries and prevent recoil when it shoves them.
+  Set it to `true` to let other entities push it even on a ladder.
+- `do_push` set to `false` leaves `LivingEntity.doPush` empty. The mob skips its own
+  shove but still checks for crowding damage. Other mobs can still push it if it is pushable.
+
+For a statue that neither shoves passersby nor moves when they walk into it, set both to `false`.
+Movement from AI, gravity and knockback still follows the template.
+
+```json
+{ "template": "minecraft:zombie", "is_pushable": false, "do_push": false }
+```
 
 A living type can set `sounds.ambient`, `sounds.hurt`, `sounds.death` and `sounds.step`:
 
@@ -1133,8 +1259,9 @@ To give an existing type, vanilla or a mod's, an attribute it lacks, a code mod 
 `Registrar::modify_entity_attributes(entity, attributes)` (NeoForge's `EntityAttributeModificationEvent`) during
 registration. Each attribute takes its base, or with `None` the attribute's own default. It changes the type's
 default after every declared set, so entities created after load have it; a later addition of the same attribute
-wins. A mod's type needs its declared set first: one that only a content file defines has no attribute row to add
-to. An attribute the game does not know, or a type without an attribute row, stops the resource load:
+wins. A living type defined only by a content file already has its own attribute supplier, built from its template
+and content overrides, so it can be extended without a code declaration. An attribute the game does not know, or a
+nonliving type without an attribute row, stops the resource load:
 
 ```rust,ignore
 registrar.modify_entity_attributes(

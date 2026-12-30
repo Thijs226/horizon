@@ -10,7 +10,7 @@ use horizon_client::{
     containers::{BlockEntity, HOPPER_SLOTS},
     furnace::FurnaceCooking,
     items::ItemStack,
-    mobs::equine,
+    mobs::{equine, villager},
     scoreboard_cmd::{Holder, Tracker},
     text::Text,
 };
@@ -34,6 +34,12 @@ pub(in crate::game) enum Slot {
     /// The player's body or saddle (`EquipmentSlot` ordinal, `Game::equipment`).
     Equipment(usize),
     Ender(usize),
+    /// The stack the player's open menu holds at the cursor (`Player.getSlot(499)`).
+    Cursor,
+    /// The inventory menu's 2x2 grid (`Player.getSlot(500..504)`), never an open table's.
+    Crafting(usize),
+    /// A villager's, trader's, piglin's or pillager's own inventory (`mob.inventory.N`).
+    MobInventory(u32, usize),
     /// A mob's equipment by name (`mainhand`, `offhand`, `head`, ...).
     Mob(u32, &'static str),
     /// Whether a donkey, mule or llama wears its chest (`horse.chest`).
@@ -235,6 +241,14 @@ impl Game<'_> {
                 }
             }
             Owner::Entity(Target::Player) => {
+                // `Player.getSlot` gets a number: the horse names that share one work too.
+                for id in slot_range_ids(name).unwrap_or_default() {
+                    match id {
+                        499 => add(Slot::Cursor),
+                        500..=503 => add(Slot::Crafting((id - 500) as usize)),
+                        _ => {}
+                    }
+                }
                 for (n, i) in player_slot_names() {
                     if matches_name(name, &n) {
                         add(Slot::Inv(i));
@@ -284,15 +298,23 @@ impl Game<'_> {
                         add(Slot::Mob(*id, key));
                     }
                 }
-                if let Some(m) = self.mobs.iter().find(|m| m.id == *id)
-                    && equine::is_chested(m.species())
-                {
-                    let (chest, slots) = mount_slots(name, mount_menu::mount_columns(m) * 3);
-                    if chest {
-                        add(Slot::MountChest(*id));
-                    }
-                    for i in slots {
-                        add(Slot::Mount(*id, i));
+                if let Some(m) = self.mobs.iter().find(|m| m.id == *id) {
+                    if equine::is_chested(m.species()) {
+                        let (chest, slots) = mount_slots(name, mount_menu::mount_columns(m) * 3);
+                        if chest {
+                            add(Slot::MountChest(*id));
+                        }
+                        for i in slots {
+                            add(Slot::Mount(*id, i));
+                        }
+                    } else {
+                        let size = villager::inventory_size(m.species());
+                        for slot in slot_range_ids(name).unwrap_or_default() {
+                            match usize::try_from(slot - 300) {
+                                Ok(i) if i < size => add(Slot::MobInventory(*id, i)),
+                                _ => {}
+                            }
+                        }
                     }
                 }
             }
@@ -586,6 +608,21 @@ impl Game<'_> {
             Slot::Offhand => self.offhand.clone(),
             Slot::Equipment(i) => self.equipment.get(*i).cloned(),
             Slot::Ender(i) => self.live_ender_items().get(*i).cloned().flatten(),
+            Slot::Cursor => self.carried.clone(),
+            Slot::Crafting(i) => {
+                let grid: &[Option<ItemStack>] = if let Some(conn) = self.lan_acting {
+                    &self.lan.as_ref()?.hub.guest(conn)?.craft_grid
+                } else if self.craft_size == 3 {
+                    &self.parked_inventory_grid
+                } else {
+                    &self.craft_grid
+                };
+                grid.get(*i).cloned().flatten()
+            }
+            Slot::MobInventory(id, i) => {
+                let m = self.mobs.iter().find(|m| m.id == *id)?;
+                villager::inventory_item(m, *i).cloned()
+            }
             Slot::Mob(id, key) => {
                 let m = self.mobs.iter().find(|m| m.id == *id)?;
                 m.equipment_stacks()[mob_slot(key)?].clone()
@@ -858,20 +895,20 @@ impl Game<'_> {
         }
         written
     }
-    /// `SimpleContainer.setItem`'s limit for an ender chest slot: capped at
+    /// `SimpleContainer.setItem` for ender chests and mob inventories: capped at
     /// `min(99, stack.getMaxStackSize())` (`Container.getMaxStackSize`), the
     /// stack's own effective max in any numeric `max_stack_size` form. Applied
     /// before a command mint is prepared so the recorded count is the stored
     /// count, and by the slot writer itself for every other write.
     fn ender_limited(&self, slot: &Slot, stack: Option<ItemStack>) -> Option<ItemStack> {
-        fn ender(slot: &Slot) -> bool {
+        fn limited(slot: &Slot) -> bool {
             match slot {
-                Slot::Ender(_) => true,
-                Slot::Guest(_, inner) => ender(inner),
+                Slot::Ender(_) | Slot::MobInventory(..) => true,
+                Slot::Guest(_, inner) => limited(inner),
                 _ => false,
             }
         }
-        if !ender(slot) {
+        if !limited(slot) {
             return stack;
         }
         stack.map(|mut s| {
@@ -974,6 +1011,27 @@ impl Game<'_> {
         }
     }
 
+    /// `Player.getSlot(500..504)`'s `set`: the 2x2's slot, then `InventoryMenu.slotsChanged`. A
+    /// guest's grid stays on the guest during their turn. The local player's result is made from
+    /// the grid whenever it is asked for.
+    fn set_inventory_crafting_slot(&mut self, i: usize, stack: Option<ItemStack>) -> bool {
+        if let Some(conn) = self.lan_acting {
+            let set = self.lan.as_mut().and_then(|host| {
+                host.hub.update_guest(conn, |g| {
+                    g.craft_grid.get_mut(i).map(|slot| *slot = stack).is_some()
+                })
+            });
+            self.guest_craft_result(conn);
+            return set == Some(true);
+        }
+        let grid = if self.craft_size == 3 {
+            &mut self.parked_inventory_grid[..]
+        } else {
+            &mut self.craft_grid[..4]
+        };
+        grid.get_mut(i).map(|slot| *slot = stack).is_some()
+    }
+
     fn store_ender_slot(&mut self, i: usize, stack: Option<ItemStack>) -> bool {
         let Some(slot) = self.ender_items.get_mut(i) else {
             return false;
@@ -1008,7 +1066,12 @@ impl Game<'_> {
         let stack = stack.filter(|s| s.count > 0 && &*s.item != "minecraft:air");
         if matches!(
             s,
-            Slot::Inv(_) | Slot::MainHand | Slot::Armor(_) | Slot::Offhand | Slot::Equipment(_)
+            Slot::Inv(_)
+                | Slot::MainHand
+                | Slot::Armor(_)
+                | Slot::Offhand
+                | Slot::Equipment(_)
+                | Slot::Cursor
         ) {
             let uuid = self.native_acting_id();
             self.journal_player(uuid);
@@ -1075,6 +1138,19 @@ impl Game<'_> {
                 true
             }
             Slot::Ender(i) => self.store_ender_slot(*i, self.ender_limited(s, stack)),
+            // A guest hears of it with the tick's menu sync (`Hub::sync_carried`).
+            Slot::Cursor => {
+                self.carried = stack;
+                true
+            }
+            Slot::Crafting(i) => self.set_inventory_crafting_slot(*i, stack),
+            Slot::MobInventory(id, i) => {
+                let stack = self.ender_limited(s, stack);
+                self.mobs
+                    .iter_mut()
+                    .find(|m| m.id == *id)
+                    .is_some_and(|m| villager::set_inventory_item(m, *i, stack))
+            }
             Slot::Mob(id, key) => {
                 let Some(index) = self.mobs.iter().position(|m| m.id == *id) else {
                     return false;
@@ -1299,6 +1375,14 @@ impl Game<'_> {
             .map(horizon_client::item_data::command_components)
         {
             Some(Ok(mut tag)) => {
+                if let Some(value) = tag.get("minecraft:dispense_behavior")
+                    && let Err(why) = self.decode_dispense_behavior(value)
+                {
+                    return Err(err(
+                        "arguments.item.component.malformed",
+                        &[&"minecraft:dispense_behavior", &why],
+                    ));
+                }
                 // PatchedDataComponentMap.applyPatch drops values equal to the
                 // prototype. In vanilla, common item components include empty
                 // enchantments; a native mod can change or remove that default.
@@ -1451,6 +1535,20 @@ impl Game<'_> {
             Prototype::new(prototype),
             &Patch::new(patch),
         ))
+    }
+    /// `ItemCommands.applyModifier`: the source's level and position apply
+    /// to every provider in the modifier, including its nested functions.
+    fn command_item_modifier(
+        &mut self,
+        modifier: ItemModifier<'_>,
+        stack: ItemStack,
+        rng: &mut horizon_core::random::LegacyRandom,
+        this: Option<&horizon_client::advancements::EntityView>,
+        origin: [f64; 3],
+    ) -> Option<ItemStack> {
+        horizon_world::loot::with_native_loot_place(self.hit_place(Some(origin)), || {
+            self.apply_item_modifier(modifier, Some(stack), rng, this, origin, 0)
+        })
     }
     /// One item modifier (a typed object, a list or a datapack reference)
     /// applied to a stack; `None` when the stack ends up empty.
@@ -1683,22 +1781,18 @@ impl Game<'_> {
                         });
                     }
                     "minecraft:set_custom_data" => {
-                        let tag = match &m["tag"] {
-                            Value::String(snbt) => horizon_core::nbt::parse_snbt(snbt)
-                                .map(|(t, _)| t)
-                                .unwrap_or(Tag::Compound(Default::default())),
-                            v => horizon_client::scoreboard::json_to_tag(v),
-                        };
-                        set_custom_data(&mut stack, &tag);
+                        set_custom_data(&mut stack, &custom_data_tag(modifier.field("tag")));
                     }
                     "minecraft:set_components" => {
                         // SetComponentsFunction.run validates before ItemCommands limits the count.
                         let components = modifier.field("components");
                         let patch = components.snbt.map_or_else(
                             || {
-                                std::borrow::Cow::Owned(horizon_client::scoreboard::json_to_tag(
-                                    components.json,
-                                ))
+                                std::borrow::Cow::Owned(
+                                    horizon_client::item_data::components_json_to_tag(
+                                        components.json,
+                                    ),
+                                )
                             },
                             std::borrow::Cow::Borrowed,
                         );
@@ -1886,13 +1980,12 @@ impl Game<'_> {
                         candidate,
                         &mut selected,
                         |g, current| {
-                            g.apply_item_modifier(
+                            g.command_item_modifier(
                                 modifier,
-                                Some(current),
+                                current,
                                 &mut rng,
                                 view.as_ref(),
                                 source.pos,
-                                0,
                             )
                             .map(|mut s| {
                                 s.count = s.count.min(g.stack_max_size(&s));
@@ -1914,13 +2007,12 @@ impl Game<'_> {
                 let current = self
                     .slot_get(slot)
                     .unwrap_or_else(|| ItemStack::new("minecraft:air", 0));
-                let new = self.apply_item_modifier(
+                let new = self.command_item_modifier(
                     modifier,
-                    Some(current.clone()),
+                    current.clone(),
                     &mut rng,
                     view.as_ref(),
                     source.pos,
-                    0,
                 );
                 // CountingModifier: every slot set counts, changed or not;
                 // ItemStack.limitSize to the (new) max stack size.
@@ -2042,13 +2134,12 @@ impl Game<'_> {
                     .into_iter()
                     .map(|s| {
                         s.and_then(|s| {
-                            self.apply_item_modifier(
+                            self.command_item_modifier(
                                 modifier,
-                                Some(s),
+                                s,
                                 &mut rng,
                                 view.as_ref(),
                                 source.pos,
-                                0,
                             )
                         })
                     })
@@ -2198,7 +2289,7 @@ impl Game<'_> {
             return Ok((false, 0));
         };
         let predicate = match c.get("item_predicate") {
-            Some(Arg::Item(p)) => Some(p.clone()),
+            Some(Arg::Item(p)) => Some(super::item_predicate::StackPredicate::new(p)),
             _ => None,
         };
         let mut count = 0;
@@ -2218,9 +2309,7 @@ impl Game<'_> {
             }
             for s in slots {
                 if let Some(stack) = self.slot_get(&s)
-                    && predicate
-                        .as_ref()
-                        .is_some_and(|p| self.stack_matches(p, &stack))
+                    && predicate.as_ref().is_some_and(|p| p.matches(self, &stack))
                 {
                     count += stack.count as i32;
                 }
@@ -2243,6 +2332,17 @@ fn edit_components(stack: &mut ItemStack, f: impl FnOnce(&mut horizon_core::nbt:
     stack.damage = damage;
     stack.extra = extra;
     stack.tidy();
+}
+/// `SetCustomDataFunction.tag`: SNBT text, or the tag itself: as typed in a command, else read from
+/// the modifier's JSON.
+fn custom_data_tag(tag: ItemModifier<'_>) -> Tag {
+    match (tag.json, tag.snbt) {
+        (serde_json::Value::String(snbt), _) => horizon_core::nbt::parse_snbt(snbt)
+            .map(|(t, _)| t)
+            .unwrap_or(Tag::Compound(Default::default())),
+        (_, Some(typed)) => typed.clone(),
+        (json, None) => horizon_client::item_data::component_json_to_tag("custom_data", json),
+    }
 }
 /// `SetCustomDataFunction.run`: `CustomData.update(stack, tag -> tag.merge(value))`.
 fn set_custom_data(stack: &mut ItemStack, value: &Tag) {
@@ -2579,7 +2679,7 @@ mod stand_equip_event_tests {
         );
         game.build_registries();
         game.set_allow_commands(true);
-        let registry = game.pack.assets.registry;
+        let registry = &game.pack.assets.registry;
         let sensor = registry.default_state("minecraft:sculk_sensor").unwrap();
         let mut chunk = Chunk::empty(0, 0);
         chunk.set(9, 200, 10, sensor.0);
@@ -3944,7 +4044,8 @@ mod registered_slot_source_preservation_tests {
                 "summon minecraft:armor_stand {x} 101 0 {{NoGravity:1b,Tags:[\"limited\"]}}"
             )));
         }
-        let feet = r#"{type:"limit_slots",limit:1,slot_source:{type:"slot_range",slots:"armor.feet"}}"#;
+        let feet =
+            r#"{type:"limit_slots",limit:1,slot_source:{type:"slot_range",slots:"armor.feet"}}"#;
         assert!(game.run_command(&format!(
             "item fill entity @e[tag=limited] {feet} with minecraft:iron_boots"
         )));
@@ -4060,6 +4161,25 @@ mod set_custom_data_tests {
         let saved = horizon_client::item_data::encode_components(&stack);
         assert!(saved.is_none_or(|c| c.get("minecraft:custom_data").is_none()));
     }
+
+    /// A number typed in a command keeps the type it was typed with; one in a modifier's file gets
+    /// the smallest type that holds it, as vanilla reads its JSON.
+    #[test]
+    fn a_tag_typed_in_a_command_keeps_its_number_types() {
+        let snbt = |text: &str| horizon_core::nbt::parse_snbt(text).unwrap().0;
+        let typed = snbt(r#"{type:"minecraft:set_custom_data",tag:{a:1,b:1b,c:{d:0.5}}}"#);
+        let json = horizon_client::scoreboard::tag_to_json(&typed);
+        let read = |json: &serde_json::Value, snbt: Option<&Tag>| {
+            custom_data_tag(ItemModifier { json, snbt }.field("tag"))
+        };
+        assert_eq!(read(&json, Some(&typed)), snbt("{a:1,b:1b,c:{d:0.5}}"));
+        assert_eq!(read(&json, None), snbt("{a:1b,b:1b,c:{d:0.5f}}"));
+        // Text is SNBT either way.
+        let text = snbt(r#"{tag:"{a:1}"}"#);
+        let json = horizon_client::scoreboard::tag_to_json(&text);
+        assert_eq!(read(&json, Some(&text)), snbt("{a:1}"));
+        assert_eq!(read(&json, None), snbt("{a:1}"));
+    }
 }
 
 #[cfg(test)]
@@ -4090,6 +4210,9 @@ mod container_slots_tests {
         assert!(slots("weapon.mainhand", 27).is_empty());
     }
 }
+
+#[cfg(test)]
+mod carried_slot_tests;
 
 #[cfg(test)]
 mod mount_chest_tests;

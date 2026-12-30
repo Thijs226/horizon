@@ -262,13 +262,13 @@ fn sprite(name: &str) -> String {
 
 /// `ImageButton.extractContents`: draw the sprite in the 20×18 bounds set by
 /// `AbstractRecipeBookScreen.initButton`, not at its atlas dimensions.
-fn draw_book_button(batch: &mut HudBatch, atlas: &HudAtlas, x: f32, y: f32, hovered: bool) {
+fn draw_book_button(batch: &mut HudBatch, atlas: &HudAtlas, [x, y, w, h]: [f32; 4], hovered: bool) {
     let sprite = if hovered {
         "gui/sprites/recipe_book/button_highlighted"
     } else {
         "gui/sprites/recipe_book/button"
     };
-    blit_sprite(batch, atlas, sprite, x, y, 20.0, 18.0, u32::MAX);
+    blit_sprite(batch, atlas, sprite, x, y, w, h, u32::MAX);
 }
 
 impl Game<'_> {
@@ -885,6 +885,12 @@ impl Game<'_> {
             _ => (ox + 20.0, mid - 49.0),
         }
     }
+    /// The stock toggle's bounds for drawing, input, controller focus and narration.
+    fn book_button_rect(&self, book: BookType, batch: &HudBatch) -> [f32; 4] {
+        let (ox, _) = self.inventory_origin(batch);
+        let (x, y) = self.book_button_pos(book, ox, batch);
+        [x, y, 20.0, 18.0]
+    }
     fn tab_pos(&self, xo: f32, yo: f32, index: usize) -> (f32, f32) {
         (xo - 30.0, yo + 3.0 + 27.0 * index as f32)
     }
@@ -912,6 +918,96 @@ impl Game<'_> {
 
     // ---- clicks ----
 
+    fn toggle_recipe_panel(&mut self, book_type: BookType) {
+        let open = !self.book_open(book_type);
+        self.level.recipe_book.open[book_type.index()] = open;
+        // The open book moves the menu beside it: the build follows now,
+        // so this click's hit tests use the new place.
+        self.build_screen();
+        self.send_book_settings(book_type);
+        if !open {
+            self.recipe_ui.overlay = None;
+        }
+        self.audio
+            .play("minecraft:ui.button.click", None, 0.25, 1.0);
+    }
+
+    fn choose_recipe_tab(&mut self, tab: Tab) {
+        if self.recipe_ui.tab.unwrap_or(Tab::Search) != tab {
+            self.recipe_ui.tab = Some(tab);
+            self.recipe_ui.page = 0;
+        }
+        self.audio
+            .play("minecraft:ui.button.click", None, 0.25, 1.0);
+    }
+
+    /// Optional keys for a trackpad layout. Leave text fields and other
+    /// screens their editing keys. Swiping must not move either pointer.
+    pub(super) fn trackpad_shortcut(&mut self, key: winit::keyboard::KeyCode, press: bool) -> bool {
+        use winit::keyboard::KeyCode::{End, Home, Insert, PageDown, PageUp};
+        if !self.settings.controller.trackpad_shortcuts
+            || !self.settings.controller.enabled
+            || !matches!(key, Home | End | PageUp | PageDown | Insert)
+            // A press that reached ordinary key handling still needs its release,
+            // even if the recipe search lost focus in the meantime.
+            || self.physical_keys.contains(&key)
+            || self.title.is_some()
+            || self.input_source.is_some()
+            || self.dialog_open()
+            || self.active_editor_overlay().is_some()
+            || self.loading_overlay_preview_active()
+            || self.reload_overlay_shown()
+            || self.pause
+            || self.spectator()
+            || self.player.is_none()
+            || self.native_screen_shown()
+            || self.recipe_search_focused()
+            || (self.screen != Screen::Playing && self.active_book().is_none())
+        {
+            return false;
+        }
+        if !press || self.pad_capture().is_some() {
+            return true;
+        }
+        if self.screen == Screen::Playing {
+            if matches!(key, Home | End) && !self.pad_in_menu() && !self.screen_over_playing() {
+                self.hotbar_step(key == End);
+            }
+            return true;
+        }
+        let Some(book) = self.active_book() else {
+            return true;
+        };
+        if self.recipe_ui.overlay.is_some()
+            || self.inv_drag.is_some()
+            || !self.physical_buttons.is_empty()
+            || self.pad.menu.held != [false; 2]
+            || self.pad.menu.craft.is_some()
+            || self.pad.menu.trigger.is_some()
+            || self.pad.menu.next_category
+        {
+            return true;
+        }
+        if key == Insert {
+            self.ensure_book();
+            self.toggle_recipe_panel(book);
+        } else if self.book_open(book) {
+            self.refresh_book_view(book);
+            if matches!(key, PageUp | PageDown) {
+                self.pad_recipe_page(key == PageDown);
+            } else {
+                let tabs = &self.recipe_ui.view.tabs;
+                if tabs.len() > 1 {
+                    let current = self.recipe_ui.tab.unwrap_or(Tab::Search);
+                    let at = tabs.iter().position(|t| *t == current).unwrap_or(0);
+                    let step = if key == End { 1 } else { tabs.len() - 1 };
+                    self.choose_recipe_tab(tabs[(at + step) % tabs.len()]);
+                }
+            }
+        }
+        true
+    }
+
     /// A click while a screen with a recipe book is open; true when the book
     /// used it.
     pub(super) fn recipe_book_click(&mut self, right: bool) -> bool {
@@ -926,7 +1022,6 @@ impl Game<'_> {
         };
         self.ensure_book();
         let cursor = self.cursor.input();
-        let (ox, _) = self.inventory_origin(&batch);
         // Clicking a crafting slot drops the ghost recipe (`slotClicked`).
         if let Some(slot) = self.slot_at(&batch, cursor.0, cursor.1)
             && self.is_book_slot(book_type, slot)
@@ -934,19 +1029,9 @@ impl Game<'_> {
             self.recipe_ui.last_placed = None;
             self.recipe_ui.ghost.clear();
         }
-        let (bx, by) = self.book_button_pos(book_type, ox, &batch);
-        if inside(cursor, bx, by, 20.0, 18.0) {
-            let open = !self.book_open(book_type);
-            self.level.recipe_book.open[book_type.index()] = open;
-            // The open book moves the menu beside it: the build follows now,
-            // so this click's hit tests use the new place.
-            self.build_screen();
-            self.send_book_settings(book_type);
-            if !open {
-                self.recipe_ui.overlay = None;
-            }
-            self.audio
-                .play("minecraft:ui.button.click", None, 0.25, 1.0);
+        let [bx, by, bw, bh] = self.book_button_rect(book_type, &batch);
+        if inside(cursor, bx, by, bw, bh) {
+            self.toggle_recipe_panel(book_type);
             return true;
         }
         if !self.book_open(book_type) {
@@ -1054,12 +1139,7 @@ impl Game<'_> {
         for (n, tab) in self.recipe_ui.view.tabs.clone().into_iter().enumerate() {
             let (x, y) = self.tab_pos(xo, yo, n);
             if inside(cursor, x, y, 35.0, 27.0) {
-                if self.recipe_ui.tab.unwrap_or(Tab::Search) != tab {
-                    self.recipe_ui.tab = Some(tab);
-                    self.recipe_ui.page = 0;
-                }
-                self.audio
-                    .play("minecraft:ui.button.click", None, 0.25, 1.0);
+                self.choose_recipe_tab(tab);
                 return true;
             }
         }
@@ -1312,9 +1392,7 @@ impl Game<'_> {
             rect,
             kind: Kind::Button,
         };
-        let (ox, _) = self.inventory_origin(&batch);
-        let (bx, by) = self.book_button_pos(book_type, ox, &batch);
-        let mut out = vec![button([bx, by, 20.0, 18.0])];
+        let mut out = vec![button(self.book_button_rect(book_type, &batch))];
         if !self.book_open(book_type) || self.spectator() {
             return out;
         }
@@ -2081,11 +2159,17 @@ impl Game<'_> {
             // `getGameTimeDeltaTicks` from `Gui.extractRenderState`.
             self.recipe_ui.time += self.clock.game_time_delta_ticks();
         }
-        let (ox, _) = self.inventory_origin(batch);
-        let cursor = self.cursor.pixel();
-        let (bx, by) = self.book_button_pos(book_type, ox, batch);
-        let hover = inside(cursor, bx, by, 20.0, 18.0);
-        draw_book_button(batch, &self.gui.atlas, bx, by, hover);
+        let button = self.book_button_rect(book_type, batch);
+        let mut canceled = false;
+        if mod_api::__private::listened(mod_api::HookId::ScreenRecipeBookButtonPre) {
+            let screen = self.screen_view(batch, self.screen);
+            self.native_screen_recipe_book_button_pre(batch, &screen, button, &mut canceled);
+        }
+        if !canceled {
+            let [x, y, w, h] = button;
+            let hover = inside(self.cursor.pixel(), x, y, w, h);
+            draw_book_button(batch, &self.gui.atlas, button, hover);
+        }
         self.draw_ghost(batch, book_type);
         let tooltip = if self.book_open(book_type) {
             self.refresh_book_view(book_type);
@@ -2093,7 +2177,7 @@ impl Game<'_> {
         } else {
             None
         };
-        self.narrate_recipe_book(batch, book_type, [bx, by, 20.0, 18.0]);
+        self.narrate_recipe_book(batch, book_type, button);
         tooltip
     }
     /// `AbstractRecipeBookScreen`'s narratables: the book button (an
@@ -2671,7 +2755,7 @@ mod tests {
         }
         for (hovered, u0) in [(false, 0.0), (true, 0.25)] {
             let mut batch = HudBatch::scratch([320, 240]);
-            draw_book_button(&mut batch, &atlas, 5.0, 7.0, hovered);
+            draw_book_button(&mut batch, &atlas, [5.0, 7.0, 20.0, 18.0], hovered);
             assert_eq!(batch.vertices.len(), 6);
             assert_eq!(batch.vertices[0].pos, [5.0, 7.0]);
             assert_eq!(batch.vertices[0].uv, [u0, 0.0]);

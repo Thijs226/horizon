@@ -89,6 +89,11 @@ pub const COSMETICS_API: &str = "https://cosmetics2.playhorizon.dev";
 /// "I'm playing" ping, benchmark uploads (`HORIZON_TELEMETRY_URL` overrides it).
 pub const TELEMETRY: &str = "https://telemetry.playhorizon.dev";
 
+/// Where the launcher reads "N playing now" (`GET /v1/live`, nothing else is served there). The
+/// telemetry server's count under a name of its own, so showing a number isn't taken for sending
+/// telemetry (`HORIZON_TELEMETRY_URL` overrides it too).
+pub const PLAYER_COUNT: &str = "https://players.playhorizon.dev";
+
 /// The performance viewer page a saved capture opens in (`HORIZON_PERF_VIEWER` overrides it).
 pub const PERF_VIEWER: &str = "https://playhorizon.dev/perf";
 
@@ -117,6 +122,14 @@ pub const LAUNCHER_ABOUT: &str = "https://playhorizon.dev";
 
 /// Cargo's canonical source identity for the crates.io registry.
 pub const CARGO_CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
+
+/// What cargo downloads a native mod's build from: the crates, and the repositories of patched ones.
+pub const CARGO_HOSTS: &[&str] = &[
+    "index.crates.io",
+    "static.crates.io",
+    "crates.io",
+    "github.com",
+];
 
 /// Where Horizon's signed lists and the files they pin are fetched from, tried in order: URL
 /// templates with `{tag}` and `{file}` (`horizon_release_sign::dist::fill`). The lists name their

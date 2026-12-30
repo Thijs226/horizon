@@ -4,11 +4,11 @@ Horizon signs players in with their Microsoft account in the launcher and joins 
 (authenticated) servers like vanilla 26.4.1 does. The launcher plays only with an account that owns
 Minecraft: Java Edition ([the owner gate](#the-owner-gate)), as that account, on LAN and
 offline-mode servers too. There are no offline names. This note is the design, the status of each
-part and what Ludovic has to register.
+part and the required app registration.
 
-## What Ludovic registers (needs his accounts)
+## App registration
 
-Nothing below can be done by an agent: the app registrations belong to Ludovic. A build without
+The app registration owner performs these steps. A build without
 the client ID can't sign in, so its launcher can't start the game ("This build of the launcher has
 no Microsoft sign-in"); release builds have it.
 
@@ -66,17 +66,23 @@ All requests use HTTPS and JSON except the two OAuth calls (form-encoded):
    `SandboxId=RETAIL`, `RelyingParty=rp://api.minecraftservices.com/`. The `XErr` codes become
    messages: 2148916233 no Xbox profile yet, 2148916235 Xbox Live not available in the country,
    2148916236/2148916237 adult verification (South Korea), 2148916238 child account (needs a family).
-5. **Minecraft**: `POST https://api.minecraftservices.com/authentication/login_with_xbox`
-   (`identityToken = "XBL3.0 x=<uhs>;<XSTS token>"`). Result: the Minecraft access token (24 h).
+5. **Minecraft** uses `POST /launcher/login` with the Xbox token and `PC_LAUNCHER`.
+   If that returns no access token, the launcher tries `POST /authentication/login_with_xbox`.
+   Both requests go to `https://api.minecraftservices.com` and send `XBL3.0 x=<uhs>;<XSTS token>`
+   as `xtoken` and `identityToken`, respectively. The launcher uses the token lifetime returned
+   by the service, defaulting to 24 hours.
 6. **Entitlements**: `GET https://api.minecraftservices.com/entitlements/mcstore`: the account must
    own `game_minecraft` or `product_minecraft` (Game Pass included), else "This account doesn't own
    Minecraft Java Edition".
 7. **Profile**: `GET https://api.minecraftservices.com/minecraft/profile`: UUID, name, skins, capes.
-   404 = owns the game but has no profile yet ("Create your Minecraft profile on minecraft.net first").
+   On a new sign-in, both the launcher window and CLI retry this request once after a 404.
+   If Minecraft still returns 404, sign-in stops. This means the service returned no profile
+   for this sign-in. If you already play Java Edition, make sure the browser picked the same
+   Microsoft account you use in the official launcher. You can check the profile at minecraft.net.
 
 ## The owner gate
 
-Decided 2026-10-27 (Ludovic, after a modder's suggestion): like other launchers, Horizon's
+Like other launchers, Horizon's
 launcher starts the game only while an account in it owns Java Edition. Offline play stays
 possible; the launcher just doesn't offer it on its own.
 
@@ -359,7 +365,7 @@ To chat on such servers the game (`auth.rs`, `game/network/remote_chat.rs`, `hor
   (`LastSeenMessagesTracker`: the 20-message window, offsets, checksums, a `ServerboundChatAckPacket`
   past 64) and the 128-entry signature cache that unpacks other players' last-seen lists.
 
-`tools/secure_chat_client_e2e.py` checks it against vanilla 26.3's server with a mock of the services
+`tools/secure_chat_client_e2e.py` checks it against vanilla 26.4.1's server with a mock of the services
 that issues certificates: online mode with `enforce-secure-profile=true` (signed chat logged as secure,
 a `/msg` whisper delivered, a message flushed from Chat Delay still counted as seen, nothing refused) and
 offline mode (unsigned chat, as before). Both also click commands: `sendUnattendedCommand`'s confirmations
@@ -377,7 +383,7 @@ validators; the script above doesn't send another player's chat.
 ## Harnesses
 
 `tools/test_online_mode_parity.py` (dev only, needs no account): a local mock of the Minecraft
-services (discovery document, `join`, `hasJoined`/`verify`, no public keys) and a vanilla 26.3
+services (discovery document, `join`, `hasJoined`/`verify`, no public keys) and a vanilla 26.4.1
 dedicated server in online mode started with `-Dminecraft.api.discovery.host=<mock>` (authlib
 10.0.77's only override: it replaces the whole discovery URL; the old `minecraft.api.session.host`
 style properties are gone). Horizon's

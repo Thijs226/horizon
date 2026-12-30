@@ -1291,10 +1291,10 @@ mod tests {
         &'static horizon_world::level::Behaviours,
     ) {
         static DATA: std::sync::OnceLock<(
-            &'static horizon_world::registry::BlockRegistry,
-            &'static horizon_world::level::Behaviours,
+            horizon_world::registry::BlockRegistry,
+            horizon_world::level::Behaviours,
         )> = std::sync::OnceLock::new();
-        *DATA.get_or_init(|| {
+        let (registry, behaviours) = DATA.get_or_init(|| {
             let root = std::env::var_os("HORIZON_TEST_RESOURCES")
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|| {
@@ -1307,11 +1307,12 @@ mod tests {
                 root.display()
             );
             let assets = horizon_client::assets::Assets::load(&root).expect("load assets");
-            let registry = assets.registry;
+            let registry = &assets.registry;
             let behaviours =
                 horizon_world::level::Behaviours::load(registry, &root).expect("load behaviours");
-            (registry, Box::leak(Box::new(behaviours)))
-        })
+            (assets.registry, behaviours)
+        });
+        (registry, behaviours)
     }
 
     /// A burst's block list is the block's class: a door or trapdoor asks its
@@ -1391,30 +1392,7 @@ mod tests {
         assert!(!push_waits_for_tick(true, 9, Some(7)), "joined after");
         assert!(!push_waits_for_tick(false, 3, Some(7)), "ticks before it");
         assert!(!push_waits_for_tick(true, 3, None), "not a charge's burst");
-        let tnt = crate::game::tnt::PrimedTnt {
-            ticks: 0,
-            attachment_lifetime: Default::default(),
-            rotation: [0.0, 0.0],
-            id: 1,
-            position: Vec3::ZERO,
-            previous: Vec3::ZERO,
-            velocity: Vec3::ZERO,
-            fuse: 80,
-            on_ground: false,
-            support: Default::default(),
-            fall_distance: 0.0,
-            stuck: Vec3::ZERO,
-            in_water: false,
-            owner: None,
-            guest: None,
-            primer: None,
-            no_gravity: false,
-            power: 4.0,
-            used_portal: false,
-            block_state: None,
-            join: Default::default(),
-            size_answer: None,
-        };
+        let (tnt, _) = crate::game::tnt::PrimedTnt::new_with_uuid(1, Vec3::ZERO);
         assert!(Entity::ticks_after_projectiles(&tnt));
         let arrow = Projectile::new(ProjectileKind::Snowball, Vec3::ZERO, None);
         assert!(!Entity::ticks_after_projectiles(&arrow));

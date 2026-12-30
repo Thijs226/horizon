@@ -49,6 +49,7 @@ impl Game<'_> {
             .handle_accumulated_movement(time, active, grabbed, look)
         {
             self.look_turn(xo, yo);
+            self.agent.mouse_look_applied();
         }
     }
     /// A look from any device, in `Entity.turn` units: the tutorial's "look
@@ -94,6 +95,7 @@ impl Game<'_> {
         self.dialog_open()
             || self.code_of_conduct.is_some()
             || self.link_prompt.is_some()
+            || self.session_joins.asking()
             || self.command_prompt.is_some()
             || self.server_packs.prompt.is_some()
     }
@@ -125,6 +127,7 @@ impl Game<'_> {
             && self.book.is_none()
             && self.sign_edit.is_none()
             && self.server_packs.prompt.is_none()
+            && !self.session_joins.asking()
             && !self.dialog_open()
         {
             self.pause_focus = None;
@@ -233,7 +236,7 @@ impl Game<'_> {
             self.captured,
             self.keyboard_mouse,
             self.mouse_grab_hook_active,
-        ) && self.window.is_some()
+        ) && (self.window.is_some() || self.options.agent_session.is_some())
         {
             self.mouse_grab_hook_active = true;
             let mut canceled = false;
@@ -253,7 +256,7 @@ impl Game<'_> {
                 self.lan_acting.is_some(),
             )
         {
-            self.clicks.miss_time = 10000;
+            self.hand_input.clicks.miss_time = 10000;
         }
         // The container screen's press state belongs to the screen: a screen
         // that takes the pointer over starts with its own state, as
@@ -277,6 +280,21 @@ impl Game<'_> {
             // MouseHandler.grabMouse: KeyMapping.setAll unless
             // InputQuirks.RESTORE_KEY_STATE_AFTER_MOUSE_GRAB is off (macOS).
             self.restore_held_keys();
+        }
+        // A session owns a logical pointer, including focus, grab hooks and
+        // the return to centre when a menu opens. It has no desktop cursor.
+        if self.options.agent_session.is_some() {
+            let was_grabbed = std::mem::replace(&mut self.captured, capture);
+            if let Some(metrics) = self.pointer_metrics()
+                && let Some(pos) = horizon_client::mouse::mouse_position_after_grab_change(
+                    capture,
+                    was_grabbed,
+                    metrics.screen,
+                )
+            {
+                self.cursor = metrics.project(pos.into());
+            }
+            return;
         }
         let Some(window) = &self.window else { return };
         let size = self.renderer.as_ref().map_or_else(
@@ -381,6 +399,45 @@ impl Game<'_> {
         self.keyboard_mouse && !self.captured && self.screen_view_now().is_some()
     }
 
+    /// A move `set_pointer` queued while this frame was being made (from `screen_init_post`,
+    /// say) is drawn by it: the pointer is put there for the drawing, and answered where it
+    /// was, so `apply_pointer_request` still makes the move, with its events, afterwards.
+    /// Returns what to hand `end_pointer_for_frame`.
+    pub(in crate::game) fn pointer_for_frame(&mut self) -> Option<[super::GuiPointer; 2]> {
+        let (x, y) = self.pointer_request.get()?;
+        if !self.pointer_free_over_screen() {
+            return None;
+        }
+        let metrics = self.pointer_metrics()?;
+        let scale = metrics.scale;
+        let position =
+            winit::dpi::PhysicalPosition::new(f64::from(x * scale), f64::from(y * scale));
+        let was = self.cursor;
+        self.cursor = metrics.project(position);
+        self.warp_window_pointer(position);
+        Some([was, self.cursor])
+    }
+    /// The frame is made: the pointer is back where the events had it, unless it moved since.
+    pub(in crate::game) fn end_pointer_for_frame(&mut self, moved: Option<[super::GuiPointer; 2]>) {
+        if let Some([was, shown]) = moved
+            && self.cursor.position == shown.position
+            && self.pointer_request.get().is_some()
+        {
+            self.cursor = was;
+        }
+    }
+    /// The window's own pointer to `position` in it, as `glfwSetCursorPos`: only while the
+    /// window has the focus, and never in an agent's run.
+    fn warp_window_pointer(&self, position: winit::dpi::PhysicalPosition<f64>) {
+        if let Some(window) = &self.window
+            && self.focused
+            && !self.internal_grab()
+        {
+            let [vx, vy] = self.view_at.map(f64::from);
+            let at = winit::dpi::PhysicalPosition::new(vx + position.x, vy + position.y);
+            let _ = window.set_cursor_position(at);
+        }
+    }
     /// The move `set_pointer` queued, as GLFW makes it: the window's pointer goes to the GUI
     /// position times the GUI scale (while the window has the focus, and never in an agent's
     /// run, `internal_grab`), and `MouseHandler.onMove` hears of it, here a `CursorMoved` of the
@@ -399,14 +456,7 @@ impl Game<'_> {
         };
         let position =
             winit::dpi::PhysicalPosition::new(f64::from(x * scale), f64::from(y * scale));
-        if let Some(window) = &self.window
-            && self.focused
-            && !self.internal_grab()
-        {
-            let [vx, vy] = self.view_at.map(f64::from);
-            let at = winit::dpi::PhysicalPosition::new(vx + position.x, vy + position.y);
-            let _ = window.set_cursor_position(at);
-        }
+        self.warp_window_pointer(position);
         let id = self
             .window
             .as_ref()
@@ -494,6 +544,7 @@ impl Game<'_> {
             keeps_pointer: self.server_packs.prompt.is_some()
                 || self.dialog_open()
                 || self.command_prompt.is_some()
+                || self.session_joins.asking()
                 || screen_keeps_pointer(self.screen, self.native_screen_pointer.grab),
         }
     }
@@ -640,7 +691,10 @@ impl Game<'_> {
             return;
         }
         self.cursor_icon = effective;
-        if !self.internal_grab() && !self.captured && let Some(window) = self.window.clone() {
+        if !self.internal_grab()
+            && !self.captured
+            && let Some(window) = self.window.clone()
+        {
             self.apply_native_cursor(&window);
         }
     }
@@ -888,7 +942,10 @@ mod tests {
     fn a_captured_pointer_uses_the_transparent_cursor_and_release_uses_the_screen_cursor() {
         use horizon_client::widgets::Cursor;
 
-        assert_eq!(native_cursor(true, Cursor::PointingHand), NativeCursor::Hidden);
+        assert_eq!(
+            native_cursor(true, Cursor::PointingHand),
+            NativeCursor::Hidden
+        );
         assert_eq!(
             native_cursor(false, Cursor::PointingHand),
             NativeCursor::Screen(Cursor::PointingHand)

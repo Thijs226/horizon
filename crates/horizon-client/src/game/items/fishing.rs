@@ -132,9 +132,14 @@ struct HookMedium {
 /// surface or below, as a hook is in water anywhere in a water block.
 fn inside_medium(
     position: Vec3,
-    medium: Option<super::native_hooks::NativeFishingMedium>,
-) -> Option<super::native_hooks::NativeFishingMedium> {
+    medium: Option<mod_api::FishingMedium>,
+) -> Option<mod_api::FishingMedium> {
     medium.filter(|m| m.surface.is_finite() && position.y < m.surface.floor() + 1.0)
+}
+/// How high a medium's surface lifts a hook in block `block_y`: the top of that block at
+/// most, as a water block does, so a hook far below rises a block at a time.
+fn lifting_surface(medium: &mod_api::FishingMedium, block_y: i32) -> f64 {
+    medium.surface.min(f64::from(block_y) + 1.0)
 }
 /// `catchingFish`'s wait for a fish: vanilla's 100 to 600 ticks, or a medium's
 /// own range, less the rod's Lure.
@@ -272,7 +277,7 @@ impl Hook {
     fn cast(
         id: u32,
         eye: Vec3,
-        feet: Vec3,
+        place: &horizon_world::loot::LootPlace,
         rotation: (f32, f32),
         enchantments: &horizon_items::enchant::Enchantments,
         rod: &ItemStack,
@@ -283,7 +288,8 @@ impl Hook {
         // with ORIGIN the angler's position (`entityContext`).
         let ctx = horizon_items::enchant::EffectContext {
             this: Some("minecraft:player"),
-            origin: Some([feet.x, feet.y, feet.z]),
+            origin: place.origin,
+            place: Some(place),
             ..Default::default()
         };
         let lure = (enchantments
@@ -651,7 +657,7 @@ impl Game<'_> {
                 return true;
             }
         }
-        let Some(p) = self.player.as_mut() else {
+        let Some(p) = self.player.as_ref() else {
             return false;
         };
         let at = [p.position.x, p.position.y, p.position.z];
@@ -689,12 +695,12 @@ impl Game<'_> {
             let hook = Hook::cast(
                 self.next_entity,
                 eye,
-                p.position,
+                &self.hit_place(Some(at)),
                 (self.yaw, self.pitch),
                 &world_stations!(self).enchantments,
                 stack,
                 &mut self.world.random,
-                &mut p.random,
+                &mut self.player.as_mut().unwrap().random,
             );
             self.install_fishing_hook(hook);
             // FishingRodItem.use counts a cast, not a reel-in.
@@ -1342,12 +1348,17 @@ impl Game<'_> {
         let medium = if liquid > 0.0 || matches!(h.state, State::Hooked(_)) {
             None
         } else {
-            self.hook_medium(h.id, h.position, Some(owner))
+            // Back in its slot while asked, so the mod can read it through `event.entity`.
+            let (id, position) = (h.id, h.position);
+            self.hook.put_back(h);
+            let medium = self.hook_medium(id, position, Some(owner));
+            h = self.hook.extract()?;
+            medium
         };
         match &medium {
             Some(m) => {
                 h.medium = Some(HookMedium {
-                    loot_table: m.loot_table.clone(),
+                    loot_table: m.loot_table.as_ref().map(ToString::to_string),
                     lure_ticks: m.lure_ticks,
                 })
             }
@@ -1586,7 +1597,7 @@ impl Game<'_> {
             State::Bobbing => {
                 let v = h.velocity;
                 let mut force = match &medium {
-                    Some(m) => h.position.y + v.y - m.surface,
+                    Some(m) => h.position.y + v.y - lifting_surface(m, b[1]),
                     None => h.position.y + v.y - f64::from(b[1]) - f64::from(liquid),
                 };
                 if force.abs() < 0.01 {
@@ -1861,7 +1872,14 @@ impl Game<'_> {
         let right_arm = self.main_hand_rod() != self.settings.main_hand_left;
         let invert: f32 = if right_arm { 1.0 } else { -1.0 };
         let swing = trig::sin(f64::from(
-            self.swing.animation(alpha as f32).sqrt() * std::f32::consts::PI,
+            // In first person the line leaves the hand as it is drawn.
+            if self.camera_type.is_first_person() {
+                self.first_person_swing().animation(alpha as f32)
+            } else {
+                self.swing.animation(alpha as f32)
+            }
+            .sqrt()
+                * std::f32::consts::PI,
         ));
         let feet = self.previous_position.lerp(p.position, alpha);
         let eye = glam::DVec3::new(feet.x, feet.y + f64::from(p.dimensions.eye_height), feet.z);
@@ -2592,22 +2610,24 @@ impl Game<'_> {
     }
 
     /// The fishing medium a mod says the hook at `position` floats in
-    /// (`native_fishing_medium`), when it is in it. API 578.
+    /// (`native_fishing_medium`), when it is in it.
     fn hook_medium(
         &mut self,
         id: u32,
         position: Vec3,
         owner: Option<Vec3>,
-    ) -> Option<super::native_hooks::NativeFishingMedium> {
+    ) -> Option<mod_api::FishingMedium> {
+        let entity = mod_api::EntityRef::new(self.native_lifecycle.epoch()?, id);
+        let api = |v: Vec3| mod_api::Vec3::new(v.x, v.y, v.z);
         let mut medium = None;
         let dimension = self.dim.id();
-        self.native_fishing_medium(
+        self.native_fishing_medium(mod_api::__private::FishingMediumCall {
+            entity,
             dimension,
-            id,
-            [position.x, position.y, position.z],
-            owner.map(|o| [o.x, o.y, o.z]),
-            &mut medium,
-        );
+            position: api(position),
+            owner: owner.map(api),
+            medium: &mut medium,
+        });
         inside_medium(position, medium)
     }
     /// `FishingHook.checkCollision` clips blocks on both sides of the connection.
@@ -2723,7 +2743,7 @@ impl Game<'_> {
             }
             State::Bobbing => {
                 let mut force = match &medium {
-                    Some(m) => position.y + velocity.y - m.surface,
+                    Some(m) => position.y + velocity.y - lifting_surface(m, b[1]),
                     None => position.y + velocity.y - f64::from(b[1]) - f64::from(liquid),
                 };
                 if force.abs() < 0.01 {
@@ -2908,7 +2928,7 @@ mod tests {
         let hook = Hook::cast(
             1,
             Vec3::ZERO,
-            Vec3::ZERO,
+            &Default::default(),
             (0.0, 0.0),
             &enchantments,
             &rod,
@@ -3122,6 +3142,7 @@ mod tests {
             section_order: 0,
             no_gravity: false,
             health: 5,
+            destroyed: false,
             fire_ticks: 0,
             id: 1,
             stack: ItemStack::new("minecraft:stone", 1),
@@ -3352,6 +3373,10 @@ mod incoming_block_hit_tests;
 #[cfg(test)]
 #[path = "fishing_tests/fishing_air_tests.rs"]
 mod fishing_air_tests;
+
+#[cfg(test)]
+#[path = "fishing_tests/fishing_medium_tests.rs"]
+mod fishing_medium_tests;
 
 #[cfg(test)]
 #[path = "fishing_tests/fishing_catch_tests.rs"]

@@ -162,12 +162,14 @@ fn menus(game: &mut Game<'_>, peer: &mut ConnReader) -> serde_json::Value {
 fn aim(game: &mut Game<'_>, x: i32, item: &str) {
     let state = game.pack.assets.registry.default_state(item).unwrap();
     game.world.set(x, 64, 1, state).unwrap();
-    game.tick_hit.set(Some(Some(Hit {
-        pos: [x, 64, 1],
-        face: [0, 1, 0],
-        point: [f64::from(x) + 0.5, 65.0, 1.5],
-        inside: false,
-    })));
+    game.crosshair
+        .block
+        .set(crate::game::client_targeting::Pick::Fixed(Some(Hit {
+            pos: [x, 64, 1],
+            face: [0, 1, 0],
+            point: [f64::from(x) + 0.5, 65.0, 1.5],
+            inside: false,
+        })));
 }
 
 fn actions(game: &Game<'_>, peer: &mut ConnReader) -> Vec<(i32, i32)> {
@@ -643,23 +645,7 @@ fn empty_reconfiguration_then_login() {
         assert_eq!(S::decode(id, &body).unwrap(), fence);
 
         writer
-            .send(
-                &C::Login(play::Login {
-                    player_id: 8,
-                    hardcore: false,
-                    levels: vec!["minecraft:overworld".into()],
-                    max_players: 20,
-                    chunk_radius: 8,
-                    simulation_distance: 8,
-                    reduced_debug_info: false,
-                    show_death_screen: true,
-                    limited_crafting: false,
-                    spawn,
-                    online_mode: false,
-                    enforces_secure_chat: false,
-                })
-                .encode(),
-            )
+            .send(&C::Login(crate::game::login_fixture::with_spawn(8, spawn)).encode())
             .unwrap();
         poll_until(game, |g| g.remote.as_ref().unwrap().has_level());
         ready(game);

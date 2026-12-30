@@ -3,6 +3,8 @@
 //! This follows the holder positions in the 26.3 codecs, rather than treating arbitrary strings
 //! in JSON as references. Binding precedes cycle validation (`RegistryDataLoader` and
 //! `ReloadableServerRegistries`); tags obey pack order, `replace`, and optional entries.
+#[path = "registry_graph/cycles.rs"]
+mod cycles;
 #[path = "registry_graph/fields.rs"]
 mod fields;
 
@@ -171,8 +173,6 @@ struct Graph {
     under: BTreeMap<Key, Vec<Replaced>>,
     /// The pack of each definition above that is not the built-in one's.
     from: BTreeMap<Key, String>,
-    /// Lines to warn of, once each, when the load is over.
-    warnings: BTreeSet<String>,
 }
 
 struct Replaced {
@@ -353,16 +353,6 @@ fn tag_entries(value: &Value) -> Option<Vec<(String, bool)>> {
         .collect()
 }
 
-/// The lines to log for a load's `warnings`: at most twenty of them, then how many more.
-pub(super) fn warning_lines(warnings: &BTreeSet<String>) -> Vec<String> {
-    const NAMED: usize = 20;
-    let mut lines: Vec<String> = warnings.iter().take(NAMED).cloned().collect();
-    if warnings.len() > NAMED {
-        lines.push(format!("Horizon: and {} more", warnings.len() - NAMED));
-    }
-    lines
-}
-
 /// One file of the registries in a pack: its key and path, whether it could be read, and what it
 /// holds.
 type RegistryFile = (Key, String, bool, Result<Value, String>);
@@ -430,7 +420,6 @@ pub(super) fn check(
     conditions: &LoadConditions,
     mod_data: &ModData<'_>,
     refused: &BTreeMap<String, String>,
-    warnings: &mut BTreeSet<String>,
 ) -> Result<(BoundTags, SkippedFiles), Error> {
     let mut graph = Graph {
         fields: fields::Fields::new(registries),
@@ -560,9 +549,7 @@ pub(super) fn check(
     let mut skipped = SkippedFiles::default();
     loop {
         graph.drop_dangling_mod_entries(&mut skipped);
-        let validated = graph.validate();
-        warnings.append(&mut graph.warnings);
-        let error = match validated {
+        let error = match graph.validate() {
             Ok(tags) => {
                 let kept = (graph.mods.into_keys())
                     .filter(|key| key.registry == Registry::Slots && !key.tag);
@@ -784,6 +771,7 @@ impl Graph {
     fn validate(&mut self) -> Result<BoundTags, Error> {
         let tags = BoundTags(self.resolve_tags());
         let mut graph = BTreeMap::<Key, Vec<Edge>>::new();
+        let mut origins = BTreeMap::new();
         let mut missing = BTreeMap::<(Registry, bool), BTreeSet<String>>::new();
         let mut errors: Vec<_> = self.errors.values().cloned().collect();
         let mut faulty = self.errors.clone();
@@ -808,18 +796,7 @@ impl Graph {
         }
         for (key, value) in &self.values {
             let mut edges = Vec::new();
-            let mut warnings = Vec::new();
-            let references =
-                fields::references(value, key.registry, &mut self.fields, &mut warnings);
-            for (at, problem) in warnings {
-                let (ns, name) = key.id.split_once(':').expect("canonical resource id");
-                self.warnings.insert(format!(
-                    "Horizon: data pack {}: data/{ns}/{}/{name}.json{at}: {problem}; vanilla refuses to load this",
-                    self.from.get(key).map_or("vanilla", String::as_str),
-                    key.registry.directory(),
-                ));
-            }
-            let references = match references {
+            let references = match fields::references(value, key.registry, &mut self.fields) {
                 Ok(references) => references,
                 Err(problems) => {
                     faulty.insert(key.clone(), problems.join("; "));
@@ -836,6 +813,13 @@ impl Graph {
                 }
             };
             for reference in references {
+                let reference = match reference {
+                    fields::Reference::Holder(reference) => reference,
+                    fields::Reference::Origin(path) => {
+                        origins.entry(key.clone()).or_insert(path);
+                        continue;
+                    }
+                };
                 let Some(id) = parse_identifier(&reference.name) else {
                     (faulty.entry(key.clone()))
                         .or_insert_with(|| format!("invalid identifier {}", reference.name));
@@ -901,7 +885,26 @@ impl Graph {
                     .collect(),
             );
         }
+        let mut problems = Vec::new();
+        if !origins.is_empty() {
+            for (root, table) in &self.values {
+                // `LootDataType.TABLE`: the root table sets the context for
+                // all holders it validates. These are the sets without ORIGIN.
+                if root.registry == Registry::Table
+                    && matches!(
+                        table["type"].as_str().map(fields::kind),
+                        Some("empty" | "barter" | "entity_interact" | "enchanted_item")
+                    )
+                    && let Some(path) = required_origin(&graph, &origins, root)
+                {
+                    let problem = "Parameters [<parameter minecraft:origin>] are not provided in this context";
+                    faulty.insert(root.clone(), problem.to_owned());
+                    problems.push(format!("  {path}: [Error] {problem}"));
+                }
+            }
+        }
         let mut acyclic = BTreeSet::new();
+        let mut cycles = cycles::Report::default();
         for root in self
             .values
             .keys()
@@ -910,10 +913,10 @@ impl Graph {
             walk(
                 &graph,
                 root,
-                &root.path(),
+                None,
                 &mut BTreeMap::new(),
                 &mut acyclic,
-                &mut errors,
+                &mut cycles,
                 &mut |key, active, start| {
                     // One of the mods' files in the loop has to go: the one that closes it, if
                     // any, and a tag, which vanilla and other mods share, only for want of another.
@@ -936,57 +939,93 @@ impl Graph {
                 },
             );
         }
-        if errors.is_empty() {
-            Ok(tags)
-        } else {
+        let report = match (cycles.message(), problems.is_empty()) {
+            (None, true) => None,
+            (Some(report), true) => Some(report),
+            (cycle_report, false) => {
+                let mut report = cycle_report
+                    .unwrap_or_else(|| String::from("Found validation problems in loot data: :"));
+                for problem in problems {
+                    report.push('\n');
+                    report.push_str(&problem);
+                }
+                Some(report)
+            }
+        };
+        if let Some(report) = report {
             Err(Error {
-                lines: errors,
+                lines: vec![report],
                 binding: false,
                 faulty,
             })
+        } else {
+            Ok(tags)
         }
     }
+}
+
+/// `LootContextUser.validateContextUsage` through the holders that
+/// `Validatable.validateHolder` follows, including named number providers.
+fn required_origin(
+    graph: &BTreeMap<Key, Vec<Edge>>,
+    origins: &BTreeMap<Key, String>,
+    root: &Key,
+) -> Option<String> {
+    let mut pending = vec![(root, root.path())];
+    let mut seen = BTreeSet::new();
+    while let Some((key, path)) = pending.pop() {
+        if !seen.insert(key) {
+            continue;
+        }
+        if let Some(at) = origins.get(key) {
+            return Some(format!("{path}{at}"));
+        }
+        for edge in graph[key].iter().filter(|edge| edge.follow) {
+            pending.push((
+                &edge.target,
+                format!("{path}{}->{}", edge.path, edge.target.path()),
+            ));
+        }
+    }
+    None
 }
 
 fn walk(
     graph: &BTreeMap<Key, Vec<Edge>>,
     key: &Key,
-    path: &str,
+    parent: Option<&cycles::Step<'_>>,
     active: &mut BTreeMap<Key, usize>,
     acyclic: &mut BTreeSet<Key>,
-    errors: &mut Vec<String>,
+    cycles: &mut cycles::Report,
     closes_loop: &mut impl FnMut(&Key, &BTreeMap<Key, usize>, usize),
 ) {
     if acyclic.contains(key) {
         return;
     }
     active.insert(key.clone(), active.len());
-    let before = errors.len();
+    let before = cycles.count;
     for edge in &graph[key] {
         if !edge.follow {
             continue;
         }
-        let here = format!("{path}{}", edge.path);
+        let here = cycles::Step { parent, key, edge };
         if let Some(&start) = active.get(&edge.target) {
             closes_loop(key, active, start);
-            errors.push(format!(
-                "Found loot table element validation problem in {here}: {} of type minecraft:{} is recursively called",
-                edge.target.display_id(), edge.target.registry.directory(),
-            ));
+            cycles.record(&here);
         } else {
             walk(
                 graph,
                 &edge.target,
-                &format!("{here}->{}", edge.target.path()),
+                Some(&here),
                 active,
                 acyclic,
-                errors,
+                cycles,
                 closes_loop,
             );
         }
     }
     active.remove(key);
-    if before == errors.len() {
+    if before == cycles.count {
         acyclic.insert(key.clone());
     }
 }

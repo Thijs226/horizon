@@ -6,6 +6,10 @@ covers developers: the surfaces, the full inventory, and the rules every new com
 Players read [Control Horizon with your AI agent](https://playhorizon.dev/docs/agents)
 (playhorizon.dev/docs/agents).
 
+For a private gameplay test that never creates a game window, use
+[windowless agent sessions](agent-sessions.md). The controller and the launcher each offer an
+isolated MCP path.
+
 The command lists are generated, so they can't drift:
 
 - [launcher-commands.md](launcher-commands.md): every `horizon-launcher` command, its arguments
@@ -150,7 +154,7 @@ passes on without checking it).
 | Controllers | (all) | yes | yes | `pad` |
 | Respawn | Death | yes | yes | `respawn` |
 | Screenshots | (all) | yes | yes | PNG of the next frame, `--offscreen` too |
-| 360-degree capture, no GUI | (playing) | no | yes | `panorama PATH [--size N] [--format cube\|equirect]` |
+| 360-degree capture, no GUI | (playing) | yes | yes | `panorama PATH [--size N] [--format cube\|equirect]` |
 | F3 data | F3 | yes | yes | `key f3`; `status` (renderer, chunks, memory) |
 | Waits and events | (all) | yes | yes | `wait`, `wait-for`, `events` |
 | Effects, experience, enchantments, potions, fill | (cheats) | yes | yes | `effect`, `effects`, `xp`, `enchant`, `potion`, `fill` |
@@ -626,7 +630,7 @@ of the frame ([#8750](https://github.com/horizon-rust/horizon/issues/8750)).
 
 ## Later
 
-These are tracked in FEATURES.md (LATER):
+Planned follow-ups:
 
 - Horizon's own option files by key (`horizon-graphics.txt`, controller, extras) next to
   `options-get` and `options-set`.

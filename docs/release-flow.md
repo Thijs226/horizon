@@ -2,7 +2,7 @@
 
 How a change gets from a pull request to players: the checks a pull request passes, how it merges, and the
 automatic releases that follow. Releases are automatic and frequent so the latest Horizon is always playable.
-Since 2026-10-28 Horizon ships only the **Nightly** (Ludovic's decision; the Team proposed it): the batch train builds
+Since 2026-10-28 Horizon ships only the **Nightly**: the batch train builds
 a Nightly instead of a `vX.Y.Z` release, it is published once its smoke test passed and no `release-blocker` is open,
 and every launcher and `horizon-server update` install it ([Nightly only](#nightly-only)).
 
@@ -16,7 +16,7 @@ reopened; labels never start it):
 | `verify` | Blacksmith's runners for every pull request (approved forks' included), the merge queue and main's pushes. `SELF_HOSTED_CI=all` sends this repository's own to our checks runners (label `horizon-checks`, the CI VPS's); forks' pull requests see no repository variable, so no switch moves them ([CI runners](ci-runners.md)) | One job per part, side by side: the public-tree check and the Python tests (`verify (tree and Python tests)`), rustfmt and clippy with warnings denied (`verify (format and lint)`), clippy of the server build (`verify (server build lint)`), the launcher's checks (`verify (launcher)`) and the Rust tests (`verify (Rust tests)`); `verify` waits for them and passes when each passed or had nothing to do. Each Rust part keeps its build folder between runs (a sticky disk on Blacksmith's, the runner's own on ours) | ~8 min |
 | `parity / parity` | A registered runner with the label `horizon-game`; no current repository runner advertises this label | Only for a change to a harness, an oracle, a probe or the runner (or the `run-parity` label), and a harness change only with `SELF_HOSTED_PARITY=true`: the vanilla harnesses the change can affect (`tools/parity.py --changed <base>`). Other pull requests skip it: [parity-main](#parity-on-main) checks them on main | seconds when nothing is affected; minutes per affected harness |
 
-Pushes to main run `verify` only; the nightly audit covers main's harnesses.
+Pushes to main run `verify` and hosted parity; `parity-main` also runs nightly. The separate nightly audit is manual-only while its macOS runner is unavailable.
 
 `verify` is the check main requires, so it has no condition and runs in every run of `checks`: GitHub counts a
 *skipped* required check as passed, and labels used to start runs whose `verify` was skipped, which let
@@ -100,10 +100,8 @@ requires `verify` for everyone, and a council member's review (team `council`) f
 and ships releases). Branches don't have to be up to date with main: main's own `checks` run catches the rare
 semantic conflict.
 
-**Who merges.** The Horizon Team (GitHub team `horizon-team`: kacpherek, levzzz5154, rdbtCVS, Online5277, dezer-x,
-NikitaMGrimm) and Ludovic. A [merge reviewer](#merge-reviewers) merges by comment, inside the folders and until
-the day the council gave them. The orchestrator's agents prove only the risky pull requests (below), so a contributor's
-ordinary pull request doesn't wait for them.
+**Who merges.** The Horizon Team (`@horizon-rust/horizon-team`). A [merge reviewer](#merge-reviewers) merges by comment, inside the folders and until
+the day the council gave them. Risky pull requests require the additional proof described below.
 
 **An ordinary pull request merges on CI.** A Team member:
 
@@ -223,8 +221,8 @@ About parity-main:
   all) and `prebuild-calls.txt`, each run's `cargo N/M` line with the change in the machine's sccache hits and
   misses since the reading before it. Only parity-main
   collects them (`HORIZON_PARITY_PREBUILD_TIMINGS=1` on its harness step).
-- Nightlies build only on a commit both `checks` and hosted parity's full run passed on (`tools/release_train.py`,
-  `tools/ci/nightly.py`, see below), so a broken merge holds them instead of reaching players. They take the
+- Nightlies are published only from a commit both `checks` and hosted parity's full run passed on (`tools/release_train.py`,
+  `tools/ci/nightly.py`, see below; the builds may start while that run is going), so a broken merge holds them instead of reaching players. They take the
   newest such commit even when a later run failed: that failure is in merges the green commit doesn't contain, so
   a broken harness holds only what landed after the last green run, never the whole Nightly (before
   2026-11-03, any later failure held every Nightly until a run passed again: 30 h without one). Forcing a Nightly
@@ -427,15 +425,19 @@ commits) since the commit the published Nightly was built on:
   `(off main)` for a dry run's base off main. At most 12
   builds a UTC day (the reviewers' `/nightly` builds count): past that the train waits for the next day, except for
   `release-now` and `force=true`.
-- A run takes main's newest commit where `checks` and hosted parity's full run passed (a later failed run doesn't
-  change it). On a live run with an explicit `base`, `pick` checks both results on that commit before pushing the
-  build branch, even with `force`. A run requested while those checks are still pending must be started again once
-  they pass. An existing signed SDK cannot replace expired parity evidence. If the requested SHA no longer has
+- A run takes main's newest commit where `checks` passed and hosted parity's full run passed or is running its
+  harnesses (a later failed run doesn't change it). In the second case it builds meanwhile, and its `parity` job holds
+  the release signatures and publication until that run passes; if it fails, nothing is published. For a Nightly of main's
+  newest commit, start the full run, and `nightly build` once `checks` passed and the run's shards are listed. When a failed
+  run passes after "Re-run failed jobs", the same on the Nightly publishes its builds, unless a newer Nightly is out by then. A dry run takes only a commit
+  where both passed. On a live run with an explicit `base`, `pick` checks the same on that commit before pushing the
+  build branch, even with `force`. A run requested while `checks` is still pending must be started again once
+  it passes. An existing signed SDK cannot replace expired parity evidence. If the requested SHA no longer has
   a qualifying run, choose a green commit or omit `base` for automatic selection. SDK publication checks again.
 
 ### Nightly only
 
-Ludovic decided on 2026-10-28 that Horizon ships only the Nightly. No `vX.Y.Z` game release is made any more:
+Since 2026-10-28 Horizon ships only the Nightly. No `vX.Y.Z` game release is made any more:
 the last one stays GitHub's *latest*, so launchers and servers from before the switch (which don't read Nightlies)
 keep a working build until they update themselves. `.github/release-line.txt` still numbers the launcher's releases
 (`launcher@X.Y.Z`).
@@ -444,11 +446,8 @@ keep a working build until they update themselves. `.github/release-line.txt` st
   `nightly-<date>-<commit>`, after checking its checksums signed for the Nightly channel. A player on the newest
   release, on a Nightly or on nothing moves to it at the next check; a version picked by hand or pinned by an
   instance stays. Worlds are in the game's folder, never in a version's, so nothing touches them. The "Nightly
-  builds" setting is gone. The last week's Nightlies (`nightly-<date>`) and the old releases stay on the Versions
-  page. An instance on Stable set to Latest is offered the newest Nightly of each week and plays an installed
-  Nightly, never one of the old releases (up to `v0.2.97`) unless no Nightly is installed yet: they stay full
-  releases for `releases/latest`, but Stable skips them. A newer game release, not a pre-release, with a build for the player's platform replaces
-  that weekly Nightly.
+  builds" setting is gone. Earlier Nightlies (`nightly-<date>`) and the old releases stay on the Versions
+  page.
 - **Servers** (#3331): `horizon-server update`, `install.sh` and `install.ps1` follow the Nightly the same way.
 - **Kira** posts each Nightly in #releases; the bug template asks for the version the game shows.
 - **Everyone gets the reviewers' picks.** A Nightly is main plus the pull requests the trusted reviewers picked
@@ -619,11 +618,11 @@ is out as soon as main's checks and hosted parity pass. Meanwhile a player can p
 Versions page (the last week's `nightly-<date>`, or a `vX.Y.Z`), and `horizon-server update --version <tag>` does
 the same for a server.
 
-## Prebuilt SDK retention design (horizon-rust/horizon, arismoko/horizon#3011)
+## Prebuilt SDK retention design
 
 **Proposed for review, not enabled.** This is an availability policy, not an implementation or an instruction to
 build an SDK. Automated SDK pruning stays removed until this design is reviewed. SDK signing and authentication
-of downloads or caches belong to arismoko/horizon#3009; retaining a release does not authenticate it.
+of downloads or caches are separate; retaining a release does not authenticate it.
 
 ### Current publication contract
 
@@ -649,8 +648,7 @@ These workflows currently have separate concurrency groups (`nightly-build` and 
 publication-time checks alone would not make concurrent deletion safe.
 
 Nightly publication rotates `nightly` to `nightly-YYYY-MM-DD`, replacing a previous dated release for the same
-day. It prunes dated releases whose date is strictly older than UTC today minus seven days; it never expires
-the current `nightly`. `nightly.py source_line` writes the full source commit into release notes, and
+day. Dated releases are not deleted for their age. `nightly.py source_line` writes the full source commit into release notes, and
 `keep-source` preserves it under `nightly-source/<date>-<short>`. Those permanent source tags preserve source
 availability, not a promise to retain compiled SDKs forever.
 
@@ -666,8 +664,7 @@ building against it needs the compiled assets back.
 
 At one UTC instant T, let R be **all actually existing** current and dated Nightly releases, including drafts,
 plus matching Nightly tags without a release. Protect each one's resolved full source SHA, regardless of age.
-Do not assume a dated Nightly is gone just because its date is outside the usual seven-day window. A failed or
-stalled Nightly cleanup must not turn a still-downloadable game into an unpaired game.
+Dated Nightlies are not deleted for their age, so their SDKs stay protected.
 
 Keep every exact-SHA SDK referenced by R, and the **10 newest unreferenced exact-SHA SDK releases**, ordered by
 publication time (`published_at`) descending, then release ID descending as a deterministic tie-breaker.
@@ -680,13 +677,10 @@ The reserve covers SDKs published since the last Nightly pick that no Nightly re
 Never delete unrelated tags, release families, permanent source tags or build branches in this operation.
 
 After a successful complete sweep the SDK release count is at most `distinct protected SHAs + 10` (assuming
-one exact-SHA release per SHA). Under normal dated-Nightly cleanup this is at most 19: eight inclusive UTC
-date buckets and one current Nightly, often fewer because pins overlap. This is a count bound, not a byte
-quota. If older Nightlies remain, the bound grows with their distinct pins; a hard global cap cannot coexist
-with preserving every retained Nightly. Report excess retained Nightlies for repair rather than overriding
-their protection. API failures likewise favor availability over the target bound.
+one exact-SHA release per SHA). Dated Nightlies are kept, so that count grows with every Nightly: this is no
+cap on storage. API failures favor availability over the target bound.
 
-Installed games whose Nightly release has already expired are not additional server-side roots: their source
+Installed games whose Nightly release is gone are not additional server-side roots: their source
 tag stays, but their SDK may eventually be evicted. Keeping their SDK indefinitely would require an additional
 reference-registration contract and would defeat this bound. Do not delete a player's local SDK cache.
 
@@ -814,7 +808,8 @@ files changed, start a new run instead.
   arguments it opens the per-user setup (`launcher/src/installer.rs`) instead of Home, and
   `horizon-launcher.exe uninstall` removes it again. When `SIGNPATH_ORGANIZATION_ID` is configured on a real `main`
   release, the `sign` job (`release` environment) Authenticode-signs the Windows ZIPs and setup executables via
-  SignPath Foundation before `SHA256SUMS` is generated ([`packaging/windows/README.md`](../packaging/windows/README.md)).
+  SignPath Foundation before `SHA256SUMS` is generated. It stays unset: `windows-signing.yml` replaces this, for now
+  by hand and with a test certificate ([`packaging/windows/README.md`](../packaging/windows/README.md)).
   Both files are in the release's signed `SHA256SUMS`.
 - On a real `main` release, the `homebrew` job after `publish` updates `horizon-rust/homebrew-tap`'s
   `Casks/horizon.rb` with the release's `version` and both macOS `.dmg` SHA-256s from the signed
@@ -842,31 +837,45 @@ launcher and the website read: both then look the newest launcher tags up one by
 
 `.github/workflows/nightly-build.yml` builds and publishes the Nightly, the only build players get since
 2026-10-28: when the batch train decides ([Game releases](#game-releases), with the commit as `base`), once a night
-(20:17 UTC) and when a trusted reviewer asks (#2681). It builds main's newest commit where
-`checks` and hosted parity's full run passed, as a release does (or the `base` input), plus the pull requests the trusted
-reviewers picked, merged in their order; with none picked, that commit alone (`tools/ci/nightly.py pick`). No green
-commit builds nothing. A night with nothing new publishes nothing. A pull request goes in without a review: a trusted
-reviewer or Ludovic can pick any open pull request to main, reviewed or not (Ludovic, 2026-10-30, at the Team's
-request, because they were often blocked on the launcher; from 2026-10-28 it needed an approving review at the
-head that is built). The guards stay: the pull request must be open and target main, it must leave the
-CODEOWNERS-guarded files alone, the sets and builds stay capped, `paused` stops the reviewers, the council's `remove`
-sticks, and the build runs without secrets. Each pull request is built at the head it was picked at; a push after
-the pick waits until someone picks it again (`/nightly add`).
+(20:17 UTC) and when a council member or trusted reviewer asks (#2681). It builds main's newest commit where
+`checks` passed and hosted parity's full run passed or is under way (or the `base` input; [nothing is published before
+it passes](#when-it-releases)). Official Nightlies use that commit alone, so the SDK matches the game.
+Forks can also build a set of pull requests selected by the council or trusted reviewers. Picks must be
+open against main and leave CODEOWNERS paths alone. Each pick keeps its selected head until someone
+picks it again (`/nightly add`).
+
+Before rotating the current Nightly, the live publish job also keeps each verified game archive
+on the existing `sdk-<full commit>` prerelease as `game-<file sha256>-<original name>`. A rerun reuses
+matching files and leaves earlier bytes intact. The SDK's own signed inventory stays unchanged.
+The launcher checks the game against the signed releases list. When a file has left the download
+mirror's storage, the mirror redirects its original URL to that exact asset. Keep these assets
+while their Nightlies are listed, including builds displaced by a second release on the same day.
 
 Every Nightly ships its exact source. Its notes name the commit; `horizon-source.tar.gz` on the release is that
 commit's `git archive`, signed with the builds in `SHA256SUMS`; and `nightly.py keep-source` tags the commit
-`nightly-source/<date>-<short>`. That tag is never pruned, unlike the `nightly-<date>` release and the
-`nightly/build-*` branch (7 days each), because native mods pin a Nightly's commit and the launcher downloads that
+`nightly-source/<date>-<short>`. That tag is never pruned, unlike the `nightly/build-*` branch (7 days), because native mods pin a Nightly's commit and the launcher downloads that
 commit's source to build them ([modding/src/how-to/native-mods.md](modding/src/how-to/native-mods.md)).
+
+### Published mod reports
+
+On main, a two-minute Blacksmith job records the selected build while the Nightly builds.
+No job depends on this handoff. After the real Nightly workflow succeeds, a separate
+[Published mod report](https://github.com/horizon-rust/horizon/actions/workflows/nightly-mod-report.yml)
+compares all current packages, including Wasm, against the new and previous Nightlies. Find it
+by the Nightly run number. The comparison cannot hold publication or the next release decision.
+Dry runs and unchanged builds skip the comparison. See [catalog results and retries](nightly-mod-check.md)
+for how to interpret failures, uncertain results and excluded game patches. Review two real
+reports before proposing a release gate.
 
 ### Published native mod compatibility
 
-Before publication, a read-only job saves the previous Nightly's name and signed SDK index. After a live
-publish, a two-core Blacksmith job checks the signed releases list about every five minutes for up to an
+Before publication, a read-only job saves the previous Nightly's name and signed SDK index. After a successful
+live Nightly on main, the separate `nightly-mod-report.yml` workflow reads that run’s artifacts.
+A two-core Blacksmith job checks the signed releases list about every five minutes for up to an
 hour. The Nightly tag and the SDK tag for its full commit must both pin this run's `sdk.json`. Until then
 the launcher may be unable to check the mods. If the list never catches up, the summary says
 `skipped: not in the signed list yet` and the comparison job is skipped. Publication does not wait.
-The release train still waits for the workflow to finish. Dry runs and standalone smoke checks skip the wait.
+The release train can start another Nightly while the report runs. Failed builds and Nightly dry runs skip the report.
 
 The advisory job uses the original snapshot to compare the previous Nightly's SDK with the candidate's
 Linux x86-64 client SDK. It takes one snapshot of the launcher-verified registry. For each listed native mod it uses the
@@ -881,12 +890,16 @@ The Actions job summary names mods that built on the baseline and then reported 
 refusal on the candidate. If a required dependency failed, the summary includes the dependency chain.
 When a partial build succeeds after the launcher identifies one mod that failed to compile, the report
 includes the compiler error it recorded for that mod.
-The report separates exact-build packages and baseline failures from inconclusive comparisons, including
+The summary is also downloadable as the `native-mod-compatibility-<attempt>` artifact. It lists every
+incomplete comparison, shortening escaped diagnostics to fit GitHub's 1 MiB summary limit.
+When no eligible version of a mod or dependency fits the baseline, the launcher tries a fresh install
+on the candidate. A successful install is only a selection check. It does not establish a successful build.
+The report separates these cases, exact-build packages and baseline failures from inconclusive comparisons, including
 toolchain failures and timeouts. It processes native projects in descending order of registry downloads, with
-ties sorted by mod ID. Live runs install serially and compare up to six projects concurrently in separate
-containers. Each project must build on the baseline first. The report keeps download order and counts the
-projects that fit in the same one-hour budget. A dry run samples
-five projects against the previous published SDK twice, exercising the worker with a real signed SDK.
+ties sorted by mod ID. Live runs install serially and compare up to eight projects concurrently in separate
+containers, refilling each slot as it opens. Candidate builds require a successful baseline build.
+The report keeps download order and has a two-hour comparison budget. A standalone smoke check samples
+five projects against the signed public SDK once each and requires at least one successful build.
 Mods that need to compile patches against the game's source also require that source to be pinned in the
 signed releases list. A candidate with no source pin can still be checked for fit, but an attempted patch
 build on it is inconclusive until the source is pinned.
@@ -896,17 +909,18 @@ the Nightly release workflow.
 
 The coordinator installs packages without building them. Every build attempt runs in a fresh non-root
 container on a disposable runner. The Nightly uses `blacksmith-32vcpu-ubuntu-2404` for the worker. Pull requests
-and standalone smoke runs stay on GitHub's `ubuntu-24.04`. The image contains the launcher and its verified Rust
-toolchain. The SDK mirror and staged packages are mounted read only. Each attempt gets its own writable
-launcher home and compiler caches, including when the smoke test uses the same SDK twice. The worker can
-reach public dependency hosts and has no checkout, GitHub token, release keys or writable host mounts.
+and standalone smoke runs use `blacksmith-16vcpu-ubuntu-2404`. Image preparation installs the launcher's
+verified Rust toolchain and refreshes the signed release records for each workflow attempt. The coordinator
+fetches registry dependencies before each build, including replacement versions from the SDK lock. Compile published mods without network and with limits.
+Each attempt gets its own writable launcher home and compiler caches. The SDK mirror, staged packages
+and dependency inputs are mounted read only.
 The report is a triage aid because package code can influence logs and results in its own build container.
 Publication waits for the baseline snapshot attempt and the existing release prerequisites. The advisory
-worker's 100-minute timeout includes setup and starts after the signed list is ready.
+worker's 160-minute timeout includes setup and starts after the signed list is ready.
 
-Only the first attempt saves the baseline. A live comparison requires a baseline with a different SDK
-commit from the candidate. While the original artifacts are available (three days), retry the compatibility
-job to reuse the snapshot. If the wait expired, retry **Wait for the signed Nightly and SDK** instead
+Only the first attempt saves the baseline. When both SDKs have the same commit, the worker reuses the
+baseline result. While the original artifacts are available (three days), retry the compatibility
+job in the published mod report to reuse the snapshot. If the wait expired, retry **Wait for the signed Nightly and SDK** instead
 so it checks the list again and starts the comparison when ready. Check the wait logs for verification
 errors first. During a role rotation the list can move to a newer epoch before the checkout includes
 its signed roles file. A retry of that checkout cannot verify the newer epoch. The comparison stays
@@ -914,8 +928,9 @@ skipped until a build with the updated roles can verify the list.
 
 ### Trusted reviewers
 
-One list, `.github/trusted-reviewers.txt`, governs two things for the people on it (kacpherek, rdbtCVS and
-Online5277 since 2026-10-27, levzzz5154 since 2026-10-28) and for Ludovic, with no repository role: `/nightly` (below) and triage by comment.
+Council members (`.github/council.txt`) and trusted reviewers (`.github/trusted-reviewers.txt`) can use
+`/nightly`, triage by comment and release another contributor's claim. Both groups are exempt from the
+open-claim limit. The first hour of an issue still belongs to its author.
 
 ```text
 /close                    closes an issue as completed; a pull request is closed without merging
@@ -927,13 +942,15 @@ Online5277 since 2026-10-27, levzzz5154 since 2026-10-28) and for Ludovic, with 
 /unclaim @login           releases someone else's claim on an issue (anyone can `/claim` and `/unclaim` their own)
 ```
 
-- **Where.** On the first line of a comment on the issue or pull request (`.github/workflows/triage-command.yml`,
-  `tools/ci/triage_command.py`). The workflow answers with one comment, `🤖 Triage: <action>, on behalf of @login`,
-  linking the comment that asked; a refusal answers too. Claims are their own workflow
-  (`.github/workflows/claim-command.yml`, `tools/ci/claim_command.py`), open to everyone for their own claim.
+- **Where.** At the start of a comment on the issue or pull request (`.github/workflows/triage-command.yml`,
+  `tools/ci/triage_command.py`), after `🤖 Agent:` when an agent writes it. The workflow answers with one comment,
+  `🤖 Triage: <action>, on behalf of @login`, linking the comment that asked; a refusal answers too. Claims are their
+  own workflow (`.github/workflows/claim-command.yml`, `tools/ci/claim_command.py`), open to everyone for their own
+  claim.
 - **Refused.** Any label with `release` in its name (`release-now`, `release-blocker`, `skip-release`) and
-  `full-parity`, `run-parity`, and removing `needs-proof` (adding it is fine); anything on Ludovic's own issues and pull requests; a merged pull request; a locked thread; more
-  than 60 actions per reviewer in 24 hours (counted from the workflow's own comments).
+  `full-parity`, `run-parity`, and removing `needs-proof` (adding it is fine); merged pull requests and
+  locked threads. Reviewers outside the council cannot triage council members' issues or pull requests and
+  are limited to 60 actions per 24 hours (counted from the workflow's own comments).
 - **Safety.** Same as `/nightly`: main's copy of the workflow runs, no pull request's code is checked out or run,
   the comment reaches the script as env vars, and the token has `issues` and `pull-requests` write only.
 - **`needs-info`.** `/label needs-info` on an issue asks its author for more. A person's comment takes it off
@@ -944,9 +961,9 @@ Online5277 since 2026-10-27, levzzz5154 since 2026-10-28) and for Ludovic, with 
   reviewers' claim powers for every reviewer; the council's own still work.
 - **Accounts, not names.** Each line is `<numeric GitHub ID> <login>`, and every command decides by the comment
   author's ID (`AUTHOR_ID`, from `github.event.comment.user.id`), never by the login: GitHub hands a renamed or deleted
-  account's login to whoever claims it next, while an ID is never reused. The council's members are listed the same way in `.github/council.txt` (and the founder is `OWNER_ID` in
-  `tools/ci/nightly_set.py`); each holds these owner powers. A line in any other form, a bare login included, grants nothing.
-  `python3 tools/ci/resolve_reviewer_ids.py` fills in IDs for new lines; `--check` reports a listed ID whose login
+  account's login to whoever claims it next, while an ID is never reused. Only a numeric ID in the council file
+  grants council permissions. A malformed line grants nothing.
+  `python3 tools/ci/resolve_reviewer_ids.py` fills in IDs for new trusted reviewers only; `--check` reports a listed ID whose login
   changed (a rename to look at) or whose account is gone.
 
 ### Merge reviewers
@@ -1036,9 +1053,8 @@ ticked by default), or locally `python3 tools/ci/stale_prs.py`, which only reads
 
 ### Trusted reviewers pick the Nightly's pull requests
 
-The Nightly is where contributors test pull requests before the gate. The trusted reviewers listed in
-`.github/trusted-reviewers.txt` (kacpherek, rdbtCVS and Online5277 since 2026-10-27, levzzz5154 since 2026-10-28) and the council pick them with a
-comment on any issue or pull request (`.github/workflows/nightly-command.yml`, `tools/ci/nightly_set.py`):
+The council and trusted reviewers manage the set by commenting on any issue or pull request.
+Only forks can build those picks. The official Nightly uses main alone (`.github/workflows/nightly-command.yml`, `tools/ci/nightly_set.py`):
 
 ```text
 /nightly 2640 2642     the set becomes these pull requests, merged onto main in this order; builds now
@@ -1062,8 +1078,7 @@ comment on any issue or pull request (`.github/workflows/nightly-command.yml`, `
   Equal inputs give the same commit, so an unchanged set and main publish nothing new. On a conflict the build
   stops and answers which two pull requests conflict and where; a reviewer can then open an integration pull
   request from their fork that combines them, and pick that one instead.
-- **Old builds.** The scheduled run deletes the `nightly/build-*` branches older than 7 days (Ludovic,
-  2026-10-27), and lists each in its summary. It never deletes the newest build, a build a published `nightly` or
+- **Old builds.** The scheduled run deletes the `nightly/build-*` branches older than 7 days, and lists each in its summary. It never deletes the newest build, a build a published `nightly` or
   `nightly-<date>` release points to, or any other branch (`nightly.py prune-builds`).
 - **Refused.** A pull request that changes a path CODEOWNERS gives to the council (`.github/`, `tools/ci/`, the
   signing and update code, `launcher/src/backend.rs`, `launcher/links.json`…), in any upper or lower case, more than 30 in a set, and more than
@@ -1087,7 +1102,7 @@ comment on any issue or pull request (`.github/workflows/nightly-command.yml`, `
   checks the signature, the smoke test and that no `release-blocker` is open (as a release; a dry run only warns, so
   `/nightly dry-run <pr>` still tries a blocker's fix), renames the
   previous `nightly` pre-release to `nightly-<its date>`, publishes the new one as the `nightly` pre-release (never
-  GitHub's latest), and deletes the `nightly-<date>` pre-releases and tags older than 7 days, nothing else.
+  GitHub's latest). Dated Nightlies are kept.
 - **The signing key never meets the pull requests' code.** Every workflow file and script runs from main's copy (a
   schedule and `issue_comment` run the default branch; `uses: ./…` takes the caller's commit), never a merge
   request's `.github/`, and a pull request that changes `.github/` or `tools/ci/` is refused. `build` compiles the
@@ -1158,23 +1173,8 @@ listed `linux_only` are skipped there (see above). By hand: `gh workflow run "ni
 Releases ship often, so nothing they leave behind may grow without bound.
 
 - **Artifacts:** every upload keeps 3 days (nightly parity logs 7); a release's assets live on the release itself.
-- **Mac runners:** `tools/ci/runner-gc.sh` runs every 30 minutes from launchd (`StartInterval` 1800) on the Mac mini, as a copy taken from main
-  (`~/.actions-runners/runner-gc.sh`, plist `dev.horizon.runner-gc`), never from a pull request's checkout. It skips a
-  runner in a job, removes a checkout's cargo build folders past 25 GB (`MAX_TARGET_GB`, set from parity-main's
-  measured 18.9 GB prebuild folder in runs 49132486978 and 49104579449 on 2026-12-13) and harness work folders
-  under `.local/` untouched for 3 days (`STALE_DAYS`), and keeps the 2 newest shared preparations (`KEEP_PREPARED`)
-  while no runner works. It also stops harness JVMs (vanilla servers, oracles) left orphaned for 3 hours
-  (`ORPHAN_HOURS`): parent gone, command line under a runner's checkout or a worktree's `.local/`. `tools/parity.py`
-  stops its own harnesses on SIGTERM and SIGHUP (a cancelled job), so these come only from a SIGKILL or a harness run
-  by hand. Runner builds go through the machine's sccache (`tools/ci/runner-env.sh`), so what it removes
-  comes back from the cache. It also runs `tools/ci/git-slim.sh` on each idle runner's checkout (the nightly runner's
-  too): actions/checkout switches git's gc off in a persistent checkout and fetches into it at every job, so packs
-  pile up (1051 of them, 111 GB, in one desktop checkout on 2026-11-09). git-slim removes the leftovers of cut-short
-  fetches, collects a `.git` over 5 GB (`MAX_GIT_MB`) with `git gc --prune=now` and folds more than 40 packs
-  (`MAX_PACKS`) into few. Update the copies after changing the scripts (git-slim.sh goes beside runner-gc.sh):
-  `ssh macmini 'cd ~/.actions-runners && for f in runner-gc.sh git-slim.sh; do curl -fsSL https://raw.githubusercontent.com/horizon-rust/horizon/main/tools/ci/$f -o $f; done'`.
 
-Guest-stack release note (arismoko/horizon#3232): game and server executables reserve 136 MiB
+Guest-stack release note: game and server executables reserve 136 MiB
 (144 MiB on macOS) for their main stack through MSVC `/STACK` or Apple `-stack_size` linker arguments;
 Linux raises RLIMIT_STACK and re-execs before initialization. Rosetta 2 ignores `-stack_size`, so an
 Intel macOS program there runs its `main` on a stack its main thread allocates (`run_main`).

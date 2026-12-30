@@ -30,7 +30,7 @@ import urllib.parse
 
 # Kind: (the word ticked in the template, the label, its description).
 KINDS = [
-    ("parity", "parity", "Kind: matches vanilla 26.3 behaviour"),
+    ("parity", "parity", "Kind: matches vanilla 26.4.1 behaviour"),
     ("bug", "bug", "Something isn't working"),
     ("perf", "perf", "Kind: faster, or less memory"),
     ("feature", "feature", "A new feature: listed under New in the release notes (Kira pings for it)"),
@@ -82,7 +82,7 @@ AREAS = [
      r"^crates/horizon-theme/|/title(?:\.rs$|/)|" + _GAME + r"(?:\w+_ui|\w+_screen|screens|screen_draw|ui|hud\w*"
      r"|chat|tab_list|startup_menu|options|sign_edit|books|containers)\.rs$"),
     ("website", "Area: what playhorizon.dev reads from this repository",
-     r"^docs/api/|^roadmap/|^README\.md$|^launcher/links\.json$"),
+     r"^docs/api/|^README\.md$|^launcher/links\.json$"),
 ]
 AREA_RES = [(label, re.compile(paths)) for label, _, paths in AREAS]
 MAX_AREAS = 3

@@ -1,8 +1,81 @@
 //! Removing entities a server dropped (`RemoveEntities`), out of remote.rs,
 //! which may not grow.
 use super::Game;
+use horizon_mod_runtime::attachments::Holder;
+use mod_api::{ClientEntityLeaveReason, EntityUuid};
 
 impl Game<'_> {
+    /// Tells `client_entity_leave` of the entities this client has among `ids`, each once, with
+    /// all of its state still here. Not of the client's own player.
+    pub(super) fn tell_client_entities_leave(
+        &mut self,
+        ids: &[i32],
+        reason: ClientEntityLeaveReason,
+    ) {
+        if self.is_logical_server()
+            || !mod_api::__private::listened(mod_api::HookId::ClientEntityLeave)
+        {
+            return;
+        }
+        let mut told = horizon_client::fast_hash::FxHashSet::default();
+        for &id in ids {
+            let Some(remote) = self.remote.as_ref().filter(|r| r.entity_id != id) else {
+                continue;
+            };
+            let Some(tracked) = remote.entities.get(&id).filter(|_| told.insert(id)) else {
+                continue;
+            };
+            let (kind, uuid) = (tracked.kind.clone(), EntityUuid(tracked.uuid));
+            let last = tracked.position;
+            let Some(entity) = self.entity(id as u32) else {
+                continue;
+            };
+            let position = self.entity_position(entity).unwrap_or(last);
+            self.native_client_entity_leave(entity, &kind, uuid, position, reason);
+        }
+    }
+
+    /// `tell_client_entities_leave` for every entity of the level that is closing, by id. Told
+    /// before anything of the level goes, so a close that has further steps asks more than once;
+    /// only the first is told.
+    pub(super) fn tell_client_level_entities_leave(&mut self) {
+        if !mod_api::__private::listened(mod_api::HookId::ClientEntityLeave) {
+            return;
+        }
+        let Some(remote) = self.remote.as_mut().filter(|r| !r.entities_left) else {
+            return;
+        };
+        remote.entities_left = true;
+        let mut ids: Vec<i32> = remote.entities.keys().copied().collect();
+        ids.sort_unstable();
+        self.tell_client_entities_leave(&ids, ClientEntityLeaveReason::LevelClosed);
+    }
+
+    pub(super) fn forget_remote_holder(&mut self, id: i32) {
+        self.forget_remote_entity_construction(id);
+        if let Some(r) = self.remote.as_mut() {
+            if let Some(uuid) = r.level_players.remove(&id) {
+                r.attachments.remove(&Holder::Player(uuid));
+            }
+            r.level_player_names.remove(&id);
+            r.level_player_textures.remove(&id);
+            r.attachments.remove(&Holder::Entity(id as u32));
+        }
+    }
+
+    /// `ClientPacketListener.handleRemoveEntities`.
+    pub(super) fn drop_remote_entities(&mut self, ids: &[i32]) {
+        if let Some(r) = self.remote.as_mut() {
+            r.entity_mirror.remove(ids);
+        }
+        for &id in ids {
+            // ClientLevel.removeEntity: ClientDebugSubscriber.dropEntity.
+            self.debug_subscriber.drop_entity(id);
+            self.forget_remote_holder(id);
+        }
+        self.remove_entities(ids);
+    }
+
     pub(super) fn remove_entity(&mut self, id: i32) {
         self.remove_entities(&[id]);
     }
@@ -12,6 +85,14 @@ impl Game<'_> {
     pub(super) fn remove_entities(&mut self, ids: &[i32]) {
         let removed: horizon_client::fast_hash::FxHashSet<u32> =
             ids.iter().map(|&id| id as u32).collect();
+        if let Some(camera) = self.remote_camera_id()
+            && removed.contains(&camera)
+        {
+            self.keep_leaving_camera(camera as i32);
+        }
+        if let Some(remote) = &mut self.remote {
+            remote.general_entities.remove_all(ids);
+        }
         let mut vehicles = horizon_client::fast_hash::FxHashSet::default();
         let mut include = |id| {
             if removed.contains(&id) {
@@ -71,7 +152,7 @@ impl Game<'_> {
             // Before the crystals go: the dragon's beam index follows them.
             self.remove_remote_dragon(id);
             self.crystals.retain(|c| c.id != id as u32);
-            self.remove_remote_object(id as u32);
+            self.remove_remote_vanilla_object(id as u32);
             self.remove_remote_small_projectiles(id as u32);
             self.persist.uuids.remove(&(id as u32));
             if let Some(r) = self.remote.as_mut() {
@@ -98,12 +179,15 @@ impl Game<'_> {
                 ids.first().is_none_or(|&removed| id != removed as u32)
             }
         };
+        let rows = &mut self.resident_entities.general.rows;
+        if !rows.is_empty() {
+            rows.retain(|row| keep(row.id));
+        }
         self.mobs.retain(|m| keep(m.id));
         self.orbs.retain(|o| keep(o.id));
         self.dropped.retain(|d| keep(d.id));
         self.falling.retain(|f| keep(f.id));
         self.tnts.retain(|t| keep(t.id));
-        let mut camera_removed = false;
         if let Some(r) = self.remote.as_mut() {
             r.passenger_vehicles.retain(|_, seat| keep(seat.vehicle));
             r.refresh_passenger_index();
@@ -112,15 +196,6 @@ impl Game<'_> {
                 r.entity_uuids.retain(|_, id| keep(*id as u32));
                 r.retain_interpolation(|id| keep(id as u32));
             }
-            if r.camera.is_some_and(|id| removed.contains(&(id as u32))) {
-                r.camera = None;
-                camera_removed = true;
-            }
-        }
-        if camera_removed {
-            // Minecraft.setCameraEntity returns to the local player when the
-            // spectated entity leaves, including clearing its post chain.
-            self.check_entity_post_effect(true);
         }
     }
 }

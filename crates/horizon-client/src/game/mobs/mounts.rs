@@ -17,6 +17,7 @@ use horizon_core::{
     geometry::{Aabb, Vec3, VoxelShape, trig},
     random::RandomSource,
 };
+use horizon_world::block_landing::LandingDamage;
 
 pub(super) fn steering_item(species: Species, main: Option<&str>, offhand: Option<&str>) -> bool {
     let item = match species {
@@ -398,8 +399,18 @@ impl Game<'_> {
         let (sneaking, dandelion) = self.mount_hand();
         equine::offers_food(m, item, sneaking, dandelion)
     }
-    /// `AbstractHorse.mobInteract`. Returns whether the click was used.
+    /// The mount's `mobInteract`. Returns whether the click was used, which counts for
+    /// advancements then.
     pub(super) fn interact_mount(&mut self, index: usize, item: &str) -> bool {
+        let (id, used) = (self.mobs[index].id, self.held().cloned());
+        let taken = self.click_mount(index, item);
+        if taken {
+            self.mob_took_click(id, used.as_ref());
+        }
+        taken
+    }
+    /// `AbstractHorse.mobInteract`. Returns whether the click was used.
+    fn click_mount(&mut self, index: usize, item: &str) -> bool {
         let m = &self.mobs[index];
         let species = m.species();
         let id = m.id;
@@ -565,6 +576,38 @@ impl Game<'_> {
         self.start_riding(id);
         true
     }
+    /// `AgeableMob.ageUp(seconds)` for a baby mount that ate: one that grows up takes its
+    /// `forcedAge` afterwards. Returns where the mount is in the list now, as `set_fed_age`.
+    pub(in crate::game) fn age_up_fed_mount(
+        &mut self,
+        index: usize,
+        seconds: i32,
+    ) -> Option<usize> {
+        let age = (self.mobs[index].extra.age + seconds * 20).min(0);
+        let index = self.set_fed_age(index, age)?;
+        if self.mobs[index].extra.age != 0 {
+            return Some(index);
+        }
+        let forced_age = self.mobs[index].extra.forced_age;
+        self.set_fed_age(index, forced_age)
+    }
+    /// `AgeableMob.setAge` in a level: a mount that stops or starts being a baby gets the
+    /// `refreshDimensions` of its new size, which moves a grown one clear of the blocks around
+    /// it. A mod told of that move may reorder the list, so the mount's index comes back; one
+    /// the mod killed or removed is still there and, as in vanilla, still finishes eating.
+    fn set_fed_age(&mut self, index: usize, age: i32) -> Option<usize> {
+        let m = &mut self.mobs[index];
+        let id = m.id;
+        let was_baby = m.is_baby();
+        let (old_w, old_h, _) = m.dims();
+        horizon_client::mobs::finalize::set_age(m, age, None);
+        if m.is_baby() == was_baby {
+            return Some(index);
+        }
+        self.mob_size_changed(index, old_w, old_h);
+        self.leave_outgrown_boat(id);
+        self.mobs.iter().position(|m| m.id == id)
+    }
     /// `AbstractHorse.handleEating`.
     fn feed_mount(&mut self, index: usize, item: &str) -> bool {
         let Some((heal, age_up, temper, love)) = eating(self.mobs[index].species(), item) else {
@@ -572,7 +615,7 @@ impl Game<'_> {
         };
         let m = &self.mobs[index];
         let eligible = love && m.extra.tame && m.extra.age == 0 && m.extra.in_love <= 0;
-        let Some((index, loved)) = self.animal_love_decision(index, eligible) else {
+        let Some((mut index, loved)) = self.animal_love_decision(index, eligible) else {
             return true;
         };
         let cause = self.acting_player_uuid();
@@ -610,9 +653,14 @@ impl Game<'_> {
                 horizon_client::particles::Burst::HORSE_EATING,
                 |_, _| {},
             );
-            m.extra.age = (m.extra.age + age_up * 20).min(0);
+            let Some(grown) = self.age_up_fed_mount(index, age_up) else {
+                self.consume_held();
+                return true;
+            };
+            index = grown;
             used = true;
         }
+        let m = &mut self.mobs[index];
         if temper > 0 && (used || !m.extra.tame) && equine::temper(m) < 100 {
             equine::modify_temper(m, i32::from(temper));
             used = true;
@@ -758,6 +806,7 @@ impl Game<'_> {
             // A server's player (a LAN guest, single player's window) drives
             // a horse from its own client (`handleMoveVehicle`).
             client: self.lan_acting.is_some(),
+            entity: self.player.as_ref().map_or(0, |p| p.entity_id as u32),
         });
         true
     }
@@ -777,6 +826,23 @@ impl Game<'_> {
             .collect();
         for rider in swimmers {
             self.dismount_mob(rider);
+        }
+    }
+    /// `AgeableMob.ageBoundaryReached` for the mob `id`, which was a baby until now: grown up, it
+    /// gets out of a boat it no longer fits (`AbstractBoat.hasEnoughSpaceFor`). `Goat` and
+    /// `Hoglin` override it without the super call, and a zoglin is no `AgeableMob`, so they stay.
+    pub(in crate::game) fn leave_outgrown_boat(&mut self, id: u32) {
+        let outgrown = self.mob_object(id).is_some_and(|m| {
+            !m.is_baby()
+                && horizon_client::mobs::finalize::ageable(m.species())
+                && !matches!(m.species(), Species::Goat | Species::Hoglin)
+                && m.extra
+                    .mount
+                    .and_then(|v| self.boat_object(v))
+                    .is_some_and(|boat| m.width() >= boat.width())
+        });
+        if outgrown {
+            self.dismount_mob(id);
         }
     }
     /// `positionRider`: the player sits on the mount after it moves.
@@ -809,7 +875,7 @@ impl Game<'_> {
             let seat = self.remote.as_ref().map_or(0, |r| r.passenger_index);
             at = seat_of(
                 m,
-                horizon_client::mobs::riders::happy_ghast_attachment(seat),
+                horizon_client::mobs::riders::passenger_attachment_at(m, seat),
             );
         }
         // AbstractHorse.getPassengerAttachmentPoint: the rider slides back and
@@ -1169,6 +1235,7 @@ impl Game<'_> {
                 Who::Player => self.stop_riding(),
                 Who::Mob(id) => self.dismount_mob(id),
             },
+            MobEvent::GrewUpAboard { mob } => self.leave_outgrown_boat(mob),
             _ => {}
         }
     }
@@ -1176,9 +1243,15 @@ impl Game<'_> {
     /// `causeFallDamage` of its fall, as the mount's own damage does. The local
     /// player, the server players and the mob on its back each get it, with
     /// their own safe distance and armour.
-    pub(super) fn fall_to_passengers(&mut self, mob: u32, distance: f64, modifier: f32) {
+    pub(super) fn fall_to_passengers(
+        &mut self,
+        mob: u32,
+        distance: f64,
+        modifier: f32,
+        source: LandingDamage,
+    ) {
         let riders = self.fall_riders(mob);
-        self.fall_to(&riders, distance, modifier);
+        self.fall_to(&riders, distance, modifier, source);
     }
     /// `Entity.getPassengers` of `vehicle` now, for a fall that reaches them later in the tick.
     pub(super) fn fall_riders(&self, vehicle: u32) -> FallRiders {
@@ -1206,15 +1279,21 @@ impl Game<'_> {
         }
     }
     /// `causeFallDamage` on each of `riders`.
-    pub(super) fn fall_to(&mut self, riders: &FallRiders, distance: f64, modifier: f32) {
+    pub(super) fn fall_to(
+        &mut self,
+        riders: &FallRiders,
+        distance: f64,
+        modifier: f32,
+        source: LandingDamage,
+    ) {
         if riders.player {
-            self.rider_fall_damage(distance, modifier);
+            self.rider_fall_damage(distance, modifier, source);
         }
         for &conn in &riders.guests {
             if self.lan_acting == Some(conn) {
-                self.rider_fall_damage(distance, modifier);
+                self.rider_fall_damage(distance, modifier, source);
             } else {
-                self.guest_hit_by(conn, |g| g.rider_fall_damage(distance, modifier));
+                self.guest_hit_by(conn, |g| g.rider_fall_damage(distance, modifier, source));
             }
         }
         for &rider in &riders.mobs {
@@ -1225,6 +1304,7 @@ impl Game<'_> {
                     crate::game::entity::damage_level_of!(self),
                     distance,
                     modifier,
+                    source,
                     &mut events,
                 );
                 let _ = self.handle_mob_events(events);
@@ -1236,7 +1316,12 @@ impl Game<'_> {
     /// landing code's own fall damage for the player: creative flight is
     /// exempt, and the statistic, the sounds and the damage records wait in the
     /// player's events for its next tick, as a landing of its own leaves them.
-    pub(super) fn rider_fall_damage(&mut self, distance: f64, modifier: f32) {
+    pub(super) fn rider_fall_damage(
+        &mut self,
+        distance: f64,
+        modifier: f32,
+        source: LandingDamage,
+    ) {
         let Some(player) = self.player.as_mut() else {
             return;
         };
@@ -1253,7 +1338,7 @@ impl Game<'_> {
             tag_items: Some(world_items!(self)),
             block_registries: Some(&self.pack.block_registries),
         }
-        .cause_mount_fall(distance, modifier);
+        .cause_mount_fall(distance, modifier, source);
     }
     /// `PlayerRideableJumping`: horses, camels and nautili (the dash).
     fn jumps(species: Species) -> bool {
@@ -2765,8 +2850,7 @@ mod tests {
             "the click ends at the horse's own food branch"
         );
         assert_eq!(
-            game.mobs[0].extra.in_love,
-            0,
+            game.mobs[0].extra.in_love, 0,
             "wheat does not put a whole horse in love"
         );
         assert_eq!(
@@ -2802,8 +2886,7 @@ mod tests {
             .unwrap()
         );
         assert_eq!(
-            game.mobs[0].extra.in_love,
-            600,
+            game.mobs[0].extra.in_love, 600,
             "Animal.mobInteract breeds it"
         );
         assert_eq!(

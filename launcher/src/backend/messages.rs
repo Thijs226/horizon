@@ -38,21 +38,23 @@ pub enum Msg {
     Playing(Option<u64>),
     OfficialPlayers(Option<u64>),
     Storage(Result<Box<crate::storage::Report>, String>),
-    /// Stable failure generation at request time, and the resulting list.
-    Releases(u64, Result<ReleaseCatalog, String>),
-    /// Home's Stable update moved on to this build, `nightly` having moved on since the offer.
-    StableRetry(Release),
-    Links(Links),
+    Releases(Result<(Vec<Release>, Links), String>),
     Progress(String, f32),
     Installed(String, Result<(), String>),
     /// A version's files are gone (or could not be deleted).
     Removed(String, Result<(), String>),
     /// `prune_old_versions` ended; these versions were deleted.
     Pruned(Vec<String>),
-    /// What each installed version takes on disk, and all of them together (`disk_use`).
-    DiskUse(Vec<(String, u64)>, u64),
+    /// The scan's original request and the individual and combined sizes from `disk_use`.
+    DiskUse(Arc<[String]>, Vec<(String, u64)>, u64),
     Line(Job, String),
+    /// A captured game log wasn't read to its end; sent before the `Exit` it belongs to.
+    LogIncomplete(Job),
     Exit(Job, Result<(), crate::refusals::ExitError>),
+    /// Every `Line` of a game that went behind another one came before this.
+    BehindLinesEnd,
+    /// A game running behind another one ended: its process id.
+    BehindExit(u32, Result<(), crate::refusals::ExitError>),
     /// Boxed: two releases, the largest message by far.
     Updates(Result<Box<Updates>, String>),
     LauncherProgress(f32),

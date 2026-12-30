@@ -8,7 +8,7 @@ no such state for reads `None` and writes `false`, as every handle does.
 
 Through `LivingRef`: the glide (`is_gliding`, `gliding_ticks`, `start_gliding`, `stop_gliding`), the sleep of a server player or a
 villager (`is_sleeping`, `sleeping_pos`, `start_sleeping`, `stop_sleeping`, `set_sleeping_pos`, `clear_sleeping_pos`),
-the jump of the player in place (`is_jumping`, `set_is_jumping`), climbing (`is_climbing`, the same `onClimbable`
+the jump flag (`is_jumping`, `set_is_jumping`), climbing (`is_climbing`, the same `onClimbable`
 movement uses, including the gliding exclusion for vines), the baby read (`baby`) and shield blocking
 (`is_blocking`: `LivingEntity.isBlocking`, an item with `blocks_attacks` in use past its block delay, for players
 and mobs). Server player sleep writes
@@ -18,6 +18,10 @@ mutation. A suspended outer actor is unavailable during a nested turn. Glide cou
 same authoritative body across turns; `LivingRef::start_gliding` (server) and `ClientHost::start_local_player_gliding`
 (client, typically from `player_tick_pre` so the tick sends `START_FALL_FLYING`) write the raw fall-flying flag
 without running `Player.tryToStartFallFlying` elytra eligibility checks. These reads do not add client tracked-entity coverage.
+
+`is_jumping` reads the current jump flag of the player in place or a mob. A guest outside their turn reads
+`false`. Only the player in place accepts `set_is_jumping`. For a mob, `MobRef::jump` queues a request that
+its jump control applies when it next ticks. The flag can clear while the mob is still in the air.
 
 `start_sleeping` requires a bed with an available sleep shape before changing any state (a villager also refuses an
 occupied bed). It moves the sleeper onto that shape and occupies the bed. `stop_sleeping` stands the sleeper up
@@ -61,6 +65,15 @@ level is parked, or that a saved holder has not resolved; this read neither load
 fence as `Leashable.setLeashedTo` does: the entity lets go of any other holder and gets off its vehicle, and neither
 `canBeLeashed` nor the distance is asked, so a holder too far away snaps the lead on the next tick. `detach_leash`
 drops the lead as an item or removes it; a mob's removal fires `entity_unleash`.
+
+For a tow line that starts pulling at 10 blocks and breaks past 20, call
+`boat.set_leash_distance(host, Some((10.0, 20.0)))?` on the server. Set the distances on the mob or boat being
+towed. The spring measures between the rope's attachment points. Attaching a player's lead and checking for a
+break both measure between the entities' box centres. Changing the distances also affects a lead already attached.
+The setting lasts until the entity unloads, even if the holder changes. Use `None` to restore vanilla's distances
+(6 and 12 blocks, or 10 and 16 for ghasts and happy ghasts). Both values must be finite and satisfy
+`0 <= elastic <= snap`. A `LeashDistanceError` leaves both unchanged. For very long leads, the mob's AI home
+radius stops growing at 46,340 blocks so its square fits in a signed integer. The rope still uses the full distances.
 
 ## Physics
 

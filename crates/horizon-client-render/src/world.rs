@@ -12,6 +12,7 @@ use std::sync::{Arc, OnceLock};
 
 mod path_type_cache;
 mod pending_entity;
+mod remesh;
 pub use pending_entity::{EntityLoadReason, PendingEntity};
 
 mod modified;
@@ -65,7 +66,11 @@ impl DirtySections {
     }
     /// Keep the columns `keep` accepts.
     pub fn retain_columns(&mut self, mut keep: impl FnMut(i32, i32) -> bool) {
-        self.columns.retain(|&(x, z), _| keep(x, z));
+        self.retain_masks(|(x, z), _| keep(x, z));
+    }
+    /// Visit each dirty column with its sections, removing those no longer queued.
+    pub(crate) fn retain_masks(&mut self, mut keep: impl FnMut((i32, i32), SectionMask) -> bool) {
+        self.columns.retain(|&key, mask| keep(key, *mask));
     }
     /// The columns holding dirty sections, with their section indexes.
     pub fn columns(&self) -> impl Iterator<Item = ((i32, i32), SectionMask)> + '_ {
@@ -880,7 +885,7 @@ impl World {
     pub fn end_player_edit(&mut self) {
         self.player_edit_depth = self.player_edit_depth.saturating_sub(1);
     }
-    /// Dirty sections whose center is within `max_dist_sq` of `camera_block` (vanilla
+    /// Dirty sections whose center is strictly within `max_dist_sq` of `camera_block` (vanilla
     /// `PrioritizeChunkUpdates.NEARBY`, 768.0 squared blocks), nearest first, at most `limit`.
     /// Returned apart from `immediate_sections` so the player's own edits are never budgeted.
     pub fn nearby_dirty_sections(
@@ -909,13 +914,13 @@ impl World {
             let sx = f64::from(cx * 16 + 8) - cx0;
             let sz = f64::from(cz * 16 + 8) - cz0;
             let horiz = sx * sx + sz * sz;
-            if horiz > max_dist_sq {
+            if horiz >= max_dist_sq {
                 continue;
             }
             for sy in sections.iter().map(|s| s as i32) {
                 let sy_d = f64::from(bottom_y + sy * 16 + 8) - cy0;
                 let dist_sq = horiz + sy_d * sy_d;
-                if dist_sq <= max_dist_sq {
+                if dist_sq < max_dist_sq {
                     nearby.push((dist_sq, (cx, sy, cz)));
                 }
             }

@@ -174,7 +174,7 @@ impl mod_api::LevelHost for FireOddsView<'_, '_> {
     fn state_property(&self, state: mod_api::BlockState, key: &str) -> Option<&str> {
         use super::api_values::TryIntoEngine;
         super::native_hooks::state_property(
-            self.game.pack.assets.registry,
+            &self.game.pack.assets.registry,
             state.try_into_engine(&()).ok()?,
             key,
         )
@@ -225,7 +225,7 @@ impl mod_api::LevelHost for FireOddsView<'_, '_> {
     ) -> Option<mod_api::BlockState> {
         use super::api_values::{TryIntoApi, TryIntoEngine};
         super::native_hooks::with_property(
-            self.game.pack.assets.registry,
+            &self.game.pack.assets.registry,
             state.try_into_engine(&()).ok()?,
             key,
             value,
@@ -254,7 +254,7 @@ impl mod_api::LevelHost for FireOddsView<'_, '_> {
     fn has_item_capability(&self, pos: [i32; 3], side: Option<mod_api::Direction>) -> Option<bool> {
         crate::game::machines::native_items::world_has_item_capability(
             self.world,
-            self.game.pack.assets.registry,
+            &self.game.pack.assets.registry,
             Some(self.level),
             self,
             pos,
@@ -844,7 +844,7 @@ impl Game<'_> {
         if name.is_empty() {
             return Some(Vec::new());
         }
-        let registry = self.pack.assets.registry;
+        let registry = &self.pack.assets.registry;
         let min_section = loaded.min_y() >> 4;
         Some(
             loaded
@@ -1150,6 +1150,7 @@ impl Game<'_> {
                     blocking,
                     simulated: true,
                 },
+                None,
             )?;
         // Execution adjusts the new state to its neighbours when the
         // transform asks (`Block.updateFromNeighbourShapes` in
@@ -1765,6 +1766,53 @@ impl Game<'_> {
         }
         self.levels
             .request_save(super::Dim::from_id(level.dimension_id()));
+        true
+    }
+    /// Check the queue before accepting even a deferred request. A loaded chunk can
+    /// have its ticks lent to a region, and aliased positions share the stored queue.
+    fn scheduled_tick_pos(
+        &self,
+        level: LevelRef,
+        pos: [i32; 3],
+        queue: &horizon_core::ticks::LevelTicks,
+    ) -> Option<BlockPos> {
+        if self.dim.key() != level.dimension() || !self.native_level_write_allowed(level, pos) {
+            return None;
+        }
+        let (x, z) = self.block_ticks.alias().chunk(pos[0] >> 4, pos[2] >> 4);
+        queue.chunk(ChunkPos::new(x, z))?;
+        Some(block_pos(pos))
+    }
+    pub(super) fn level_schedule_block_tick(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        block: mod_api::BlockKey,
+        delay: i32,
+    ) -> bool {
+        let Some(at) = self.scheduled_tick_pos(level, pos, &self.block_ticks.blocks) else {
+            return false;
+        };
+        let Some(block) = super::api_values::behavior_block(block, self.res.behaviours()) else {
+            return false;
+        };
+        self.after_commit_here(super::transactions::After::BlockTick(at, block, delay));
+        true
+    }
+    pub(super) fn level_schedule_fluid_tick(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        fluid: mod_api::FluidKey,
+        delay: i32,
+    ) -> bool {
+        let Some(at) = self.scheduled_tick_pos(level, pos, &self.block_ticks.fluids) else {
+            return false;
+        };
+        let Some(fluid) = super::native_world_read::engine_fluid_kind(fluid) else {
+            return false;
+        };
+        self.after_commit_here(super::transactions::After::FluidTick(at, fluid, delay));
         true
     }
     /// The due tick path for the block at `pos` now (`Behaviours::due_block_tick`). False for
@@ -2568,7 +2616,7 @@ mod tests {
         game.world
             .chunks
             .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        let registry = game.pack.assets.registry;
+        let registry = &game.pack.assets.registry;
         let stone = registry.default_state("minecraft:stone").unwrap();
         let y = game.world.bottom_y() + 1;
         for x in 0..16 {
@@ -2706,6 +2754,136 @@ mod tests {
             assert_eq!(delay("minecraft:lava"), Some(10));
             assert_eq!(delay("minecraft:flowing_lava"), Some(10));
             assert_eq!(delay("minecraft:water"), Some(5));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn scheduled_ticks_keep_the_first_deadline_and_run_the_matching_type() {
+        use horizon_core::position::ChunkPos;
+
+        with_game(|game| {
+            let level = game.level(game.dim.id()).unwrap();
+            let y = pool(game, &[([8, 0, 8], "minecraft:water", "0")]);
+            game.block_ticks
+                .add_empty_chunk(ChunkPos::new(0, 0))
+                .unwrap();
+            let registry = &game.pack.assets.registry;
+            let off = registry.default_state("minecraft:redstone_lamp").unwrap();
+            let mut lit = registry.state(off).unwrap().clone();
+            lit.properties.insert("lit".into(), "true".into());
+            let on = registry.resolve(&lit).unwrap();
+            game.world.set(3, y, 3, on).unwrap();
+
+            let lamp = game.block_key("minecraft:redstone_lamp").unwrap();
+            let stone = game.block_key("minecraft:stone").unwrap();
+            let water = game.fluid_key("minecraft:water").unwrap();
+            let flowing = game.fluid_key("minecraft:flowing_water").unwrap();
+            game.world.game_time = 100;
+            assert!(level.schedule_block_tick(game, [3, y, 3], stone, 0));
+            assert!(level.schedule_block_tick(game, [3, y, 3], lamp, 3));
+            assert!(level.schedule_block_tick(game, [3, y, 3], lamp, 0));
+            assert!(level.schedule_fluid_tick(game, [8, y, 8], water, 5));
+            assert!(level.schedule_fluid_tick(game, [8, y, 8], flowing, 0));
+
+            // Let the fixture's single chunk tick without a player or ticket radius.
+            let step = |game: &mut super::super::Game<'_>, time| {
+                game.world.game_time = time;
+                game.with_level(|b, world, ticks| {
+                    ticks.begin_handling_tick();
+                    for fluids in [false, true] {
+                        let queue = if fluids {
+                            &mut ticks.fluids
+                        } else {
+                            &mut ticks.blocks
+                        };
+                        queue.begin_tick(time, 65536, |_| true).unwrap();
+                        while b.scheduled_step(world, ticks, fluids) {}
+                        b.scheduled_finish(ticks, fluids);
+                    }
+                    ticks.end_handling_tick();
+                });
+            };
+            step(game, 102);
+            assert_eq!(game.world.block(3, y, 3), on);
+            step(game, 103);
+            assert_eq!(game.world.block(3, y, 3), off);
+            step(game, 104);
+            assert_eq!(level.fluid_state(game, [9, y, 8]).unwrap().amount, 0);
+            step(game, 105);
+            assert_eq!(level.fluid_state(game, [9, y, 8]).unwrap().amount, 7);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn scheduled_ticks_publish_only_on_root_commit() {
+        use horizon_core::position::ChunkPos;
+
+        with_game(|game| {
+            let level = game.level(game.dim.id()).unwrap();
+            let pos = [8, pool(game, &[]), 8];
+            let chunk = ChunkPos::new(0, 0);
+            game.block_ticks.add_empty_chunk(chunk).unwrap();
+            let block = game.block_key("minecraft:sand").unwrap();
+            let water = game.fluid_key("minecraft:water").unwrap();
+            let queued = |game: &super::super::Game<'_>| {
+                [&game.block_ticks.blocks, &game.block_ticks.fluids].map(|ticks| {
+                    ticks
+                        .chunk(chunk)
+                        .unwrap()
+                        .pack(game.world.game_time)
+                        .first()
+                        .map(|tick| tick.delay)
+                })
+            };
+            for commit in [false, true] {
+                let outer = game.transaction_open();
+                let inner = game.transaction_open();
+                assert!(level.schedule_block_tick(game, pos, block, 2));
+                assert!(level.schedule_fluid_tick(game, pos, water, 5));
+                game.transaction_close(&inner, true);
+                assert_eq!(queued(game), [None, None]);
+                game.transaction_close(&outer, commit);
+                if commit {
+                    assert_eq!(queued(game), [Some(2), Some(5)]);
+                } else {
+                    assert_eq!(queued(game), [None, None]);
+                }
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn scheduled_ticks_refuse_unavailable_targets_without_loading_chunks() {
+        use horizon_core::position::ChunkPos;
+
+        with_game(|game| {
+            let level = game.level(game.dim.id()).unwrap();
+            let stale = LevelRef::new(WorldEpoch::new(level.epoch().get() + 1), level.dimension());
+            let nether = LevelRef::new(level.epoch(), mod_api::DimensionKey::NETHER);
+            let y = pool(game, &[]);
+            let here = [8, y, 8];
+            let block = game.block_key("minecraft:sand").unwrap();
+            let water = game.fluid_key("minecraft:water").unwrap();
+            let tank = game.fluid_key("horizon:definition_test").unwrap();
+            let refused = |game: &mut super::super::Game<'_>, target: LevelRef, pos| {
+                assert!(!target.schedule_block_tick(game, pos, block, 1));
+                assert!(!target.schedule_fluid_tick(game, pos, water, 1));
+            };
+            refused(game, level, here); // Loaded, but its queues are unavailable.
+            game.block_ticks
+                .add_empty_chunk(ChunkPos::new(0, 0))
+                .unwrap();
+            refused(game, stale, here);
+            refused(game, nether, here);
+            refused(game, level, [8, y - 2, 8]);
+            refused(game, level, [1_000_000, y, 1_000_000]);
+            assert!(!level.schedule_fluid_tick(game, here, tank, 1));
+            assert!(!game.world.loaded(1_000_000, 1_000_000));
+            assert_eq!(game.block_ticks.blocks.count(), 0);
+            assert_eq!(game.block_ticks.fluids.count(), 0);
         });
     }
 
@@ -3203,7 +3381,7 @@ mod tests {
         with_machines(|game| {
             game.install_live_features();
             let level = game.level(game.dim.id()).unwrap();
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let dry = registry.default_state("minecraft:farmland").unwrap();
             let wheat = registry.default_state("minecraft:wheat").unwrap();
             let air = registry.default_state("minecraft:air").unwrap();
@@ -3381,7 +3559,7 @@ mod tests {
 
         with_machines(|game| {
             let level = game.level(game.dim.id()).unwrap();
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry.clone();
             let dry = registry.default_state("minecraft:farmland").unwrap();
             game.world
                 .chunks
@@ -4689,7 +4867,7 @@ mod environment_read_tests {
                 .chunks
                 .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
             let level = game.level("minecraft:overworld").unwrap();
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let stone = registry.default_state("minecraft:stone").unwrap();
             let slab = registry.default_state("minecraft:oak_slab").unwrap();
             let fence = registry.default_state("minecraft:oak_fence").unwrap();
@@ -4992,7 +5170,7 @@ mod environment_read_tests {
             TerrainResources {
                 data: Some(&game.pack.data_changes),
                 dir: &directory,
-                registry: game.pack.assets.registry,
+                registry: &game.pack.assets.registry,
                 biomes: world_biomes!(game),
                 item_data: &game.res.core.item_data,
             },
@@ -5524,7 +5702,7 @@ mod environment_read_tests {
                     .insert((x, z), Arc::new(Chunk::empty(x, z)));
             }
         }
-        let registry = game.pack.assets.registry;
+        let registry = &game.pack.assets.registry;
         let air = registry.default_state("minecraft:air").unwrap();
         let foot = registry.default_state("minecraft:white_bed").unwrap();
         let mut head_state = registry.state(foot).unwrap().clone();

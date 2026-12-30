@@ -595,13 +595,12 @@ impl SectorStore {
         }
         let epoch = self.begin_epoch(writer)?;
         let flush = epoch.flush;
-        let regions: Vec<Arc<Region>> = writer.dirty.values().cloned().collect();
-        for region in &regions {
+        for region in writer.dirty.values() {
             if !region.is_staged() {
                 region.stage(epoch)?;
             }
         }
-        for region in &regions {
+        for region in writer.dirty.values() {
             region.file.sync()?;
         }
         for &rk in self.created.lock().unwrap().iter() {
@@ -621,10 +620,9 @@ impl SectorStore {
         self.committed.store(flush, SeqCst);
         // The directory sync above made their names durable.
         self.created.lock().unwrap().clear();
-        for region in &regions {
+        for region in writer.dirty.values() {
             region.finish();
         }
-        drop(regions);
         writer.dirty.clear();
         writer.moved = false;
         writer.epoch = None;
@@ -798,13 +796,29 @@ impl SectorStore {
 
     /// Check the index without reading or validating the record payload.
     pub fn contains_key(&self, key: Key) -> io::Result<bool> {
+        Ok(self.region_containing(key)?.is_some())
+    }
+
+    fn region_containing(&self, key: Key) -> io::Result<Option<Arc<Region>>> {
         let Some(region) = self.region(key.region(), false)? else {
-            return Ok(false);
+            return Ok(None);
         };
         region.check()?;
-        Ok(region
+        let present = region
             .table(key.kind)
-            .is_some_and(|table| table.load(key.slot()).0 != 0))
+            .is_some_and(|table| table.load(key.slot()).0 != 0);
+        Ok(present.then_some(region))
+    }
+
+    /// The region may have changed since this record was written. If the file
+    /// has no timestamp, conservatively report a present record as current.
+    pub fn record_modified(&self, key: Key) -> io::Result<Option<std::time::SystemTime>> {
+        Ok(self.region_containing(key)?.map(|region| {
+            region
+                .file
+                .modified()
+                .unwrap_or_else(std::time::SystemTime::now)
+        }))
     }
 
     /// Bytes occupied on disk by `key`'s record extent (rounded up to the region's
@@ -826,18 +840,25 @@ impl SectorStore {
         Ok(Some(u64::from(len).div_ceil(unit).max(1) * unit))
     }
 
-    fn read_with_cold_lookup(
+    /// Like [`RecordStore::read`], but reuse storage for short-lived records.
+    /// The returned bytes remain valid across subsequent reads and writes.
+    pub fn read_buffered(&self, key: Key) -> io::Result<Option<region::BufferedRecord>> {
+        self.read_with_cold_lookup(key, Region::read_buffered, || {})
+    }
+
+    fn read_with_cold_lookup<T>(
         &self,
         key: Key,
+        read: impl FnOnce(&Region, Key) -> io::Result<Option<T>>,
         after_lookup: impl FnOnce(),
-    ) -> io::Result<Option<Vec<u8>>> {
+    ) -> io::Result<Option<T>> {
         let rk = key.region();
         {
             // The common case: an open region, read under the shard's shared lock.
             let map = self.shards[shard_of(rk)].read().unwrap();
             if let Some(region) = map.get(&rk) {
                 self.touch(region);
-                return region.read(key);
+                return read(region, key);
             }
         }
         let mut after_lookup = Some(after_lookup);
@@ -851,7 +872,7 @@ impl SectorStore {
             let map = self.shards[shard_of(rk)].read().unwrap();
             if let Some(region) = map.get(&rk) {
                 self.touch(region);
-                let result = region.read(key);
+                let result = read(region, key);
                 drop(map);
                 drop(opened);
                 self.evict_to_cap();
@@ -863,7 +884,7 @@ impl SectorStore {
 
 impl RecordStore for SectorStore {
     fn read(&self, key: Key) -> io::Result<Option<Vec<u8>>> {
-        self.read_with_cold_lookup(key, || {})
+        self.read_with_cold_lookup(key, Region::read, || {})
     }
 
     fn write(&self, batch: &[Write<'_>]) -> io::Result<()> {

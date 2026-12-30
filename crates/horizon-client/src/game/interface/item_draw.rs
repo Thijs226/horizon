@@ -200,7 +200,10 @@ impl ItemEnv for Env<'_, '_> {
         drawn_contained_fluid(&stack.item, fluid?)
     }
     fn fluid_appearance(&self, fluid: &str) -> Option<FluidAppearance> {
-        horizon_client::fluid_models::item_appearance(fluid)
+        let render = &self.game.pack.render;
+        horizon_client::fluid_models::item_appearance_in(fluid, |sprite| {
+            render.sprite_layers.contains_key(sprite) && !render.missing_sprites.contains(sprite)
+        })
     }
     fn enchantment_in_tag(&self, enchantment: &str, tag: &str) -> bool {
         self.game.stations().enchantments.in_tag(tag, enchantment)
@@ -484,6 +487,19 @@ impl Game<'_> {
     pub(super) fn item_hdr(&self, item: &str, hdr_on: bool) -> (u8, u8) {
         self.luminance().item_hdr(item, hdr_on)
     }
+    /// Keep lighting local to this draw, even when the model is shared across frames.
+    pub(super) fn static_item_for_draw(
+        &self,
+        drawn: &ItemStack,
+        display: DisplayContext,
+    ) -> Option<(Arc<item_render::CachedStaticItem>, (u8, u8))> {
+        let cached = self
+            .pack
+            .item_renderer
+            .resolve_static_stack(drawn, display)?;
+        let hdr_on = self.renderer.as_ref().is_some_and(|r| r.hdr_on());
+        Some((cached, self.item_hdr(&drawn.item, hdr_on)))
+    }
     fn level_state_now(&self, dimension: &'static str) -> LevelState {
         let sky = self
             .dim_environment()
@@ -583,20 +599,42 @@ impl Game<'_> {
         seed: i32,
         hand: CitHand,
     ) -> ItemRenderState {
-        let renderer = &self.pack.item_renderer;
-        if let Some(cached) = renderer.resolve_static_stack(stack, display) {
+        let drawn = self.drawn_stack(stack);
+        self.resolve_drawn_item(&drawn, display, owner, seed, hand)
+    }
+    /// [`Self::resolve_item_in_hand`] of a stack [`Self::drawn_stack`] has answered.
+    pub(super) fn resolve_drawn_item(
+        &self,
+        drawn: &ItemStack,
+        display: DisplayContext,
+        owner: Option<&OwnerState>,
+        seed: i32,
+        hand: CitHand,
+    ) -> ItemRenderState {
+        if let Some((cached, (hdr_tier, hdr_light))) = self.static_item_for_draw(drawn, display) {
             let mut state = cached.state.clone();
-            let hdr_on = self.renderer.as_ref().is_some_and(|r| r.hdr_on());
-            let (hdr_tier, hdr_light) = self.item_hdr(&stack.item, hdr_on);
             state.hdr_tier = hdr_tier;
             state.hdr_light = hdr_light;
             return state;
         }
-        self.resolve_item_uncached_into(stack, display, owner, seed, hand, Vec::new())
+        self.resolve_drawn_into(drawn, display, owner, seed, hand, Vec::new())
     }
     /// Full uncached item resolution (never touches `static_cache`, safe to call while holding a
     /// [`item_render::StaticDisplayCache`] guard), reusing the allocation of `layers`.
     pub(super) fn resolve_item_uncached_into(
+        &self,
+        stack: &ItemStack,
+        display: DisplayContext,
+        owner: Option<&OwnerState>,
+        seed: i32,
+        hand: CitHand,
+        layers: Vec<item_render::LayerRender>,
+    ) -> ItemRenderState {
+        let stack = &self.drawn_stack(stack);
+        self.resolve_drawn_into(stack, display, owner, seed, hand, layers)
+    }
+    /// [`Self::resolve_item_uncached_into`] of a stack [`Self::drawn_stack`] has answered.
+    pub(super) fn resolve_drawn_into(
         &self,
         stack: &ItemStack,
         display: DisplayContext,
@@ -668,8 +706,9 @@ impl Game<'_> {
         // draws: a panic's report (read by the crash hook at panic time)
         // names the item being rendered.
         let _crash = horizon_client::crash::DrawnItem::enter(stack, self.item_glint(stack));
+        let drawn = &*self.drawn_stack(stack);
         let renderer = &self.pack.item_renderer;
-        if let Some(cached) = renderer.resolve_static_stack(stack, DisplayContext::Gui) {
+        if let Some(cached) = renderer.resolve_static_stack(drawn, DisplayContext::Gui) {
             item_render::gui::draw(
                 &cached.state,
                 renderer,
@@ -684,9 +723,10 @@ impl Game<'_> {
             );
             return;
         }
+        // The owner predicates ask about the held stack, not the copy the mods changed.
         let owner = self.player_owner(Some(stack));
-        let state = self.resolve_item_uncached_into(
-            stack,
+        let state = self.resolve_drawn_into(
+            drawn,
             DisplayContext::Gui,
             Some(&owner),
             0,
@@ -780,14 +820,7 @@ impl Game<'_> {
         lights: (glam::Vec3, glam::Vec3),
         out: &mut Vec<Vertex>,
     ) {
-        let mut sink = WorldSink {
-            out,
-            light: item_hdr_light_level(hdr_light, light),
-            lights: (hdr_light == 0).then_some(lights),
-            glint: self.glint(),
-            tier: hdr_tier,
-            core: self.gui.atlas.core_models(),
-        };
+        let mut sink = self.item_world_sink((hdr_tier, hdr_light), light, lights, out);
         state.submit(
             &self.pack.item_renderer,
             &self.gui.atlas.sprites,
@@ -795,6 +828,22 @@ impl Game<'_> {
             pose,
             &mut sink,
         );
+    }
+    pub(super) fn item_world_sink<'a>(
+        &self,
+        (hdr_tier, hdr_light): (u8, u8),
+        light: u32,
+        lights: (glam::Vec3, glam::Vec3),
+        out: &'a mut Vec<Vertex>,
+    ) -> WorldSink<'a> {
+        WorldSink {
+            out,
+            light: item_hdr_light_level(hdr_light, light),
+            lights: (hdr_light == 0).then_some(lights),
+            glint: self.glint(),
+            tier: hdr_tier,
+            core: self.gui.atlas.core_models(),
+        }
     }
     /// [`Self::submit_item_world`] without the level's diffuse shading.
     pub(super) fn submit_item_unlit(
@@ -853,7 +902,8 @@ impl Game<'_> {
         let mut models = self.skin_models.borrow_mut();
         let mut frame = self.skin_frame.borrow_mut();
         let mark = frame.mark();
-        let mut skin = horizon_client::mobs::skin::Skin::new(&mut models, &mut frame);
+        let mut skin = horizon_client::mobs::skin::Skin::new(&mut models, &mut frame)
+            .with_bounds(self.needs_skinned_bounds());
         let sink = horizon_client::mobs::held::sink((hdr_tier, hdr_light), light, lights);
         if !state.submit_skinned_poses(
             &self.pack.item_renderer,
@@ -904,7 +954,8 @@ impl Game<'_> {
         let mut models = self.skin_models.borrow_mut();
         let mut frame = self.skin_frame.borrow_mut();
         let mark = frame.mark();
-        let mut skin = horizon_client::mobs::skin::Skin::new(&mut models, &mut frame);
+        let mut skin = horizon_client::mobs::skin::Skin::new(&mut models, &mut frame)
+            .with_bounds(self.needs_skinned_bounds());
         let (hdr_tier, hdr_light) = hdr;
         let plan = plan.get_or_insert_with(|| {
             state.skin_plan(&self.pack.item_renderer, &self.gui.atlas.sprites, &mut skin)
@@ -1238,8 +1289,10 @@ impl Game<'_> {
             }
             // Fast path: plain stack with a statically classified item model — avoids `owner_at`,
             // `LevelState`, `StackView`, `Vec<LayerRender>`, per-item locks, and `bounding_box()`.
-            let plain =
-                item.stack.count > 0 && item.stack.damage == 0 && item.stack.data().is_none();
+            let plain = item.stack.count > 0
+                && item.stack.damage == 0
+                && item.stack.data().is_none()
+                && !Self::item_looks_change();
             let mut dynamic_state: Option<ItemRenderState> = None;
             let mut plain_item = plain
                 .then(|| {

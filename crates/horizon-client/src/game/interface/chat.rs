@@ -298,6 +298,8 @@ pub struct UiState {
     pub chat_draft: Option<ChatDraft>,
     /// `ChatScreen.isDraft`: the box opened with the draft and is unchanged since.
     pub chat_draft_shown: bool,
+    /// The mods that peek the chat (`set_chat_peek`); "" for a call outside a mod's.
+    pub chat_peek: std::collections::BTreeSet<&'static str>,
     /// When the chat screen opened (its input took the focus: the cursor blink).
     pub chat_opened: Option<std::time::Instant>,
     /// The chat screen is `InBedChatScreen`: the sleeper's, with a Leave Bed button.
@@ -563,17 +565,19 @@ fn resource_ids(root: &Path) -> Arc<ResourceIds> {
 
 /// Every block's properties and their values, as `/setblock` completes them.
 pub(super) type BlockProperties = BTreeMap<String, Vec<(String, Vec<String>)>>;
-static BLOCK_PROPERTIES: Mutex<Vec<(usize, Arc<BlockProperties>)>> = Mutex::new(Vec::new());
+static BLOCK_PROPERTIES: Mutex<Vec<(std::sync::Weak<dyn Send + Sync>, Arc<BlockProperties>)>> =
+    Mutex::new(Vec::new());
 
 /// `BlockProperties` of a block registry, listed once: a registry never
 /// changes once built, and walking its tens of thousands of states took
 /// about 30 ms of every world opening.
-pub(super) fn block_properties(registry: &'static BlockRegistry) -> Arc<BlockProperties> {
-    let key = std::ptr::from_ref(registry) as usize;
+pub(super) fn block_properties(registry: &BlockRegistry) -> Arc<BlockProperties> {
+    let key = registry.state_table_identity();
     let mut cache = BLOCK_PROPERTIES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, properties)) = cache.iter().find(|(cached, _)| *cached == key) {
+    if let Some((_, properties)) = cache.iter().find(|(cached, _)| cached.ptr_eq(&key)) {
         return properties.clone();
     }
+    cache.retain(|(table, _)| table.strong_count() != 0);
     let mut blocks: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
     for id in 0..registry.len() {
         let Some(state) = registry.state(BlockStateId(id as u32)) else {
@@ -760,14 +764,14 @@ impl Game<'_> {
             return;
         }
         let dirs = [self.options.resources.clone(), self.ui.vanilla_root.clone()];
-        let registry = self.pack.assets.registry;
+        let registry = self.pack.assets.registry.clone();
         let spawned = std::thread::Builder::new()
             .name("Registries preload".into())
             .spawn(move || {
                 horizon_threads::behind_server();
                 super::remote::builtin_registries(&dirs[0]);
                 resource_ids(&dirs[0]);
-                block_properties(registry);
+                block_properties(&registry);
                 for dir in &dirs {
                     if command_export(dir, true).is_some() {
                         break;
@@ -922,7 +926,7 @@ impl Game<'_> {
             .map(|k| horizon_client::command::args::normalize(k))
             .collect();
         reg.block_tags.sort();
-        reg.blocks = block_properties(self.pack.assets.registry).into();
+        reg.blocks = block_properties(&self.pack.assets.registry).into();
         reg.summonable = summonable_entities(&ids.entity_types, self.res.mob_types().keys());
         let mut types = ids.entity_types.clone();
         if types.is_empty() {
@@ -963,7 +967,10 @@ impl Game<'_> {
             && let Some(features) = self.res.behaviours().live_features()
         {
             let registries = &mut self.ui.registries.by_registry;
-            for registry in ["minecraft:worldgen/feature", "minecraft:worldgen/placed_feature"] {
+            for registry in [
+                "minecraft:worldgen/feature",
+                "minecraft:worldgen/placed_feature",
+            ] {
                 if let Some(ids) = features.registry_ids(registry) {
                     registries.entry(registry.to_owned()).or_default().ids =
                         ids.iter().cloned().collect();
@@ -1419,7 +1426,7 @@ impl Game<'_> {
             self.chat_line(text);
             return;
         };
-        let focused = self.screen == Screen::Chat;
+        let focused = self.chat_focused();
         let plain = self.remote.is_some().then(|| text.plain());
         if self.ui.chat.replace_keyed(
             &self.gui.atlas,
@@ -1444,12 +1451,54 @@ impl Game<'_> {
         let Some(owner) = mod_api::content::crash::current_native_mod() else {
             return 0;
         };
-        let focused = self.screen == Screen::Chat;
+        let focused = self.chat_focused();
         self.ui
             .chat
             .remove_keyed(&self.gui.atlas, owner, tag, focused)
     }
     /// `ChatComponent.clearMessages`, as a mod asks for it.
+    pub(super) fn refresh_chat_display(&mut self) {
+        self.ui.chat.redecide();
+    }
+    /// Asks `client_chat_display` about the messages not asked about yet, and lays the chat
+    /// out as answered. With no listener, everything shows as stored.
+    fn apply_chat_display(&mut self, focused: bool) {
+        use crate::game::api_values::{TryIntoApi, TryIntoEngine};
+        if !mod_api::__private::listened(mod_api::HookId::ClientChatDisplay) {
+            self.ui.chat.forget_displays(&self.gui.atlas.font, focused);
+            return;
+        }
+        let pending = self.ui.chat.undecided();
+        if pending.is_empty() {
+            return;
+        }
+        let decisions = pending
+            .into_iter()
+            .map(|(id, added, text)| {
+                let stored = text
+                    .try_into_api()
+                    .unwrap_or_else(|_| mod_api::Text::literal(text.plain()));
+                let mut display = mod_api::ChatDisplay::new();
+                self.native_client_chat_display(mod_api::__private::ClientChatDisplayCall {
+                    id,
+                    added,
+                    text: &stored,
+                    display: &mut display,
+                });
+                let shown = horizon_client::chat::MessageDisplay {
+                    hidden: display.hidden,
+                    repeats: display.repeats,
+                    // A text the boundary refuses leaves the stored one.
+                    text: display.text.and_then(|text| text.try_into_engine(&()).ok()),
+                    tint: display.tint,
+                };
+                (id, shown)
+            })
+            .collect();
+        self.ui
+            .chat
+            .decide(&self.gui.atlas.font, decisions, focused);
+    }
     pub(super) fn clear_chat(&mut self, clear_sent: bool) {
         if clear_sent {
             self.ui.chat.clear_with_history();
@@ -1501,7 +1550,7 @@ impl Game<'_> {
         if !self.ui.chat.shows(source) {
             return;
         }
-        let focused = self.screen == Screen::Chat;
+        let focused = self.chat_focused();
         self.ui.chat.add(
             &self.gui.atlas,
             text,
@@ -1511,25 +1560,33 @@ impl Game<'_> {
             focused,
         );
     }
+    /// Ctrl+A/C/V/X in the chat's input.
+    pub(super) fn chat_shortcut(&mut self, shortcut: horizon_client::clipboard::EditShortcut) {
+        self.hud_throttle.invalidate();
+        let m = Measure(&self.gui.atlas.font);
+        let c = chat_commands(&self.remote, &self.ui.registries);
+        if let Some(screen) = self.ui.chat_screen.as_mut() {
+            screen.shortcut(&m, &c, shortcut, &mut self.clipboard);
+        }
+    }
     /// Keys while the chat screen is open.
     pub(super) fn chat_key(&mut self, event: &KeyEvent) {
         if let Some(shortcut) = self.edit_shortcut(event) {
-            let m = Measure(&self.gui.atlas.font);
-            let c = chat_commands(&self.remote, &self.ui.registries);
-            if let Some(screen) = self.ui.chat_screen.as_mut() {
-                screen.shortcut(&m, &c, shortcut, &mut self.clipboard);
-            }
+            self.chat_shortcut(shortcut);
             return;
         }
         let PhysicalKey::Code(key) = event.physical_key else {
             return;
         };
-        self.chat_key_code(key, event.text.as_deref());
+        self.chat_key_code(key, Some(event));
     }
-    /// A key (and the text it typed) while the chat screen is open.
-    pub(super) fn chat_key_code(&mut self, key: KeyCode, typed_text: Option<&str>) {
+    /// A key that is no edit shortcut: from the window, or only a code (the
+    /// control socket, a controller's on-screen keyboard).
+    pub(super) fn chat_key_code(&mut self, key: KeyCode, event: Option<&KeyEvent>) {
+        self.hud_throttle.invalidate();
         // Tab shows the list with what mods add to the text so far.
         self.ask_chat_suggestions();
+        self.ask_command_suggestions();
         // The live modifiers, not `self.keys`: every ModifiersChanged runs
         // sync_toggle, which drops ShiftLeft and ControlLeft from `self.keys`
         // while a screen is open.
@@ -1580,7 +1637,7 @@ impl Game<'_> {
             }
             ChatAction::None => {
                 // charTyped: the text the key typed.
-                if let Some(text) = typed_text
+                if let Some(text) = event.and_then(|e| e.text.as_deref())
                     && self.types_text()
                 {
                     screen.type_text(&m, &c, text);
@@ -1627,6 +1684,41 @@ impl Game<'_> {
             screen.add_chat_suggestions(&input, cursor, suggestions);
         }
     }
+    /// `command_suggestions`: mods' completions for the command list a box
+    /// just completed (`ChatScreen::take_command_query`), in the chat or the
+    /// command block's. With no mod listening nothing is asked or copied.
+    pub(super) fn ask_command_suggestions(&mut self) {
+        if !mod_api::__private::listened(mod_api::HookId::CommandSuggestions) {
+            return;
+        }
+        if let Some(mut screen) = self.ui.chat_screen.take() {
+            self.ask_command_suggestions_of(&mut screen);
+            self.ui.chat_screen = Some(screen);
+        }
+        if let Some(mut block) = self.command_block_screen.take() {
+            self.ask_command_suggestions_of(&mut block.command);
+            self.command_block_screen = Some(block);
+        }
+    }
+    fn ask_command_suggestions_of(&mut self, screen: &mut ChatScreen) {
+        let Some(query) = screen.take_command_query() else {
+            return;
+        };
+        let mut completions = Vec::new();
+        self.native_command_suggestions(
+            &query.input,
+            query.start,
+            query.cursor,
+            &query.offered,
+            &mut completions,
+        );
+        if completions.is_empty() {
+            return;
+        }
+        let m = Measure(&self.gui.atlas.font);
+        let c = chat_commands(&self.remote, &self.ui.registries);
+        screen.add_command_suggestions(&m, &c, &query.input, query.cursor, completions);
+    }
     /// The server's completions for an `ask_server` request
     /// (ClientPacketListener.handleCommandSuggestions).
     pub(super) fn chat_server_suggestions(
@@ -1640,9 +1732,11 @@ impl Game<'_> {
         if let Some(screen) = self.ui.chat_screen.as_mut() {
             screen.server_suggestions(&m, &c, id, range, list);
         }
+        self.ask_command_suggestions();
     }
     /// Text typed into the chat box (control socket `chat`).
     pub(super) fn chat_type(&mut self, text: &str) {
+        self.hud_throttle.invalidate();
         let m = Measure(&self.gui.atlas.font);
         let c = chat_commands(&self.remote, &self.ui.registries);
         if let Some(screen) = self.ui.chat_screen.as_mut() {
@@ -1691,7 +1785,7 @@ impl Game<'_> {
                     Text::untrusted(message.as_str()),
                 ],
             );
-            let focused = self.screen == Screen::Chat;
+            let focused = self.chat_focused();
             self.ui.chat.add(
                 &self.gui.atlas,
                 line,
@@ -1978,9 +2072,51 @@ impl Game<'_> {
             screen.suggest_command(&m, &c, &next);
         }
     }
+    /// Whether a mod peeks the chat (`set_chat_peek`).
+    pub(super) fn chat_peeked(&self) -> bool {
+        self.ui
+            .chat_peek
+            .iter()
+            .any(|owner| owner.is_empty() || mod_api::__private::mod_enabled(owner))
+    }
+    /// The chat laid out as focused: its screen is open, or a mod peeks it.
+    pub(super) fn chat_focused(&self) -> bool {
+        self.screen == Screen::Chat || self.chat_peeked()
+    }
+    /// The chat's scroll, for a client mod's write.
+    pub(super) fn set_chat_scroll(&mut self, lines: u32) -> Result<(), mod_api::ChatViewError> {
+        if self.player.is_none() {
+            return Err(mod_api::ChatViewError::NotInWorld);
+        }
+        self.ui.chat.set_scroll(lines);
+        Ok(())
+    }
+    /// Leaving a world: every peek switch goes off.
+    pub(super) fn end_chat_peek(&mut self) {
+        self.ui.chat_peek.clear();
+        self.ui.chat.reset_scroll();
+    }
+    /// The calling mod's peek switch.
+    pub(super) fn set_chat_peek(&mut self, peek: bool) -> Result<(), mod_api::ChatViewError> {
+        if self.player.is_none() {
+            return Err(mod_api::ChatViewError::NotInWorld);
+        }
+        let owner = mod_api::content::crash::current_native_mod().unwrap_or("");
+        let was = self.chat_peeked();
+        if peek {
+            self.ui.chat_peek.insert(owner);
+        } else {
+            self.ui.chat_peek.remove(owner);
+        }
+        if was && !self.chat_focused() {
+            self.ui.chat.reset_scroll();
+        }
+        Ok(())
+    }
     /// Chat lines over the HUD (focused while the chat screen is open).
     pub(super) fn draw_chat(&mut self, batch: &mut HudBatch) {
         let focused = self.screen == Screen::Chat;
+        let peek = self.chat_peeked();
         let options = self.pvp_chat();
         // Through `pvp_chat()` (a mod point), so a replacement's timestamps/compact apply too.
         self.ui.chat.set_qol(
@@ -2006,6 +2142,8 @@ impl Game<'_> {
             .map(|s| s.value());
         self.ui.chat.set_search(&self.gui.atlas, query);
         self.ui.chat.search_prompt = focused && self.pvp.chat_search;
+        // What mods' `client_chat_display` makes of the messages.
+        self.apply_chat_display(focused || peek);
         // `ChatComponent`'s queue row: the messages Chat Delay holds back.
         self.ui.chat.queue = self.chat_queue_len();
         if self.ui.hide_gui && !focused {
@@ -2025,7 +2163,7 @@ impl Game<'_> {
         let offset = [(x - home_x) as f32, (y - home_y) as f32];
         self.ui
             .chat
-            .draw_at(batch, &self.gui.atlas, now, focused, offset);
+            .draw_at(batch, &self.gui.atlas, now, focused || peek, offset);
     }
     /// `HoverEvent.EntityTooltipInfo.getTooltipLines`: the name when the
     /// event has one, the entity type and the UUID.
@@ -2104,6 +2242,7 @@ impl Game<'_> {
         // A change no key was pressed after (a click, a paste, the chat opening
         // on a draft) reaches mods by the next frame.
         self.ask_chat_suggestions();
+        self.ask_command_suggestions();
         self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
         let chat = self.gui_layer("minecraft:chat", batch, |g, batch| g.draw_chat(batch));
         // The mod layers above the chat, under the screen's own widgets.
@@ -2719,6 +2858,9 @@ impl Game<'_> {
         &mut self,
         mut pending: horizon_client::gfx::PendingScreenshot,
     ) -> Option<std::result::Result<[u32; 2], String>> {
+        if self.options.agent_session.is_some() {
+            pending.no_replace = true;
+        }
         if !self.ui.screenshot_messages.contains(&pending.path) {
             if !pending.background {
                 return Some(pending.save().map_err(|e| e.to_string()));
@@ -2819,7 +2961,7 @@ impl Game<'_> {
     }
 
     fn post_screenshot_chat(&mut self, message: Text) {
-        let focused = self.screen == Screen::Chat;
+        let focused = self.chat_focused();
         self.ui.chat.add(
             &self.gui.atlas,
             message,
@@ -3919,7 +4061,7 @@ mod enchantment_snapshot_tests {
             .tags = tags.clone();
         let item_ids = game.ui.registries.ids("minecraft:item").to_vec();
         let effects = game.ui.registries.effects.clone();
-        game.sync_function_registries(&stack);
+        game.sync_function_registries();
         for phase in [0, 1] {
             if phase == 1 {
                 game.build_registries();
@@ -3958,7 +4100,7 @@ mod enchantment_snapshot_tests {
                 .get("h024:audit")
                 .is_none()
         );
-        game.sync_function_registries(&stack);
+        game.sync_function_registries();
         assert!(
             !game
                 .ui

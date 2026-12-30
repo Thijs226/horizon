@@ -19,7 +19,9 @@ use horizon_core::{
     position::BlockPos,
     random::{LegacyRandom, RandomSource},
 };
-use horizon_world::{fluid::FluidKind, level::LevelAccess, registry::BlockStateId};
+use horizon_world::{
+    fluid::FluidKind, level::LevelAccess, loot::LootPlace, registry::BlockStateId,
+};
 use serde_json::Value;
 
 pub(super) struct MobWeapon {
@@ -274,6 +276,19 @@ fn refuse_xp_repair_ratio(item: &str, ratio: f32) {
     }
 }
 
+/// What a caller knows of a hit's `DamageSource` for the `post_attack` requirements. A motion is
+/// the entity's fall distance and whether it flies; None matches no `movement` or `flags`.
+#[derive(Clone, Copy, Default)]
+pub(in crate::game) struct HitSource<'a> {
+    /// The direct entity's type.
+    pub direct: Option<&'a str>,
+    /// `DamageSource.isDirect`, when the caller knows it from the entities.
+    pub is_direct: Option<bool>,
+    pub victim_motion: Option<(f64, bool)>,
+    pub attacker_motion: Option<(f64, bool)>,
+    pub direct_motion: Option<(f64, bool)>,
+}
+
 impl Game<'_> {
     /// `Attributes.MINING_EFFICIENCY` (efficiency), which `Player.getDestroySpeed`
     /// adds to a tool speed above 1: 0 without a player or attribute.
@@ -336,7 +351,9 @@ impl Game<'_> {
         if !e.has_component(stack, "minecraft:item_damage") {
             return amount;
         }
+        let place = self.hit_place(None);
         let ctx = EffectContext {
+            place: Some(&place),
             tool: Some(stack),
             items: Some(world_items!(self)),
             ..Default::default()
@@ -425,12 +442,10 @@ impl Game<'_> {
         self.evaluate_weapon_damage(held, actors, ctx, base)
     }
 
-    /// The position of the entity `id` (a mob here, or the acting player),
-    /// for an effect context's ORIGIN.
+    /// The victim's position for an effect context's ORIGIN, including
+    /// another player on the server and non-living targets of a trident.
     pub(in crate::game) fn entity_origin(&self, id: u32) -> Option<[f64; 3]> {
-        self.mobs
-            .iter()
-            .find(|m| m.id == id)
+        self.mob_by_id(id)
             .map(|m| [m.position.x, m.position.y, m.position.z])
             .or_else(|| {
                 (id == self.own_entity_id() as u32)
@@ -438,6 +453,19 @@ impl Game<'_> {
                     .flatten()
                     .map(|p| [p.position.x, p.position.y, p.position.z])
             })
+            .or_else(|| {
+                let hub = &self.lan.as_ref()?.hub;
+                hub.guests
+                    .find_entity(id as i32, |g| hub.here(g))
+                    .map(|g| g.position)
+            })
+            .or_else(|| self.target_position(self.level_entity(id as i32)?))
+    }
+
+    /// `Enchantment.entityContext` for the player using an item, or
+    /// `damageContext` when that player is the victim.
+    pub(super) fn player_enchantment_place(&self) -> LootPlace {
+        self.hit_place(self.target_position(super::commands::Target::Player))
     }
 
     pub(super) fn evaluate_weapon_damage(
@@ -447,19 +475,24 @@ impl Game<'_> {
         ctx: EffectContext<'_>,
         base: f32,
     ) -> f32 {
-        let mut ctx = EffectContext {
-            items: Some(world_items!(self)),
-            ..ctx
-        };
-        // `Enchantment.damageContext`: ORIGIN is the victim's position,
-        // where the caller's actors name it.
-        if ctx.origin.is_none()
-            && let Some((_, victim)) = actors
-        {
-            ctx.origin = self.entity_origin(victim);
-        }
         // Read effective levels once: get_enchantment_level may itself be mod-provided.
         let levels = held.all_enchantments();
+        if levels.is_empty() {
+            return base;
+        }
+        // `Enchantment.damageContext` samples the level at the victim's
+        // position. A caller sharing that sample with another effect keeps it.
+        let origin = ctx
+            .origin
+            .or_else(|| ctx.place.and_then(|p| p.origin))
+            .or_else(|| actors.and_then(|(_, victim)| self.entity_origin(victim)));
+        let sampled = ctx.place.is_none().then(|| self.hit_place(origin));
+        let ctx = EffectContext {
+            items: Some(world_items!(self)),
+            origin,
+            place: ctx.place.or(sampled.as_ref()),
+            ..ctx
+        };
         let custom = self.remote.is_none()
             && self.is_logical_server()
             && world_stations!(self)
@@ -556,13 +589,12 @@ impl Game<'_> {
         };
         let kind = m.kind.id.clone();
         let damage_type = self.stack_melee_damage_type(Some(&held), motion, false);
-        // `Enchantment.damageContext`: ORIGIN is the victim's position, on
-        // this context itself, so the smash bonus below (run on a copy of
-        // it) carries it too, as the player path's `smash_damage_bonus`
-        // does — `evaluate_weapon_damage`'s own origin fill would only
-        // reach its copy.
+        // The mace bonus and regular damage share the same victim sample.
+        let smash = &*held.item == "minecraft:mace" && super::mace::can_smash(motion.0, motion.1);
         let origin = victim_id.and_then(|v| self.entity_origin(v));
+        let place = smash.then(|| self.hit_place(origin));
         let ctx = EffectContext {
+            place: place.as_ref(),
             this: Some(victim),
             attacker: Some(&kind),
             direct_attacker: Some(&kind),
@@ -575,7 +607,7 @@ impl Game<'_> {
         };
         let actors = victim_id.map(|v| (attacker, v));
         let mut amount = self.evaluate_weapon_damage(&held, actors, ctx, base);
-        if &*held.item == "minecraft:mace" && super::mace::can_smash(motion.0, motion.1) {
+        if smash {
             let ctx = EffectContext {
                 items: Some(world_items!(self)),
                 ..ctx
@@ -721,7 +753,9 @@ impl Game<'_> {
             .unwrap_or(0.0) as f32;
         let enchanted = match self.held().cloned() {
             Some(held) => {
+                let place = self.hit_place(origin);
                 let ctx = EffectContext {
+                    place: Some(&place),
                     this: Some(target_kind),
                     attacker: Some("minecraft:player"),
                     direct_attacker: Some("minecraft:player"),
@@ -812,7 +846,7 @@ impl Game<'_> {
     /// own kind answers only through the `enchant_effect` /
     /// `enchant_effect_v2` hooks, whose acting player is the weapon's owner:
     /// a mob-owned or ownerless hit queues none here.
-    pub(super) fn item_post_attack(
+    pub(in crate::game) fn item_post_attack(
         &mut self,
         stack: &ItemStack,
         victim: Who,
@@ -821,6 +855,29 @@ impl Game<'_> {
         damage_type: &str,
         bursts: bool,
     ) {
+        let source = HitSource {
+            direct: Some(direct),
+            direct_motion: self
+                .player
+                .as_ref()
+                .filter(|_| direct == "minecraft:player")
+                .map(|p| (p.fall_distance, p.fall_flying || p.flying)),
+            ..Default::default()
+        };
+        self.item_post_attack_from(stack, victim, attacker, source, damage_type, bursts);
+    }
+    /// [`Self::item_post_attack`] for a caller that knows the entities themselves and may have no
+    /// direct one. A None `is_direct` compares the types.
+    pub(in crate::game) fn item_post_attack_from(
+        &mut self,
+        stack: &ItemStack,
+        victim: Who,
+        attacker: Option<Who>,
+        source: HitSource<'_>,
+        damage_type: &str,
+        bursts: bool,
+    ) {
+        let direct = source.direct;
         let Who::Mob(victim_id) = victim else {
             return;
         };
@@ -849,23 +906,23 @@ impl Game<'_> {
                 })
                 // An owner that no longer resolves: the direct entity is
                 // the causing one, as for an ownerless trident below.
-                .or_else(|| Some(direct.to_owned())),
+                .or_else(|| direct.map(str::to_owned)),
             // No resolved attacker: vanilla builds the source with the
             // direct entity as its own causing entity, so it is direct.
-            None => Some(direct.to_owned()),
+            None => direct.map(str::to_owned),
         };
-        let direct_motion = self
-            .player
-            .as_ref()
-            .filter(|_| direct == "minecraft:player")
-            .map(|p| (p.fall_distance, p.fall_flying || p.flying));
+        let is_direct = source
+            .is_direct
+            .unwrap_or_else(|| attacker_kind.as_deref() == direct);
         let ctx = EffectContext {
             place: Some(&place),
-            direct_motion,
+            this_motion: source.victim_motion,
+            attacker_motion: source.attacker_motion,
+            direct_motion: source.direct_motion,
             this: Some(&kind),
             attacker: attacker_kind.as_deref(),
-            direct_attacker: Some(direct),
-            is_direct: attacker_kind.as_deref() == Some(direct),
+            direct_attacker: direct,
+            is_direct,
             damage_type: Some(damage_type),
             items: Some(world_items!(self)),
             // `Enchantment.damageContext`: ORIGIN is the victim's position.
@@ -920,7 +977,22 @@ impl Game<'_> {
                 .mobs
                 .get(mob)
                 .map(|m| [m.position.x, m.position.y, m.position.z]);
-            self.post_attack_bursts(stack, &kind, origin, attacker_kind.as_deref(), direct);
+            // A native effect may have moved the victim since the hit.
+            let place = if place.origin == origin {
+                place
+            } else {
+                self.hit_place(origin)
+            };
+            self.post_attack_bursts_from(
+                stack,
+                &kind,
+                &place,
+                attacker_kind.as_deref(),
+                HitSource {
+                    is_direct: Some(is_direct),
+                    ..source
+                },
+            );
         }
     }
     /// `EnchantmentHelper.doPostAttackEffectsWithItemSource`'s attacker loop
@@ -986,7 +1058,9 @@ impl Game<'_> {
                 .as_ref()
                 .map(|p| [p.position.x, p.position.y, p.position.z]),
         };
+        let place = self.hit_place(origin);
         let ctx = EffectContext {
+            place: Some(&place),
             this: Some(&victim_kind),
             attacker: Some(&attacker_kind),
             direct_attacker: Some(direct),
@@ -1173,10 +1247,12 @@ impl Game<'_> {
         ];
         // Vanilla's block-hit context supplies the projectile as `this`
         // and no attacker or direct-attacker at all.
+        let place = self.hit_place(Some(at));
         let ctx = EffectContext {
             this: Some(projectile),
             items: Some(world_items!(self)),
             origin: Some(at),
+            place: Some(&place),
             ..Default::default()
         };
         let mut run = Vec::new();
@@ -1267,18 +1343,13 @@ impl Game<'_> {
         }
     }
 
-    pub(in crate::game) fn hit_place(&self, origin: Option<[f64; 3]>) -> horizon_world::loot::LootPlace {
-        horizon_world::loot::LootPlace {
+    pub(in crate::game) fn hit_place(&self, origin: Option<[f64; 3]>) -> LootPlace {
+        let biome = origin.and_then(|p| self.loot_biome(p.map(|v| v.floor() as i32)));
+        let mut level = self.loot_level(biome);
+        level.thundering = self.thundering_now();
+        LootPlace {
             origin,
-            level: Some(horizon_world::loot::LootLevel {
-                dimension: self.dim.id().to_owned(),
-                game_time: self.world.game_time,
-                day_time: self.world.day_time,
-                raining: self.weather_levels(1.0).0 > 0.2,
-                thundering: self.thundering_now(),
-                clocks: self.loot_clocks(),
-                int_providers: world_providers!(self).shared_ints(),
-            }),
+            level: Some(level),
             ..Default::default()
         }
     }
@@ -1556,21 +1627,44 @@ impl Game<'_> {
         attacker: Option<&str>,
         direct: &str,
     ) {
+        let source = HitSource {
+            direct: Some(direct),
+            // EntityFlagsPredicate.isFlying: gliding or flying.
+            direct_motion: self
+                .player
+                .as_ref()
+                .map(|p| (p.fall_distance, p.fall_flying || p.flying)),
+            ..Default::default()
+        };
+        self.post_attack_bursts_from(held, victim, &self.hit_place(origin), attacker, source);
+    }
+    /// [`Self::post_attack_bursts`] for a hit whose source is already known.
+    fn post_attack_bursts_from(
+        &mut self,
+        held: &ItemStack,
+        victim: &str,
+        place: &LootPlace,
+        attacker: Option<&str>,
+        source: HitSource<'_>,
+    ) {
         let Some(p) = self.player.as_ref() else {
             return;
         };
-        // EntityFlagsPredicate.isFlying: gliding or flying.
-        let motion = (p.fall_distance, p.fall_flying || p.flying);
         let feet = [p.position.x, p.position.y, p.position.z];
         let ctx = EffectContext {
             this: Some(victim),
             attacker,
-            direct_attacker: Some(direct),
-            is_direct: attacker.is_some_and(|a| a == direct),
+            direct_attacker: source.direct,
+            is_direct: source
+                .is_direct
+                .unwrap_or_else(|| attacker == source.direct),
             items: Some(world_items!(self)),
-            direct_motion: Some(motion),
+            this_motion: source.victim_motion,
+            attacker_motion: source.attacker_motion,
+            direct_motion: source.direct_motion,
             // `Enchantment.damageContext`: ORIGIN is the victim's position.
-            origin,
+            origin: place.origin,
+            place: Some(place),
             ..Default::default()
         };
         let mut bursts = Vec::new();
@@ -1692,6 +1786,7 @@ impl Game<'_> {
             .player
             .as_ref()
             .map(|p| [p.position.x, p.position.y, p.position.z]);
+        let mut place = None;
         for slot in PLAYER_SLOTS {
             let Some(stack) = self.player_slot(slot).clone() else {
                 continue;
@@ -1723,6 +1818,7 @@ impl Game<'_> {
             }
             for (effect, level) in effects {
                 let ctx = EffectContext {
+                    place: Some(place.get_or_insert_with(|| self.hit_place(origin))),
                     this: Some("minecraft:player"),
                     items: Some(world_items!(self)),
                     origin,
@@ -1801,7 +1897,9 @@ impl Game<'_> {
             victim_mob.position.y,
             victim_mob.position.z,
         ];
+        let place = self.hit_place(Some(origin));
         let ctx = EffectContext {
+            place: Some(&place),
             this: Some(&kind),
             attacker: Some(&attacker_kind),
             direct_attacker: Some(&attacker_kind),
@@ -1873,11 +1971,27 @@ impl Game<'_> {
     }
     /// `EnchantmentHelper.doPostAttackEffectsWithItemSource`'s victim loop:
     /// each equipment slot's chance, damage from the attacker's random, then wear.
-    pub(super) fn mob_post_attack(
+    pub(in crate::game) fn mob_post_attack(
         &mut self,
         target: u32,
         attacker: Option<Who>,
         direct: Option<&str>,
+        damage_type: Option<&str>,
+    ) {
+        let source = HitSource {
+            direct,
+            ..Default::default()
+        };
+        self.mob_post_attack_from(target, attacker, source, damage_type);
+    }
+    /// [`Self::mob_post_attack`] for a caller that knows the entities themselves: with a known
+    /// `is_direct`, a None `direct` is no direct entity. With a None `is_direct` it is the
+    /// attacker, and the types are compared.
+    pub(in crate::game) fn mob_post_attack_from(
+        &mut self,
+        target: u32,
+        attacker: Option<Who>,
+        source: HitSource<'_>,
         damage_type: Option<&str>,
     ) {
         let attacker_kind = match attacker {
@@ -1895,7 +2009,14 @@ impl Game<'_> {
             None => None,
         };
         let attacker = attacker.filter(|_| attacker_kind.is_some());
-        let direct = direct.or(attacker_kind.as_deref());
+        let (direct, is_direct) = match source.is_direct {
+            Some(is_direct) => (source.direct, is_direct),
+            None => {
+                let direct = source.direct.or(attacker_kind.as_deref());
+                let same = direct.is_some() && direct == attacker_kind.as_deref();
+                (direct, same)
+            }
+        };
         use horizon_client::mobs::finalize as f;
         let Some(m) = self.mobs.iter().find(|m| m.id == target) else {
             return;
@@ -1903,6 +2024,7 @@ impl Game<'_> {
         let (id, kind) = (m.id, m.kind.id.clone());
         // `Enchantment.damageContext`: ORIGIN is the victim's position.
         let origin = Some([m.position.x, m.position.y, m.position.z]);
+        let mut place = None;
         // EquipmentSlot.VALUES: the hands, then the feet up to the head (the
         // body and the saddle keep no enchantments here).
         for slot in [f::MAINHAND, f::OFFHAND, f::FEET, f::LEGS, f::CHEST, f::HEAD] {
@@ -1940,10 +2062,14 @@ impl Game<'_> {
             for (effect, level) in effects {
                 // Enchantment.damageContext: random_chance draws from the level's random.
                 let ctx = EffectContext {
+                    place: Some(place.get_or_insert_with(|| self.hit_place(origin))),
                     this: Some(&kind),
                     attacker: attacker_kind.as_deref(),
                     direct_attacker: direct,
-                    is_direct: direct.is_some() && direct == attacker_kind.as_deref(),
+                    is_direct,
+                    this_motion: source.victim_motion,
+                    attacker_motion: source.attacker_motion,
+                    direct_motion: source.direct_motion,
                     damage_type,
                     items: Some(world_items!(self)),
                     origin,
@@ -2092,6 +2218,7 @@ impl Game<'_> {
                 world_items!(self),
                 &stack,
                 amount,
+                &self.hit_place(None),
                 &mut self.world.random,
             );
             let to_repair_xp = self.xp_repair(player, &stack, amount, vanilla_repair);
@@ -2199,7 +2326,18 @@ impl Game<'_> {
     /// reads 0 as an intangible projectile and a count over the stack as none.
     pub(super) fn process_ammo_use(&mut self, weapon: &ItemStack, ammo: &ItemStack) -> i32 {
         let e = &world_stations!(self).enchantments;
-        e.process_ammo_use(weapon, ammo, world_items!(self), &mut self.world.random, 1)
+        if !e.has_component(weapon, "minecraft:ammo_use") {
+            return 1;
+        }
+        let place = self.hit_place(None);
+        e.process_ammo_use_at(
+            weapon,
+            ammo,
+            world_items!(self),
+            &mut self.world.random,
+            1,
+            Some(&place),
+        )
     }
     /// Soul Speed (`data/minecraft/enchantment/soul_speed.json`), the parts of
     /// `Enchantment.runLocationChangedEffects` and `tick` that file uses. The
@@ -2407,6 +2545,13 @@ impl Game<'_> {
                 );
             }
         }
+        // A newly worn stack runs none while it is broken.
+        let stand = &self.armor_stands[index];
+        let run: [bool; 8] = std::array::from_fn(|i| {
+            let broken = || (stand.equipment[i].as_ref()).is_some_and(|s| self.stack_broken(s));
+            moved || landed || (changed[i] && !broken())
+        });
+        self.stand_soul_speed(index, changed, run);
         let stand = &self.armor_stands[index];
         let at = [stand.position.x, stand.position.y, stand.position.z];
         let who = Who::Mob(stand.id);
@@ -2415,10 +2560,7 @@ impl Game<'_> {
             .iter()
             .zip(horizon_client::entities::ArmorStand::SLOTS)
             .enumerate()
-            .filter(|(i, _)| moved || landed || changed[*i])
-            .filter(|(_, (stack, _))| {
-                moved || landed || !stack.as_ref().is_some_and(|stack| self.stack_broken(stack))
-            })
+            .filter(|(i, _)| run[*i])
             .map(|(_, (stack, slot))| (stack.as_ref(), slot));
         let disks = location_disks(
             &self.stations().enchantments,
@@ -2444,7 +2586,7 @@ impl Game<'_> {
     /// `ReplaceDisk.apply`: the blocks of the disk around `at` that pass the
     /// predicate become the effect's state, and each placement is a game event.
     pub(super) fn replace_disk(&mut self, effect: &Value, level: u32, at: [f64; 3], who: Who) {
-        let registry = self.pack.assets.registry;
+        let registry = &self.pack.assets.registry;
         let spec = &effect["block_state"];
         let Some(default) = spec["id"].as_str().and_then(|n| registry.default_state(n)) else {
             return;
@@ -2780,9 +2922,11 @@ pub(in crate::game) fn repair_from_xp(
     items: &Items,
     stack: &ItemStack,
     amount: u32,
+    place: &LootPlace,
     random: &mut LegacyRandom,
 ) -> u32 {
     let ctx = EffectContext {
+        place: Some(place),
         tool: Some(stack),
         items: Some(items),
         ..Default::default()
@@ -3623,14 +3767,14 @@ mod tests {
         // it all up; 2 damage would eat 1 xp (2 * 5 / 10, vanilla's integer
         // order) and leave 4.
         let sword = gated("minecraft:diamond_sword");
-        let to_repair = repair_from_xp(&e, &items, &sword, 5, &mut random);
+        let to_repair = repair_from_xp(&e, &items, &sword, 5, &Default::default(), &mut random);
         assert_eq!(to_repair, 10);
         assert_eq!(repaired_and_left(5, sword.damage, to_repair), (10, 0));
         assert_eq!(repaired_and_left(5, 2, to_repair), (2, 4));
         // The axe matches no tool condition: 1 xp per damage point, so 5 xp
         // repairs 5 damage; 2 damage would eat 2 xp and leave 3.
         let axe = gated("minecraft:diamond_axe");
-        let to_repair = repair_from_xp(&e, &items, &axe, 5, &mut random);
+        let to_repair = repair_from_xp(&e, &items, &axe, 5, &Default::default(), &mut random);
         assert_eq!(to_repair, 5);
         assert_eq!(repaired_and_left(5, axe.damage, to_repair), (5, 0));
         assert_eq!(repaired_and_left(5, 2, to_repair), (2, 3));

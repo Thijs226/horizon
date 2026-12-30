@@ -820,6 +820,25 @@ impl Game<'_> {
         // functions compile; on a world's first open they joined the catalog
         // only after the commands' registries were built.
         self.sync_damage_type_registry();
+        // The same for the packs' worldgen ids and tags (`execute if biome ... #tag`).
+        self.sync_worldgen_registries(stack);
+        // /compute and /data resolve named providers at parse time, including
+        // when compiling functions. Use the world's accepted definitions.
+        for registry in [
+            "minecraft:context_int_provider",
+            "minecraft:context_float_provider",
+        ] {
+            if let Some(providers) = self.context_registry(registry) {
+                let mut ids: Vec<_> = providers.keys().cloned().collect();
+                ids.sort_unstable();
+                self.ui
+                    .registries
+                    .by_registry
+                    .entry(registry.into())
+                    .or_default()
+                    .ids = ids;
+            }
+        }
         // The same candidate the prepare step checked: on a world's first open its item tags
         // are not in the live tables yet.
         let (mut registries, errors) = self.check_slot_sources(&store);
@@ -925,7 +944,7 @@ impl Game<'_> {
         }
         self.fns.resources = resources;
         self.fns.replace_store(store);
-        self.sync_function_registries(stack);
+        self.sync_function_registries();
     }
     /// The item and block tags the world's packs define, as `TagLoader` binds
     /// them into the registries before the functions compile: the item and
@@ -953,6 +972,7 @@ impl Game<'_> {
             && let Some(tables) = self.save.tables.get()
         {
             tables.install_component_item_tags(&item_tags);
+            tables.install_saved_item_registry(self.items().component_registry.clone());
         }
         let reg = &mut self.ui.registries;
         reg.item_tags.clone_from(&item_tags);
@@ -1048,7 +1068,7 @@ impl Game<'_> {
         ids.dedup();
         self.ui.registries.recipes = ids;
     }
-    pub(super) fn sync_function_registries(&mut self, stack: &PackStack) {
+    pub(super) fn sync_function_registries(&mut self) {
         self.sync_schedule_registry();
         self.sync_enchantment_registries();
         self.sync_recipe_registries();
@@ -1092,6 +1112,13 @@ impl Game<'_> {
         if self.cmds.vanilla_disabled {
             reg.datapacks_disabled.insert(0, "vanilla".into());
         }
+    }
+
+    /// The worldgen ids and tags the world's packs add. `RegistryDataLoader` loads
+    /// them before `ServerFunctionLibrary` compiles, so a function that names a
+    /// pack's own `#tag` parses on the world's first open.
+    fn sync_worldgen_registries(&mut self, stack: &PackStack) {
+        let reg = &mut self.ui.registries;
         // A pack's worldgen ids join the completion registries
         // (`command-registries.json` lists only the game's own), and so do
         // its worldgen tag ids for the `#tag` completions. The packs are the
@@ -2533,8 +2560,10 @@ mod tests {
                 game.load_world(request).unwrap();
                 let ids = game.ui.registries.ids("minecraft:worldgen/feature");
                 assert!(ids.iter().any(|id| id == "minecraft:oak"), "{ids:?}");
-                for registry in ["minecraft:worldgen/feature", "minecraft:worldgen/placed_feature"]
-                {
+                for registry in [
+                    "minecraft:worldgen/feature",
+                    "minecraft:worldgen/placed_feature",
+                ] {
                     let ids = game.ui.registries.ids(registry);
                     assert_eq!(ids.iter().any(|id| id == "x:layer"), packed, "{registry}");
                     assert!(!ids.iter().any(|id| id == "x:bad"), "{registry}");
@@ -3441,7 +3470,12 @@ mod tests {
             );
             assert!(game.items().item_tags["test:sample"].contains("minecraft:stone"));
             assert!(game.stations().recipe_index.contains("test:sample"));
-            assert!(game.ui.registries.recipes.contains(&"test:sample".to_owned()));
+            assert!(
+                game.ui
+                    .registries
+                    .recipes
+                    .contains(&"test:sample".to_owned())
+            );
             // Changes on disk must not make the first tick reload any table.
             std::fs::write(&function, "scoreboard objectives add changed dummy\n").unwrap();
             std::fs::write(
@@ -3489,8 +3523,19 @@ mod tests {
                     .tags
                     .contains(&"test:feature_marker".to_owned())
             );
-            assert!(!game.ui.registries.recipes.contains(&"test:sample".to_owned()));
-            assert!(game.ui.registries.recipes.contains(&"test:reloaded".to_owned()));
+            assert!(
+                !game
+                    .ui
+                    .registries
+                    .recipes
+                    .contains(&"test:sample".to_owned())
+            );
+            assert!(
+                game.ui
+                    .registries
+                    .recipes
+                    .contains(&"test:reloaded".to_owned())
+            );
             (game.world_tables, game.health_resources, _) = game
                 .stage_world_tables(&stack, false, &game.options.resources.clone())
                 .unwrap();
@@ -4694,7 +4739,10 @@ mod required_tag_tests {
         assert!(region.share_from(&server));
         let files = Arc::clone(&region.files);
         assert!(Arc::ptr_eq(&files, &server.files));
-        assert_eq!(region.store.functions["test:fn"].lines[0], datapack::FunctionLine::Command("say old".into()));
+        assert_eq!(
+            region.store.functions["test:fn"].lines[0],
+            datapack::FunctionLine::Command("say old".into())
+        );
 
         region
             .predicate_tags
@@ -4709,9 +4757,15 @@ mod required_tag_tests {
 
         server.replace_store(store_with("say new", b"new"));
         assert!(region.share_from(&server));
-        assert_eq!(region.store.functions["test:fn"].lines[0], datapack::FunctionLine::Command("say new".into()));
+        assert_eq!(
+            region.store.functions["test:fn"].lines[0],
+            datapack::FunctionLine::Command("say new".into())
+        );
         assert!(Arc::ptr_eq(&region.files, &server.files));
-        assert_eq!(region.files["tags/test:item/changed"], vec![b"new".to_vec()]);
+        assert_eq!(
+            region.files["tags/test:item/changed"],
+            vec![b"new".to_vec()]
+        );
         assert!(region.predicate_tags.lock().unwrap().is_empty());
     }
 

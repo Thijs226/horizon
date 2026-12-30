@@ -535,7 +535,7 @@ impl Game<'_> {
             self.pad.taps_kept.reset();
             self.pad.in_use = false;
             // The keyboard's menu focus follows its widget all the same.
-            if !self.loading_overlay_preview_active() {
+            if !self.loading_overlay_preview_blocks_input() {
                 self.pad_menu_frame(event_loop);
             }
             return;
@@ -545,7 +545,9 @@ impl Game<'_> {
             // their keys and mouse: a read makes a newly touched pad the active one, which lets
             // go of the run's A held in a menu. A held button lets go as the run starts and is
             // held again after it.
-            _ if self.scripted_run() => None,
+            // An isolated session never opens a reader. Its injected pad still runs
+            // through the normal deadzones, bindings, menu navigation and hooks.
+            _ if self.options.agent_session.is_some() || self.scripted_run() => None,
             // Controllers off and touch in charge: no pad is read.
             _ if !self.settings.controller.enabled => None,
             Some(state) => Some(state),
@@ -601,7 +603,7 @@ impl Game<'_> {
         for button in std::mem::take(&mut self.pad.taps) {
             self.pad.injected.set(button, false);
         }
-        if self.loading_overlay_preview_active() {
+        if self.loading_overlay_preview_blocks_input() {
             self.pad.state = state;
             self.pad_cancel_inputs(event_loop);
             let edges = self.pad.edges.update(&state, threshold);
@@ -616,7 +618,7 @@ impl Game<'_> {
             }
             return;
         }
-        let activity = self.pad.activity.observe(&state, &self.settings.controller);
+        let mut activity = self.pad.activity.observe(&state, &self.settings.controller);
         for (i, (stick, deadzone)) in [
             (&mut state.left, self.settings.controller.move_deadzone),
             (&mut state.right, self.settings.controller.look_deadzone),
@@ -625,9 +627,14 @@ impl Game<'_> {
         .enumerate()
         {
             let held = self.pad_stick_held(i, *stick, deadzone);
+            let was_blocked = matches!(self.pad.blocked_sticks[i], StickBlock::Screen(_));
             if self.pad.blocked_sticks[i].blocks(*stick, held) || !self.pad_focused() {
                 *stick = [0.0; 2];
                 self.pad.peaks[i] = [0.0; 2];
+            } else if was_blocked && held {
+                // A fresh push can clear the block before Activity sees enough
+                // movement from its own last sample. Reclaim the pointer now.
+                activity = true;
             }
         }
         let edges = self.pad.edges.update(&state, threshold);
@@ -646,7 +653,9 @@ impl Game<'_> {
         self.pad.state = state;
         self.pad_radial_frame();
         self.pad_drop_frame();
-        self.pad_output_frame();
+        if self.options.agent_session.is_none() {
+            self.pad_output_frame();
+        }
         let ticking = self.title.is_none() && self.screen == Screen::Playing && !self.pause;
         let mut due = Vec::new();
         for button in std::mem::take(&mut self.pad.late_releases) {
@@ -667,7 +676,7 @@ impl Game<'_> {
                 radial_play::PollStep::Edge(button, down) => (button, down),
             };
             self.pad_edge(event_loop, button, down);
-            if self.loading_overlay_preview_active() {
+            if self.loading_overlay_preview_blocks_input() {
                 self.pad_cancel_inputs(event_loop);
                 return;
             }
@@ -713,54 +722,47 @@ impl Game<'_> {
         if old.screen != new.screen {
             self.pad_remember_focus(old.screen);
         }
-        // A quick open and close can carry the same hold across both changes.
-        let left = match self.pad.blocked_sticks[0] {
-            StickBlock::Screen(axes) => axes,
-            _ => self.pad.state.left,
-        };
-        // Walking and inventory pointing share the left stick. Keep the old
-        // tilt suppressed, but let a new direction drive the new screen.
-        let handoff = old.inventory != new.inventory
+        // A new direction can take over from walking or pointing, looking or scrolling.
+        // Focus changes and radial selection still require an observed release.
+        let inventory = old.inventory != new.inventory
             && old.focused == new.focused
             && old.enabled
             && new.enabled
-            && !self.pad_radial_captures()
-            && self.pad_stick_held(0, left, self.settings.controller.move_deadzone);
-        self.pad_cancel_inputs(event_loop);
-        if handoff {
-            self.pad.blocked_sticks[0] = StickBlock::Screen(left);
-        }
+            && !self.pad_radial_captures();
+        self.pad_block_sticks(inventory);
+        self.pad_cancel_actions(event_loop);
     }
 
-    /// End held actions and captures before another context receives input.
+    fn pad_block_sticks(&mut self, inventory: bool) {
+        for (i, (axes, deadzone)) in [
+            (self.pad.state.left, self.settings.controller.move_deadzone),
+            (self.pad.state.right, self.settings.controller.look_deadzone),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let held = self.pad_stick_held(i, axes, deadzone);
+            self.pad.blocked_sticks[i].block(axes, held, inventory);
+        }
+        self.pad.state.left = [0.0; 2];
+        self.pad.state.right = [0.0; 2];
+        self.pad.stick_sample.set(None);
+    }
+
     fn pad_cancel_inputs(&mut self, event_loop: &dyn EventLoopCtl) {
+        self.pad_block_sticks(false);
+        self.pad_cancel_actions(event_loop);
+    }
+
+    pub(super) fn pad_cancel_actions(&mut self, event_loop: &dyn EventLoopCtl) {
         // Before the releases below: a cancelled press must not click, a cancelled trigger
         // change the recipe book's category as it comes up, nor a cancelled radial menu
         // commit when its opener comes up.
         self.pad.menu.armed = None;
         self.pad.menu.trigger = None;
+        self.pad.menu.next_category = false;
         self.pad.radial.cancel();
         self.direct_craft_stop();
-        let held_sticks = [
-            self.pad_stick_held(
-                0,
-                self.pad.state.left,
-                self.settings.controller.move_deadzone,
-            ),
-            self.pad_stick_held(
-                1,
-                self.pad.state.right,
-                self.settings.controller.look_deadzone,
-            ),
-        ];
-        for (blocked, held) in self.pad.blocked_sticks.iter_mut().zip(held_sticks) {
-            if held || matches!(blocked, StickBlock::Screen(_)) {
-                *blocked = StickBlock::UntilNeutral;
-            }
-        }
-        self.pad.state.left = [0.0; 2];
-        self.pad.state.right = [0.0; 2];
-        self.pad.stick_sample.set(None);
         self.pad.late_releases.clear();
         for (button, down) in self.pad.edges.cancel() {
             self.pad_button_logged(event_loop, button, down);
@@ -779,6 +781,22 @@ impl Game<'_> {
             }
         }
         self.pad_cancel_menu(event_loop);
+    }
+
+    /// Steam Input can send a stick as a pad axis and gyro as mouse motion in the
+    /// same frame. Only share controls in play. Menus still have one pointer.
+    pub(super) fn pad_yield_to_desktop(&mut self, event_loop: &dyn EventLoopCtl) {
+        if !self.settings.controller.mixed_input {
+            self.pad_yield_input(event_loop);
+        } else if self.pad_in_menu() {
+            if self.pad_capture().is_some() || !self.pad_focused() {
+                self.pad_yield_input(event_loop);
+            } else if std::mem::take(&mut self.pad.in_use) {
+                // Yield the pointer and its actions, not the physical direction
+                // remembered at the inventory boundary.
+                self.pad_cancel_actions(event_loop);
+            }
+        }
     }
 
     pub(super) fn pad_yield_input(&mut self, event_loop: &dyn EventLoopCtl) {
@@ -1257,7 +1275,9 @@ impl Game<'_> {
             return;
         };
         self.pad.last_rumble = Some((rumble.name(), pulse));
-        self.pad_vibrate(rumble, pulse);
+        if self.options.agent_session.is_none() {
+            self.pad_vibrate(rumble, pulse);
+        }
     }
 
     /// The pad this player played with is gone (disconnected): nothing drives until another is

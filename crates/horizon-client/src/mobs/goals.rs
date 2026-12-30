@@ -80,6 +80,17 @@ pub trait Goal: std::fmt::Debug + Send + Sync {
             .next()
             .unwrap_or("Goal")
     }
+    /// `MeleeAttackGoal.attackInterval` of a `ZombieAttackGoal`, which
+    /// `tools/test_entity_type_facts_parity.py` compares with vanilla's; `None`
+    /// for any other goal.
+    fn zombie_attack_interval(&self) -> Option<i32> {
+        None
+    }
+    /// `RangedAttackGoal.stopWhenInRange()` of a ranged goal, which the same
+    /// comparison reads; `None` for any other goal.
+    fn stops_when_in_range(&self) -> Option<bool> {
+        None
+    }
 }
 impl Clone for Box<dyn Goal> {
     fn clone(&self) -> Self {
@@ -160,6 +171,22 @@ impl GoalSelector {
         self.goals
             .iter()
             .any(|g| g.running && g.goal.name() == name)
+    }
+    /// The attack intervals of its zombie attack goals, in registration order (each
+    /// goal's `zombie_attack_interval`).
+    pub fn zombie_attack_intervals(&self) -> Vec<i32> {
+        self.goals
+            .iter()
+            .filter_map(|g| g.goal.zombie_attack_interval())
+            .collect()
+    }
+    /// Whether its ranged goals stop once in range, in registration order (each
+    /// goal's `stops_when_in_range`).
+    pub fn ranged_stops_when_in_range(&self) -> Vec<bool> {
+        self.goals
+            .iter()
+            .filter_map(|g| g.goal.stops_when_in_range())
+            .collect()
     }
     fn stop(&mut self, i: usize, m: &mut Mob, cx: &mut Cx) {
         if self.goals[i].running {
@@ -1582,6 +1609,9 @@ impl Goal for MeleeAttack {
     fn flags(&self) -> u8 {
         MOVE | LOOK
     }
+    fn zombie_attack_interval(&self) -> Option<i32> {
+        self.zombie.then_some(self.interval)
+    }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         if cx.w.game_time - self.last_check < 20 {
             return false;
@@ -1706,7 +1736,14 @@ impl Goal for MeleeAttack {
         }
         if self.zombie {
             self.raise_arm += 1;
-            m.ai.aggressive = self.raise_arm >= 5 && self.until_attack < adjusted(true, 20) / 2;
+            // `ZombieAttackGoal.tick`: half of the goal's own attack interval,
+            // 15 for a frostbite (`RangedZombieMeleeAttackGoal(..., 30, ...)`).
+            let interval = self
+                .baby_interval
+                .filter(|_| m.is_baby())
+                .unwrap_or(self.interval);
+            m.ai.aggressive =
+                self.raise_arm >= 5 && self.until_attack < adjusted(true, interval) / 2;
         }
     }
 }
@@ -3112,7 +3149,7 @@ impl Goal for EatBlock {
             let here = cx.w.block_name(x, y, z);
             // EatBlockGoal.tick: both halves of the world change sit behind
             // MOB_GRIEFING (`ifeq 89`, `ifeq 182` in the bytecode); `Mob.ate`
-            // runs either way, so a sheep still sheds its wool and ages up.
+            // runs either way, so wool still regrows and lambs still age up.
             if cx.w.has_tag("minecraft:edible_for_sheep", here) {
                 if cx.w.can_grief(m.id) {
                     cx.events.push(MobEvent::BreakBlock {
@@ -3122,7 +3159,6 @@ impl Goal for EatBlock {
                         breaker: None,
                     });
                 }
-                super::ai::ate(m, cx.events);
             } else if cx.w.block_name(x, y - 1, z) == "minecraft:grass_block" {
                 // The particles and the dirt `setBlock` are the same gate.
                 if cx.w.can_grief(m.id) {
@@ -3134,8 +3170,14 @@ impl Goal for EatBlock {
                         flags: horizon_world::level::flags::UPDATE_CLIENTS,
                     });
                 }
-                super::ai::ate(m, cx.events);
+            } else {
+                return;
             }
+            // Sheep.ate can age a lamb into an adult before its normal age tick.
+            // AgeableMob.setAge refreshes the box at that boundary, moving it clear of blocks.
+            let (old_w, old_h, _) = m.dims();
+            super::ai::ate(m, cx.events);
+            m.refresh_dimensions_after(cx.w, old_w, old_h);
         }
     }
 }
@@ -3607,6 +3649,53 @@ mod breeding_variant_tests {
 mod eat_block_tests {
     use super::*;
     use crate::mobs::world::with_built_test_world_rules;
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_lamb_that_grows_up_grazing_moves_clear_of_the_fence() {
+        let build = |world: &mut crate::world::World,
+                     registry: &horizon_world::registry::BlockRegistry| {
+            world
+                .chunks
+                .insert((0, 0), Arc::new(crate::chunk::Chunk::empty(0, 0)));
+            let grass = registry.default_state("minecraft:grass_block").unwrap();
+            let fence = registry.default_state("minecraft:oak_fence").unwrap();
+            let tuft = registry.default_state("minecraft:short_grass").unwrap();
+            world.set(8, 63, 8, grass).unwrap();
+            world.set(9, 63, 8, grass).unwrap();
+            world.set(8, 64, 8, fence).unwrap();
+            world.set(9, 64, 8, tuft).unwrap();
+        };
+        let ran = with_built_test_world_rules(&[], false, true, build, |w, types| {
+            let kind = Arc::new(types.types["minecraft:sheep"].clone());
+            let mut level = crate::health::TestLevel::new(0);
+            // Inside the fence block the lamb grazes the block below. In the
+            // adjacent block it eats short grass. Both fit until it grows.
+            for x in [8.85, 9.0] {
+                let mut m = Mob::new(1, kind.clone(), Vec3::new(x, 64.0, 8.5), 0.0);
+                m.age = 20;
+                m.extra.age = -600;
+                let mut cx = Cx {
+                    w,
+                    level: &mut level.level(),
+                    events: &mut Vec::new(),
+                };
+                let mut goal = EatBlock::default();
+                goal.start(&mut m, &mut cx);
+                while goal.can_continue(&mut m, &mut cx) {
+                    goal.tick(&mut m, &mut cx);
+                }
+                assert_eq!(m.extra.age, 0);
+                // East face at 8.625 plus the adult's half width of 0.45.
+                assert!(
+                    (m.position.x - 9.075).abs() < 1.0e-6,
+                    "{x} -> {:?}",
+                    m.position
+                );
+            }
+        });
+        assert!(ran, "vanilla data is missing");
+    }
 
     /// A sheep on a wide grass shelf, ticked long enough for its `EatBlockGoal`
     /// (1 in 1000 a tick) to fire several times: every event it pushed, with

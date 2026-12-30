@@ -26,6 +26,7 @@ use horizon_core::{
     geometry::Vec3,
     random::{LegacyRandom, LevelRandom, RandomSource},
 };
+use horizon_items::saved_items::drop_undecodable;
 use horizon_world::registry::BlockStateId;
 use std::collections::{HashMap, HashSet};
 
@@ -266,7 +267,8 @@ impl Game<'_> {
             self.mobs.push(mob);
             self.native_mobs_joined(i, false);
         }
-        for (tag, equipment, key) in loads {
+        for (mut tag, equipment, key) in loads {
+            drop_undecodable(&mut tag, &self.items().component_registry);
             if let Some(id) = self.load_mob(tag, None) {
                 // `nextSpawnData.getEquipment().ifPresent(mob::equip)`.
                 if let Some(table) = equipment {
@@ -419,7 +421,7 @@ impl Game<'_> {
                 &tag,
                 self.res.mob_types(),
                 0,
-                Some(self.pack.assets.registry),
+                Some(&self.pack.assets.registry),
             )?;
             let bounds = mob.bounds();
             let key = l.provisional_id();
@@ -685,7 +687,7 @@ impl Game<'_> {
             horizon_client::mobs::spawner::display_mob(
                 data,
                 self.res.mob_types(),
-                Some(self.pack.assets.registry),
+                Some(&self.pack.assets.registry),
             )
             .map(|mob| (data.entity.clone(), mob))
         } else {
@@ -883,39 +885,43 @@ impl Game<'_> {
                 ),
                 _ => continue,
             };
-            let origin = glam::Mat4::from_translation(
-                (at - camera).as_vec3() + glam::Vec3::new(0.5, 0.4, 0.5),
-            ) * glam::Mat4::from_rotation_y(spin.to_radians())
-                * glam::Mat4::from_translation(glam::Vec3::new(0.0, -0.2, 0.0))
-                * glam::Mat4::from_rotation_x((-30.0_f32).to_radians())
-                * glam::Mat4::from_scale(glam::Vec3::splat(scale));
-            let light = self.world.light(key.0, key.1, key.2);
-            let packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
-            let start = out.len();
-            let layer_plan = self.entity_layer_plan(mob);
-            let _stock_layers = (!layer_plan.hidden.is_empty()).then(|| {
-                horizon_client::mobs::stock_layer_mask::StockLayerScope::enter(layer_plan.hidden)
-            });
-            if mob.species() == horizon_client::mobs::Species::SulfurCube {
-                self.sulfur_cube_body_geometry(
+            self.draw_block_entity_at([key.0, key.1, key.2], camera, alpha as f32, out, |out| {
+                let origin = glam::Mat4::from_translation(
+                    (at - camera).as_vec3() + glam::Vec3::new(0.5, 0.4, 0.5),
+                ) * glam::Mat4::from_rotation_y(spin.to_radians())
+                    * glam::Mat4::from_translation(glam::Vec3::new(0.0, -0.2, 0.0))
+                    * glam::Mat4::from_rotation_x((-30.0_f32).to_radians())
+                    * glam::Mat4::from_scale(glam::Vec3::splat(scale));
+                let light = self.world.light(key.0, key.1, key.2);
+                let packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
+                let start = out.len();
+                let layer_plan = self.entity_layer_plan(mob);
+                let _stock_layers = (!layer_plan.hidden.is_empty()).then(|| {
+                    horizon_client::mobs::stock_layer_mask::StockLayerScope::enter(
+                        layer_plan.hidden,
+                    )
+                });
+                if mob.species() == horizon_client::mobs::Species::SulfurCube {
+                    self.sulfur_cube_body_geometry(
+                        mob,
+                        alpha as f32,
+                        horizon_client::mobs::render::base_transform_at(mob, alpha as f32, origin),
+                        packed,
+                        out,
+                    );
+                }
+                horizon_client::mobs::render::render_posed(
                     mob,
                     alpha as f32,
-                    horizon_client::mobs::render::base_transform_at(mob, alpha as f32, origin),
+                    origin,
+                    &lookup,
                     packed,
+                    self.res.mob_data(),
+                    &self.mob_armor_layers(mob),
                     out,
                 );
-            }
-            horizon_client::mobs::render::render_posed(
-                mob,
-                alpha as f32,
-                origin,
-                &lookup,
-                packed,
-                self.res.mob_data(),
-                &self.mob_armor_layers(mob),
-                out,
-            );
-            self.lit_entity(start..out.len());
+                self.lit_entity(start..out.len());
+            });
         }
     }
 }

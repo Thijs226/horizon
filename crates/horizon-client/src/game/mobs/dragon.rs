@@ -342,9 +342,8 @@ pub(super) struct Crystal {
     pub invulnerable: bool,
     /// `Entity.remainingFireTicks`, saved as `Fire` (`Tag::Short`).
     pub fire_ticks: i32,
-    /// `onGround` and `fallDistance`: a crystal never moves itself, so they stay
-    /// as loaded until `/tp` grounds it or a cobweb or powder snow resets the
-    /// fall (`crystal.rs`).
+    /// `onGround` and `fallDistance`: a crystal never moves itself. Its block
+    /// effects can still reset its fall on landing or inside a block.
     pub fall: (bool, f64),
     /// `Motion` and `Rotation`, as loaded: `EndCrystal.tick` never moves or turns it.
     pub motion: Vec3,
@@ -1521,7 +1520,7 @@ fn wrap(d: f32) -> f32 {
     r
 }
 /// `Mth.wrapDegrees(double)`.
-fn wrap64(d: f64) -> f64 {
+pub(super) fn wrap64(d: f64) -> f64 {
     let mut r = d % 360.0;
     if r >= 180.0 {
         r -= 360.0;
@@ -2665,6 +2664,10 @@ impl Game<'_> {
             self.settle_dragon_phases();
         }
         let silent = self.dragon_silent();
+        let play_hurt = self
+            .combat
+            .attack()
+            .plays_hurt_sound(Some(self.items()), hit_source.damage_type);
         let Some(d) = self.dragon.as_mut() else {
             return hurt;
         };
@@ -2672,11 +2675,14 @@ impl Game<'_> {
             // Mob.playHurtSound: the ambient sound clock starts again.
             d.ambient_time = -AMBIENT_INTERVAL;
             let at = [d.position.x, d.position.y, d.position.z];
-            let pitch = 0.8 + self.world.random.next_float() * 0.3;
-            // Entity.playSound: a silent dragon's hurt sound is never heard.
-            if !silent {
-                self.audio
-                    .play("minecraft:entity.ender_dragon.hurt", Some(at), 5.0, pitch);
+            // LivingEntity.getHurtSoundForDamage precedes makeSound's pitch
+            // draw. A silent entity still draws it for an untagged hit.
+            if play_hurt {
+                let pitch = 0.8 + self.world.random.next_float() * 0.3;
+                if !silent {
+                    self.audio
+                        .play("minecraft:entity.ender_dragon.hurt", Some(at), 5.0, pitch);
+                }
             }
             if kind == DamageKind::Thorns {
                 self.audio
@@ -2847,6 +2853,14 @@ impl Game<'_> {
         let reach: f64 = self.entity_interaction_range();
         let mut best: Option<(u32, f64)> = None;
         for (id, b) in self.special_targets() {
+            // A mod's answer names the entity itself, not its reserved id here.
+            let entity = match id.checked_sub(CRYSTAL_IDS) {
+                Some(i) => self.crystals.get(i as usize).map(|c| c.id),
+                None => (self.hit_dragon_part(id)).map(|(d, part)| d.id + 1 + part as u32),
+            };
+            if self.crosshair_skips(entity.unwrap_or(id)) {
+                continue;
+            }
             let (lo, hi) = (b.min_position(), b.max_position());
             let (lo, hi) = ([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z]);
             let (mut t0, mut t1) = (0.0f64, reach);
@@ -3560,7 +3574,7 @@ impl Game<'_> {
             if horizontal > 0.0 {
                 yd = (yd / horizontal).clamp(-max, max);
             }
-            d.velocity.y += yd * 0.01;
+            d.velocity.y += yd * 0.1;
             d.yaw = wrap(d.yaw);
             // Mth.sin / Mth.cos (the table) and Mth.atan2, as vanilla computes them: a hovering
             // dragon's target is a hair away, where the exact functions turn it another way.
@@ -5598,7 +5612,7 @@ impl Game<'_> {
     }
     /// Iron bars connected north, south, west and east.
     fn set_bars(&mut self, pos: [i32; 3], sides: [bool; 4]) {
-        let registry = self.pack.assets.registry;
+        let registry = &self.pack.assets.registry;
         let Some(mut state) = registry
             .default_state("minecraft:iron_bars")
             .and_then(|d| registry.state(d).cloned())
@@ -5768,6 +5782,13 @@ impl Game<'_> {
         let _ = self.activate_exit_portal();
         self.fight.dirty = true;
     }
+    /// Run the healing-beam search without waiting for a random tick.
+    #[cfg(test)]
+    pub(super) fn choose_test_healing_crystal(&mut self) {
+        let at = self.dragon.as_ref().unwrap().position;
+        self.dragon.as_mut().unwrap().nearest_crystal = self.nearest_crystal_to(at);
+    }
+
     /// `EnderDragon.checkCrystals`' search: the nearest crystal whose box
     /// meets the dragon's box grown by 32.
     fn nearest_crystal_to(&self, p: Vec3) -> Option<horizon_client::join_seq::JoinSeq> {
@@ -6130,6 +6151,7 @@ impl Game<'_> {
                 d.parts
                     .iter()
                     .enumerate()
+                    .filter(|(i, _)| !self.crosshair_skips(d.id + 1 + *i as u32))
                     .filter_map(|(i, part)| {
                         let b = d.part_box(i);
                         super::ray_box(eye, dir, reach, b).map(|t| {

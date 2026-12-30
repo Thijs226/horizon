@@ -88,6 +88,20 @@ impl Default for RuntimeTable {
 }
 
 impl RuntimeTable {
+    /// A queued close, delete or rebuild must not inherit one side of an exchange.
+    pub(in crate::game) fn changing(&self, id: &str) -> bool {
+        self.entries
+            .get(id)
+            .is_some_and(|entry| entry.state != State::Open)
+            || self.queue.iter().any(|request| match request {
+                Request::Open(level)
+                | Request::Unload(level)
+                | Request::Delete(_, level)
+                | Request::UnloadWorld(_, level) => level == id,
+                Request::Reset(..) => Dim::is_vanilla(id),
+            })
+    }
+
     /// Forget every level, at the end of a world open. The cap and the generations stay.
     pub(in crate::game) fn clear(&mut self) {
         self.entries.clear();
@@ -777,11 +791,21 @@ impl Game<'_> {
 
     /// Whether a player, or an arrival on its way, is in the level `dim`.
     pub(super) fn level_has_players(&self, dim: Dim) -> bool {
+        self.level_has_players_where(dim, |_| true)
+    }
+
+    pub(super) fn level_has_players_where(
+        &self,
+        dim: Dim,
+        include: impl Fn(&horizon_client::lan::guest::Guest) -> bool,
+    ) -> bool {
         let id = dim.id();
-        self.lan
-            .as_ref()
-            .is_some_and(|host| host.hub.guests.as_slice().iter().any(|g| g.dimension == id))
-            || !self.arrival_chunks(dim).is_empty()
+        self.lan.as_ref().is_some_and(|host| {
+            host.hub
+                .guests
+                .iter()
+                .any(|g| g.dimension == id && include(g))
+        }) || !self.arrival_chunks(dim).is_empty()
             || (self.options.dedicated.is_none() && self.player.is_some() && self.dim == dim)
     }
 

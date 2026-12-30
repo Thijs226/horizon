@@ -265,6 +265,7 @@ pub fn spawn(
         transfers,
     )
     .map_err(|e| format!("{}: {e}", program.display()))?;
+    command.envs(config.launch.variables()?);
     let claims = lease(release, &command, dir)?;
     if let Some(reader) = &reader {
         reader.confirm().map_err(|e| e.to_string())?;
@@ -275,9 +276,10 @@ pub fn spawn(
     if let Some(reader) = &reader {
         reader.confirm().map_err(|e| e.to_string())?;
     }
+    let mut command = config.launch.wrap(command);
     let child = command
         .spawn()
-        .map_err(|e| format!("{}: {e}", program.display()))?;
+        .map_err(|e| format!("{}: {e}", command.get_program().display()))?;
     Ok((child, claims))
 }
 
@@ -434,7 +436,8 @@ impl Control {
 
     /// How long [`Self::ask`] waits for a reply; [`REPLY_TIMEOUT`] unless changed.
     pub fn set_reply_timeout(&self, wait: Duration) -> std::io::Result<()> {
-        self.writer.set_read_timeout(Some(wait))
+        // On the socket that reads: on Windows a clone keeps its own timeout.
+        self.reader.get_ref().set_read_timeout(Some(wait))
     }
 
     pub fn ask(&mut self, line: &str) -> std::io::Result<serde_json::Value> {

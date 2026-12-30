@@ -16,10 +16,10 @@ Enchantment.applyEffects	inline	crates/horizon-items/src/enchant.rs::Enchantment
 Enchantment.stopLocationBasedEffects	inline	crates/horizon-client/src/game/items/enchant_effects.rs::Game::tick_soul_speed	gap: minor: only Soul Speed; the boots-changed branch removes its modifiers
 Enchantment.FloatAction.asGeneric	skip:java		lambda adapter for float effects
 Enchantment.Builder	skip:data		datagen builder; Horizon reads enchantment JSON
-LevelBasedValue.Exponent.calculate	port	crates/horizon-world/src/loot.rs::level_value	minecraft:exponent: base to the power
-LevelBasedValue.Fraction.calculate	port	crates/horizon-world/src/loot.rs::level_value	minecraft:fraction; zero denominator gives 0
-LevelBasedValue.Linear.calculate	port	crates/horizon-world/src/loot.rs::level_value	minecraft:linear
-LevelBasedValue.Lookup.calculate	port	crates/horizon-world/src/loot.rs::level_value	minecraft:lookup with fallback
+LevelBasedValue.Exponent.calculate	port	crates/horizon-world/src/loot/item_helpers.rs::level_value	minecraft:exponent: base to the power
+LevelBasedValue.Fraction.calculate	port	crates/horizon-world/src/loot/item_helpers.rs::level_value	minecraft:fraction; zero denominator gives 0
+LevelBasedValue.Linear.calculate	port	crates/horizon-world/src/loot/item_helpers.rs::level_value	minecraft:linear
+LevelBasedValue.Lookup.calculate	port	crates/horizon-world/src/loot/item_helpers.rs::level_value	minecraft:lookup with fallback
 ChangeItemDamage.apply	inline	crates/horizon-client/src/game/items/enchant_effects.rs::Game::thorns_effect	level_value amount hurtAndBreaks the worn piece via wear_player_piece; the held-item path is apply_piercing_effect (damage_held), a mob's piece victim_effect (wear_mob_piece), Soul Speed boots wear_boots
 EnchantmentAttributeEffect.getModifier	port	crates/horizon-items/src/enchant.rs::Enchantments::attributes	slot suffix on the id is added in apply_enchantment_attributes
 EnchantmentAttributeEffect.onChangedBlock	inline	crates/horizon-client/src/game/items/enchant_effects.rs::Game::tick_soul_speed	modifiers switch on there (Soul Speed only)
@@ -94,8 +94,8 @@ Level.getWorldBorderAdjustedRespawnData	missing		unsure: respawn clamp to the wo
 Level.hasEntities	missing		unsure: no entity-in-box test found for this use
 Level.getClockTimeTicks	port	crates/horizon-client/src/game/blocks/level_access.rs::GameLevel::day_time	day time; no separate clock time
 Level.getThunderLevel	port	crates/horizon-client-render/src/world.rs::Weather::levels	thunder scaled by rain
-Level.setThunderLevel	port	crates/horizon-client/src/game/network/remote/apply_packet.rs::Game::apply_packet_body	weather game event sets the thunder level
-Level.setRainLevel	port	crates/horizon-client/src/game/network/remote/apply_packet.rs::Game::apply_packet_body	weather game event sets the rain level
+Level.setThunderLevel	port	crates/horizon-client/src/game/network/remote/apply_packet/world.rs::Game::apply_game_event_packet	weather game event sets the thunder level
+Level.setRainLevel	port	crates/horizon-client/src/game/network/remote/apply_packet/world.rs::Game::apply_game_event_packet	weather game event sets the rain level
 Level.fillReportDetails	skip:debug		crash-report details
 BlockGetter.getBlockEntity	skip:other		bare block_entities map lookup at each caller
 BlockGetter.isBlockInLine	skip:other		no caller in 26.3 code
@@ -119,7 +119,7 @@ CollisionGetter.getPreMoveCollisions	inline	crates/horizon-client-render/src/col
 CollisionGetter.getBlockAndLiquidCollisions	port	crates/horizon-client-render/src/collisions.rs::no_collision_or_liquid	gap: minor: a yes or no test, not the shape list
 CollisionGetter.getBlockCollisionsFromContext	port	crates/horizon-client-render/src/collisions.rs::SceneCollisions::collision_block	gap: minor: per-block shape; the box walk is not here
 CollisionGetter.clipIncludingBorder	port	crates/horizon-client/src/projectiles.rs::clip_including_border	a ray that starts inside the world border and ends outside it stops on the border at WorldBorder.clampVec3ToBound of that point, facing the nearest direction of travel (border_stop); the thrown-projectile clip (projectile_world.rs), the arrow clip (ArrowScene::clip_including_border), the thrown trident's and the fishing hook's clips use it
-CollisionGetter.collidesWithSuffocatingBlock	port	crates/horizon-client-render/src/collisions.rs::SceneCollisions::is_suffocating
+CollisionGetter.collidesWithSuffocatingBlock	inline	crates/horizon-client/src/motion/closest_space.rs::closest_space_nudge	the player's column query skips excluded cells and tests suffocating shapes for overlap; unlike the general block iterator it only visits cells in that column
 EntityGetter.getEntitiesOfClass	skip:other		class filter repeated at each caller over the entity lists; no shared lookup
 EntityGetter.getPlayerByUUID	skip:other		uuid find repeated at each caller (e.g. allays.rs)
 Explosion.getIndirectSourceEntity	inline	crates/horizon-client/src/game/entities/explosion.rs::Game::explosion_hurt_entities	the projectile owner rule is folded into the hurt loop

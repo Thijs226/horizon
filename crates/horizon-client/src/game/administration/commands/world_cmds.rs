@@ -356,10 +356,19 @@ impl Game<'_> {
     ) -> bool {
         // Check the world's damage registry before a target-specific path can
         // mutate state or map the source to a DamageKind.
-        if self.health_resources.damage.id(ty).is_none() {
+        let Some(id) = self.health_resources.damage.id(ty) else {
             return false;
-        }
+        };
         let mut attack = self.entity_attack(cause.or(by), by);
+        // A mob or dragon can receive `mob_projectile` or `thrown` through the
+        // same combat kind, but a pack may mute just one of the two.
+        if matches!(target, Target::Mob(_) | Target::Dragon(_)) {
+            attack.explicit_no_hurt_sound = Some(
+                self.health_resources
+                    .damage
+                    .in_tag(id, "minecraft:no_hurt_sound"),
+            );
+        }
         // A guest acting as @s occupies the local player slot. `attack_of`
         // only supplies the world's owner UUID for that slot.
         if attack.living_cause == Some(Who::Player) && attack.player_uuid.is_none() {
@@ -1867,34 +1876,42 @@ impl Game<'_> {
         }
     }
 
-    /// The attribute map of a living entity whose attributes Horizon does
-    /// not model, created from its type's defaults on first use.
+    /// The map for commands and mod writes on attributes outside `finalize`.
     pub(in crate::game) fn generic_attributes(
         &mut self,
         t: Target,
         attribute: &str,
     ) -> Option<&mut horizon_world::attributes::entity::EntityAttributes> {
         if let Target::Mob(id) = t
-            && (matches!(
-                attribute,
-                "minecraft:armor"
-                    | "minecraft:armor_toughness"
-                    | "minecraft:max_absorption"
-                    // `LivingEntity.travelInAir` reads it every tick.
-                    | "minecraft:friction_modifier"
-            ) || self.sulfur_archetype_attribute(t, attribute))
+            && (horizon_client::mobs::armor::ATTRIBUTES.contains(&attribute)
+                || self.sulfur_archetype_attribute(t, attribute))
         {
             let mob = self.mobs.iter_mut().find(|m| m.id == id)?;
-            if mob.extra.armor_attributes.is_none() {
-                mob.extra.armor_attributes =
-                    self.motion.attributes.create(&mob.kind.id).map(Box::new);
-            }
-            return mob.extra.armor_attributes.as_deref_mut();
+            return horizon_client::mobs::armor::ensure_map(mob, &self.motion.attributes);
         }
         if !self.cmds.attributes.contains_key(&t) {
             let ty = self.target_type(t);
             let map = self.motion.attributes.create(&ty)?;
             self.cmds.attributes.insert(t, map);
+        }
+        // A summon, a save or /data can supply an instance without passing
+        // through the command map. Take just this attribute from the mob on
+        // each access, including before admitting a modifier add or remove.
+        if let Target::Mob(id) = t {
+            let mob = self.mobs.iter().find(|m| m.id == id && !m.removed)?;
+            let live = &mob.extra.live;
+            if live.built().is_none() && live.unbuilt_names(attribute) {
+                self.live_attribute_base(t, attribute)?;
+            }
+            let source = live.built().and_then(|map| {
+                let handle = map.lookup(Some(&map.key(attribute)?))?;
+                map.instance(&handle).ok()
+            });
+            let key = self.motion.attributes.id(attribute)?;
+            self.cmds
+                .attributes
+                .get_mut(&t)?
+                .cache_instance(key, source);
         }
         self.cmds.attributes.get_mut(&t)
     }
@@ -1968,15 +1985,6 @@ impl Game<'_> {
         };
         let catalog = self.motion.attributes.clone();
         let key = catalog.id(attribute).ok_or_else(no_attribute)?;
-        // A mob's max_absorption counts its Absorption effect's modifier.
-        let absorption_bonus = match target {
-            Target::Mob(mob) if attribute == "minecraft:max_absorption" => self
-                .mobs
-                .iter()
-                .find(|m| m.id == mob)
-                .map(|m| horizon_client::mobs::armor::absorption_bonus(&m.extra.effects)),
-            _ => None,
-        };
         let gear = match target {
             Target::Mob(mob) => self.mobs.iter().find(|m| m.id == mob).map(|m| {
                 let enchantments = &self.stations().enchantments;
@@ -2039,12 +2047,7 @@ impl Game<'_> {
         let (message, args, result) = match id {
             "attribute.get" | "attribute.base.get" => {
                 let seen = worn.as_mut().unwrap_or(map);
-                let v = if id == "attribute.get"
-                    && let Some(bonus) = absorption_bonus
-                {
-                    horizon_client::mobs::armor::max_absorption_of(&*seen, 0.0, bonus)
-                        .ok_or_else(no_attribute)?
-                } else if let Some(v) = if id == "attribute.get" {
+                let v = if let Some(v) = if id == "attribute.get" {
                     live_value
                 } else {
                     live_base
@@ -2364,15 +2367,18 @@ impl Game<'_> {
         }
     }
 
-    /// Entity.getVehicle: the player's mount, or a mob's.
+    /// Entity.getVehicle for a command rider.
     pub(super) fn ride_vehicle(&self, t: Target) -> Option<Target> {
         let id = match t {
             Target::Player => self.riding?,
             Target::Guest(conn) => self.command_guest(conn)?.vehicle?,
             Target::Mob(id) => self.mobs.iter().find(|m| m.id == id)?.extra.mount?,
+            Target::General(id) => self.general_row(id)?.mount?,
             _ => return None,
         };
-        Some(if self.boat_object(id).is_some() {
+        Some(if self.general_row(id).is_some() {
+            Target::General(id)
+        } else if self.boat_object(id).is_some() {
             Target::Boat(id)
         } else if self.cart_object(id).is_some() {
             Target::Cart(id)
@@ -3515,6 +3521,10 @@ impl Game<'_> {
         table.pois.name(table.pois.classify(state)?)
     }
 }
+
+#[cfg(test)]
+#[path = "quiet_damage_tests.rs"]
+mod quiet_damage_tests;
 
 #[cfg(test)]
 #[path = "particle_command_tests.rs"]

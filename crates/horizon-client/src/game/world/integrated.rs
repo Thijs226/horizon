@@ -174,7 +174,11 @@ impl Flags {
             .lock()
             .ok()
             .and_then(|want| want.map(|(dim, feet, _)| (dim, feet)));
-        let lines = self.debug.lock().map(|debug| debug.clone()).unwrap_or_default();
+        let lines = self
+            .debug
+            .lock()
+            .map(|debug| debug.clone())
+            .unwrap_or_default();
         if lines.at == wanted {
             lines
         } else {
@@ -1035,6 +1039,7 @@ impl Game<'_> {
             last_attempt: None,
         });
         self.integrated = Some(handle);
+        self.release_after_join = Some(Instant::now());
         Ok(())
     }
 
@@ -1260,7 +1265,7 @@ impl Game<'_> {
                     // everything (saveEverything, without flushing), as an
                     // autosave does.
                     log::info!("Saving and pausing game...");
-                    self.save_game_if_storage_healthy(false)?;
+                    self.save_on_pause();
                 }
                 was_paused = paused;
                 if paused {
@@ -1774,7 +1779,7 @@ impl Game<'_> {
     /// one) and announce the world. The socket is bound at once so a busy
     /// port fails here; the hub starts listening once it is at hand.
     pub(super) fn publish(&mut self, settings: LanSettings) -> std::result::Result<u16, String> {
-        if self.options.developer_single_player {
+        if self.options.developer_single_player || self.options.agent_session.is_some() {
             return Err(horizon_client::lang::get(
                 "horizon.developer_offline.single_player",
             ));
@@ -1826,9 +1831,11 @@ impl Game<'_> {
             // The server's own view shrank: once it settles, give the peak's
             // memory back as the window does (`update_world`, #19332).
             if view < old {
-                self.release_when_settled = true;
-                // Armed afresh: only the unloads this shrink causes count (`update_world`).
-                self.release_last_unload = None;
+                crate::game::world_update::set_release_pending(
+                    &mut self.release_when_settled,
+                    &mut self.release_last_unload,
+                    true,
+                );
             }
         }
         let simulation = flags.simulation_distance.load(Ordering::Relaxed).max(2);
@@ -2165,7 +2172,6 @@ impl Game<'_> {
             .as_ref()
             .is_some_and(|flags| flags.debug.lock().is_ok_and(|d| d.heights.is_some()))
     }
-
 }
 
 #[cfg(test)]

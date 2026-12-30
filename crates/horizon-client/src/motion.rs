@@ -77,6 +77,30 @@ pub(crate) fn fire_living_jump(context: &LoopContext, entity: u32, kind: &str, v
     native_living_jump_velocity(context, entity, kind, [velocity.x, velocity.y, velocity.z]);
 }
 
+/// A ridden mount is about to travel (beyond NeoForge: there is no counterpart). Mods may change
+/// its input and rotation. Fires on the rider's own client too, so a listener must be a pure
+/// function of its inputs.
+#[inline(never)]
+pub fn native_ridden_travel(
+    context: &LoopContext,
+    mount: u32,
+    kind: &str,
+    rider: u32,
+    previous_rotation: [f32; 2],
+    input: &mut [f32; 3],
+    rotation: &mut [f32; 2],
+) {
+    crate::native_client_hooks::ridden_travel(
+        context,
+        mount,
+        kind,
+        rider,
+        previous_rotation,
+        input,
+        rotation,
+    );
+}
+
 /// A living entity's jump power is about to be used (beyond NeoForge: there is no counterpart).
 /// Mods may change it. Fires on replayed ticks too, so a listener must be a pure function of its inputs.
 #[inline(never)]
@@ -244,7 +268,7 @@ pub struct MotionResources {
     /// `BlockTags.SOUL_SPEED_BLOCKS`: what Soul Speed's effects look for.
     pub soul_speed_blocks: BTreeSet<String>,
     /// `LivingEntity.onClimbable` tags plus open trapdoors above a ladder.
-    pub climbing: ClimbingRegistry<'static>,
+    pub climbing: ClimbingRegistry,
     pub fall_reset: BTreeSet<String>,
     /// `BlockTags.INSIDE_STEP_SOUND_BLOCKS`.
     pub inside_step_sound: BTreeSet<String>,
@@ -262,7 +286,7 @@ impl MotionResources {
         Self::load_with_facts(
             root,
             assets,
-            &crate::blocks::BlockFacts::load(root, assets.registry)?,
+            &crate::blocks::BlockFacts::load(root, &assets.registry)?,
         )
     }
     /// The motion tables, with the block facts the game already decoded
@@ -290,7 +314,7 @@ impl MotionResources {
         let attributes = Arc::new(Catalog::from_json(&horizon_world::json_file::read(
             &root.join("attributes.json"),
         )?)?);
-        let file = BlockTableFile::open(&root.join("movement-properties.nbt"), assets.registry)?;
+        let file = BlockTableFile::open(&root.join("movement-properties.nbt"), &assets.registry)?;
         let properties = MovementProperties::from_table(file.table("movement")?)?;
         let bundle: BTreeMap<String, String> =
             horizon_world::json_file::read(&root.join("block-tags.json"))?;
@@ -313,7 +337,7 @@ impl MotionResources {
                 .collect())
         };
         let climbing = ClimbingRegistry::new(
-            assets.registry,
+            &assets.registry,
             &trapdoor_blocks(facts),
             &tag("minecraft:climbable")?,
             &tag("minecraft:can_glide_through")?,
@@ -730,6 +754,18 @@ pub struct PlayerMotion {
     pub inside_quiet: Option<Box<crate::block_contact::QuietBox>>,
 }
 impl PlayerMotion {
+    fn contact_body(&self) -> mod_api::SweptEntity {
+        mod_api::SweptEntity::new(
+            self.position,
+            self.old_position,
+            self.velocity,
+            self.pose == crate::pose::Pose::Crouching,
+            self.shift_key_down,
+            self.fall_distance,
+            true,
+        )
+    }
+
     /// `ServerGamePacketListenerImpl.handleMovePlayer`: the movement the client
     /// sent is the server copy's own delta movement. A glide's wall hit reads it
     /// as the speed the glide had (`LivingEntity.handleFallFlyingCollisions`'s
@@ -1118,12 +1154,17 @@ impl PlayerMotion {
         self.run_sprint_tick(keys, conditions, sprint_window)
     }
     fn sprint_conditions(&self) -> crate::sprint::Conditions {
-        self.sprint_conditions_for_swim(self.fluids.was_touching_water, self.is_under_water())
+        self.sprint_conditions_for_swim(
+            self.fluids.was_touching_water,
+            self.is_under_water(),
+            self.is_eye_in_fluid(WATER),
+        )
     }
     fn sprint_conditions_for_swim(
         &self,
         in_water: bool,
-        under_water: bool,
+        was_under_water: bool,
+        swimmable_eye: bool,
     ) -> crate::sprint::Conditions {
         crate::sprint::Conditions {
             sprinting: self.sprinting,
@@ -1131,8 +1172,8 @@ impl PlayerMotion {
             enough_food: self.health.food.has_enough_food(),
             may_fly: self.may_fly,
             flying: self.flying,
-            // Entity.isInShallowWater.
-            shallow_water: in_water && !under_water,
+            // Entity.isInShallowWater calls LocalPlayer.isUnderWater (previous eyes).
+            shallow_water: in_water && !was_under_water,
             fall_flying: self.fall_flying,
             on_ground: self.ground.on_ground,
             horizontal_collision: self.collision.horizontal,
@@ -1140,7 +1181,8 @@ impl PlayerMotion {
             slow_item: self.item_use_slows_sprint,
             moving_slowly: self.moving_slowly_in(in_water),
             in_water,
-            under_water,
+            // LocalPlayer.canStartSprinting checks isEyeInFluid(SWIMMABLE) now.
+            under_water: swimmable_eye,
             swimming: self.swimming,
             ..Default::default()
         }
@@ -1200,7 +1242,7 @@ pub struct MotionWorld<'p, 'w, 'r> {
     pub player: &'p mut PlayerMotion,
     pub scene: &'w mut World,
     pub assets: &'r Assets,
-    pub collision_binding: &'w BlockCollisionRegistry<'r>,
+    pub collision_binding: &'w BlockCollisionRegistry,
     pub resources: &'w MotionResources,
     /// The owning world's frozen damage registry and reloadable tags.
     pub health: &'w crate::health::HealthResources,
@@ -1465,7 +1507,7 @@ impl MotionWorld<'_, '_, '_> {
             self.loop_context,
             &mut crate::health::DamageLevel::of(
                 self.scene,
-                self.assets.registry,
+                &self.assets.registry,
                 self.tag_items,
                 self.block_registries,
                 self.damage_hooks,
@@ -1485,9 +1527,7 @@ impl MotionWorld<'_, '_, '_> {
         sprint_window: i32,
     ) -> Result<()> {
         self.local_tick(keys, false, |world, keys, in_water| {
-            let conditions = world
-                .player
-                .sprint_conditions_for_swim(in_water, world.eyes_in_swimmable_fluid());
+            let conditions = world.swim_sprint_conditions(in_water);
             world
                 .player
                 .run_sprint_tick(keys, conditions, sprint_window)
@@ -1500,9 +1540,7 @@ impl MotionWorld<'_, '_, '_> {
         sprint_window: i32,
     ) -> Result<()> {
         self.local_tick(keys, true, |world, keys, in_water| {
-            let conditions = world
-                .player
-                .sprint_conditions_for_swim(in_water, world.eyes_in_swimmable_fluid());
+            let conditions = world.swim_sprint_conditions(in_water);
             world
                 .player
                 .run_sprint_tick(keys, conditions, sprint_window)
@@ -1539,10 +1577,7 @@ impl MotionWorld<'_, '_, '_> {
                 // modifier, which the server's attributes may have left it with after its sprint
                 // ended (ClientPacketListener.handleUpdateAttributes takes them as sent).
                 if !sprinting && keys.sprint && world.player.has_sprint_modifier() {
-                    let under_water = world.eyes_in_swimmable_fluid();
-                    let conditions = world
-                        .player
-                        .sprint_conditions_for_swim(in_water, under_water);
+                    let conditions = world.swim_sprint_conditions(in_water);
                     if conditions.can_start(keys.direction()[1] > 1.0e-5) {
                         world.player.set_sprint_modifier(false)?;
                     }
@@ -1564,7 +1599,8 @@ impl MotionWorld<'_, '_, '_> {
             return false;
         }
         if self.loop_context.prediction_epoch.is_some()
-            && mod_api::__private::listened(mod_api::HookId::PowderSnowWalkable)
+            && (mod_api::__private::listened(mod_api::HookId::PowderSnowWalkable)
+                || mod_api::__private::listened(mod_api::HookId::EntityGravity))
         {
             return false;
         }
@@ -1617,6 +1653,7 @@ impl MotionWorld<'_, '_, '_> {
                         return Ok(false);
                     };
                     if !floor_def.name.starts_with("minecraft:")
+                        || crate::block_contact::step_listens(floor_state)
                         || matches!(
                             floor_def.name.as_str(),
                             "minecraft:magma_block"
@@ -2176,7 +2213,7 @@ impl MotionWorld<'_, '_, '_> {
         self.player.hurt(
             &mut crate::health::DamageLevel::of(
                 self.scene,
-                self.assets.registry,
+                &self.assets.registry,
                 self.tag_items,
                 self.block_registries,
                 self.damage_hooks,
@@ -2195,6 +2232,15 @@ impl MotionWorld<'_, '_, '_> {
     /// (`stepOn`). Pressure plates, tripwires and rails are the world tick's
     /// scan.
     pub fn apply_effects_from_blocks(&mut self) -> Result<()> {
+        // A server replay predicts the client's movement. Its step and the
+        // inside walk that follows must never produce a second server contact.
+        if self.player.replaying
+            && let Some(level) = crate::block_contact::current_level()
+        {
+            return crate::block_contact::in_client_level(level, || {
+                self.effects_from_blocks(BlockPass::Client)
+            });
+        }
         self.effects_from_blocks(BlockPass::Client)
     }
     /// The part of `applyEffectsFromBlocks` a server's player must see before
@@ -2237,17 +2283,23 @@ impl MotionWorld<'_, '_, '_> {
     /// snow's FREEZE, then `LivingEntity.aiStep`'s freezing and its damage.
     /// Its client moves it, using the movement speed this server sends.
     pub fn server_block_damage(&mut self, from: Vec3) -> Result<()> {
+        self.server_block_contacts(from)?;
+        self.server_freezing()
+    }
+
+    /// The block pass alone for a server player whose `LivingEntity.tickEffects`
+    /// and travel still have to run before `LivingEntity.aiStep` checks freezing.
+    pub fn server_block_contacts(&mut self, from: Vec3) -> Result<()> {
         self.player.old_position = from;
         // Entity.baseTick
         self.player.was_in_powder_snow = self.player.in_powder_snow;
         self.player.in_powder_snow = false;
-        self.effects_from_blocks(BlockPass::ServerDamage)?;
-        self.server_freezing()
+        self.effects_from_blocks(BlockPass::ServerDamage)
     }
 
     /// `LivingEntity.aiStep`'s ServerLevel-only freezing step, after block
     /// contact. Both the frozen count and the speed modifier are synced.
-    fn server_freezing(&mut self) -> Result<()> {
+    pub fn server_freezing(&mut self) -> Result<()> {
         if !self.player.can_freeze()
             || (!self.player.in_powder_snow && !self.player.status.freezing)
         {
@@ -2273,11 +2325,11 @@ impl MotionWorld<'_, '_, '_> {
         Ok(())
     }
     /// The parts of a standstill's quiet box that do not move with the body: the block
-    /// table's identity (the registry is leaked once per process, so its address names it) and the position's bits.
+    /// table's installation id and the position's bits.
     fn inside_quiet_key(&self, at: Vec3) -> ([u64; 3], (usize, usize)) {
         (
             [at.x, at.y, at.z].map(f64::to_bits),
-            (std::ptr::from_ref(self.assets.registry) as usize, 0),
+            (self.assets.registry.installation_id(), 0),
         )
     }
     /// Whether the quiet box kept for this body holds for a standstill at `at`.
@@ -2376,17 +2428,29 @@ impl MotionWorld<'_, '_, '_> {
         // MagmaBlock's hot floor hurts unless it steps carefully (sneaks).
         if self.player.ground.on_ground && pass != BlockPass::ServerStuck {
             let on = self.legacy_on_position()?;
-            let under = self.assets.registry.state(self.block(on));
+            let state = self.block(on);
+            let under = self.assets.registry.state(state);
             if let Some(block) = under {
-                crate::block_contact::step_on(
-                    &block.name,
-                    crate::block_contact::Contact {
-                        entity: self.player.entity_id,
-                        kind: "minecraft:player",
-                        state: self.block(on),
-                        position: on,
-                    },
-                );
+                let contact = crate::block_contact::Contact {
+                    entity: self.player.entity_id,
+                    kind: "minecraft:player",
+                    state,
+                    position: on,
+                };
+                crate::block_contact::step_on(&block.name, contact);
+                if let Some(step) =
+                    crate::block_contact::step_parts(self.loop_context, contact, || {
+                        (self.player.contact_body(), self.player.stuck_multiplier)
+                    })
+                {
+                    self.player.velocity = step.velocity;
+                    // Unlike makeStuckInBlock this affects only the next move:
+                    // a step cannot change the landing or its impulse context.
+                    self.player.stuck_multiplier = step.stuck;
+                    if step.damage > 0.0 {
+                        self.environment_hurt("minecraft:generic", step.damage)?;
+                    }
+                }
             }
             let magma = under.is_some_and(|s| s.name == "minecraft:magma_block");
             let slime = under.is_some_and(|s| s.name == "minecraft:slime_block");
@@ -2395,7 +2459,6 @@ impl MotionWorld<'_, '_, '_> {
             }
             // TurtleEggBlock.stepOn: a step that is not careful may break an egg.
             if !self.player.shift_key_down {
-                let state = self.block(on);
                 self.resources
                     .landing
                     .step_on(
@@ -2704,7 +2767,7 @@ impl MotionWorld<'_, '_, '_> {
         let mut writes = Vec::new();
         let mut level = crate::health::DamageLevel::of(
             &mut *self.scene,
-            self.assets.registry,
+            &self.assets.registry,
             self.tag_items,
             self.block_registries,
             self.damage_hooks,
@@ -2721,15 +2784,7 @@ impl MotionWorld<'_, '_, '_> {
                 position: p,
             },
             precise,
-            &mod_api::SweptEntity::new(
-                self.player.position,
-                self.player.old_position,
-                self.player.velocity,
-                self.player.pose == crate::pose::Pose::Crouching,
-                self.player.shift_key_down,
-                self.player.fall_distance,
-                true,
-            ),
+            &self.player.contact_body(),
             &mut staged,
             &mut writes,
         );
@@ -2920,7 +2975,7 @@ impl MotionWorld<'_, '_, '_> {
             self.player.hurt(
                 &mut crate::health::DamageLevel::of(
                     self.scene,
-                    self.assets.registry,
+                    &self.assets.registry,
                     self.tag_items,
                     self.block_registries,
                     self.damage_hooks,
@@ -3033,7 +3088,7 @@ impl MotionWorld<'_, '_, '_> {
                 self.player.hurt(
                     &mut crate::health::DamageLevel::of(
                         self.scene,
-                        self.assets.registry,
+                        &self.assets.registry,
                         self.tag_items,
                         self.block_registries,
                         self.damage_hooks,
@@ -3781,7 +3836,7 @@ impl RestitutionWorld for MotionWorld<'_, '_, '_> {
         Ok(crate::block_contact::bounce(
             &mut crate::health::DamageLevel::of(
                 &mut *self.scene,
-                self.assets.registry,
+                &self.assets.registry,
                 self.tag_items,
                 self.block_registries,
                 self.damage_hooks,
@@ -4096,7 +4151,7 @@ impl crate::block_contact::InsideWalk for PlayerInside<'_, '_, '_, '_> {
     /// are the same while both are.
     fn world_stamp(&self) -> Option<(usize, (u64, u64))> {
         Some((
-            std::ptr::from_ref(self.m.assets.registry) as usize,
+            self.m.assets.registry.installation_id(),
             self.m.scene.chunks.touch_cursor(),
         ))
     }
