@@ -162,15 +162,25 @@ class TerrainStorageReportTests(unittest.TestCase):
         self.assertIn("block bits histogram", output)
         for prefix, populated in (("light_", varied_light), ("blk_", varied_blocks)):
             rows = [line for line in output.splitlines() if line.startswith(prefix)]
+            self.assertTrue(rows, f"report has no {prefix} rows: {output}")
             if populated:
                 raw = next((line for line in rows if line.split()[0] == prefix + "raw"), "")
                 self.assertIn("0.0% saved", raw)
             else:
-                self.assertFalse(any("% saved" in line for line in rows),
-                                 f"no samples cannot define savings: {rows}")
+                for line in rows:
+                    self.assertIn("n/a (no samples)", line,
+                                  f"empty category must report n/a, not a savings figure: {line}")
+        distinct = next((line for line in output.splitlines()
+                         if line.startswith("avg distinct rows per light array")), "")
+        if varied_light:
+            self.assertNotIn("n/a", distinct)
+        else:
+            self.assertIn("n/a (no samples)", distinct)
         if varied_blocks:
             self.assertRegex(output, r"decompress us/section .*zstd \d")
         else:
+            self.assertIn("decompress us/section (python incl. call overhead): n/a (no samples)",
+                          output)
             self.assertNotRegex(output, r"decompress us/section .*zstd \d")
 
     def test_uniform_sections_report_no_savings_or_timing(self):
