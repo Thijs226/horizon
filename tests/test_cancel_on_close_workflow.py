@@ -46,7 +46,7 @@ JSON
           ]}
         ' ;;
         *"/actions/runs "*) echo '{"workflow_runs":[]}' ;;
-        "run cancel "*) printf '%s\n' "$4" ;;
+        "run cancel "*) printf '%s\n' "$5" ;;
         *) printf 'Unexpected gh call: %s\n' "$*" >&2; return 1 ;;
     esac
 }
