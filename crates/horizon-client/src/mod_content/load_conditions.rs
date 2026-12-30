@@ -513,8 +513,9 @@ pub fn build_with_conditions(
     for (name, doc) in &bundles {
         overlay.write(name, &serde_json::to_vec(doc)?)?;
     }
-    // Configured feature tags likewise; vanilla may give the registry none, so the
-    // bundle may not be in the base yet.
+    // Configured feature tags get a bundle of their own: placed feature lookup reads
+    // `FEATURE_TAGS`, and a mod's tag must not reach it. Each entry is the whole
+    // merged tag, replacing the prepared one.
     let configured_feature_tags: Vec<(String, &TagMerge)> = tags
         .iter()
         .filter_map(|(file, merge)| {
@@ -525,13 +526,14 @@ pub fn build_with_conditions(
         })
         .collect();
     if !configured_feature_tags.is_empty() {
-        let mut doc = if base.join(CONFIGURED_FEATURE_TAGS).exists() {
-            read_json(&base.join(CONFIGURED_FEATURE_TAGS))?
+        let prepared = if base.join(FEATURE_TAGS).exists() {
+            read_json(&base.join(FEATURE_TAGS))?
         } else {
             J::Obj(Vec::new())
         };
+        let mut doc = J::Obj(Vec::new());
         for (id, merge) in configured_feature_tags {
-            let text = match doc.get(&id) {
+            let text = match prepared.get(&id) {
                 Some(J::Str(t)) if !merge.replaced => Some(t.clone()),
                 _ => None,
             };
@@ -542,13 +544,13 @@ pub fn build_with_conditions(
                 CONFIGURED_FEATURE_TAGS,
                 conditions,
             )?;
-            // The world decodes this bundle whole (`TagFile::from_json` via
-            // `placed_tag_definitions`), so a merged tag that does not decode
-            // would fail generator creation for every world. Mod files are
-            // validated with `tag_file_error` before they merge, so this is
-            // only a safety net for a merged tag that still does not decode
-            // (e.g. a malformed base entry): warn and leave the base entry
-            // unchanged.
+            let mut merged: J = serde_json::from_str(&merged)?;
+            merged.set("replace", J::Bool(true));
+            let merged = serde_json::to_string(&merged)?;
+            // Mod files are validated with `tag_file_error` before they merge,
+            // so this is only a safety net for a merged tag that still does not
+            // decode (e.g. a malformed base entry): warn and leave the base
+            // entry unchanged.
             match horizon_world::worldgen::tags::TagFile::from_json(&merged) {
                 Ok(_) => doc.set(&id, J::Str(merged)),
                 Err(e) => {

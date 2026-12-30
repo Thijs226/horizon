@@ -6,7 +6,8 @@ pub(in crate::worldgen) struct FeatureResources {
     pub(in crate::worldgen) features: BTreeMap<String, String>,
     pub(in crate::worldgen) placed: BTreeMap<String, String>,
     pub(in crate::worldgen) feature_tags: BTreeMap<String, String>,
-    /// Data pack tag files (`tags/worldgen/feature`) layered over `feature_tags` in pack order.
+    /// Content mod and then data pack tag files (`tags/worldgen/feature`) layered over
+    /// `feature_tags` in order.
     /// They tag configured features only: placed features have a registry, and tags, of their own.
     pub(in crate::worldgen) feature_tag_layers: Vec<(String, String, String)>,
     pub(in crate::worldgen) fluid_tags: BTreeMap<String, Vec<String>>,
@@ -485,7 +486,13 @@ impl GeneratorData {
             read_optional_bundle(dir, ov, "placed_features")?,
         ) {
             (Some(features), Some(placed)) => {
-                let mut feature_tag_layers = Vec::new();
+                // Content mods' configured feature tags go under the data packs'.
+                let mut feature_tag_layers: Vec<_> =
+                    read_optional_bundle(dir, ov, "mod_feature_tags")?
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|(id, json)| (id, "mods".to_owned(), json))
+                        .collect();
                 for (id, pack, json) in ov.tags("feature_tags") {
                     if let Err(e) = TagDefinitions::default().apply_json(id, pack, json) {
                         warnings.push(format!("feature_tags: pack {pack} tag {id} skipped: {e}"));

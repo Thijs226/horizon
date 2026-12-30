@@ -415,7 +415,7 @@ fn terrain_root(mods: &[(&str, &[(&str, &str)])]) -> (tempfile::TempDir, PathBuf
 }
 
 /// A malformed configured-feature tag entry (`17` is neither an id string
-/// nor an entry object) must not reach `worldgen/feature_tags.json`: the
+/// nor an entry object) must not reach `worldgen/mod_feature_tags.json`: the
 /// world decodes that bundle whole (`TagFile::from_json`), so one bad entry
 /// would fail generator creation for every world. The base entry stays
 /// unchanged, and a valid tag from the same mod still merges.
@@ -474,7 +474,7 @@ fn a_malformed_configured_feature_tag_entry_leaves_the_base_tag_unchanged() {
         &horizon_mod_package::enabled::EnabledMods::default(),
     )
     .unwrap();
-    let feature_tags = bundle(&out, "feature_tags");
+    let feature_tags = bundle(&out, "mod_feature_tags");
     // The whole bundle still decodes with the world's own tag codec.
     for (id, text) in &feature_tags {
         assert!(
@@ -483,8 +483,10 @@ fn a_malformed_configured_feature_tag_entry_leaves_the_base_tag_unchanged() {
         );
     }
     // The malformed merge left the base entry unchanged.
+    assert!(!feature_tags.contains_key("minecraft:can_spawn_from_bone_meal"));
     assert_eq!(
-        feature_tags["minecraft:can_spawn_from_bone_meal"], bone_meal,
+        bundle(&out, "feature_tags")["minecraft:can_spawn_from_bone_meal"],
+        bone_meal,
         "{warnings:?}"
     );
     assert!(
@@ -570,7 +572,7 @@ fn a_malformed_upper_layer_keeps_a_lower_mods_configured_feature_tag() {
         (false, serde_json::json!(["one:flowers"])),
     ] {
         let (_scratch, out, warnings) = layered_feature_tag_root(seeded);
-        let feature_tags = bundle(&out, "feature_tags");
+        let feature_tags = bundle(&out, "mod_feature_tags");
         let text = &feature_tags["minecraft:can_spawn_from_bone_meal"];
         assert!(
             horizon_world::worldgen::tags::TagFile::from_json(text).is_ok(),

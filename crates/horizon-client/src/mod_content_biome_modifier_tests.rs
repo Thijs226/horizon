@@ -260,9 +260,9 @@ fn configured_features_load_from_the_26_3_path() {
     fs::remove_dir_all(scratch).unwrap();
 }
 
-/// A mod's configured feature tags join the worldgen loader's bundle: its
-/// addition to a vanilla tag keeps vanilla's entries, its own tag is there,
-/// and a base with no bundle yet gains one.
+/// A mod's configured feature tags get their own bundle: its addition to a
+/// vanilla tag keeps vanilla's entries, its own tag is there, and the bundle
+/// placed features are looked up in stays as prepared.
 #[test]
 fn mod_configured_feature_tags_join_the_feature_tag_bundle() {
     let files = [
@@ -301,9 +301,14 @@ fn mod_configured_feature_tags_join_the_feature_tag_bundle() {
         }
         let m = folder_mod(&scratch.join("zinc"), &files);
         let out = scratch.join("out");
+        let prepared = fs::read(base.join("worldgen/feature_tags.json")).ok();
         build_fixture(&base, Path::new(""), &[m], &out).unwrap();
+        assert_eq!(
+            fs::read(out.join("worldgen/feature_tags.json")).ok(),
+            prepared
+        );
         let tags: BTreeMap<String, String> =
-            serde_json::from_slice(&fs::read(out.join("worldgen/feature_tags.json")).unwrap())
+            serde_json::from_slice(&fs::read(out.join("worldgen/mod_feature_tags.json")).unwrap())
                 .unwrap();
         let bone_meal: serde_json::Value =
             serde_json::from_str(&tags["minecraft:can_spawn_from_bone_meal"]).unwrap();

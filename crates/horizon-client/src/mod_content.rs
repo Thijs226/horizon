@@ -3209,8 +3209,10 @@ pub const MAX_STATES: u32 = 1 << 20;
 const TAG_BUNDLES: [&str; 2] = ["block-tags.json", "worldgen/block_tags.json"];
 /// The worldgen loader's bundle of biome tags.
 const BIOME_TAGS: &str = "worldgen/biome_tags.json";
-/// The worldgen loader's bundle of configured feature tags.
-const CONFIGURED_FEATURE_TAGS: &str = "worldgen/feature_tags.json";
+/// The prepared feature tags, which placed features are looked up in too.
+const FEATURE_TAGS: &str = "worldgen/feature_tags.json";
+/// The mods' configured feature tags, which only configured features see.
+const CONFIGURED_FEATURE_TAGS: &str = "worldgen/mod_feature_tags.json";
 /// Worldgen registries a content mod may add to, and the bundle the
 /// worldgen loader reads each from (id → the file's text): what structure
 /// mods hold, a mod's own biomes and the carvers they name, and its own
