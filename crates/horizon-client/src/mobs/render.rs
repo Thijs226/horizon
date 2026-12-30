@@ -2822,6 +2822,7 @@ pub fn render_outline_body(
     atlas: Atlas,
     light: u32,
     data: &MobData,
+    worn: &WornArmor,
     hidden: mod_api::HiddenParts,
     out: &mut Vec<Vertex>,
 ) {
@@ -2832,7 +2833,7 @@ pub fn render_outline_body(
         atlas,
         light,
         data,
-        &Default::default(),
+        worn,
         &[],
         Some(body_color(m, alpha)),
         hidden,

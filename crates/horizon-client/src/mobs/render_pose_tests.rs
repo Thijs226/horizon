@@ -649,10 +649,24 @@ fn armour_draws_the_covered_outer_layer_flat_instead_of_extruded() {
     spectator.age = mob.age;
     spectator.skin_3d = mob.skin_3d.clone();
     spectator.extra.spectator = true;
+    // Compare the drawn geometry, not the hooks' visible parts: a covered
+    // part is drawn flat, so it reports visible either way, and only the
+    // vertices show whether the `layers_shown` check kept the spectator's
+    // hat extruded.
     assert_eq!(
-        shown(&spectator, &worn([true, false, false, false])),
-        all_shown,
-        "a spectator's helmet covers nothing, so its hat stays"
+        draw(&spectator, &worn([true, false, false, false])),
+        draw(&spectator, &worn([false; 4])),
+        "a spectator's helmet covers nothing, so its hat stays extruded"
+    );
+    assert_eq!(
+        flat_in(&spectator, &worn([true, false, false, false]), 90.0, 110.0),
+        0,
+        "no flat hat is drawn under a spectator's helmet"
+    );
+    assert_eq!(
+        flat_anywhere(&spectator, &worn([true, false, false, false])),
+        0,
+        "a spectator draws nothing flat under its armour"
     );
     let face = 4;
     // Six base parts at one face, six outer parts extruded at two faces.

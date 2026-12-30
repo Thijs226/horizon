@@ -989,8 +989,14 @@ impl Game<'_> {
         // player's draws pass the armour as `armor` layers with an empty `WornArmor`, so
         // without this the 3D skin layers' covered parts would stay drawn for the own
         // player. The helmet omission above applies to the coverage too: no helmet
-        // drawn, no hat covered.
-        let mut worn = self.mob_armor_layers(m);
+        // drawn, no hat covered. The coverage reads the pieces only on the extruded
+        // body (`render_visible_with_packs` checks `skin_3d`), so with 3D skin layers
+        // off — no extruded model — the pieces are not resolved a second time here.
+        let mut worn = if m.skin_3d.is_some() {
+            self.mob_armor_layers(m)
+        } else {
+            Default::default()
+        };
         if !shows(Layer::Helmet) {
             worn.armor[0] = None;
         }
@@ -1222,8 +1228,13 @@ impl Game<'_> {
         // visibility hides body parts, leaving the head and its layers.
         let body = self.own_body_visible() || self.spectator();
         let (data, armour) = (self.res.mob_data(), self.player_armor_layers());
-        // The same pieces as the armour coverage reads them (#30811), as in the world draw.
-        let worn = self.mob_armor_layers(&m);
+        // The same pieces as the armour coverage reads them (#30811), as in the world
+        // draw: resolved only for the extruded body, not when 3D skin layers are off.
+        let worn = if m.skin_3d.is_some() {
+            self.mob_armor_layers(&m)
+        } else {
+            Default::default()
+        };
         let _model_posed = self.mod_model_posed_scope(true);
         let dynamic_skin = m
             .skin
