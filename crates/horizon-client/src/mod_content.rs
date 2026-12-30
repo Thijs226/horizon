@@ -3587,9 +3587,8 @@ fn apply_additions(doc: &mut J, additions: &mut [Addition]) -> Result<()> {
     additions.iter().try_for_each(|a| a.apply(doc))
 }
 
-/// The worldgen loader's bundles of biomes and of placed feature tags.
+/// The worldgen loader's bundle of biomes.
 const BIOMES: &str = "worldgen/biomes.json";
-const FEATURE_TAGS: &str = "worldgen/feature_tags.json";
 const PLACED_FEATURES: &str = "worldgen/placed_features.json";
 const CARVERS: &str = "worldgen/carvers.json";
 
