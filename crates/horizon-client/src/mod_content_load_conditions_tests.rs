@@ -498,6 +498,93 @@ fn a_malformed_configured_feature_tag_entry_leaves_the_base_tag_unchanged() {
     assert_eq!(flowers["values"], serde_json::json!(["zinc:flower"]));
 }
 
+/// Two mods layering one configured-feature tag: the lower mod's valid
+/// file, then the upper mod's malformed one (`{"values":[17]}`), over a
+/// base that does or does not seed the tag in `feature_tags.json`.
+fn layered_feature_tag_root(seeded: bool) -> (tempfile::TempDir, PathBuf, Vec<String>) {
+    let scratch = tempfile::tempdir().unwrap();
+    let base = scratch.path().join("base");
+    fs::create_dir_all(base.join("worldgen")).unwrap();
+    for (name, text) in [
+        (
+            "facts.json",
+            r#"{"states":[["minecraft:stone"]],"defaults":{"minecraft:stone":0}}"#,
+        ),
+        (
+            "gameplay-facts.json",
+            r#"{"states":[{"item":"minecraft:stone"}]}"#,
+        ),
+        ("items.json", r#"{"minecraft:stone":{}}"#),
+        (
+            "registries.json",
+            r#"{"minecraft:item":{"entries":{"minecraft:stone":{"protocol_id":0}}},"minecraft:block":{"entries":{"minecraft:stone":{"protocol_id":0}}}}"#,
+        ),
+    ] {
+        fs::write(base.join(name), text).unwrap();
+    }
+    for name in ["noises", "densities", "settings", "world_presets", "biomes"] {
+        fs::write(base.join(format!("worldgen/{name}.json")), "{}").unwrap();
+    }
+    if seeded {
+        let bone_meal = r#"{"values":["minecraft:flower"]}"#;
+        fs::write(
+            base.join("worldgen/feature_tags.json"),
+            serde_json::json!({"minecraft:can_spawn_from_bone_meal": bone_meal}).to_string(),
+        )
+        .unwrap();
+    }
+    let file = "data/minecraft/tags/worldgen/feature/can_spawn_from_bone_meal.json";
+    let mods: Vec<ContentMod> = [
+        ("lower", r#"{"values":["one:flowers"]}"#),
+        ("upper", r#"{"values":[17]}"#),
+    ]
+    .iter()
+    .map(|(id, text)| {
+        let mod_manifest = manifest(id, "");
+        folder_mod(
+            &scratch.path().join(id),
+            &[("horizon-mod.toml", mod_manifest.as_str()), (file, text)],
+        )
+    })
+    .collect();
+    let out = scratch.path().join("root");
+    let warnings = super::super::build(
+        &base,
+        Path::new(""),
+        &mods,
+        &out,
+        &horizon_mod_package::enabled::EnabledMods::default(),
+    )
+    .unwrap();
+    (scratch, out, warnings)
+}
+
+/// A malformed upper layer must not discard a lower mod's valid layer:
+/// each tag file is validated before it joins the merge, so the upper
+/// mod's file is skipped alone and the lower mod's entry survives, over
+/// the seeded base entry where the base provides one.
+#[test]
+fn a_malformed_upper_layer_keeps_a_lower_mods_configured_feature_tag() {
+    for (seeded, expected) in [
+        (true, serde_json::json!(["minecraft:flower", "one:flowers"])),
+        (false, serde_json::json!(["one:flowers"])),
+    ] {
+        let (_scratch, out, warnings) = layered_feature_tag_root(seeded);
+        let feature_tags = bundle(&out, "feature_tags");
+        let text = &feature_tags["minecraft:can_spawn_from_bone_meal"];
+        assert!(
+            horizon_world::worldgen::tags::TagFile::from_json(text).is_ok(),
+            "seeded={seeded}: bundle entry does not decode: {text}"
+        );
+        let merged: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(merged["values"], expected, "seeded={seeded}: {warnings:?}");
+        assert!(
+            warnings.iter().any(|w| w.starts_with("mod upper:")),
+            "seeded={seeded}: {warnings:?}"
+        );
+    }
+}
+
 fn bundle(root: &Path, name: &str) -> BTreeMap<String, String> {
     let path = root.join(format!("worldgen/{name}.json"));
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
