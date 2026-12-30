@@ -187,6 +187,18 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(names('use crate::Hardware::{self as Hw};\n#[test] fn t() { Hw::detect(); }',
                                ["Hardware::detect"]), [("t", "Hw::detect")])
 
+    def test_chained_aliases_and_wrapped_commands_launch(self):
+        source = """\
+            use f::cached_answer as cached;
+            use crate::fixture as f;
+            use std::process::Command;
+            #[test] fn chained() { cached(); }
+            #[test] fn boxed() { let mut c: Box<Command> = Box::new(Command::new("x")); c.status().unwrap(); }
+            #[test] fn from_array() { let c = Command::new("x"); for mut c in [c] { c.output().unwrap(); } }
+            """
+        self.assertEqual(names(source, ["fixture::cached_answer"]),
+                         [("chained", "cached"), ("boxed", "runs a Command"), ("from_array", "runs a Command")])
+
     def test_a_let_bound_command_builder_launches(self):
         source = """\
             use std::process::Command;

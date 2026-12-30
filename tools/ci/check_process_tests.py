@@ -257,14 +257,19 @@ def aliased_names(source, listed):
         if tokens:
             parse_item(tokens, 0, [])
     names = list(listed)
-    for path, alias in imports:
-        for name in listed:
-            parts = name.split("::")
-            for split in range(1, len(parts) + 1):
-                if path[-split:] == parts[:split]:
-                    candidate = "::".join([alias, *parts[split:]])
-                    if candidate not in names:
-                        names.append(candidate)
+    # Repeat until nothing new: an alias may import through another alias, declared before or after it.
+    found = True
+    while found:
+        found = False
+        for path, alias in imports:
+            for name in list(names):
+                parts = name.split("::")
+                for split in range(1, len(parts) + 1):
+                    if path[-split:] == parts[:split]:
+                        candidate = "::".join([alias, *parts[split:]])
+                        if candidate not in names:
+                            names.append(candidate)
+                            found = True
     return names
 
 
@@ -736,6 +741,9 @@ def runs_command(body, builders, non_builders, parameters, aliases=(), resolves=
                             for cursor in range(index + 2 + colon, end)))
                     if not state and end < len(texts) and texts[end] == "=" and rhs_is_command(end + 1):
                         state = True  # annotated with another name, but bound from a tracked builder
+                    elif not state and any(name_at(cursor) == "Command" or alias_at(cursor, name_at(cursor))
+                                           for cursor in range(index + 2 + colon, end)):
+                        state = None  # a wrapper such as `Box<Command>` may still run it through autoderef
                 elif end < len(texts) and texts[end] == "=":
                     state = True if rhs_is_command(end + 1) else False if rhs_is_known_non(end + 1) else None
                 else:
@@ -760,13 +768,16 @@ def runs_command(body, builders, non_builders, parameters, aliases=(), resolves=
             if end < len(texts) and texts[end] == "in":
                 # The binding activates at the body, so the iterator expression still sees the outer local.
                 body_index = body_brace(end + 1)
+                bound_names = pattern_names(texts[index + 1:end])
+                # One name drawn from an array that starts with a tracked Command is itself a Command.
+                state = True if len(bound_names) == 1 and texts[end + 1:end + 2] == ["["] \
+                    and rhs_is_command(end + 2) else None
                 if body_index is not None:
                     pending.setdefault(body_index, []).extend(
-                        (bound_name, None, brace + 1, None)
-                        for bound_name in pattern_names(texts[index + 1:end]))
+                        (bound_name, state, brace + 1, None) for bound_name in bound_names)
                 else:
-                    for bound_name in pattern_names(texts[index + 1:end]):
-                        bind(bound_name, None, brace + 1)
+                    for bound_name in bound_names:
+                        bind(bound_name, state, brace + 1)
         elif text == "fn" and index + 1 < len(texts) and IDENT_RE.fullmatch(name_at(index + 1) or ""):
             signature_text = body[tokens[index + 1][2]:]
             parameters_text, _ = outer_signature(signature_text)
