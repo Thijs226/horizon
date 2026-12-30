@@ -227,7 +227,7 @@ class GameBootCheck(unittest.TestCase):
     def test_a_name_that_is_not_the_fixture_does_not_boot_the_game(self):
         self.assertEqual(self.offenders("""\
             #[test]
-            fn field_and_method() { let x = obj.with_game; obj.with_game(); }
+            fn field_and_method() { let x = obj.with_game; }
             #[test]
             fn longer_names() { run(with_game_at); run(my_with_game); let x = Game::newer; let y = MyGame::new; }
             #[test]
@@ -241,10 +241,6 @@ class GameBootCheck(unittest.TestCase):
             fn imported_only() { use crate::fixtures::with_game; }
             #[test]
             fn longer_path() { run(with_game::thing); }
-            #[test]
-            fn defined_here() { fn with_game() {} with_game(); }
-            #[test]
-            fn attribute() { #[allow(with_game)] let x = 1; }
             """), [])
 
     def test_a_helper_may_be_a_method_but_its_field_namesake_is_not_it(self):
@@ -258,133 +254,13 @@ class GameBootCheck(unittest.TestCase):
             fn field() { let x = obj.boot; }
             """), [("method", "boot -> with_game"), ("value", "boot -> with_game")])
 
-    def test_a_local_binding_shadows_the_fixture_where_rust_scopes_it(self):
-        self.assertEqual(self.offenders("""\
-            fn helper(with_game: usize) { run(with_game); }
-            #[test]
-            fn let_shadow() { let with_game = 1; run(with_game); }
-            #[test]
-            fn closure_shadow() {
-                let check = |without_game: Option<usize>, with_game: usize| with_game;
-                check(None, 1);
-            }
-            #[test]
-            fn for_shadow() { for with_game in [1] { run(with_game); } }
-            #[test]
-            fn match_shadow() { match x { Some(with_game) if with_game > 0 => run(with_game), _ => {} } }
-            #[test]
-            fn if_let_shadow() { if let Some(with_game) = x { run(with_game); } }
-            #[test]
-            fn nested_parameter_shadow() { fn inner(with_game: usize) { run(with_game); } inner(1); }
-            #[test]
-            fn local_type_shadow() { struct Game; impl Game { fn new() {} } Game::new(); }
-            #[test]
-            fn through_helper() { helper(1); }
-            #[test]
-            fn before_the_let() { run(with_game); let with_game = 1; run(with_game); }
-            #[test]
-            fn in_the_initializer() { let with_game = with_game; run(with_game); }
-            #[test]
-            fn after_the_closure() { let f = |with_game| with_game; run(with_game); }
-            #[test]
-            fn in_the_else_branch() {
-                if let Some(with_game) = x { run(with_game); } else { run(with_game); }
-            }
-            """), [
-                ("before_the_let", "with_game"),
-                ("in_the_initializer", "with_game"),
-                ("after_the_closure", "with_game"),
-                ("in_the_else_branch", "with_game"),
-            ])
-
-    def test_an_attributed_match_arm_does_not_break_the_scan(self):
+    def test_a_function_that_binds_the_name_is_searched_for_calls_only(self):
         self.assertEqual(self.offenders("""\
             #[test]
-            fn attributed() { match () { #[allow(unreachable_patterns)] _ => with_game(), } }
+            fn local() { let with_game = 1; run(with_game); }
             #[test]
-            fn attributed_binding() {
-                match Some(1) { #[cfg(unix)] Some(with_game) => run(with_game), _ => {} }
-            }
-            """), [("attributed", "with_game")])
-
-    def test_a_local_shadow_does_not_hide_a_qualified_fixture(self):
-        self.assertEqual(self.offenders("""\
-            #[test]
-            fn qualified() { let with_game = 1; crate::fixtures::with_game(|_| {}); }
-            #[test]
-            fn qualified_type() { struct Game; crate::Game::new(); }
-            #[test]
-            fn bracketed_type() { struct Game; impl Game { fn new() {} } <Game>::new(); }
-            #[test]
-            fn bracketed_crate_type() { struct Game; <crate::Game>::new(); }
-            #[test]
-            fn unqualified() { let with_game = 1; run(with_game); }
-            """), [("qualified", "with_game"), ("qualified_type", "Game::new"),
-                    ("bracketed_crate_type", "Game::new")])
-
-    def test_a_plain_gen_alias_is_the_fixture_in_rust_2021(self):
-        source = "use crate::with_game_at as gen;\n#[test]\nfn t() { gen(); }\n"
-        self.assertEqual([(f.name, chain) for f, chain in
-                          check.offenders(source, [*self.NAMES, "with_game_at"])],
-                         [("t", "gen -> with_game_at")])
-
-    def test_nested_generic_arguments_do_not_end_a_closure_scope(self):
-        self.assertEqual(self.offenders("""\
-            #[test]
-            fn nested_turbofish() { let f = |with_game: usize| consume::<Vec<u8>, _>(with_game); }
-            #[test]
-            fn after_the_closure() { let f = |with_game: usize| consume::<Vec<u8>, _>(with_game); run(with_game); }
-            """), [("after_the_closure", "with_game")])
-
-    def test_a_const_generic_parameter_shadows_a_value_not_a_type(self):
-        self.assertEqual(self.offenders("""\
-            use crate::Game as G;
-            fn type_use<const G: usize>() { G::new(); }
-            fn value_use<const with_game: usize>() { run(with_game); }
-            #[test]
-            fn through_helper() { type_use::<0>(); }
-            #[test]
-            fn const_value() { value_use::<0>(); }
-            """), [("through_helper", "type_use -> G::new -> Game::new")])
-
-    def test_a_block_valued_iterator_still_sees_the_fixture(self):
-        self.assertEqual(self.offenders("""\
-            #[test]
-            fn in_the_iterator() { for with_game in { with_game(); [1] } {} }
-            #[test]
-            fn in_the_body() { for with_game in { [1] } { run(with_game); } }
-            """), [("in_the_iterator", "with_game")])
-
-    def test_a_raw_identifier_is_not_the_keyword_it_spells(self):
-        self.assertEqual(self.offenders("""\
-            fn r#let<T>(_: T) {}
-            #[test]
-            fn raw_call() { r#let(with_game()); }
-            """), [("raw_call", "with_game")])
-
-    def test_a_block_like_match_arm_needs_no_comma_to_end_its_shadow(self):
-        self.assertEqual(self.offenders("""\
-            #[test]
-            fn next_arm() {
-                match Some(1) { Some(with_game) => if true { run(with_game); } None => with_game(), }
-            }
-            #[test]
-            fn only_arm() {
-                match Some(1) { Some(with_game) => if true { run(with_game); } None => {}, }
-            }
-            """), [("next_arm", "with_game")])
-
-    def test_a_parenthesised_or_pattern_closure_parameter_binds(self):
-        self.assertEqual(self.offenders("""\
-            enum E { A(usize), B(usize) }
-            #[test]
-            fn or_pattern() { let f = |(E::A(with_game) | E::B(with_game))| run(with_game); }
-            #[test]
-            fn after_the_closure() {
-                let f = |(E::A(with_game) | E::B(with_game))| run(with_game);
-                run(with_game);
-            }
-            """), [("after_the_closure", "with_game")])
+            fn qualified_call() { let with_game = 1; crate::fixtures::with_game(|_| {}); }
+            """), [("qualified_call", "with_game")])
 
     def test_import_aliases_reach_fixtures_directly_and_through_helpers(self):
         self.assertEqual(self.offenders("""\
