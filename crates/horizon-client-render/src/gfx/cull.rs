@@ -1082,14 +1082,13 @@ pub struct Cull {
     depth_layout: Option<wgpu::BindGroupLayout>,
     depth_group: Option<DepthGroup>,
     params: wgpu::Buffer,
-    /// Phase 2's draws: the solid draws after phase 1's in the frame's list.
+    /// Phase 2's solid draws followed by the camera's translucent list where paired.
     pub phase2: wgpu::Buffer,
     phase2_capacity: u64,
     tests: wgpu::Buffer,
     tests_capacity: u64,
-    /// This frame's tests: visible index, then its phase 2 draws in each
-    /// solid pass (`place`): the first of the first pass's, both counts (the
-    /// second's in the high half), the first of the second pass's; and its box.
+    /// This frame's tests: visible index, then two phase 2 draw ranges (`place`):
+    /// first draw, both counts (the second's in the high half), second start, then its box.
     test_data: Vec<Test>,
     test_slots: Vec<u32>,
     test_indices: Vec<u32>,
@@ -1217,8 +1216,28 @@ pub(super) fn compute_hiz_supported(adapter: &wgpu::Adapter, device: &wgpu::Devi
             .contains(wgpu::TextureUsages::TEXTURE_BINDING)
 }
 
+/// Count completed compute tests, including probes. A capture can divide the change
+/// in hidden indices by the change in readbacks even when several arrive together.
+/// Register once so that the render thread need not lock the registry per readback.
+fn record_hiz(hidden: u64, total: u64) {
+    use horizon_perf_format::{Counter, counter};
+    use std::sync::LazyLock;
+
+    static COUNTERS: LazyLock<[Counter; 3]> = LazyLock::new(|| {
+        [
+            counter("hiz.readbacks", &[]),
+            counter("hiz.hidden_indices", &[]),
+            counter("hiz.solid_indices", &[]),
+        ]
+    });
+    let [readbacks, hidden_indices, solid_indices] = &*COUNTERS;
+    readbacks.add(1);
+    hidden_indices.add(hidden);
+    solid_indices.add(total);
+}
+
 /// Decodes one mapped occlusion readback buffer in a single zero-allocation pass, updating
-/// `seen` / `seen_tiles` and returning `([hidden_count, total_results], hidden_index_share)`.
+/// `seen` / `seen_tiles` and returning box counts, hidden index share and exact hidden indices.
 ///
 /// The mapped byte range is not guaranteed to be 4-byte aligned (a Vega 11 on Windows panicked in
 /// `bytemuck::cast_slice`), so words are decoded via `u32::from_ne_bytes` from `as_chunks::<4>()`.
@@ -1230,7 +1249,7 @@ fn apply_readback(
     total: u64,
     seen: &mut Vec<bool>,
     seen_tiles: &mut Vec<bool>,
-) -> ([usize; 2], f32) {
+) -> ([usize; 2], f32, u64) {
     let chunks = data.as_chunks::<4>().0;
     let results_len = chunks.len();
     let (mut hidden, mut hidden_indices) = (0usize, 0u64);
@@ -1256,7 +1275,7 @@ fn apply_readback(
         }
     }
     let share = hidden_indices as f32 / total.max(1) as f32;
-    ([hidden, results_len], share)
+    ([hidden, results_len], share, hidden_indices)
 }
 
 impl Cull {
@@ -1625,7 +1644,7 @@ impl Cull {
             }
             let mapped = r.buffer.slice(..r.slots.len() as u64 * 4);
             if let Ok(data) = mapped.get_mapped_range() {
-                self.hidden = apply_readback(
+                let (counts, share, hidden) = apply_readback(
                     &data,
                     &r.slots,
                     &r.indices,
@@ -1634,7 +1653,11 @@ impl Cull {
                     &mut self.seen,
                     &mut self.seen_tiles,
                 );
-                self.gated = worth(self.hidden.1, r.total);
+                self.hidden = (counts, share);
+                self.gated = worth(share, r.total);
+                if self.depth_test == DepthTest::Compute {
+                    record_hiz(hidden, r.total);
+                }
             }
             r.buffer.unmap();
             r.state.store(FREE, Ordering::Release);
@@ -1696,8 +1719,8 @@ impl Cull {
         })
     }
 
-    /// `test`'s draws in solid pass `pass` (0 or 1): `draws` from phase 2's
-    /// `first`. Each pass draws its own part of the section's quads.
+    /// `test`'s draws in range `pass` (0 or 1): `draws` from phase 2's
+    /// `first`. The second range holds cutouts or, without a split, a translucent draw.
     pub fn place(&mut self, test: u32, pass: u32, first: u32, draws: u32) {
         debug_assert!(pass < 2 && draws < 1 << 16);
         let t = &mut self.test_data[test as usize].data;
@@ -1716,7 +1739,79 @@ impl Cull {
         self.test_indices.push(indices);
     }
 
-    /// Stage this frame's inputs: phase 2's draws, with instance counts of 0,
+    fn reserve_phase2(&mut self, device: &wgpu::Device, draws: usize) -> bool {
+        if draws as u64 <= self.phase2_capacity {
+            return true;
+        }
+        let capacity = (draws as u64).next_power_of_two();
+        let bytes = capacity * WORDS;
+        let limits = device.limits();
+        if bytes > limits.max_buffer_size || bytes > limits.max_storage_buffer_binding_size {
+            return false;
+        }
+        // The buffer survives scaled screenshots too. Keep the previous buffer and group
+        // together until we know the larger allocation succeeded.
+        let Some(next) =
+            super::frame_targets::checked(device, super::frame_targets::Kind::Buffers, || {
+                buffer(device, "Section draws, phase 2", bytes, PHASE2_USAGE)
+            })
+        else {
+            return false;
+        };
+        self.phase2 = next;
+        self.phase2_capacity = capacity;
+        self.group = None;
+        true
+    }
+
+    /// The camera's translucent list, in its final blend or OIT order. Only sections already
+    /// waiting for a solid verdict use it. Keep untested water, tiles and phase 1 draws live.
+    /// No readback here: the same box that lets the solid draws through enables these too.
+    pub(super) fn attach_translucent(
+        &mut self,
+        device: &wgpu::Device,
+        phase2: &mut Vec<[u32; 5]>,
+        draws: &[[u32; 5]],
+        sections: usize,
+        scratch: &mut Vec<u32>,
+    ) -> bool {
+        // The draw's first instance indexes the visible list. One translucent draw per section.
+        scratch.clear();
+        scratch.resize(sections, u32::MAX);
+        for (i, draw) in draws.iter().enumerate() {
+            if let Some(slot) = scratch.get_mut(draw[4] as usize) {
+                *slot = i as u32;
+            }
+        }
+        let first = phase2.len();
+        for at in 0..self.test_data.len() {
+            let [instance, _, counts, _] = self.test_data[at].data;
+            // Zero is a periodic phase 1 retest. A split solid pass owns both ranges.
+            if counts == 0 || counts >> 16 != 0 {
+                continue;
+            }
+            let Some(&i) = scratch.get(instance as usize) else {
+                continue;
+            };
+            if i == u32::MAX {
+                continue;
+            }
+            if phase2.len() == first {
+                // On failure nothing has been paired. Draw water from the ordinary indirect list.
+                if !self.reserve_phase2(device, first + draws.len()) {
+                    return false;
+                }
+                phase2.extend_from_slice(draws);
+            }
+            phase2[first + i as usize][1] = 0;
+            let test = &mut self.test_data[at];
+            test.data[2] |= 1 << 16;
+            test.data[3] = first as u32 + i;
+        }
+        phase2.len() > first
+    }
+
+    /// Stage this frame's inputs: phase 2's draws, with tested instance counts of 0,
     /// and the tests, which read the frame's camera-relative `origins` and
     /// view projection (the start of `globals`).
     pub fn upload(
@@ -1727,17 +1822,9 @@ impl Cull {
         phase2: &[[u32; 5]],
         origins: &wgpu::Buffer,
         globals: &wgpu::Buffer,
-    ) {
-        let draws = phase2.len() as u64;
-        if draws > self.phase2_capacity {
-            self.phase2_capacity = draws.next_power_of_two();
-            self.phase2 = buffer(
-                device,
-                "Section draws, phase 2",
-                self.phase2_capacity * WORDS,
-                PHASE2_USAGE,
-            );
-            self.group = None;
+    ) -> bool {
+        if !self.reserve_phase2(device, phase2.len()) {
+            return false;
         }
         let tests = self.test_data.len() as u64;
         if tests > self.tests_capacity {
@@ -1756,7 +1843,7 @@ impl Cull {
             );
             self.group = None;
         }
-        if draws > 0 {
+        if !phase2.is_empty() {
             uploads.buffer(encoder, &self.phase2, 0, bytemuck::cast_slice(phase2));
         }
         if tests > 0 {
@@ -1781,6 +1868,7 @@ impl Cull {
         {
             self.group = Some(self.make_group(device, origins, globals));
         }
+        true
     }
 
     /// In the world pass after phase 1 (`Early`): draw the tested boxes
@@ -2033,7 +2121,7 @@ fn source(depth_test: DepthTest) -> String {
 /// the sections it removes. Keep the pass available for explicit A/B checks,
 /// while leaving hardware adapters on the existing default.
 pub(super) fn occlusion_culling_requested(info: &wgpu::AdapterInfo, env: Option<&str>) -> bool {
-    env != Some("0") && (env.is_some() || info.device_type != wgpu::DeviceType::Cpu)
+    env != Some("0") && (env.is_some() || !super::spares_software(info))
 }
 
 #[cfg(test)]
@@ -2342,6 +2430,58 @@ struct Rect {
         out
     }
 
+    // Depth-only rect writer used to populate synthetic reversed-Z depth buffers.
+    fn depth_rect_pipeline(
+        device: &wgpu::Device,
+        label: &str,
+    ) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline) {
+        let rect_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let rect_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(DEPTH_RECT_SHADER.into()),
+        });
+        let rect_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(label),
+            bind_group_layouts: &[Some(&rect_layout)],
+            ..Default::default()
+        });
+        let rect_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&rect_pl),
+            vertex: wgpu::VertexState {
+                module: &rect_module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: None,
+        });
+        (rect_layout, rect_pipeline)
+    }
+
     #[test]
     fn compute_hiz_gpu_verdicts_visible_occluded_near_plane_and_odd_sizes() {
         let _gpu = crate::gfx::test_gpu::lock();
@@ -2365,51 +2505,7 @@ struct Rect {
             .unwrap_or_else(|e| panic!("Cull::new(Compute) failed on qualifying adapter: {e}"));
         cull.always = true;
 
-        // Depth-only rect writer used to populate synthetic reversed-Z depth buffers.
-        let rect_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("depth rect"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-        let rect_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("depth rect"),
-            source: wgpu::ShaderSource::Wgsl(DEPTH_RECT_SHADER.into()),
-        });
-        let rect_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("depth rect"),
-            bind_group_layouts: &[Some(&rect_layout)],
-            ..Default::default()
-        });
-        let rect_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("depth rect"),
-            layout: Some(&rect_pl),
-            vertex: wgpu::VertexState {
-                module: &rect_module,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: Default::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Always),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            fragment: None,
-            multiview_mask: None,
-            cache: None,
-        });
+        let (rect_layout, rect_pipeline) = depth_rect_pipeline(&device, "depth rect");
         let rect_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("depth rect"),
             size: std::mem::size_of::<DepthRect>() as u64,
@@ -2509,17 +2605,33 @@ struct Rect {
                 cull.place(test, 0, i as u32, 1);
                 phase2.push([6, 0, 0, 0, i as u32]);
             }
+            // Reverse the translucent list, with untested water in front and a tile last.
+            let mut water = vec![[12, 1, 0, 0, boxes.len() as u32]];
+            water.extend((0..boxes.len() as u32).rev().map(|i| [12, 1, 0, 0, i]));
+            water.push([12, 1, 0, 0, boxes.len() as u32 + 1]);
+            assert!(cull.attach_translucent(
+                &device,
+                &mut phase2,
+                &water,
+                boxes.len() + 1,
+                &mut Vec::new()
+            ));
             cull.bind_depth(&device, depth);
             let mut encoder = device.create_command_encoder(&Default::default());
-            cull.upload(&device, uploads, &mut encoder, &phase2, &origins, &globals);
+            assert!(cull.upload(&device, uploads, &mut encoder, &phase2, &origins, &globals));
             cull.test_pass(&mut encoder, None);
             uploads.finish(&encoder);
             queue.submit([encoder.finish()]);
 
             let results = read_u32_buffer(&device, &queue, &cull.results, boxes.len());
-            let draws = read_u32_buffer(&device, &queue, &cull.phase2, boxes.len() * 5);
-            let instances: Vec<u32> = draws.as_chunks::<5>().0.iter().map(|d| d[1]).collect();
-            (stamp, results, instances)
+            let draws = read_u32_buffer(&device, &queue, &cull.phase2, phase2.len() * 5);
+            let (solid, translucent) = draws.as_chunks::<5>().0.split_at(boxes.len());
+            assert_eq!(translucent.first(), water.first());
+            assert_eq!(translucent.last(), water.last());
+            for (draw, &result) in translucent[1..=boxes.len()].iter().rev().zip(&results) {
+                assert_eq!(draw[1], u32::from(result == stamp));
+            }
+            (stamp, results, solid.iter().map(|d| d[1]).collect())
         };
 
         // Case 1: Even 64x36 reversed-Z perspective with a right-half wall at z = 0.002.
@@ -2816,7 +2928,7 @@ struct Rect {
         for offset in 0..4 {
             padded[offset..offset + raw_aligned.len()].copy_from_slice(&raw_aligned);
             let slice = &padded[offset..offset + raw_aligned.len()];
-            let (counts, share) = apply_readback(
+            let (counts, share, hidden) = apply_readback(
                 slice,
                 &slots,
                 &indices,
@@ -2826,6 +2938,7 @@ struct Rect {
                 &mut seen_tiles,
             );
             assert_eq!(counts, [ref_hidden, ref_results.len()]);
+            assert_eq!(hidden, ref_indices);
             assert_eq!(share.to_bits(), ref_share.to_bits());
             assert_eq!(seen, ref_seen);
             assert_eq!(seen_tiles, ref_tiles);
@@ -2932,27 +3045,62 @@ struct Rect {
             mapped_at_creation: false,
         });
         let mut uploads = super::super::upload::Uploads::new(&device);
-        let frame = |cull: &mut Cull, uploads: &mut super::super::upload::Uploads, count: usize| {
+        let frame = |cull: &mut Cull,
+                     uploads: &mut super::super::upload::Uploads,
+                     count: usize,
+                     water: bool| {
+            super::super::frame_targets::begin_frame();
             let _ = cull.begin(&device, false);
+            let mut phase2 = Vec::new();
             for i in 0..count {
-                assert!(
-                    cull.deferred(i, i as u32, 1, 6, [[-0.5, 0.0, 0.25], [0.5, 1.0, 0.5]])
-                        .is_some()
-                );
+                let test = cull
+                    .deferred(i, i as u32, 1, 6, [[-0.5, 0.0, 0.25], [0.5, 1.0, 0.5]])
+                    .unwrap();
+                cull.place(test, 0, i as u32, 1);
+                phase2.push([6, 0, 0, 0, i as u32]);
             }
-            let phase2 = vec![[6u32, 1, 0, 0, 0]; count];
+            let paired = water
+                && cull.attach_translucent(
+                    &device,
+                    &mut phase2,
+                    &[[12, 1, 0, 0, 0]],
+                    count,
+                    &mut Vec::new(),
+                );
+            assert_eq!(phase2.len(), count + usize::from(paired));
             let mut encoder = device.create_command_encoder(&Default::default());
-            cull.upload(&device, uploads, &mut encoder, &phase2, &origins, &globals);
+            assert!(cull.upload(&device, uploads, &mut encoder, &phase2, &origins, &globals));
             uploads.finish(&encoder);
             queue.submit([encoder.finish()]);
+            paired
         };
         // A world at its peak: more tests and phase 2 draws than the start buffers hold.
-        frame(&mut cull, &mut uploads, 8);
+        frame(&mut cull, &mut uploads, 8, false);
         assert_eq!((cull.phase2_capacity, cull.tests_capacity), (8, 8));
         assert_eq!(cull.phase2.size(), 8 * WORDS);
         assert_eq!(cull.tests.size(), 8 * TEST_BYTES);
         assert_eq!(cull.results.size(), 8 * 4);
         assert!(cull.group.is_some());
+
+        // One water draw would grow the buffer from eight to sixteen. With no room for
+        // it, this frame and the next smaller frame must still use the original eight.
+        let old = cull.phase2.clone();
+        let group = cull.group.as_ref().unwrap().group.clone();
+        super::super::frame_targets::NO_ROOM.set(1);
+        assert!(!frame(&mut cull, &mut uploads, 8, true));
+        assert_eq!(super::super::frame_targets::NO_ROOM.get(), 0);
+        assert!(cull.test_data.iter().all(|test| test.data[2] == 1));
+        assert_eq!(cull.phase2, old);
+        assert_eq!(cull.phase2_capacity, 8);
+        frame(&mut cull, &mut uploads, 4, false);
+        assert_eq!(cull.phase2, old);
+        assert_eq!(cull.group.as_ref().unwrap().group, group);
+        assert!(frame(&mut cull, &mut uploads, 8, true));
+        assert_eq!(cull.phase2_capacity, 16);
+        assert_ne!(cull.group.as_ref().unwrap().group, group);
+        let draws = read_u32_buffer(&device, &queue, &cull.phase2, 9 * 5);
+        assert_eq!(&draws[8 * 5..], &[12, 0, 0, 0, 0]);
+
         cull.release(&device);
         assert!(cull.group.is_none(), "the bind group that held the origins");
         assert_eq!((cull.phase2_capacity, cull.tests_capacity), (1, 1));
@@ -2964,7 +3112,7 @@ struct Rect {
             "the frame's test lists are empty"
         );
         // The next world's frame grows them again from the start.
-        frame(&mut cull, &mut uploads, 2);
+        frame(&mut cull, &mut uploads, 2, false);
         assert_eq!((cull.phase2_capacity, cull.tests_capacity), (2, 2));
         assert_eq!(cull.phase2.size(), 2 * WORDS);
         assert_eq!(cull.tests.size(), 2 * TEST_BYTES);
@@ -3014,50 +3162,7 @@ struct Rect {
         );
         cull.always = true;
 
-        let rect_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("spd depth rect"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-        let rect_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("spd depth rect"),
-            source: wgpu::ShaderSource::Wgsl(DEPTH_RECT_SHADER.into()),
-        });
-        let rect_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("spd depth rect"),
-            bind_group_layouts: &[Some(&rect_layout)],
-            ..Default::default()
-        });
-        let rect_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("spd depth rect"),
-            layout: Some(&rect_pl),
-            vertex: wgpu::VertexState {
-                module: &rect_module,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: Default::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Always),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            fragment: None,
-            multiview_mask: None,
-            cache: None,
-        });
+        let (rect_layout, rect_pipeline) = depth_rect_pipeline(&device, "spd depth rect");
 
         let make_depth = |w: u32, h: u32, clear: f32, rect: DepthRect| -> wgpu::TextureView {
             use wgpu::util::DeviceExt as _;
@@ -3168,14 +3273,14 @@ struct Rect {
             }
             cull.bind_depth(&device, &depth);
             let mut encoder = device.create_command_encoder(&Default::default());
-            cull.upload(
+            assert!(cull.upload(
                 &device,
                 &mut uploads,
                 &mut encoder,
                 &phase2,
                 &origins,
                 &globals,
-            );
+            ));
             cull.test_pass(&mut encoder, None);
             uploads.finish(&encoder);
             queue.submit([encoder.finish()]);

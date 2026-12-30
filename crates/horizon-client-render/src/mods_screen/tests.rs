@@ -32,12 +32,7 @@ fn built_in_links_come_from_the_product_and_keep_the_first_registration() {
     assert_eq!(entry.issues.as_deref(), first.issues);
 }
 
-fn atlas() -> HudAtlas {
-    HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
-        std::path::PathBuf::from("/nonexistent/horizon-test-assets"),
-    ))
-    .unwrap()
-}
+use crate::hud::test_atlas as atlas;
 fn installed(id: &str, name: &str, native: Option<NativePage>) -> (Installed, ModInfo) {
     (
         Installed {
@@ -100,7 +95,7 @@ fn the_list_has_the_built_in_entries_and_follows_the_search_and_the_sort() {
     assert!(!screen.search_focused());
     screen.search.focused = true;
     for _ in 0..3 {
-        screen.erase(&m, 1);
+        screen.key(&m, winit::keyboard::KeyCode::Backspace, None, false, false);
     }
     // Everything is listed again and the selection stays.
     assert_eq!(names(&screen).len(), 3);

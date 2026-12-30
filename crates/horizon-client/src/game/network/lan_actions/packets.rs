@@ -173,6 +173,7 @@ impl Game<'_> {
             S::UseItem(p) => Some(p.sequence),
             _ => None,
         };
+        let blocks_placed = self.blocks_placed;
         self.handle_guest_packet(conn, packet);
         // However it was handled, dropped or refused, the prediction waits for it no longer.
         if let Some(sequence) = used
@@ -183,6 +184,13 @@ impl Game<'_> {
                     record.dismiss(sequence);
                 }
             });
+            // BlockItem.place can run in either packet. A lever or a door
+            // also changes a block, but only a placement counts.
+            if self.blocks_placed != blocks_placed {
+                for event in host.hub.anticheat_block_place(conn) {
+                    self.lan_log_event(event);
+                }
+            }
         }
     }
 
@@ -350,6 +358,11 @@ impl Game<'_> {
                         });
                         StartDig::Accepted
                     });
+                    if matches!(start, Some(StartDig::Creative))
+                        && let Some(host) = self.lan.as_mut()
+                    {
+                        host.hub.anticheat_dig_broke_at_once(conn, pos);
+                    }
                     if matches!(start, Some(StartDig::Accepted | StartDig::Air)) {
                         let Some(host) = self.lan.as_mut() else {
                             return;
@@ -368,6 +381,9 @@ impl Game<'_> {
                     // only for a dig that takes more than one hit: a creative START
                     // and an instant one leave no block behind for a later STOP.
                     if matches!(start, Some(StartDig::Accepted)) {
+                        if let Some(host) = self.lan.as_mut() {
+                            host.hub.anticheat_dig_start(conn, pos);
+                        }
                         let one_hit = self
                             .as_guest(conn, |g| {
                                 let per_tick = g.destroy_progress(pos);
@@ -385,6 +401,8 @@ impl Game<'_> {
                         }
                         if !one_hit {
                             self.guest_dig_feedback(conn);
+                        } else if let Some(host) = self.lan.as_mut() {
+                            host.hub.anticheat_dig_broke_at_once(conn, pos);
                         }
                     }
                 }
@@ -1008,6 +1026,12 @@ impl Game<'_> {
                 }
                 if self.quarantine_click(conn, gi, &p) {
                     return;
+                }
+                if let Some(host) = self.lan.as_mut() {
+                    let ac_events = host.hub.anticheat_container_click(conn, &p);
+                    for ev in ac_events {
+                        self.lan_log_event(ev);
+                    }
                 }
                 if self.lan_mod_quick_move(conn, &p)
                     || self.lan_merchant_click(conn, &p)

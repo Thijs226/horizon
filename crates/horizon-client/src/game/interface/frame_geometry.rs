@@ -251,6 +251,14 @@ impl Game<'_> {
         let mut out = Vec::new();
         let mut runs = Vec::new();
         self.native_shaders.hand_materials.borrow_mut().clear();
+        self.hand_shading.clear();
+        // Where the hand a mod's pipeline shades starts, and its slot.
+        let mut shading: Option<(usize, u32)> = None;
+        let shaded = |from: &mut Option<(usize, u32)>, out: &[Vertex]| {
+            from.take()
+                .filter(|&(start, _)| out.len() > start)
+                .map(|(start, slot)| (start as u32..out.len() as u32, slot))
+        };
         // F1 hides both; a native HUD mode may keep the hands visible. The
         // replay player's hands remain visible in first person.
         if !self.ui.hands_drawn(
@@ -301,6 +309,7 @@ impl Game<'_> {
         // Only the picture changes: the clicks and what they send stay 26.3's.
         let legacy_block = self.legacy_sword_blocking(items[0].as_ref(), items[1].as_ref());
         for (i, (hand, item)) in Hand::BOTH.into_iter().zip(items).enumerate() {
+            self.hand_shading.extend(shaded(&mut shading, &out));
             if !shown[i] {
                 continue;
             }
@@ -338,10 +347,13 @@ impl Game<'_> {
                 scale: 1.0,
             };
             // RenderHandEvent: the mods pose the hand, draw in it or leave vanilla's out.
-            if snapshot.is_some()
-                && self.render_hand_cancelled(&mut render, to_world, packed, &mut out, &mut runs)
-            {
-                continue;
+            if snapshot.is_some() {
+                let (canceled, shade) =
+                    self.render_hand_cancelled(&mut render, to_world, packed, &mut out, &mut runs);
+                if canceled {
+                    continue;
+                }
+                shading = shade.map(|slot| (out.len(), slot));
             }
             // No mod moved the hand (always so without one): no matrices to build.
             let [x, y, z] = render.translation;
@@ -499,7 +511,21 @@ impl Game<'_> {
             } else {
                 horizon_client::cit::Hand::Main
             };
-            let state = self.resolve_item_in_hand(&stack, context, Some(&owner), seed, cit_hand);
+            let cached = self.static_item_for_draw(&stack, context);
+            let resolved;
+            let (state, hdr) = if let Some((model, hdr)) = &cached {
+                (&model.state, *hdr)
+            } else {
+                resolved = self.resolve_item_uncached_into(
+                    &stack,
+                    context,
+                    Some(&owner),
+                    seed,
+                    cit_hand,
+                    Vec::new(),
+                );
+                (&resolved, (resolved.hdr_tier, resolved.hdr_light))
+            };
             // Combat feel Legacy: 1.8.9's pose for a flat item drawn with vanilla's display.
             if self.pvp_legacy_look()
                 && !state.layers.is_empty()
@@ -524,13 +550,15 @@ impl Game<'_> {
                 eye[1].floor() as i32,
                 eye[2].floor() as i32,
             );
-            self.submit_item_world(
-                &state,
+            self.submit_item_world_hdr(
+                state,
+                hdr,
                 m,
                 block_entity_render::vertex_light(light),
                 &mut out,
             );
         }
+        self.hand_shading.extend(shaded(&mut shading, &out));
         // The hand has its own submit storage, which never uses improved
         // transparency (`LevelRenderer` alone calls `setUseImprovedTransparency`):
         // a held player head stays classic.
@@ -721,17 +749,19 @@ impl Game<'_> {
         out: &mut Vec<Vertex>,
     ) {
         for m in &self.mobs {
-            // Blaze.isOnFire: a charged blaze burns.
-            let blazing = m.species() == horizon_client::mobs::Species::Blaze && m.extra.flag;
-            if (m.is_on_fire() || blazing) && !m.removed {
-                let at = m.previous.lerp(m.position, alpha);
+            if m.is_on_fire_by_type() && !m.removed {
+                let frame = m.render_pose(alpha as f32);
+                let at = frame.feet;
+                let origin = frame.origin(camera).to_array();
+                let (width, height, _) = m.dims();
+                let (width, height) = (width as f32, height as f32);
                 if !fire_view.is_none_or(|view| {
                     horizon_client::fire_render::in_view(
                         view,
-                        camera,
-                        [at.x, at.y, at.z],
-                        m.width(),
-                        m.height(),
+                        glam::DVec3::ZERO,
+                        origin,
+                        width,
+                        height,
                     )
                 }) {
                     continue;
@@ -741,10 +771,10 @@ impl Game<'_> {
                 }
                 self.mark_entity(out.len(), &m.kind.id);
                 horizon_client::fire_render::flames(
-                    [at.x, at.y, at.z],
-                    m.width(),
-                    m.height(),
-                    camera,
+                    origin,
+                    width,
+                    height,
+                    glam::DVec3::ZERO,
                     fire_yaw,
                     &self.gui.atlas.sprites,
                     self.world.light(

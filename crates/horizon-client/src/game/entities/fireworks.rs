@@ -77,48 +77,16 @@ impl Game<'_> {
         let at = [r.position.x, r.position.y, r.position.z];
         self.projectile_own_event("minecraft:splash", r.owner, r.guest, at, None);
     }
-    /// `Entity.move` after a free rocket's move (`from`, the move it asked
-    /// for, the one it made): a move of a block or more casts for a reset
-    /// block or water, `checkFallDamage` adds the drop outside water and on
-    /// the ground posts HIT_GROUND after a fall and resets it; then
-    /// `applyEffectsFromBlocks`: a cobweb or powder snow makes it stuck and
-    /// resets the fall, as does a bubble column (whose push the rocket's
-    /// `setDeltaMovement(movement2)` undoes).
+    /// `FireworkRocketEntity.tick` applies block effects before the fall
+    /// check. Restoring the flight velocity undoes a bubble column's push.
     fn rocket_moved(
         &mut self,
         r: &mut Rocket,
         (from, wanted, moved): (Vec3, Vec3, Vec3),
-        water: bool,
+        in_water: bool,
+        in_lava: bool,
     ) {
-        r.fall_distance = self.vehicle_fall_reset(r.fall_distance, from, moved);
-        if !water && moved.y < 0.0 {
-            r.fall_distance -= f64::from(moved.y as f32);
-        }
-        if r.on_ground {
-            if r.fall_distance > 0.0 {
-                // Block.fallOn, then HIT_GROUND.
-                self.non_living_fall_on(
-                    r.id,
-                    r.position,
-                    r.bounds(),
-                    r.support.supporting_block,
-                    r.fall_distance,
-                );
-                let p = r.position;
-                let state = self.landing_state(p, r.support.supporting_block);
-                let at = [p.x, p.y, p.z];
-                self.projectile_own_event(
-                    "minecraft:hit_ground",
-                    r.owner,
-                    r.guest,
-                    at,
-                    Some(state),
-                );
-            }
-            r.fall_distance = 0.0;
-        }
-        let length = moved.length_squared();
-        let recorded = length > 1.0e-7 || wanted.length_squared() - length < 1.0e-7;
+        let original = horizon_client::entities::move_applies(wanted, moved).then_some(wanted);
         let (world, facts) = (&self.world, self.res.facts());
         let (registry, collision) = (self.pack.assets.registry, self.collision);
         let mut tops = Vec::new();
@@ -128,7 +96,7 @@ impl Game<'_> {
             bounds: rocket,
             from,
             to: r.position,
-            original: recorded.then_some(wanted),
+            original,
         };
         let applied = horizon_client::falling_block::apply_effects_from_blocks_of(
             effects,
@@ -152,6 +120,43 @@ impl Game<'_> {
         }
         for pos in tops {
             self.bubble_column_particles(pos);
+        }
+        if self.remote.is_some() || self.options.execution_role.is_client() {
+            return;
+        }
+        r.fall_distance = self.fall_after_move(
+            r.fall_distance,
+            horizon_world::entity_move::MovementRecord {
+                from,
+                to: r.position,
+                original,
+            },
+            rocket,
+            in_water,
+            in_lava,
+        );
+        if r.on_ground {
+            if r.fall_distance > 0.0 {
+                // Block.fallOn, then HIT_GROUND.
+                self.non_living_fall_on(
+                    r.id,
+                    r.position,
+                    r.bounds(),
+                    r.support.supporting_block,
+                    r.fall_distance,
+                );
+                let p = r.position;
+                let state = self.landing_state(p, r.support.supporting_block);
+                let at = [p.x, p.y, p.z];
+                self.projectile_own_event(
+                    "minecraft:hit_ground",
+                    r.owner,
+                    r.guest,
+                    at,
+                    Some(state),
+                );
+            }
+            r.fall_distance = 0.0;
         }
     }
     /// A rocket built from `own`, the rocket's own random (`Entity.random`): the
@@ -384,7 +389,7 @@ impl Game<'_> {
             m.velocity
         };
     }
-    pub(super) fn tick_rockets(&mut self) {
+    pub(in crate::game) fn tick_rockets(&mut self) {
         self.native_rocket_sizes();
         let targets = if self.rockets.is_empty() {
             Vec::new()
@@ -404,6 +409,8 @@ impl Game<'_> {
             }
             let join = self.rockets[i].join;
             let mut r = self.rockets.extract(join).unwrap();
+            #[cfg(feature = "state-digest")]
+            self.trace_dispatch(&r, false);
             r.previous = r.position;
             // Entity.baseTick's setOldRot: where updateRotation eases from.
             let mut old_rotation = r.rotation;
@@ -423,9 +430,8 @@ impl Game<'_> {
                 r.left_owner = super::potions::thrown_left_owner(&boxes, r.position, r.velocity);
                 ridden = who;
             }
-            // Entity.baseTick (updateFluidInteraction): water resets the fall,
-            // entering it after the first tick splashes, currents push it; lava
-            // halves the fall.
+            // Entity.baseTick: currents and the entry splash happen here.
+            // A free rocket uses this fluid sample for its fall after moving.
             let before = r.velocity;
             let (water, lava, _) = horizon_client::entities::update_entity_fluids(
                 r.bounds(),
@@ -436,17 +442,10 @@ impl Game<'_> {
                 &self.res.motion().fluids,
                 &self.loop_context,
             );
-            if water > 0.0 {
-                r.fall_distance = 0.0;
-                if !r.was_touching_water && !r.first_tick {
-                    self.rocket_splash(&r, before);
-                }
+            if water > 0.0 && !r.was_touching_water && !r.first_tick {
+                self.rocket_splash(&r, before);
             }
             r.was_touching_water = water > 0.0;
-            // Entity.isInLava is false on the first tick (firstTick).
-            if lava > 0.0 && !r.first_tick {
-                r.fall_distance *= 0.5;
-            }
             r.first_tick = false;
             // `Entity.baseTick`: fire counts down a tick, and water clears it.
             if water > 0.0 {
@@ -479,7 +478,7 @@ impl Game<'_> {
                     subject: None,
                 };
                 if let Some(flight) = r.free_flight(&mut scene, &self.loop_context) {
-                    self.rocket_moved(&mut r, flight, water > 0.0);
+                    self.rocket_moved(&mut r, flight, water > 0.0, lava > 0.0);
                 }
             }
             self.entity_powder_snow_particles(
@@ -492,7 +491,9 @@ impl Game<'_> {
             // hitTargetOrDeflectSelf on an entity: a breeze turns it back
             // (ProjectileDeflection.REVERSE), anything else sets it off.
             // onHitBlock: only a rocket with explosions (hasExplosion) goes
-            // off on a block; a plain one flies on to its lifetime.
+            // off on a block; a plain one flies on to its lifetime. Either
+            // way the block reacts (Projectile.onHitBlock), after the blast.
+            let mut burst = false;
             let deflector = match hit {
                 ProjectileHit::Entity {
                     who: Who::Mob(id), ..
@@ -529,9 +530,36 @@ impl Game<'_> {
                 };
                 r = rocket;
                 match hit {
-                    ProjectileHit::Entity { .. } if !canceled => r.life = r.lifetime,
-                    ProjectileHit::Block { .. } if !canceled && !r.explosions.is_empty() => {
-                        r.life = r.lifetime;
+                    ProjectileHit::Entity { at, .. } if !canceled => {
+                        burst = true;
+                        self.explode_rocket(&r);
+                        let shot = self.rocket_shot(&r).hitter;
+                        self.projectile_landed_by(
+                            shot.id,
+                            shot.owner,
+                            shot.guest,
+                            [at.x, at.y, at.z],
+                        );
+                    }
+                    ProjectileHit::Block { pos, at, face } if !canceled => {
+                        burst = !r.explosions.is_empty();
+                        let shot = self.rocket_shot(&r);
+                        if burst {
+                            self.explode_rocket(&r);
+                            let nbt = |g: &mut Self| Some(g.rocket_nbt(&r));
+                            self.rocket_block_reaction(&shot, &nbt, pos, at, face);
+                        } else {
+                            let id = r.id;
+                            let Some(rocket) = self.with_rocket_listed(i, r, |g| {
+                                let nbt = |g: &mut Self| {
+                                    g.command_target_nbt(super::commands::Target::Rocket(id))
+                                };
+                                g.rocket_block_reaction(&shot, &nbt, pos, at, face);
+                            }) else {
+                                continue;
+                            };
+                            r = rocket;
+                        }
                     }
                     _ => {}
                 }
@@ -548,8 +576,10 @@ impl Game<'_> {
             }
             r.life += 1;
             self.rocket_spark(&r);
-            if r.life > r.lifetime {
-                self.explode_rocket(&r);
+            if burst || r.life > r.lifetime {
+                if !burst {
+                    self.explode_rocket(&r);
+                }
                 self.rockets.retire_extracted(r.id, r.join);
                 continue;
             }
@@ -583,25 +613,8 @@ impl Game<'_> {
             let boosted = r.guest.filter(|_| r.attached);
             // Resolve the shooter before swapping in a victim. The rocket
             // remains the direct entity even when its owner has left.
-            use super::commands::Target;
             let shooter = (|| {
-                let conn = match r.owner {
-                    Some(Who::Player) => r.guest,
-                    Some(Who::Mob(_)) => return None,
-                    None => {
-                        let target = self.target_by_uuid(
-                            horizon_client::lan::playerdata::ints_uuid(r.owner_uuid?),
-                        )?;
-                        if self.target_level(target) != self.dim {
-                            return None;
-                        }
-                        match target {
-                            Target::Player => None,
-                            Target::Guest(conn) => Some(conn),
-                            _ => return None,
-                        }
-                    }
-                };
+                let conn = self.rocket_player(r)?;
                 let id = self.player_entity_id_by_connection(conn)?;
                 let guest = conn.and_then(|conn| self.lan.as_ref()?.hub.guest(conn));
                 let name = guest.map_or_else(
@@ -688,7 +701,7 @@ impl Game<'_> {
                     .as_guest(conn, |g| g.rocket_hurt_mobs(r.id, &hits, owner, at))
                     .is_some();
                 if ran
-                    && let Some(host) = self.lan.as_mut()
+                    && let Some(host) = self.lan.as_ref()
                     && host
                         .hub
                         .guest(conn)
@@ -696,7 +709,7 @@ impl Game<'_> {
                 {
                     for (id, _) in &hits {
                         if self.mobs.iter().any(|m| m.id == *id) {
-                            host.mob_players.insert(*id, conn);
+                            self.bind_mob_attacker(*id, Some(conn));
                         }
                     }
                 }
@@ -766,6 +779,26 @@ impl Game<'_> {
                     self.remember_mob_player_credit(id);
                 }
             }
+        }
+    }
+    /// The player who shot `r`, by the connection of a guest: from its
+    /// `Who::Player` owner, else the saved UUID of a player in this level.
+    fn rocket_player(&self, r: &Rocket) -> Option<Option<u32>> {
+        use super::commands::Target;
+        match r.owner {
+            Some(Who::Player) => return Some(r.guest),
+            Some(Who::Mob(_)) => return None,
+            None => {}
+        }
+        let uuid = horizon_client::lan::playerdata::ints_uuid(r.owner_uuid?);
+        let target = self.target_by_uuid(uuid)?;
+        if self.target_level(target) != self.dim {
+            return None;
+        }
+        match target {
+            Target::Player => Some(None),
+            Target::Guest(conn) => Some(Some(conn)),
+            _ => None,
         }
     }
     /// The owner as `rocket_targets` names it: a guest by their entity id.

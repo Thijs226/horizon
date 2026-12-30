@@ -216,8 +216,8 @@ eval taskset -c 0-3,6-9 python3 tools/server_bench.py $COMMON --bots 25 --behavi
 
 Pass A takes about 3 hours and pass B about 40 minutes. `tools/server_bench.py` downloads Paper's newest
 26.3 build and the Fabric loader and Lithium pinned in `tools/benchmark-deps/`, checking their hashes. The
-vanilla server jar is your own copy from `lab.py prepare`. The benchmark plan is in
-[server.md](../server.md#9-benchmark-plan-bots-against-vanilla-and-paper).
+vanilla server jar is your own copy from `lab.py prepare`. How the benchmark works is in
+[server.md](../server.md#9-benchmark).
 
 ## Profiling region ticks
 
@@ -254,7 +254,9 @@ Change one condition at a time.
 The benchmark applies its selected `--regions` mode to the Horizon child process even if the shell sets
 `HORIZON_REGIONS`. Regions-on runs also enable parallel ticking and region threads for that process.
 
-`region_pairs` compares each alternate round against regions off. Positive percentages mean higher cost.
+`region_pairs` compares CPU and RSS in each alternate round against regions off. Positive percentages mean
+higher cost. It omits tick-time percentages because moving work to region threads changes what the global
+clock measures. The table labels those timings `global`. Use `/tps` to see individual regions on a live server.
 Pairs with errors, incomplete populations, missing CPU or chunk samples, no measured region ticks, or
 unequal work under the benchmark's chunk rule carry an exclusion reason. Equal chunk rates alone do not
 guarantee equal simulation work. Check tick counts, deadlines and world load before interpreting CPU savings.

@@ -423,6 +423,9 @@ pub struct Guest {
     pub vehicle_order: i64,
     /// `ServerGamePacketListenerImpl.lastGoodX/Y/Z` of the vehicle it controls.
     pub vehicle_good: Option<[f64; 3]>,
+    /// `lastVehicle` and `vehicleFirstGoodX/Y/Z`: the vehicle it controlled at this server tick and
+    /// where that was, which every move until the next tick is measured from for the speed limit.
+    pub vehicle_first_good: Option<(u32, [f64; 3])>,
     pub sprinting: bool,
     pub fall_flying: bool,
     pub sleeping: bool,
@@ -587,6 +590,8 @@ pub struct Guest {
     /// (`lan::chunk_watch`); empty while no mod listens.
     pub watched: crate::fast_hash::FxHashSet<(i32, i32)>,
     pub chunk_queue: Vec<(i32, i32)>,
+    /// The queue has run empty once since the player joined: every chunk of its view was sent.
+    pub view_sent: bool,
     /// The far ring's chunks still to send, past the view distance (`lan::far`), closest first.
     pub far_queue: Vec<(i32, i32)>,
     /// Where the bounded far-ring scan resumes; reset when the view changes.
@@ -778,10 +783,17 @@ pub struct Guest {
     /// What sent this guest back, and how often (diagnostics, `lan::pullback`).
     pub(super) pullbacks: super::pullback::Tally,
     pub ticks: u64,
-    /// The moves accepted since the game last looked, for ServerPlayer.doCheckFallDamage.
+    /// Moves accepted since the last body tick, for each packet's fall check.
     pub moves: Vec<GuestMove>,
+    /// Moves before the latest teleport still need their per-packet fall checks, but
+    /// `Entity.teleportSetPosition` cleared them from the body's block contact history.
+    pub moves_before_teleport: usize,
     /// Whether the guest was on the ground before the first of `moves`.
     pub moves_from_ground: bool,
+    /// The bursts that reached the guest's body after `moves`, which vanilla has checked by then
+    /// (`handlePlayerPositionChange`): whether each was a wind charge's, and where. They count
+    /// once the moves are checked.
+    pub bursts_after_moves: Vec<(bool, Vec3)>,
     pub(super) moves_origin: MoveOrigin,
     pub(super) movement_boundary: Option<(MoveBoundary, [f64; 3])>,
     /// `ServerPlayer.lastKnownClientMovement`: the last move accepted from
@@ -1184,6 +1196,7 @@ impl Guest {
             vehicle: None,
             vehicle_order: 0,
             vehicle_good: None,
+            vehicle_first_good: None,
             sprinting: false,
             fall_flying: false,
             sleeping: false,
@@ -1249,6 +1262,7 @@ impl Guest {
             referenced: Default::default(),
             watched: Default::default(),
             chunk_queue: Vec::new(),
+            view_sent: false,
             far_queue: Vec::new(),
             far_cursor: 0,
             far_retry: None,
@@ -1334,7 +1348,9 @@ impl Guest {
             pullbacks: Default::default(),
             ticks: 0,
             moves: Vec::new(),
+            moves_before_teleport: 0,
             moves_from_ground: false,
+            bursts_after_moves: Vec::new(),
             moves_origin: MoveOrigin::default(),
             movement_boundary: None,
             known_movement: [0.0; 3],
@@ -1670,7 +1686,7 @@ impl Guest {
     }
     /// `Entity.stopRiding`: out of the vehicle it rode.
     pub fn stop_riding(&mut self) {
-        (self.vehicle, self.vehicle_good) = (None, None);
+        (self.vehicle, self.vehicle_good, self.vehicle_first_good) = (None, None, None);
     }
     /// The body remains paired while alive, or until its twentieth death tick.
     pub fn body_present(&self) -> bool {
@@ -1902,6 +1918,7 @@ impl Guest {
             self.death_canceled = false;
             self.death_time = 0;
         }
+        self.bursts_after_moves.clear();
         let mut m = self.motion.take()?;
         self.carried_attributes = Some(m.carried_attributes(restore_all));
         if restore_all {
@@ -3355,21 +3372,23 @@ fn encode_stack(
             ));
         }
         stack.added.extend(firework_components(d));
-        // A goat horn's instrument, by its `minecraft:instrument` id.
-        if let Some(id) = d
-            .other("minecraft:instrument")
-            .and_then(|t| crate::save::text(Some(t)))
-            .and_then(|name| {
+        // A direct instrument uses the shared holder codec. Keep references
+        // typed so the protocol can remap their registry id for this peer.
+        let instrument = "minecraft:instrument";
+        if let Some(value) = d.other(instrument) {
+            if matches!(value, horizon_core::nbt::Tag::Compound(_)) {
+                stack.added.extend(described(instrument, value));
+            } else if let Some(id) = tag_text(value).and_then(|name| {
                 synced_id(
-                    "minecraft:instrument",
+                    instrument,
                     &horizon_world::datafix::dynamic::namespaced(&name),
                 )
-            })
-        {
-            stack.added.push((
-                horizon_protocol::item::component::INSTRUMENT,
-                horizon_protocol::item::Component::Instrument(id),
-            ));
+            }) {
+                stack.added.push((
+                    horizon_protocol::item::component::INSTRUMENT,
+                    horizon_protocol::item::Component::Instrument(id),
+                ));
+            }
         }
         // The compass's lodestone target.
         if let Some(t) = d.other("minecraft:lodestone_tracker") {
@@ -4848,8 +4867,6 @@ mod tests {
     #[test]
     fn told_selected_records_the_predicted_drop() {
         use crate::lan::PlayerSender;
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicI32;
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut guest = Guest::new(
             Joined {

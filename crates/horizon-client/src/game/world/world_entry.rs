@@ -1,9 +1,9 @@
 //! Entering a world without blocking the window: the deferred entry, world creation, the world
 //! resources' background load, and the world's own content tables.
 use super::*;
+use horizon_assets::resource_source::ResourceSource;
 use horizon_client::block_transform::Transformers;
 use horizon_client::lan::data::world::{Definitions, Refused};
-use horizon_assets::resource_source::ResourceSource;
 use horizon_client::mobs::{sulfur_cube, trial_spawner};
 
 /// A dimension type, its timelines by name, and the environment they make.
@@ -62,12 +62,10 @@ impl Game<'_> {
             files.entries("worldgen/block_state_provider"),
         )?;
         let spawners = trial_spawner::Configs::bind(files)?;
-        let sulfur = sulfur_cube::Archetypes::bind(
-            files,
-            items,
-            &self.res.motion().attributes,
-            &|name| horizon_client::mobs::NamedDamage::registered(damage, name),
-        )?;
+        let sulfur =
+            sulfur_cube::Archetypes::bind(files, items, &self.res.motion().attributes, &|name| {
+                horizon_client::mobs::NamedDamage::registered(damage, name)
+            })?;
         Ok((tests, transformers, spawners, sulfur))
     }
 
@@ -336,6 +334,9 @@ pub(super) fn build_pack_overlay(
 impl Game<'_> {
     /// The server's data-pack enchantments, or the local world's registry.
     pub(super) fn item_enchantments(&self) -> &Arc<horizon_client::enchant::Enchantments> {
+        self.enchant_registry()
+    }
+    fn enchant_registry(&self) -> &Arc<horizon_client::enchant::Enchantments> {
         match self.remote.as_ref().and_then(|r| r.enchantments.as_ref()) {
             Some(e) => e,
             None => &self.stations().enchantments,
@@ -798,12 +799,16 @@ impl Game<'_> {
             let mut items = if let Some(rest) = shared {
                 (*rest.items).clone()
             } else {
-                Items::load(
+                Items::load_with_enchantments(
                     root,
                     self.pack.assets.registry,
                     self.res.facts(),
                     &overlay,
                     self.res.item_defaults(),
+                    self.world_tables
+                        .as_ref()
+                        .filter(|_| reload)
+                        .map(|tables| tables.items.enchantments.as_ref()),
                 )?
             };
             class_tags::install(&mut items, self.res.facts());
@@ -1314,10 +1319,7 @@ impl Game<'_> {
 
 impl Game<'_> {
     pub(super) fn active_enchantment_definitions(&self) -> &horizon_client::enchant::Enchantments {
-        match self.remote.as_ref().and_then(|r| r.enchantments.as_ref()) {
-            Some(e) => e,
-            None => &self.stations().enchantments,
-        }
+        self.enchant_registry()
     }
     /// The host's synchronized loom choices and textures, otherwise the local table.
     pub(super) fn active_banners(&self) -> &horizon_client::banner::Banners {
@@ -1330,19 +1332,26 @@ impl Game<'_> {
     pub(super) fn load_server_loot(&mut self) {
         self.set_server_items(None);
         let overlay = pack_files(&self.world_tables);
-        let loot = if mod_api::__private::mods().is_empty() {
-            horizon_client::structure_blocks::world_loot_data(
-                &self.options.resources,
-                &overlay,
-                self.res.item_defaults(),
-            )
-        } else {
-            match horizon_world::loot::LootData::load_with_damage(
+        let load = || {
+            horizon_world::loot::LootData::load_with_registries(
                 &self.options.resources,
                 &overlay,
                 self.res.item_defaults(),
                 Some(self.health_resources.damage.clone()),
-            ) {
+                self.world_tables
+                    .as_ref()
+                    .map(|tables| tables.items.enchantments.definitions()),
+            )
+        };
+        let loot = if mod_api::__private::mods().is_empty() {
+            horizon_client::structure_blocks::world_loot_data_with(
+                &self.options.resources,
+                &overlay,
+                self.res.item_defaults(),
+                load,
+            )
+        } else {
+            match load() {
                 Ok(mut loot) => {
                     let context = match lan::sync::server_data_load(
                         &self.options.resources,

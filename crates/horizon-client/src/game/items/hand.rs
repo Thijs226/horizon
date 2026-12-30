@@ -178,6 +178,19 @@ fn in_attack_range(distance: f64, (min, max, margin): (f32, f32, f32), buffer: f
     .contains(distance, buffer)
 }
 
+struct EntityReachRestore<'a>(&'a Cell<Option<f64>>, Option<f64>);
+impl Drop for EntityReachRestore<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.1);
+    }
+}
+/// Temporarily widen entity picking for block occlusion, restoring nested picks on
+/// return and unwind.
+fn with_entity_reach<T>(slot: &Cell<Option<f64>>, reach: f64, pick: impl FnOnce() -> T) -> T {
+    let _restore = EntityReachRestore(slot, slot.replace(Some(reach)));
+    pick()
+}
+
 impl Game<'_> {
     /// `getAttributeValue` of an interaction range of the player in place (a
     /// guest swapped in on a server): creative's modifiers are on it
@@ -415,6 +428,12 @@ impl Game<'_> {
     /// spear's 4.5 blocks), with the item the keys select (attribute
     /// swapping a spear's reach onto a mace).
     pub(super) fn pick_tick_targets(&mut self) {
+        self.tick_selected = self.selected;
+        self.cache_tick_targets();
+        self.select_queued_hotbar();
+    }
+    /// The block and mob the tick's clicks act on, with the selected item.
+    pub(in crate::game) fn cache_tick_targets(&mut self) {
         let hit = self.pick();
         self.tick_hit.set(Some(hit));
         self.tick_mob = None;
@@ -425,23 +444,27 @@ impl Game<'_> {
         let block_reach = self.block_interaction_range();
         let entity_reach = self.entity_interaction_range();
         if hit.is_some() && block_reach > entity_reach {
-            self.entity_reach_override.set(Some(block_reach));
-            let far = [true, false]
-                .into_iter()
-                .filter_map(|attacking| self.crosshair_entity(attacking))
-                .map(|p| p.distance)
-                .reduce(f64::min);
-            self.entity_reach_override.set(None);
+            let far = with_entity_reach(&self.entity_reach_override, block_reach, || {
+                [true, false]
+                    .into_iter()
+                    .filter_map(|attacking| self.crosshair_entity(attacking))
+                    .map(|p| p.distance)
+                    .reduce(f64::min)
+            });
             if far.is_some_and(|d| d > entity_reach) {
                 self.tick_hit.set(Some(None));
             }
         }
+        self.tick_mob = Some(self.tick_mob_pick());
+    }
+    /// The mob the tick's clicks act on: within the held item's `attack_range`, else the
+    /// entity reach. Read while no tick's mob is cached.
+    pub(in crate::game) fn tick_mob_pick(&self) -> Option<(usize, f64, [f64; 3])> {
         let mob = match self.active_attack_range() {
             Some(range) => self.attack_range_pick(&range),
             None => None,
         };
-        self.tick_mob = Some(mob.unwrap_or_else(|| self.mob_hit()));
-        self.select_queued_hotbar();
+        mob.unwrap_or_else(|| self.mob_hit())
     }
     /// `handleKeybinds`' number keys (`keyHotbarSlots[i].consumeClick`).
     ///
@@ -548,7 +571,7 @@ impl Game<'_> {
             let length = from.distance_squared(to).sqrt();
             let d = to.subtract(from).scale(1.0 / length);
             (length > 0.0)
-                .then(|| self.clip_ray([from.x, from.y, from.z], [d.x, d.y, d.z], length))
+                .then(|| self.clip_crosshair_ray([from.x, from.y, from.z], [d.x, d.y, d.z], length))
                 .flatten()
                 .map(|hit| Vec3::new(hit.point[0], hit.point[1], hit.point[2]))
         };
@@ -1209,7 +1232,9 @@ impl Game<'_> {
                 let length = from.distance_squared(to).sqrt();
                 let d = to.subtract(from).scale(1.0 / length);
                 (length > 0.0)
-                    .then(|| self.clip_ray([from.x, from.y, from.z], [d.x, d.y, d.z], length))
+                    .then(|| {
+                        self.clip_crosshair_ray([from.x, from.y, from.z], [d.x, d.y, d.z], length)
+                    })
                     .flatten()
                     .map(|hit| Vec3::new(hit.point[0], hit.point[1], hit.point[2]))
             };
@@ -1652,6 +1677,21 @@ mod tests {
     fn mob_ahead(distance: f64) -> Vec<(usize, Aabb)> {
         let min = Vec3::new(-0.3, -1.0, distance);
         vec![(0, Aabb::new(min, min.add_vector(Vec3::new(0.6, 1.95, 0.6))))]
+    }
+
+    #[test]
+    fn nested_entity_picks_restore_reach_after_return_and_unwind() {
+        let slot = Cell::new(None);
+        with_entity_reach(&slot, 4.5, || {
+            with_entity_reach(&slot, 6.0, || assert_eq!(slot.get(), Some(6.0)));
+            assert_eq!(slot.get(), Some(4.5));
+            let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                with_entity_reach(&slot, 5.0, || panic!("interrupted pick"));
+            }));
+            assert!(interrupted.is_err());
+            assert_eq!(slot.get(), Some(4.5));
+        });
+        assert_eq!(slot.get(), None);
     }
 
     #[test]

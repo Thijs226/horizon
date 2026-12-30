@@ -46,7 +46,6 @@ fn maker(root: &Path) -> impl Fn(&str) -> Result<Instance, String> + '_ {
             icon: None,
             group: None,
             version: None,
-            channel: Default::default(),
             held: Default::default(),
             native_profile: crate::native_mods::Profile::Optimized,
             played: Duration::ZERO,
@@ -504,7 +503,7 @@ fn fetch_loopback(
     folder: &Path,
     progress: &dyn Fn(f32),
 ) -> Result<PathBuf, String> {
-    download::fetch_from(file, folder, &crate::proxy::loopback, progress)
+    download::fetch_from(file, folder, &crate::proxy::loopback, progress).map_err(String::from)
 }
 
 #[test]

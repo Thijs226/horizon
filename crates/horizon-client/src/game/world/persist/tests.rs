@@ -646,6 +646,132 @@ fn only_mobs_and_boats_keep_a_leash_tag() {
 fn entity(kind: &str) -> Tag {
     Tag::compound([("id", Tag::String(kind.into()))])
 }
+
+#[test]
+#[ignore = "daily"]
+fn saved_villagers_keep_explicit_pickup_flags_with_cure_gossip() {
+    for ledger in [false, true] {
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            let dir = tempfile::tempdir().unwrap();
+            if ledger {
+                let horizon_core::provenance::Loaded::Active(sink) =
+                    horizon_antidupe::load_from_server_toml(
+                        "[antidupe]\nenabled=true\ntrack='all'\nlog=''",
+                        dir.path(),
+                    )
+                else {
+                    panic!("ledger did not open")
+                };
+                game.lan.as_mut().unwrap().hub.set_provenance(Some(sink));
+                game.save.set_provenance(true);
+            }
+            assert_eq!(game.provenance_on(), ledger);
+            game.build_registries();
+            game.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            for (cured, pickup, marked, expected) in [
+                (true, false, false, true),
+                (true, false, true, false),
+                (true, true, false, true),
+                (false, false, false, false),
+            ] {
+                let gossips = if cured {
+                    Tag::List(vec![Tag::compound([
+                        ("Type", Tag::String("major_positive".into())),
+                        ("Value", Tag::Int(20)),
+                        ("Target", Tag::IntArray(vec![1, 2, 3, 4])),
+                    ])])
+                } else {
+                    Tag::List(Vec::new())
+                };
+                let flag = Tag::Byte(i8::from(pickup));
+                let mut tag = Tag::compound([
+                    ("id", Tag::String("minecraft:villager".into())),
+                    ("UUID", Tag::IntArray(vec![1, 2, 3, 5])),
+                    ("CanPickUpLoot", flag.clone()),
+                    (
+                        "Pos",
+                        Tag::List(vec![
+                            Tag::Double(5.5f64.to_bits()),
+                            Tag::Double(100.0f64.to_bits()),
+                            Tag::Double(5.5f64.to_bits()),
+                        ]),
+                    ),
+                    ("Gossips", gossips.clone()),
+                ]);
+                if marked && let Tag::Compound(fields) = &mut tag {
+                    fields.insert("horizon:pickup_off".into(), Tag::Byte(1));
+                }
+                if cured && !pickup && !marked {
+                    let mut boat = Tag::compound([
+                        ("id", Tag::String("minecraft:oak_boat".into())),
+                        ("Pos", tag.get("Pos").unwrap().clone()),
+                    ]);
+                    add_passengers(&mut boat, vec![tag.clone()]);
+                    game.world.queue_entity_nbt((0, 0), vec![boat]);
+                    game.spawn_loaded_entities();
+                    let mount = game.mobs[0].extra.mount.expect("villager boarded");
+                    assert!(
+                        game.mobs[0].extra.pick_up_loot,
+                        "passenger, ledger={ledger}"
+                    );
+                    game.remove_vehicle_tree(mount);
+                }
+                game.world.queue_entity_nbt((0, 0), vec![tag]);
+                game.spawn_loaded_entities();
+                assert_eq!(game.mobs.len(), 1);
+                let index = 0;
+                let id = game.mobs[index].id;
+                if cured && !pickup && !marked {
+                    game.creatures.ticked.insert(id);
+                    game.spawn_item(
+                        horizon_client::items::ItemStack::new("minecraft:bread", 1),
+                        [6.5, 100.0, 5.5],
+                        [0.0; 3],
+                        0,
+                    );
+                    game.villager_pickups();
+                    assert!(game.dropped.is_empty(), "the repaired villager takes bread");
+                    let villager = horizon_client::mobs::villager::ext(&game.mobs[index]).unwrap();
+                    assert_eq!(villager.count_item("minecraft:bread"), 1);
+                }
+                assert_eq!(game.mobs[index].extra.pick_up_loot, expected);
+                let saved = game.mob_object_nbt(MobObject::Resident(index));
+                assert_eq!(
+                    saved.get("CanPickUpLoot"),
+                    Some(&Tag::Byte(i8::from(expected)))
+                );
+                assert_eq!(
+                    saved.get("horizon:pickup_off"),
+                    (cured && !expected).then_some(&Tag::Byte(1))
+                );
+                assert_eq!(saved.get("Gossips"), Some(&gossips));
+                game.remove_vehicle_tree(id);
+
+                game.world.queue_entity_nbt((0, 0), vec![saved]);
+                game.spawn_loaded_entities();
+                assert_eq!(game.mobs.len(), 1);
+                let index = 0;
+                let id = game.mobs[index].id;
+                assert_eq!(game.mobs[index].extra.pick_up_loot, expected);
+                let restored = game.mob_object_nbt(MobObject::Resident(index));
+                assert_eq!(
+                    restored.get("CanPickUpLoot"),
+                    Some(&Tag::Byte(i8::from(expected)))
+                );
+                assert_eq!(
+                    restored.get("horizon:pickup_off"),
+                    (cured && !expected).then_some(&Tag::Byte(1))
+                );
+                assert_eq!(restored.get("Gossips"), Some(&gossips));
+                game.remove_vehicle_tree(id);
+            }
+        });
+    }
+}
+
 fn passengers(tag: &Tag) -> Vec<String> {
     match tag.get("Passengers") {
         Some(Tag::List(l)) => l.iter().filter_map(entity_nbt::kind).collect(),
@@ -1310,6 +1436,7 @@ fn a_discarded_failure_after_a_limbo_merge_does_not_skip_the_save() {
         &HashSet::new(),
         |(x, z)| save.try_load_entities(x, z),
         |_| false,
+        &mut HashMap::new(),
     );
     assert!(failed.is_empty());
     discard_failed_read(&save, &save.root.join("entities/r.0.0.mca"));
@@ -1382,16 +1509,22 @@ fn save_bytes_match_single_batch_and_eager_paths_across_chunk_borders() {
                     set(&mut chunk, stone, (5, 64, 5));
                     set(&mut chunk, stone, (5, 65, 5));
                     let mut extras = ChunkExtras::default();
+                    extras.block_entities.push(raw(
+                        "minecraft:comparator",
+                        (14, 64, 15),
+                        "OutputSignal",
+                        1,
+                    ));
+                    extras.block_entities.push(raw(
+                        "minecraft:comparator",
+                        (15, 64, 15),
+                        "OutputSignal",
+                        2,
+                    ));
+                    extras.block_entities.push(unknown((2, 60, 2), "kept"));
                     extras
                         .block_entities
-                        .push(raw("minecraft:comparator", (14, 64, 15), "OutputSignal", 1));
-                    extras
-                        .block_entities
-                        .push(raw("minecraft:comparator", (15, 64, 15), "OutputSignal", 2));
-                    extras
-                        .block_entities
-                        .push(unknown((2, 60, 2), "kept"));
-                    extras.block_entities.push(unknown((14, 66, 15), "piston replaced"));
+                        .push(unknown((14, 66, 15), "piston replaced"));
                     extras.block_entity_sources.push((
                         (15, 65, 15),
                         raw("minecraft:hopper", (15, 65, 15), "TransferCooldown", 30),
@@ -1406,9 +1539,12 @@ fn save_bytes_match_single_batch_and_eager_paths_across_chunk_borders() {
                         set(&mut chunk, hopper, p);
                     }
                     let mut extras = ChunkExtras::default();
-                    extras
-                        .block_entities
-                        .push(raw("minecraft:comparator", (17, 64, 15), "OutputSignal", 4));
+                    extras.block_entities.push(raw(
+                        "minecraft:comparator",
+                        (17, 64, 15),
+                        "OutputSignal",
+                        4,
+                    ));
                     extras.block_entities.push(unknown((1, 62, 2), "kept"));
                     extras.block_entity_sources.push((
                         (17, 65, 15),
@@ -1437,9 +1573,12 @@ fn save_bytes_match_single_batch_and_eager_paths_across_chunk_borders() {
                     set(&mut chunk, comparator, (16, 64, 16));
                     set(&mut chunk, hopper, (16, 65, 16));
                     let mut extras = ChunkExtras::default();
-                    extras
-                        .block_entities
-                        .push(raw("minecraft:comparator", (16, 64, 16), "OutputSignal", 6));
+                    extras.block_entities.push(raw(
+                        "minecraft:comparator",
+                        (16, 64, 16),
+                        "OutputSignal",
+                        6,
+                    ));
                     extras.block_entity_sources.push((
                         (16, 65, 16),
                         raw("minecraft:hopper", (16, 65, 16), "TransferCooldown", 34),
@@ -1500,10 +1639,8 @@ fn save_bytes_match_single_batch_and_eager_paths_across_chunk_borders() {
                 .insert(BlockPos::new(x, y, z), output);
         }
         for (index, &(x, y, z)) in hopper_positions.iter().enumerate() {
-            game.hoppers.insert(
-                (x, y, z),
-                HopperState::with_cooldown(index as i32 * 5 + 1),
-            );
+            game.hoppers
+                .insert((x, y, z), HopperState::with_cooldown(index as i32 * 5 + 1));
         }
         let pistons = [
             ((16, 66, 15), Direction::East, 1),
@@ -1583,5 +1720,65 @@ fn save_bytes_match_single_batch_and_eager_paths_across_chunk_borders() {
         );
         assert_eq!(single_hash, digest(&eager), "eager saved bytes hash");
         assert_eq!(single_hash, digest(&batched), "batch saved bytes hash");
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn custom_entity_data_survives_eviction_with_lazy_uuids_and_unloaded_trees() {
+    use horizon_client::{chunk::Chunk, entity_nbt::EntityData, world::PendingEntity};
+    use horizon_core::{
+        nbt::{Limits, parse_saved_snbt},
+        position::ChunkPos,
+    };
+    use horizon_world::region::RegionFile;
+
+    crate::game::region_teleport_tests::on_server_stack(|| {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.world_root = game.save.root.clone();
+            game.world.chunks.clear();
+            let key = (1, 0);
+            game.world
+                .chunks
+                .insert(key, Arc::new(Chunk::empty(key.0, key.1)));
+            // The orb gets its UUID at save. The pig defaults to an unloaded
+            // chunk, so its original record stays with the source chunk.
+            let (source, _) = parse_saved_snbt(
+                "{Entities:[{id:'minecraft:experience_orb',Pos:[20.5d,64d,4.5d],data:{q:3,a:4}},{id:'minecraft:pig',data:{q:5,a:6}}]}"
+            ).unwrap();
+            let data = EntityData::capture(source.value(), source.order());
+            let Some(Tag::List(entities)) = source.value().get("Entities") else {
+                unreachable!()
+            };
+            let mut cursor = 0;
+            let pending = entities
+                .iter()
+                .map(|tree| {
+                    PendingEntity::with_data(tree.clone(), data.for_pending(tree, &mut cursor))
+                })
+                .collect();
+            game.world.loaded_entities.push((key, pending));
+            game.spawn_loaded_entities();
+            assert_eq!(game.orbs.len(), 1);
+            let chunk = game.world.chunks.remove(&key).unwrap();
+            game.unload_entities(&[chunk]);
+            game.save.flush().unwrap();
+
+            let record = RegionFile::open(game.save.root.join("entities/r.0.0.mca"))
+                .unwrap()
+                .read(ChunkPos::new(1, 0))
+                .unwrap()
+                .unwrap();
+            let raw = record
+                .compression
+                .decode(&record.compressed, Limits::saved().max_bytes)
+                .unwrap();
+            for expected in [
+                b"\x0a\0\x04data\x03\0\x01q\0\0\0\x03\x03\0\x01a\0\0\0\x04\0",
+                b"\x0a\0\x04data\x03\0\x01q\0\0\0\x05\x03\0\x01a\0\0\0\x06\0",
+            ] {
+                assert!(raw.windows(expected.len()).any(|bytes| bytes == expected));
+            }
+        });
     });
 }

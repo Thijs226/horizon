@@ -370,6 +370,7 @@ impl Game<'_> {
         motion.yaw = g.yaw;
         motion.pitch = g.pitch;
         motion.sprinting = g.sprinting;
+        motion.spectator = g.spectator();
         let abilities = g.abilities;
         motion.may_fly = abilities.may_fly;
         motion.flying = abilities.flying;
@@ -1115,7 +1116,7 @@ impl Game<'_> {
             g.attachments = std::mem::replace(&mut self.player_state.attachments, attachments);
             let left_vehicle = g.vehicle.filter(|_| guest_vehicle.is_none());
             if guest_vehicle.is_none() {
-                g.vehicle_good = None;
+                (g.vehicle_good, g.vehicle_first_good) = (None, None);
             }
             g.vehicle = guest_vehicle;
             let fell_asleep = bed.is_some() && g.bed.is_none();

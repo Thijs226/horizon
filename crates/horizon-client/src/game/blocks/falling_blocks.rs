@@ -133,7 +133,58 @@ fn one_column(bounds: Aabb) -> Option<BlockPos> {
     })
 }
 
+impl FallingBlock {
+    /// `Entity.<init>` makes the UUID from the block's own random even when
+    /// `Entity.load` or `Entity.recreateFromPacket` will replace that UUID.
+    pub(super) fn initial_random() -> (horizon_core::random::EntityRandom, [i32; 4]) {
+        let mut random =
+            horizon_core::random::EntityRandom::own(horizon_client::random_source::entity());
+        let uuid = horizon_client::save::insecure_uuid(&mut random);
+        (random, uuid)
+    }
+}
+
 impl Game<'_> {
+    /// `FallingBlockEntity.<init>`: both a block released by the level and
+    /// one thrown by a mod have a UUID before the first track or save.
+    pub(super) fn add_falling_block(
+        &mut self,
+        state: BlockStateId,
+        start_pos: BlockPos,
+        position: Vec3,
+        velocity: Vec3,
+        damage: horizon_client::falling_block::Damage,
+        drop_item: bool,
+    ) {
+        let id = self.take_entity_id();
+        let (random, uuid) = FallingBlock::initial_random();
+        self.persist.uuids.insert(id, uuid);
+        self.falling.push(Box::new(FallingBlock {
+            attachment_lifetime: Default::default(),
+            rotation: [0.0, 0.0],
+            join: Default::default(),
+            id,
+            random,
+            state,
+            start_pos,
+            position,
+            previous: position,
+            velocity,
+            age: 0,
+            no_gravity: false,
+            portal: Default::default(),
+            drop_item,
+            fall_distance: 0.0,
+            on_ground: false,
+            support: Default::default(),
+            stuck: Vec3::ZERO,
+            touched_water: false,
+            damage,
+            saved: None,
+            size_answer: None,
+        }));
+    }
+
     /// The cached model a falling `state` shows that started at
     /// `start_pos`, given to `with` along with which of the state's cached models it is (None
     /// past the cache's caps). Cache only model-dependent work, never an entity's seed, light or pose.
@@ -227,14 +278,7 @@ impl Game<'_> {
         let Some(Some(mesh)) = mesh else {
             return false;
         };
-        blocks.push(
-            &mut self.prepared_model_draws.borrow_mut(),
-            out.len() as u32,
-            mesh,
-            origin.to_array(),
-            lights,
-        );
-        true
+        self.push_block_instance(&mut blocks, mesh, origin, lights, out)
     }
 
     /// Whether this frame's blocks can be drawn as instances: nothing wants their vertices,
@@ -274,12 +318,33 @@ impl Game<'_> {
         let Some(Some(mesh)) = mesh else {
             return false;
         };
+        self.push_block_instance(&mut blocks, mesh, origin, [light as u16; 6], out)
+    }
+
+    // Moving and falling blocks share the buffer with flag layers and beams.
+    // Reserve first so a failed growth leaves earlier draws intact and the
+    // caller can still emit this block's ordinary vertices.
+    fn push_block_instance(
+        &self,
+        blocks: &mut horizon_client::gfx::BlockInstances,
+        mesh: u32,
+        origin: glam::Vec3,
+        lights: [u16; 6],
+        out: &[Vertex],
+    ) -> bool {
+        if !self
+            .renderer
+            .as_ref()
+            .is_some_and(|r| r.reserve_block_instances(blocks, 1))
+        {
+            return false;
+        }
         blocks.push(
             &mut self.prepared_model_draws.borrow_mut(),
             out.len() as u32,
             mesh,
             origin.to_array(),
-            [light as u16; 6],
+            lights,
         );
         true
     }
@@ -367,7 +432,7 @@ impl Game<'_> {
     fn falling_block_landed(&mut self, f: &mut FallingBlock) {
         if f.fall_distance > 0.0 {
             let bounds = f.bounds();
-            if let Some((distance, _)) = self.non_living_fall_on(
+            if let Some((distance, _, _)) = self.non_living_fall_on(
                 f.id,
                 f.position,
                 bounds,
@@ -470,6 +535,21 @@ impl Game<'_> {
             );
         }
         moves
+    }
+
+    /// `FrogspawnBlock.entityInside` at each of `cells`, which `f` is inside. The vanilla client's
+    /// own falling block breaks them too, so a guest does not wait for the server. The level events
+    /// stay queued for the pass that moves `f`: what they set off could change its entity lists.
+    pub(super) fn falling_block_breaks(&mut self, f: &FallingBlock, cells: Vec<BlockPos>) {
+        if cells.is_empty() {
+            return;
+        }
+        let _cause = self.falling_block_cause(f);
+        self.with_level(|b, level, ticks| {
+            for pos in cells {
+                b.falling_block_inside(level, ticks, pos);
+            }
+        });
     }
 
     /// One `FallingBlockEntity.tick` move of `f`.
@@ -621,6 +701,8 @@ impl Game<'_> {
         let facts = self.res.facts();
         let (registry, collision) = (self.pack.assets.registry, self.collision);
         let mut tops = Vec::new();
+        let behaviours = self.res.behaviours();
+        let mut spawn = Vec::new();
         let dims = horizon_client::pose::Dimensions::from_array(f.dims());
         let effects = if through_air {
             Default::default()
@@ -637,7 +719,11 @@ impl Game<'_> {
                 &mut tops,
                 |p| {
                     use horizon_client::falling_block::Inside;
-                    let name = &*facts.get(world.block(p.x, p.y, p.z)).name;
+                    let state = world.block(p.x, p.y, p.z);
+                    if behaviours.breaks_for_falling_block(state) {
+                        spawn.push(p);
+                    }
+                    let name = &*facts.get(state).name;
                     if name == "minecraft:cobweb" {
                         Inside::Cobweb
                     } else if name == "minecraft:lava_cauldron" {
@@ -652,6 +738,8 @@ impl Game<'_> {
                 },
             )
         };
+        // Before the landing below reads the cell it broke the spawn in.
+        self.falling_block_breaks(f, spawn);
         if let Some(multiplier) = effects.stuck {
             f.stuck = multiplier;
         }
@@ -858,7 +946,7 @@ impl Game<'_> {
                 context,
                 clip_data: None,
             },
-            fluids: super::boats::OutlineFluidRay(self),
+            fluids: super::boats::OutlineFluidRay(self, false),
         };
         let hit = clip_world(
             &mut rays,

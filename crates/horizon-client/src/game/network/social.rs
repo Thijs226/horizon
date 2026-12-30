@@ -6,6 +6,7 @@
 //! reporting is off; the reporting screens are a later part.
 use super::{Game, Screen};
 use horizon_client::{
+    clipboard::EditShortcut,
     social,
     social_screen::{self, Action, Entry, Page, SocialView},
     tab_list::TabPlayer,
@@ -80,7 +81,9 @@ impl Game<'_> {
     /// `discoveredNamesToUUID`, and stays after the entry is removed.
     pub(super) fn social_add_player(&mut self, id: u128, name: &str) {
         // Names a server made up and took away again stay here, so their number has an end.
-        if self.social.discovered.len() < MOST_SOCIAL_NAMES || self.social.discovered.contains_key(name) {
+        if self.social.discovered.len() < MOST_SOCIAL_NAMES
+            || self.social.discovered.contains_key(name)
+        {
             self.social.discovered.insert(name.to_owned(), id);
         }
     }
@@ -327,13 +330,25 @@ impl Game<'_> {
         let PhysicalKey::Code(key) = event.physical_key else {
             return;
         };
-        self.social_key_code(key, event.text.as_deref());
+        let shortcut = self.edit_shortcut(event);
+        self.social_key_code(key, shortcut, event.text.as_deref());
     }
-    /// `social_key`'s press on `key` (`text`: what it types).
-    fn social_key_code(&mut self, key: KeyCode, text: Option<&str>) {
+    /// `social_key`'s press on `key` (`shortcut`: the edit shortcut it makes;
+    /// `text`: what it types).
+    fn social_key_code(
+        &mut self,
+        key: KeyCode,
+        shortcut: Option<EditShortcut>,
+        text: Option<&str>,
+    ) {
         match key {
             KeyCode::Escape => self.close_social(),
             _ => {
+                if let Some(shortcut) = shortcut {
+                    self.social.search.shortcut(shortcut, &mut self.clipboard);
+                    self.social.scroll = 0.0;
+                    return;
+                }
                 // `EditBox.keyPressed`: Backspace, Delete, the arrows, Home and End;
                 // the word modifier is `hasControlDownWithQuirk`.
                 let (ctrl, shift) = (self.has_control_down_with_quirk(), self.has_shift_down());
@@ -361,14 +376,9 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod quirk_tests {
-    use super::Game;
-    use std::sync::Arc;
+    use crate::game::editbox_quirk_tests::{hold_edit_modifier, test_game};
+    use horizon_client::clipboard::EditShortcut;
     use winit::keyboard::KeyCode;
-
-    fn test_game(resources: &mut Option<Arc<crate::game::Resources>>) -> Option<Game<'_>> {
-        std::env::var_os("HORIZON_TEST_RESOURCES")?;
-        Some(crate::game::game_tests::tests::server_game(resources))
-    }
 
     /// `EditBox.keyPressed` word-steps on `hasControlDownWithQuirk`, so a
     /// physically held edit modifier (no modifiers word bit) deletes the
@@ -381,13 +391,25 @@ mod quirk_tests {
             return;
         };
         game.social.search.set_value("hello world");
-        game.modifiers = winit::keyboard::ModifiersState::empty();
-        if cfg!(target_os = "macos") {
-            game.physical_keys.insert(KeyCode::SuperLeft);
-        } else {
-            game.physical_keys.insert(KeyCode::ControlLeft);
-        }
-        game.social_key_code(KeyCode::Backspace, None);
+        hold_edit_modifier(&mut game);
+        game.social_key_code(KeyCode::Backspace, None, None);
         assert_eq!(game.social.search.value, "hello ");
+    }
+
+    /// The search takes the layout's Ctrl+A, and leaves its text alone for
+    /// the key in the US place of A (Ctrl+Q on French AZERTY).
+    #[test]
+    fn the_social_search_selects_all_by_the_layouts_letter() {
+        let mut resources = None;
+        let Some(mut game) = test_game(&mut resources) else {
+            return;
+        };
+        game.social.search.set_value("alex");
+        hold_edit_modifier(&mut game);
+        game.social_key_code(KeyCode::KeyA, None, Some("q"));
+        assert_eq!(game.social.search.value, "alex");
+        assert_eq!(game.social.search.selected_text(), "");
+        game.social_key_code(KeyCode::KeyQ, Some(EditShortcut::SelectAll), Some("a"));
+        assert_eq!(game.social.search.selected_text(), "alex");
     }
 }

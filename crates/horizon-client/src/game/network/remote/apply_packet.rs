@@ -688,7 +688,6 @@ impl Game<'_> {
                         r.level_player_names.remove(&id);
                         r.level_player_textures.remove(&id);
                         r.attachments.remove(&Holder::Entity(id as u32));
-                        r.general_entities.remove(id);
                     }
                 }
                 self.remove_entities(&p.ids);
@@ -1150,14 +1149,9 @@ impl Game<'_> {
                 // Entity.DATA_NO_GRAVITY_ID for a dropped item: read before
                 // the loop so a spawn carrying both the stack and the flag
                 // keeps the flag whatever order they arrive in.
-                let item_no_gravity = p.values.iter().find_map(|(index, _, value)| {
-                    (*index == 5).then_some(value).and_then(|v| {
-                        if let Value::Bool(b) = v {
-                            Some(*b)
-                        } else {
-                            None
-                        }
-                    })
+                let item_no_gravity = p.values.iter().find_map(|v| match v {
+                    (5, _, Value::Bool(flag)) => Some(*flag),
+                    _ => None,
                 });
                 for (index, _, value) in &p.values {
                     // Entity.DATA_NO_GRAVITY: Entity.isNoGravity for dropped
@@ -1179,13 +1173,6 @@ impl Game<'_> {
                         && let Value::Item(stack) = value
                     {
                         self.remote_item_data(p.id, stack, item_no_gravity);
-                    }
-                    // A flag-only packet for an item that already spawned.
-                    if *index == 5
-                        && let Value::Bool(no_gravity) = value
-                        && let Some(item) = self.dropped.iter_mut().find(|d| d.id == p.id as u32)
-                    {
-                        item.no_gravity = *no_gravity;
                     }
                     // ExperienceOrb.DATA_VALUE (the icon's size).
                     if *index == 8
@@ -1729,6 +1716,8 @@ impl Game<'_> {
                     if revived {
                         r.death_message = None;
                     }
+                    // A later block acknowledgement must never undo SetHealth.
+                    r.cake_prediction = None;
                     r.health = (p.health, p.food, p.saturation);
                     r.own_synced.health = true;
                     std::mem::replace(&mut r.flash_on_set_health, true)
@@ -2007,6 +1996,15 @@ impl Game<'_> {
             }
             C::ContainerSetData(p) if self.remote_station_open(p.container) => {
                 self.remote_station_data(usize::try_from(p.id).unwrap_or(usize::MAX), p.value);
+            }
+            C::ContainerSetData(p)
+                if self.open_menu_name(p.container) == horizon_client::containers::JUKEBOX_MENU =>
+            {
+                if p.id == 0
+                    && let Some(r) = self.remote.as_mut()
+                {
+                    r.menu.playlist_position = i32::from(p.value);
+                }
             }
             C::ContainerSetData(p) if self.native_screen_data(p.container, p.id, p.value) => {}
             C::ContainerSetData(p) => {
@@ -2341,8 +2339,10 @@ impl Game<'_> {
                                 t.latency = latency;
                             }
                             if let Some(name) = &e.display_name {
-                                t.display_name =
-                                    name.as_ref().map(horizon_client::scoreboard::tag_to_json);
+                                t.display_name = name
+                                    .as_ref()
+                                    .map(horizon_client::scoreboard::tag_to_json)
+                                    .map(Arc::new);
                             }
                             if let Some(order) = e.list_order {
                                 t.list_order = order;
@@ -2426,9 +2426,7 @@ impl Game<'_> {
                     ),
                     _ => "sidebar".to_owned(),
                 };
-                let board = &mut self.score.board;
-                let objective = board.objective(&p.objective).map(|o| o.name.clone());
-                board.set_display_objective(&slot, objective.as_deref());
+                self.score.receive_display_objective(slot, p.objective);
             }
             C::SetScore(p) => {
                 let board = &mut self.score.board;

@@ -262,13 +262,13 @@ fn sprite(name: &str) -> String {
 
 /// `ImageButton.extractContents`: draw the sprite in the 20×18 bounds set by
 /// `AbstractRecipeBookScreen.initButton`, not at its atlas dimensions.
-fn draw_book_button(batch: &mut HudBatch, atlas: &HudAtlas, x: f32, y: f32, hovered: bool) {
+fn draw_book_button(batch: &mut HudBatch, atlas: &HudAtlas, [x, y, w, h]: [f32; 4], hovered: bool) {
     let sprite = if hovered {
         "gui/sprites/recipe_book/button_highlighted"
     } else {
         "gui/sprites/recipe_book/button"
     };
-    blit_sprite(batch, atlas, sprite, x, y, 20.0, 18.0, u32::MAX);
+    blit_sprite(batch, atlas, sprite, x, y, w, h, u32::MAX);
 }
 
 impl Game<'_> {
@@ -885,6 +885,12 @@ impl Game<'_> {
             _ => (ox + 20.0, mid - 49.0),
         }
     }
+    /// The stock toggle's bounds for drawing, input, controller focus and narration.
+    fn book_button_rect(&self, book: BookType, batch: &HudBatch) -> [f32; 4] {
+        let (ox, _) = self.inventory_origin(batch);
+        let (x, y) = self.book_button_pos(book, ox, batch);
+        [x, y, 20.0, 18.0]
+    }
     fn tab_pos(&self, xo: f32, yo: f32, index: usize) -> (f32, f32) {
         (xo - 30.0, yo + 3.0 + 27.0 * index as f32)
     }
@@ -926,7 +932,6 @@ impl Game<'_> {
         };
         self.ensure_book();
         let cursor = self.cursor.input();
-        let (ox, _) = self.inventory_origin(&batch);
         // Clicking a crafting slot drops the ghost recipe (`slotClicked`).
         if let Some(slot) = self.slot_at(&batch, cursor.0, cursor.1)
             && self.is_book_slot(book_type, slot)
@@ -934,8 +939,8 @@ impl Game<'_> {
             self.recipe_ui.last_placed = None;
             self.recipe_ui.ghost.clear();
         }
-        let (bx, by) = self.book_button_pos(book_type, ox, &batch);
-        if inside(cursor, bx, by, 20.0, 18.0) {
+        let [bx, by, bw, bh] = self.book_button_rect(book_type, &batch);
+        if inside(cursor, bx, by, bw, bh) {
             let open = !self.book_open(book_type);
             self.level.recipe_book.open[book_type.index()] = open;
             // The open book moves the menu beside it: the build follows now,
@@ -1312,9 +1317,7 @@ impl Game<'_> {
             rect,
             kind: Kind::Button,
         };
-        let (ox, _) = self.inventory_origin(&batch);
-        let (bx, by) = self.book_button_pos(book_type, ox, &batch);
-        let mut out = vec![button([bx, by, 20.0, 18.0])];
+        let mut out = vec![button(self.book_button_rect(book_type, &batch))];
         if !self.book_open(book_type) || self.spectator() {
             return out;
         }
@@ -2081,11 +2084,17 @@ impl Game<'_> {
             // `getGameTimeDeltaTicks` from `Gui.extractRenderState`.
             self.recipe_ui.time += self.clock.game_time_delta_ticks();
         }
-        let (ox, _) = self.inventory_origin(batch);
-        let cursor = self.cursor.pixel();
-        let (bx, by) = self.book_button_pos(book_type, ox, batch);
-        let hover = inside(cursor, bx, by, 20.0, 18.0);
-        draw_book_button(batch, &self.gui.atlas, bx, by, hover);
+        let button = self.book_button_rect(book_type, batch);
+        let mut canceled = false;
+        if mod_api::__private::listened(mod_api::HookId::ScreenRecipeBookButtonPre) {
+            let screen = self.screen_view(batch, self.screen);
+            self.native_screen_recipe_book_button_pre(batch, &screen, button, &mut canceled);
+        }
+        if !canceled {
+            let [x, y, w, h] = button;
+            let hover = inside(self.cursor.pixel(), x, y, w, h);
+            draw_book_button(batch, &self.gui.atlas, button, hover);
+        }
         self.draw_ghost(batch, book_type);
         let tooltip = if self.book_open(book_type) {
             self.refresh_book_view(book_type);
@@ -2093,7 +2102,7 @@ impl Game<'_> {
         } else {
             None
         };
-        self.narrate_recipe_book(batch, book_type, [bx, by, 20.0, 18.0]);
+        self.narrate_recipe_book(batch, book_type, button);
         tooltip
     }
     /// `AbstractRecipeBookScreen`'s narratables: the book button (an
@@ -2671,7 +2680,7 @@ mod tests {
         }
         for (hovered, u0) in [(false, 0.0), (true, 0.25)] {
             let mut batch = HudBatch::scratch([320, 240]);
-            draw_book_button(&mut batch, &atlas, 5.0, 7.0, hovered);
+            draw_book_button(&mut batch, &atlas, [5.0, 7.0, 20.0, 18.0], hovered);
             assert_eq!(batch.vertices.len(), 6);
             assert_eq!(batch.vertices[0].pos, [5.0, 7.0]);
             assert_eq!(batch.vertices[0].uv, [u0, 0.0]);
@@ -2734,19 +2743,14 @@ mod tests {
         });
     }
 
-    /// `remote_recipe_book_add` and `remote_recipe_book_remove` each deliver
-    /// `recipe_book_changed` exactly once per packet, not once per entry. A
-    /// packet applied before the player exists is delivered once on the
-    /// retry, and not again after.
-    #[test]
-    #[ignore = "daily"]
-    fn remote_recipe_book_add_remove_fires_once_per_packet() {
-        use crate::game::Screen;
+    use crate::game::Screen;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    fn recipe_listener() -> (mod_api::Mods, Arc<AtomicUsize>) {
         use mod_api::{ClientHost, Hooks, ModEntry, RecipeBookChangedEvent};
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
         struct Listener(Arc<AtomicUsize>);
         #[mod_api::__subscriptions]
         impl Hooks for Listener {
@@ -2760,6 +2764,27 @@ mod tests {
             Box::new(Listener(delivered.clone())),
         )]
         .into();
+        (mods, delivered)
+    }
+
+    fn add_player(game: &mut super::Game<'_>) {
+        game.player = Some(
+            horizon_client::motion::PlayerMotion::new(
+                game.motion,
+                horizon_core::geometry::Vec3::new(0.5, 100.0, 0.5),
+            )
+            .unwrap(),
+        );
+    }
+
+    /// `remote_recipe_book_add` and `remote_recipe_book_remove` each deliver
+    /// `recipe_book_changed` exactly once per packet, not once per entry. A
+    /// packet applied before the player exists is delivered once on the
+    /// retry, and not again after.
+    #[test]
+    #[ignore = "daily"]
+    fn remote_recipe_book_add_remove_fires_once_per_packet() {
+        let (mods, delivered) = recipe_listener();
         mod_platform::testing::with_mods(mods, || {
             crate::game::native_entity_refs::tests::with_client_game(|game| {
                 let (pipe, _server) = horizon_protocol::connection::Pipe::pair();
@@ -2789,13 +2814,7 @@ mod tests {
                 assert_eq!(delivered.load(Ordering::Relaxed), 0);
 
                 // The retry delivers the held update once, and only once.
-                game.player = Some(
-                    horizon_client::motion::PlayerMotion::new(
-                        game.motion,
-                        horizon_core::geometry::Vec3::new(0.5, 100.0, 0.5),
-                    )
-                    .unwrap(),
-                );
+                add_player(game);
                 game.recipes_received_now();
                 assert_eq!(delivered.load(Ordering::Relaxed), 1);
                 game.recipes_received_now();
@@ -2821,36 +2840,12 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn local_recipe_book_sync_fires_once_per_change() {
-        use crate::game::Screen;
-        use mod_api::{ClientHost, Hooks, ModEntry, RecipeBookChangedEvent};
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
-        struct Listener(Arc<AtomicUsize>);
-        #[mod_api::__subscriptions]
-        impl Hooks for Listener {
-            fn recipe_book_changed(&self, _: &mut dyn ClientHost, _: &mut RecipeBookChangedEvent) {
-                self.0.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        let delivered = Arc::new(AtomicUsize::new(0));
-        let mods: mod_api::Mods = vec![ModEntry::new(
-            "listener",
-            Box::new(Listener(delivered.clone())),
-        )]
-        .into();
+        let (mods, delivered) = recipe_listener();
         mod_platform::testing::with_mods(mods, || {
             crate::game::native_entity_refs::tests::with_client_game(|game| {
                 game.screen = Screen::Inventory;
                 game.container = None;
-                game.player = Some(
-                    horizon_client::motion::PlayerMotion::new(
-                        game.motion,
-                        horizon_core::geometry::Vec3::new(0.5, 100.0, 0.5),
-                    )
-                    .unwrap(),
-                );
+                add_player(game);
                 game.level.recipe_book.recipes.remove("minecraft:stick");
                 let (_, initial) = game.recipe_book_displays();
                 assert_eq!(delivered.load(Ordering::Relaxed), 1);
@@ -2954,14 +2949,8 @@ mod screen_room_tests {
 
 #[cfg(test)]
 mod quirk_tests {
-    use super::Game;
-    use std::sync::Arc;
+    use crate::game::editbox_quirk_tests::{hold_edit_modifier, test_game};
     use winit::keyboard::{KeyCode, PhysicalKey};
-
-    fn test_game(resources: &mut Option<Arc<crate::game::Resources>>) -> Option<Game<'_>> {
-        std::env::var_os("HORIZON_TEST_RESOURCES")?;
-        Some(crate::game::game_tests::tests::server_game(resources))
-    }
 
     /// `EditBox.keyPressed` word-steps on `hasControlDownWithQuirk`, so a
     /// physically held edit modifier (no modifiers word bit) deletes the
@@ -2976,12 +2965,7 @@ mod quirk_tests {
         let mut search = horizon_client::ui::EditBox::new(0.0, 0.0, 174.0, 15.0);
         search.set_value("hello world");
         game.recipe_ui.search = Some(search);
-        game.modifiers = winit::keyboard::ModifiersState::empty();
-        if cfg!(target_os = "macos") {
-            game.physical_keys.insert(KeyCode::SuperLeft);
-        } else {
-            game.physical_keys.insert(KeyCode::ControlLeft);
-        }
+        hold_edit_modifier(&mut game);
         game.recipe_key_code(PhysicalKey::Code(KeyCode::Backspace), None);
         assert_eq!(game.recipe_ui.search.as_ref().unwrap().value, "hello ");
     }

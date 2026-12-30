@@ -48,6 +48,18 @@ class RustChangesTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertTrue(needs_rust(["README.md", path]))
 
+    def test_the_modding_examples_under_docs_still_select_rust(self):
+        # A root-workspace member (and its nested wasm mods), not prose: the docs skip must not swallow it.
+        for path in ["docs/modding/examples/src/lib.rs", "docs/modding/examples/Cargo.toml",
+                     "docs/modding/examples/build.rs", "docs/modding/examples/wasm-hello/src/lib.rs",
+                     "docs/modding/examples/wasm-hello/Cargo.toml",
+                     "docs/modding/examples/wasm-widgets/src/lib.rs"]:
+            with self.subTest(path=path):
+                self.assertTrue(needs_rust([path]))
+                self.assertTrue(needs_rust_alone([path]))
+        # Plain documentation still selects nothing, the book's own pages included.
+        self.assertFalse(needs_rust(["docs/setup.md", "docs/modding/src/introduction.md", "README.md"]))
+
     def test_launcher_checks_follow_the_crates_it_builds(self):
         for path in ["crates/horizon-client/src/game.rs", "launcher/docs/a.md",
                      "launcher/README.md", "website/src/index.html", "tools/pr_ready.py"]:
@@ -161,6 +173,7 @@ class RustChangesTests(unittest.TestCase):
         for path in [
             "crates/horizon-client-input/src/clipboard.rs", "crates/horizon-client-render/src/android_runtime.rs",
             "crates/horizon-client/src/game.rs", "crates/horizon-client-lib/Cargo.toml",
+            "crates/horizon-client-debug/src/debug_keys.rs",
             "crates/horizon-system/src/lib.rs", "crates/horizon-threads/src/lib.rs", "Cargo.toml", "Cargo.lock",
             ".cargo/config.toml", "rust-toolchain.toml", "tools/ci/rust-version",
             ".github/workflows/ci.yml", ".github/workflows/android-arm64.yml",
@@ -174,8 +187,8 @@ class RustChangesTests(unittest.TestCase):
     def test_tooling_keeps_watched_markdown_and_non_documentation(self):
         for path in [
             "tools/README.md", "tests/fixtures/example.md", ".github/pull_request_template.md",
-            "docs/modding/src/introduction.md", "roadmap/journal/example.md",
-            "README.md", "ROADMAP.md", "docs/README.md",
+            "docs/modding/src/introduction.md",
+            "README.md", "docs/README.md",
             "crates/horizon-client/src/game.rs", "packaging/server/start.sh", "research-lock.json",
             "unknown-file",
         ]:
@@ -377,6 +390,16 @@ def macos_modules():
     return found
 
 
+def platform_in_file(root, path):
+    """Run the same extended expression as the workflow, also on untracked fixtures."""
+    result = subprocess.run(["git", "grep", "--no-index", "-qE", "-e", PLATFORM_CODE, "--", path], cwd=root)
+    # --no-index also returns 1 for a path that disappeared between scans.
+    if result.returncode == 1 and (root / path).is_file():
+        return False
+    result.check_returncode()
+    return True
+
+
 class ModApiSelectionTests(unittest.TestCase):
     def test_the_game_the_generator_and_the_check_select_it(self):
         for path in ["crates/horizon-client/src/game/tick.rs", "crates/horizon-client/src/game.rs",
@@ -388,6 +411,14 @@ class ModApiSelectionTests(unittest.TestCase):
                      "crates/horizon-core/src/nbt.rs"]:
             with self.subTest(path=path):
                 self.assertTrue(needs_mod_api(["README.md", path]))
+
+    def test_the_modding_examples_select_it(self):
+        for path in ["docs/modding/examples/src/lib.rs", "docs/modding/examples/Cargo.toml",
+                     "docs/modding/examples/build.rs", "docs/modding/examples/wasm-hello/src/lib.rs",
+                     "docs/modding/examples/wasm-widgets/src/lib.rs"]:
+            with self.subTest(path=path):
+                self.assertTrue(needs_mod_api([path]))
+        self.assertFalse(needs_mod_api(["docs/modding/src/introduction.md"]))
 
     def test_documentation_and_unrelated_changes_do_not(self):
         for path in ["docs/layers.md", "crates/horizon-mod-api/README.md", "tools/parity.py", "launcher/src/main.rs",
@@ -438,15 +469,17 @@ class ModApiSelectionTests(unittest.TestCase):
     def test_the_macos_modules_are_every_one_that_names_no_platform_itself(self):
         found = macos_modules()
         self.assertIn("crates/horizon-narrator/src/speech/mac.rs", found)
-        silent = {path for path in found if subprocess.run(
-            ["grep", "-qE", "-e", PLATFORM_CODE, path], cwd=ROOT).returncode == 1}
+        silent = {path for path in found if not platform_in_file(ROOT, path)}
         self.assertEqual(MACOS_MODULES, silent)
         for path in silent:
             self.assertTrue(needs_macos_lint([path], lambda files: False), path)
 
     def test_platform_code_is_told_from_words_that_look_like_it(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
         def names_platform(line):
-            return subprocess.run(["grep", "-qE", "-e", PLATFORM_CODE], input=line, text=True).returncode == 0
+            (root / "sample.rs").write_text(line, encoding="utf-8", newline="\n")
+            return platform_in_file(root, "sample.rs")
 
         for line in ('#[cfg(not(any(target_os = "linux", target_os = "android")))]', "#[cfg(unix)]", "if cfg!(windows) {",
                      "#[cfg(not(windows))]", '#[cfg_attr(unix, path = "a.rs")]', 'target_vendor = "apple"',

@@ -10,7 +10,7 @@ use horizon_client::{
     containers::{BlockEntity, HOPPER_SLOTS},
     furnace::FurnaceCooking,
     items::ItemStack,
-    mobs::equine,
+    mobs::{equine, villager},
     scoreboard_cmd::{Holder, Tracker},
     text::Text,
 };
@@ -34,6 +34,12 @@ pub(in crate::game) enum Slot {
     /// The player's body or saddle (`EquipmentSlot` ordinal, `Game::equipment`).
     Equipment(usize),
     Ender(usize),
+    /// The stack the player's open menu holds at the cursor (`Player.getSlot(499)`).
+    Cursor,
+    /// The inventory menu's 2x2 grid (`Player.getSlot(500..504)`), never an open table's.
+    Crafting(usize),
+    /// A villager's, trader's, piglin's or pillager's own inventory (`mob.inventory.N`).
+    MobInventory(u32, usize),
     /// A mob's equipment by name (`mainhand`, `offhand`, `head`, ...).
     Mob(u32, &'static str),
     /// Whether a donkey, mule or llama wears its chest (`horse.chest`).
@@ -47,6 +53,11 @@ pub(in crate::game) enum Slot {
     Frame(u32),
     /// An item display's item: `ItemDisplay.getSlot(0)`.
     Display(u32),
+    /// The item an arrow is picked up as or a fireball is drawn as:
+    /// `AbstractArrow.getSlot(0)`, `Fireball.getSlot(0)`.
+    Projectile(u32),
+    /// A thrown trident's stack, `AbstractArrow.getSlot(0)` too.
+    Trident(u32),
     /// A dropped item's stack: `ItemEntity.getSlot(0)`, the `contents` slot.
     Item(u32),
     /// A chest or hopper minecart's slot (`ContainerEntity.getChestVehicleSlot`).
@@ -230,6 +241,14 @@ impl Game<'_> {
                 }
             }
             Owner::Entity(Target::Player) => {
+                // `Player.getSlot` gets a number: the horse names that share one work too.
+                for id in slot_range_ids(name).unwrap_or_default() {
+                    match id {
+                        499 => add(Slot::Cursor),
+                        500..=503 => add(Slot::Crafting((id - 500) as usize)),
+                        _ => {}
+                    }
+                }
                 for (n, i) in player_slot_names() {
                     if matches_name(name, &n) {
                         add(Slot::Inv(i));
@@ -279,15 +298,23 @@ impl Game<'_> {
                         add(Slot::Mob(*id, key));
                     }
                 }
-                if let Some(m) = self.mobs.iter().find(|m| m.id == *id)
-                    && equine::is_chested(m.species())
-                {
-                    let (chest, slots) = mount_slots(name, mount_menu::mount_columns(m) * 3);
-                    if chest {
-                        add(Slot::MountChest(*id));
-                    }
-                    for i in slots {
-                        add(Slot::Mount(*id, i));
+                if let Some(m) = self.mobs.iter().find(|m| m.id == *id) {
+                    if equine::is_chested(m.species()) {
+                        let (chest, slots) = mount_slots(name, mount_menu::mount_columns(m) * 3);
+                        if chest {
+                            add(Slot::MountChest(*id));
+                        }
+                        for i in slots {
+                            add(Slot::Mount(*id, i));
+                        }
+                    } else {
+                        let size = villager::inventory_size(m.species());
+                        for slot in slot_range_ids(name).unwrap_or_default() {
+                            match usize::try_from(slot - 300) {
+                                Ok(i) if i < size => add(Slot::MobInventory(*id, i)),
+                                _ => {}
+                            }
+                        }
                     }
                 }
             }
@@ -339,6 +366,20 @@ impl Game<'_> {
                     && container_slots(name, 1).next().is_some()
                 {
                     add(Slot::Display(*id));
+                }
+            }
+            // `AbstractArrow.getSlot(0)` and `Fireball.getSlot(0)`; no other projectile has a slot.
+            Owner::Entity(Target::Projectile(id)) => {
+                let mut projectiles = self.creatures.projectiles.iter();
+                if projectiles.any(|p| p.id == *id && p.slot_item().is_some())
+                    && container_slots(name, 1).next().is_some()
+                {
+                    add(Slot::Projectile(*id));
+                }
+            }
+            Owner::Entity(Target::Trident(id)) => {
+                if container_slots(name, 1).next().is_some() {
+                    add(Slot::Trident(*id));
                 }
             }
             // `ItemEntity.getSlot(0)`: `contents`, `container.0` and `hotbar.0`
@@ -567,6 +608,21 @@ impl Game<'_> {
             Slot::Offhand => self.offhand.clone(),
             Slot::Equipment(i) => self.equipment.get(*i).cloned(),
             Slot::Ender(i) => self.live_ender_items().get(*i).cloned().flatten(),
+            Slot::Cursor => self.carried.clone(),
+            Slot::Crafting(i) => {
+                let grid: &[Option<ItemStack>] = if let Some(conn) = self.lan_acting {
+                    &self.lan.as_ref()?.hub.guest(conn)?.craft_grid
+                } else if self.craft_size == 3 {
+                    &self.parked_inventory_grid
+                } else {
+                    &self.craft_grid
+                };
+                grid.get(*i).cloned().flatten()
+            }
+            Slot::MobInventory(id, i) => {
+                let m = self.mobs.iter().find(|m| m.id == *id)?;
+                villager::inventory_item(m, *i).cloned()
+            }
             Slot::Mob(id, key) => {
                 let m = self.mobs.iter().find(|m| m.id == *id)?;
                 m.equipment_stacks()[mob_slot(key)?].clone()
@@ -601,6 +657,14 @@ impl Game<'_> {
                 horizon_client::lan::provenance::maybe_disk_codec(self.provenance_on(), || {
                     horizon_client::save::item_from_nbt(item)
                 })
+            }
+            Slot::Projectile(id) => {
+                let mut projectiles = self.creatures.projectiles.iter();
+                projectiles.find(|p| p.id == *id)?.slot_item().cloned()
+            }
+            Slot::Trident(id) => {
+                let trident = self.tridents.iter().find(|t| t.id == *id)?;
+                Some(trident.stack.clone())
             }
             Slot::Cart(id, i) => self
                 .edit_cart_slots(*id, |slots| slots.get(*i).cloned().flatten())
@@ -831,20 +895,20 @@ impl Game<'_> {
         }
         written
     }
-    /// `SimpleContainer.setItem`'s limit for an ender chest slot: capped at
+    /// `SimpleContainer.setItem` for ender chests and mob inventories: capped at
     /// `min(99, stack.getMaxStackSize())` (`Container.getMaxStackSize`), the
     /// stack's own effective max in any numeric `max_stack_size` form. Applied
     /// before a command mint is prepared so the recorded count is the stored
     /// count, and by the slot writer itself for every other write.
     fn ender_limited(&self, slot: &Slot, stack: Option<ItemStack>) -> Option<ItemStack> {
-        fn ender(slot: &Slot) -> bool {
+        fn limited(slot: &Slot) -> bool {
             match slot {
-                Slot::Ender(_) => true,
-                Slot::Guest(_, inner) => ender(inner),
+                Slot::Ender(_) | Slot::MobInventory(..) => true,
+                Slot::Guest(_, inner) => limited(inner),
                 _ => false,
             }
         }
-        if !ender(slot) {
+        if !limited(slot) {
             return stack;
         }
         stack.map(|mut s| {
@@ -883,6 +947,12 @@ impl Game<'_> {
                 return self.slot_set_by_command(slot, stack);
             }
             self.limit_block_stack(pos, item);
+        }
+        // `Fireball.setItem` keeps one of the stack.
+        if let (Slot::Projectile(id), Some(item)) = (slot, &mut stack)
+            && (self.creatures.projectiles.iter()).any(|p| p.id == *id && p.kind.is_item_fireball())
+        {
+            item.count = item.count.min(1);
         }
         let event = stack
             .as_mut()
@@ -941,6 +1011,27 @@ impl Game<'_> {
         }
     }
 
+    /// `Player.getSlot(500..504)`'s `set`: the 2x2's slot, then `InventoryMenu.slotsChanged`. A
+    /// guest's grid stays on the guest during their turn. The local player's result is made from
+    /// the grid whenever it is asked for.
+    fn set_inventory_crafting_slot(&mut self, i: usize, stack: Option<ItemStack>) -> bool {
+        if let Some(conn) = self.lan_acting {
+            let set = self.lan.as_mut().and_then(|host| {
+                host.hub.update_guest(conn, |g| {
+                    g.craft_grid.get_mut(i).map(|slot| *slot = stack).is_some()
+                })
+            });
+            self.guest_craft_result(conn);
+            return set == Some(true);
+        }
+        let grid = if self.craft_size == 3 {
+            &mut self.parked_inventory_grid[..]
+        } else {
+            &mut self.craft_grid[..4]
+        };
+        grid.get_mut(i).map(|slot| *slot = stack).is_some()
+    }
+
     fn store_ender_slot(&mut self, i: usize, stack: Option<ItemStack>) -> bool {
         let Some(slot) = self.ender_items.get_mut(i) else {
             return false;
@@ -975,7 +1066,12 @@ impl Game<'_> {
         let stack = stack.filter(|s| s.count > 0 && &*s.item != "minecraft:air");
         if matches!(
             s,
-            Slot::Inv(_) | Slot::MainHand | Slot::Armor(_) | Slot::Offhand | Slot::Equipment(_)
+            Slot::Inv(_)
+                | Slot::MainHand
+                | Slot::Armor(_)
+                | Slot::Offhand
+                | Slot::Equipment(_)
+                | Slot::Cursor
         ) {
             let uuid = self.native_acting_id();
             self.journal_player(uuid);
@@ -1042,6 +1138,19 @@ impl Game<'_> {
                 true
             }
             Slot::Ender(i) => self.store_ender_slot(*i, self.ender_limited(s, stack)),
+            // A guest hears of it with the tick's menu sync (`Hub::sync_carried`).
+            Slot::Cursor => {
+                self.carried = stack;
+                true
+            }
+            Slot::Crafting(i) => self.set_inventory_crafting_slot(*i, stack),
+            Slot::MobInventory(id, i) => {
+                let stack = self.ender_limited(s, stack);
+                self.mobs
+                    .iter_mut()
+                    .find(|m| m.id == *id)
+                    .is_some_and(|m| villager::set_inventory_item(m, *i, stack))
+            }
             Slot::Mob(id, key) => {
                 let Some(index) = self.mobs.iter().position(|m| m.id == *id) else {
                     return false;
@@ -1192,6 +1301,24 @@ impl Game<'_> {
                 }
                 true
             }
+            Slot::Projectile(id) => {
+                let projectiles = &mut self.creatures.projectiles;
+                let Some(i) = projectiles.iter().position(|p| p.id == *id) else {
+                    return false;
+                };
+                projectiles.update(i, |p| {
+                    p.set_slot_item(stack, crate::game::dispenser::tipped_effect)
+                })
+            }
+            // `AbstractArrow.setPickupItemStack`: empty puts `ThrownTrident.getDefaultPickupItem`
+            // back. The synced loyalty is not read again.
+            Slot::Trident(id) => match self.tridents.iter_mut().find(|t| t.id == *id) {
+                Some(trident) => {
+                    trident.stack = stack.unwrap_or_else(|| ItemStack::new("minecraft:trident", 1));
+                    true
+                }
+                None => false,
+            },
             Slot::Cart(id, i) => self
                 .edit_cart_slots(*id, |slots| match slots.get_mut(*i) {
                     Some(slot) => {
@@ -1422,7 +1549,7 @@ impl Game<'_> {
             Value::Array(_) => modifier.elements().fold(stack, |s, f| {
                 self.apply_item_modifier(f, s, rng, this, origin, depth + 1)
             }),
-            Value::String(id) => match self.fns.store.item_modifiers.get(id).cloned() {
+            Value::String(id) => match self.fns.store.item_modifiers.get(&*full(id)).cloned() {
                 Some(f) => self.apply_item_modifier(
                     ItemModifier {
                         json: &f,
@@ -1612,7 +1739,7 @@ impl Game<'_> {
                             std::sync::Arc::make_mut(
                                 stack.extra.get_or_insert_with(Default::default),
                             )
-                            .potion = Some(p.into());
+                            .potion = Some(full(p).into());
                         }
                     }
                     "minecraft:set_lore" => {
@@ -1632,22 +1759,18 @@ impl Game<'_> {
                         });
                     }
                     "minecraft:set_custom_data" => {
-                        let tag = match &m["tag"] {
-                            Value::String(snbt) => horizon_core::nbt::parse_snbt(snbt)
-                                .map(|(t, _)| t)
-                                .unwrap_or(Tag::Compound(Default::default())),
-                            v => horizon_client::scoreboard::json_to_tag(v),
-                        };
-                        set_custom_data(&mut stack, &tag);
+                        set_custom_data(&mut stack, &custom_data_tag(modifier.field("tag")));
                     }
                     "minecraft:set_components" => {
                         // SetComponentsFunction.run validates before ItemCommands limits the count.
                         let components = modifier.field("components");
                         let patch = components.snbt.map_or_else(
                             || {
-                                std::borrow::Cow::Owned(horizon_client::scoreboard::json_to_tag(
-                                    components.json,
-                                ))
+                                std::borrow::Cow::Owned(
+                                    horizon_client::item_data::components_json_to_tag(
+                                        components.json,
+                                    ),
+                                )
                             },
                             std::borrow::Cow::Borrowed,
                         );
@@ -1726,6 +1849,18 @@ impl Game<'_> {
                         );
                     }
                     "minecraft:discard" => stack.count = 0,
+                    // Every other function is the one a loot table runs.
+                    _ if stack.count > 0 => {
+                        self.items()
+                            .run_modifier_function(m, &mut stack, rng, &|condition| {
+                                self.conditions_hold(condition, this, origin)
+                            });
+                        // A failed search keeps the input here too.
+                        let before = stack.clone();
+                        if !self.search_loot_maps(&mut stack, Some(origin)) {
+                            stack = before;
+                        }
+                    }
                     _ => {}
                 }
                 (stack.count > 0).then_some(stack)
@@ -1768,11 +1903,7 @@ impl Game<'_> {
                 .map_err(|e| err("argument.nbt.invalid", &[&e]))?;
             return Ok((horizon_client::scoreboard::tag_to_json(&tag), Some(tag)));
         }
-        let id = if raw.contains(':') {
-            raw
-        } else {
-            format!("minecraft:{raw}")
-        };
+        let id = horizon_core::identifier::full(&raw).into_owned();
         self.fns
             .store
             .item_modifiers
@@ -1798,7 +1929,7 @@ impl Game<'_> {
             snbt: snbt.as_ref(),
         };
         let source = self.command_source.unwrap_or_else(|| self.player_source());
-        let view = source.entity.map(|t| self.entity_view_asked(t, &json));
+        let view = source.entity.map(|t| self.command_entity_view(t, &json));
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos() as i64);
@@ -1977,7 +2108,7 @@ impl Game<'_> {
                     snbt: snbt.as_ref(),
                 };
                 let source = self.command_source.unwrap_or_else(|| self.player_source());
-                let view = source.entity.map(|t| self.entity_view_asked(t, &json));
+                let view = source.entity.map(|t| self.command_entity_view(t, &json));
                 let mut rng = horizon_core::random::LegacyRandom::new(0);
                 found = found
                     .into_iter()
@@ -2184,6 +2315,17 @@ fn edit_components(stack: &mut ItemStack, f: impl FnOnce(&mut horizon_core::nbt:
     stack.damage = damage;
     stack.extra = extra;
     stack.tidy();
+}
+/// `SetCustomDataFunction.tag`: SNBT text, or the tag itself: as typed in a command, else read from
+/// the modifier's JSON.
+fn custom_data_tag(tag: ItemModifier<'_>) -> Tag {
+    match (tag.json, tag.snbt) {
+        (serde_json::Value::String(snbt), _) => horizon_core::nbt::parse_snbt(snbt)
+            .map(|(t, _)| t)
+            .unwrap_or(Tag::Compound(Default::default())),
+        (_, Some(typed)) => typed.clone(),
+        (json, None) => horizon_client::item_data::component_json_to_tag("custom_data", json),
+    }
 }
 /// `SetCustomDataFunction.run`: `CustomData.update(stack, tag -> tag.merge(value))`.
 fn set_custom_data(stack: &mut ItemStack, value: &Tag) {
@@ -2447,6 +2589,28 @@ mod ender_mint_tests {
         });
     }
 
+    /// `Fireball.setItem` keeps one of the stack, so one is what was made.
+    #[test]
+    #[ignore = "daily"]
+    fn a_command_mint_for_a_fireball_records_the_one_it_keeps() {
+        use horizon_client::projectiles::{Projectile, ProjectileKind};
+        with_guests(|game| {
+            let mints = Arc::new(Mutex::new(Vec::new()));
+            let sink: Arc<Mints> = Arc::new(Mints(mints.clone()));
+            game.lan.as_mut().unwrap().hub.set_provenance(Some(sink));
+            let at = horizon_core::geometry::Vec3::new(4.5, 70.0, 4.5);
+            let mut fireball = Projectile::new(ProjectileKind::SmallFireball, at, None);
+            fireball.id = 900;
+            game.creatures.projectiles.push(fireball);
+            assert!(game.slot_set_minted_by_command(
+                &Slot::Projectile(900),
+                Some(ItemStack::new("minecraft:dirt", 3)),
+                None,
+            ));
+            assert_eq!(*mints.lock().unwrap(), vec![("minecraft:dirt".into(), 1)]);
+        });
+    }
+
     /// The mint a command write records is the count the container accepted:
     /// 100 dirt written to an empty ender slot store 64 and record 64, never
     /// the requested 100 (`slot_set_minted_by_command` limits before it
@@ -2475,7 +2639,7 @@ mod ender_mint_tests {
 
 #[cfg(test)]
 mod stand_equip_event_tests {
-    use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
+    use crate::game::Game;
     use horizon_client::{chunk::Chunk, containers::BlockEntity, mobs::Who, sculk::Info};
     use horizon_core::position::ChunkPos;
     use std::sync::Arc;
@@ -2491,37 +2655,11 @@ mod stand_equip_event_tests {
     #[ignore = "daily"]
     fn commands_post_stand_equipment_events_after_its_first_tick() {
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
-            crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.game_dir =
-            Some(std::env::temp_dir().join(format!("horizon-h130-unit-{}", std::process::id())));
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
+        crate::game::resource_load::integrated_test_game!(
+            game,
+            root,
+            std::env::temp_dir().join(format!("horizon-h130-unit-{}", std::process::id()))
+        );
         game.build_registries();
         game.set_allow_commands(true);
         let registry = game.pack.assets.registry;
@@ -2580,47 +2718,20 @@ mod stand_equip_event_tests {
 
 #[cfg(test)]
 mod mob_equipment_command_tests {
+    use crate::game::Game;
     use crate::game::commands::{Target, data::DataRef};
-    use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
     use horizon_client::chunk::Chunk;
     use horizon_core::position::ChunkPos;
     use std::sync::Arc;
 
     fn with_game(test: impl FnOnce(&mut Game<'_>)) {
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
-            crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.game_dir = Some(
+        crate::game::resource_load::integrated_test_game!(
+            game,
+            root,
             std::path::PathBuf::from(std::env::var_os("HORIZON_HOME").unwrap())
-                .join(format!("h025-{:?}", std::thread::current().id())),
+                .join(format!("h025-{:?}", std::thread::current().id()))
         );
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
         game.build_registries();
         game.set_allow_commands(true);
 
@@ -3123,47 +3234,20 @@ mod mob_equipment_command_tests {
 
 #[cfg(test)]
 mod mob_equipment_stack_tests {
+    use crate::game::Game;
     use crate::game::commands::{Target, data::DataRef};
-    use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
     use horizon_client::{chunk::Chunk, mobs::finalize};
     use horizon_core::nbt::Tag;
     use horizon_core::position::ChunkPos;
     use std::sync::Arc;
     fn with_game(test: impl FnOnce(&mut Game<'_>)) {
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
-            crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.game_dir = Some(
+        crate::game::resource_load::integrated_test_game!(
+            game,
+            root,
             std::path::PathBuf::from(std::env::var_os("HORIZON_HOME").unwrap())
-                .join(format!("h023-{:?}", std::thread::current().id())),
+                .join(format!("h023-{:?}", std::thread::current().id()))
         );
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
         game.build_registries();
         game.set_allow_commands(true);
 
@@ -3943,7 +4027,8 @@ mod registered_slot_source_preservation_tests {
                 "summon minecraft:armor_stand {x} 101 0 {{NoGravity:1b,Tags:[\"limited\"]}}"
             )));
         }
-        let feet = r#"{type:"limit_slots",limit:1,slot_source:{type:"slot_range",slots:"armor.feet"}}"#;
+        let feet =
+            r#"{type:"limit_slots",limit:1,slot_source:{type:"slot_range",slots:"armor.feet"}}"#;
         assert!(game.run_command(&format!(
             "item fill entity @e[tag=limited] {feet} with minecraft:iron_boots"
         )));
@@ -4059,12 +4144,33 @@ mod set_custom_data_tests {
         let saved = horizon_client::item_data::encode_components(&stack);
         assert!(saved.is_none_or(|c| c.get("minecraft:custom_data").is_none()));
     }
+
+    /// A number typed in a command keeps the type it was typed with; one in a modifier's file gets
+    /// the smallest type that holds it, as vanilla reads its JSON.
+    #[test]
+    fn a_tag_typed_in_a_command_keeps_its_number_types() {
+        let snbt = |text: &str| horizon_core::nbt::parse_snbt(text).unwrap().0;
+        let typed = snbt(r#"{type:"minecraft:set_custom_data",tag:{a:1,b:1b,c:{d:0.5}}}"#);
+        let json = horizon_client::scoreboard::tag_to_json(&typed);
+        let read = |json: &serde_json::Value, snbt: Option<&Tag>| {
+            custom_data_tag(ItemModifier { json, snbt }.field("tag"))
+        };
+        assert_eq!(read(&json, Some(&typed)), snbt("{a:1,b:1b,c:{d:0.5}}"));
+        assert_eq!(read(&json, None), snbt("{a:1b,b:1b,c:{d:0.5f}}"));
+        // Text is SNBT either way.
+        let text = snbt(r#"{tag:"{a:1}"}"#);
+        let json = horizon_client::scoreboard::tag_to_json(&text);
+        assert_eq!(read(&json, Some(&text)), snbt("{a:1}"));
+        assert_eq!(read(&json, None), snbt("{a:1}"));
+    }
 }
 
 #[cfg(test)]
 mod item_display_tests;
 #[cfg(test)]
 mod item_entity_contents_tests;
+#[cfg(test)]
+mod modifier_function_tests;
 
 #[cfg(test)]
 mod container_slots_tests {
@@ -4089,7 +4195,13 @@ mod container_slots_tests {
 }
 
 #[cfg(test)]
+mod carried_slot_tests;
+
+#[cfg(test)]
 mod mount_chest_tests;
+
+#[cfg(test)]
+mod projectile_slot_tests;
 
 #[cfg(test)]
 mod set_enchantments_tests;

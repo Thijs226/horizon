@@ -633,6 +633,21 @@ pub trait BlockEntityDrawContext {
     fn model_frame(&mut self) -> bool {
         unimplemented!("BlockEntityDrawContext::draw_model_frame")
     }
+    /// Shades the default geometry of the hand `render_hand` is asked about (the arm, the item
+    /// or the map, not what mods draw with this context) with the registered render pipeline
+    /// `pipeline`: its `pipeline_fragment` is given, for each fragment vanilla would draw,
+    /// `color` (vanilla's colour, tint, light and glint included), `texel` and `light`, and its
+    /// result takes vanilla's colour's place. Returning `input.color` changes nothing. The
+    /// hand keeps its own depth and blending, whatever the pipeline registered, and has no
+    /// `position` (zero) or `frame.eye`. The pipeline must be a WGSL one with no texture, scene
+    /// depth, buffers or depth writes: `Invalid` otherwise, and outside `render_hand`. The last
+    /// call in a hook wins. Under a shader pack it is accepted and not applied. Client-side.
+    fn shade_hand(
+        &mut self,
+        pipeline: crate::RenderPipelineRef,
+    ) -> Result<(), crate::RenderPipelineError> {
+        unimplemented!("BlockEntityDrawContext::draw_shade_hand")
+    }
     /// Draws a quad with `corners` in blocks under `draw`'s pose, in a model
     /// face's order (top left, bottom left, bottom right, top right as seen
     /// from its front), textured with the `uv` rectangle (u0, v0, u1, v1 in
@@ -860,6 +875,32 @@ pub trait BlockEntityDrawContext {
         tint: u32,
     ) -> bool {
         unimplemented!("BlockEntityDrawContext::draw_kept_model")
+    }
+    /// Like [`model_part`](Self::model_part), with vanilla's red hurt overlay on this draw
+    /// only. Pass [`LivingRenderState::has_red_overlay`](crate::LivingRenderState::has_red_overlay)
+    /// each frame to flash while hurt or dying. The overlay mixes over the tinted, shaded
+    /// texture before the lightmap and glint, leaving cutouts clear. `false` draws normally.
+    fn model_part_with_hurt_overlay(
+        &mut self,
+        part: &ModelPart,
+        sprite: &str,
+        tint: u32,
+        hurt: bool,
+    ) -> bool {
+        unimplemented!("BlockEntityDrawContext::draw_model_part_with_hurt_overlay")
+    }
+    /// Like [`kept_model`](Self::kept_model), with the same per-draw red overlay as
+    /// [`model_part_with_hurt_overlay`](Self::model_part_with_hurt_overlay). The kept tree
+    /// and subsequent draws are unchanged.
+    fn kept_model_with_hurt_overlay(
+        &mut self,
+        model: KeptModel,
+        parts: &[PartOverride],
+        sprite: &str,
+        tint: u32,
+        hurt: bool,
+    ) -> bool {
+        unimplemented!("BlockEntityDrawContext::draw_kept_model_with_hurt_overlay")
     }
     /// Draws `stack` as a still fluid filling `bounds` (`[x0, y0, z0, x1, y1, z1]` in blocks
     /// under `draw`'s pose), as a tank's contents: `minecraft:water`, `minecraft:lava`, or any

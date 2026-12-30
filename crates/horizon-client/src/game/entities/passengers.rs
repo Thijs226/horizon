@@ -742,13 +742,17 @@ impl Game<'_> {
             .enumerate()
             .map(|(i, m)| (m.id, i))
             .collect();
-        // Riders of riders settle over a few passes.
-        for _ in 0..3 {
-            for i in 0..self.mobs.len() {
-                if blocked.contains(&self.mobs[i].id) || lazy.contains(&self.mobs[i].id) {
-                    continue;
+        // A declared passenger can sit anywhere in a client's mob chains.
+        // Its vehicle must already have this tick's position when it sits.
+        if !self.position_remote_general_riders(&index) {
+            // Riders of riders settle over a few passes.
+            for _ in 0..3 {
+                for i in 0..self.mobs.len() {
+                    if blocked.contains(&self.mobs[i].id) || lazy.contains(&self.mobs[i].id) {
+                        continue;
+                    }
+                    self.position_mob_rider(i, &index);
                 }
-                self.position_mob_rider(i, &index);
             }
         }
         // Displays and interaction boxes riding anything the client tracks,
@@ -1108,6 +1112,14 @@ impl Game<'_> {
         // 0.5 tall, and ModelEngine parks a model's pivot half a block below
         // its feet for exactly that.
         let remote = self.remote.as_ref()?;
+        // General rows have already followed their packet seat, including
+        // a second boat/camel seat and any declared vehicles below them.
+        if remote.general_entities.shown(vehicle as i32).is_some()
+            || self.general_row(vehicle).is_some()
+        {
+            let at = self.seat(vehicle)?.dismount();
+            return Some(glam::DVec3::new(at.x, at.y, at.z));
+        }
         let (kind, position) = remote.tracked(vehicle as i32)?;
         let position = if let Some(seat) = remote.passenger_vehicles.get(&vehicle) {
             let at =
@@ -1116,13 +1128,8 @@ impl Game<'_> {
         } else {
             position
         };
-        // A mod-declared general entity seats on top of its declared box.
         let lift = if kind == "minecraft:area_effect_cloud" {
             0.5
-        } else if let Some(row) = remote.general_entities.shown(vehicle as i32) {
-            super::general::general_type_catalog()
-                .dimensions(row.type_slot)
-                .1
         } else {
             0.0
         };
@@ -1277,7 +1284,6 @@ mod trap_scatter_tests;
 #[cfg(test)]
 mod lazy_passenger_tests {
     use super::*;
-    use horizon_client::mobs::Mob;
 
     fn ticking_neighborhood(game: &mut Game<'_>) {
         game.settings.simulation_distance = 4;
@@ -1403,7 +1409,9 @@ mod lazy_passenger_tests {
             game.position_saved_passengers();
             assert_eq!(game.armor_stands[0].position, ticking);
 
-            // Its rider tick already ran before it passed out of range.
+            // Its rider tick already ran, after its boat's, before it passed out of range.
+            let ticks = game.ticks;
+            game.boats.update(0, |b| b.last_tick = Some(ticks));
             game.creatures.ticked.insert(202);
             let seat = Vec3::new(136.5, 64.0 + f64::from(0.86875_f32), 8.5);
             game.position_riders();

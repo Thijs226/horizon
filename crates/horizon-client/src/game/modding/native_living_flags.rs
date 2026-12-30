@@ -707,7 +707,7 @@ pub(in crate::game) mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_summons_join_write_survives_the_spawn() {
-        use mod_api::{EntityJoinLevelEvent, Flow, Hooks, ModEntry, ServerHost};
+        use mod_api::{EntityJoinLevelEvent, Flow, ModEntry, ServerHost};
         struct Joiner;
         #[mod_api::__subscriptions]
         impl Hooks for Joiner {
@@ -794,7 +794,7 @@ pub(in crate::game) mod tests {
             seed: 0,
             max_players: 2,
             integrated: !dedicated,
-            levels: game.level_shapes,
+            levels: game.level_shapes.clone(),
             level_seeds: game.levels.runtime.seeds(),
         };
         game.lan_host(settings, net, config).unwrap();
@@ -869,6 +869,17 @@ pub(in crate::game) mod tests {
             let foot = game.pack.assets.registry.id(&foot).unwrap();
             game.world.set(pos[0], pos[1], pos[2] + 1, foot).unwrap();
         }
+    }
+
+    fn bed_occupancy<'a>(game: &'a Game<'_>, [x, y, z]: [i32; 3]) -> Option<&'a str> {
+        game.pack
+            .assets
+            .registry
+            .state(game.world.block(x, y, z))
+            .unwrap()
+            .properties
+            .get("occupied")
+            .map(String::as_str)
     }
 
     pub(in crate::game) fn sync_guests(game: &mut Game<'_>) {
@@ -967,17 +978,7 @@ pub(in crate::game) mod tests {
                 assert_eq!(g.pose(), Pose::Sleeping);
                 assert_eq!(g.sleep_timer, 0);
                 assert_eq!(game.living_sleeping_pos(living), Some([5, 64, 5]));
-                assert_eq!(
-                    game.pack
-                        .assets
-                        .registry
-                        .state(game.world.block(5, 64, 5))
-                        .unwrap()
-                        .properties
-                        .get("occupied")
-                        .map(String::as_str),
-                    Some("true")
-                );
+                assert_eq!(bed_occupancy(game, [5, 64, 5]), Some("true"));
                 sync_guests(game);
                 let sent = packets(&rx);
                 assert!(has_bed_packet(&sent, Some([5, 64, 5])));
@@ -1004,17 +1005,7 @@ pub(in crate::game) mod tests {
                 );
                 assert!(sent.iter().any(|p| matches!(p, C::PlayerPosition(_))));
                 game.free_left_beds();
-                assert_eq!(
-                    game.pack
-                        .assets
-                        .registry
-                        .state(game.world.block(5, 64, 5))
-                        .unwrap()
-                        .properties
-                        .get("occupied")
-                        .map(String::as_str),
-                    Some("false")
-                );
+                assert_eq!(bed_occupancy(game, [5, 64, 5]), Some("false"));
 
                 let before = game.command_guest(12).unwrap().position;
                 // Raw set/clear change only the sleeping data/pose, not the
@@ -1054,17 +1045,7 @@ pub(in crate::game) mod tests {
                 assert_eq!(game.living_is_sleeping(living), Some(false));
                 assert_eq!(game.command_guest(12).unwrap().pose(), Pose::Standing);
                 game.free_left_beds();
-                assert_eq!(
-                    game.pack
-                        .assets
-                        .registry
-                        .state(game.world.block(5, 64, 5))
-                        .unwrap()
-                        .properties
-                        .get("occupied")
-                        .map(String::as_str),
-                    Some("false")
-                );
+                assert_eq!(bed_occupancy(game, [5, 64, 5]), Some("false"));
             });
         }
     }
@@ -1293,7 +1274,7 @@ pub(in crate::game) mod tests {
     #[test]
     #[ignore = "daily"]
     fn living_flags_nested_guest_flags_restore_outer_and_refuse_fake_sleep() {
-        use horizon_client::{lan::guest::Guest, motion::PlayerMotion};
+        use horizon_client::lan::guest::Guest;
         with_game(|game| {
             guest_server(game, false, true);
             let (outer, _rx) = guest(game, 12);
@@ -1416,17 +1397,7 @@ pub(in crate::game) mod tests {
             );
             assert_eq!(game.living_sleeping_pos(living), Some([5, 64, 5]));
             assert_eq!(game.mobs[0].position, Vec3::new(5.5, 64.6875, 5.5));
-            assert_eq!(
-                game.pack
-                    .assets
-                    .registry
-                    .state(game.world.block(5, 64, 5))
-                    .unwrap()
-                    .properties
-                    .get("occupied")
-                    .map(String::as_str),
-                Some("true")
-            );
+            assert_eq!(bed_occupancy(game, [5, 64, 5]), Some("true"));
             crate::game::entity::taken_pass_tests::assert_mob_spawn_survives(
                 game,
                 balance,
@@ -1435,17 +1406,7 @@ pub(in crate::game) mod tests {
                 },
             );
             assert_eq!(game.living_sleeping_pos(living), None);
-            assert_eq!(
-                game.pack
-                    .assets
-                    .registry
-                    .state(game.world.block(5, 64, 5))
-                    .unwrap()
-                    .properties
-                    .get("occupied")
-                    .map(String::as_str),
-                Some("false")
-            );
+            assert_eq!(bed_occupancy(game, [5, 64, 5]), Some("false"));
         });
     }
     #[test]

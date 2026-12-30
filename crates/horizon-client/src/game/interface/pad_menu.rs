@@ -1033,11 +1033,8 @@ impl Game<'_> {
         // Destroy Item is never reached by a held direction, nor by a drag.
         let destroy = self.pad_destroy_slot();
         if self.pad.menu.held[0] {
-            let slots: Vec<Target> = self
-                .pad_targets()
-                .into_iter()
-                .filter(|t| matches!(t.kind, Kind::Slot))
-                .collect();
+            let mut slots = self.pad_targets();
+            slots.retain(|t| matches!(t.kind, Kind::Slot));
             let on_slot = slots.iter().map(Target::center).collect::<Vec<_>>();
             if snap::nearest(self.cursor.input(), &on_slot, 0.5).is_some() {
                 let spread = slots.iter().filter(|t| Some(**t) != destroy);
@@ -2148,6 +2145,13 @@ impl Game<'_> {
         {
             self.pad_pointer_to(event_loop, at);
         }
+    }
+
+    pub(super) fn os_pointer_visible(&self) -> bool {
+        self.window.is_some()
+            && (!self.options.offscreen || self.split_window)
+            && !self.captured
+            && !self.pad.menu.os_hidden
     }
 
     fn pad_show_os_pointer(&mut self, show: bool) {

@@ -542,7 +542,8 @@ macro_rules! move_entity {
                 if !$pos {
                     w.bool(v.on_ground);
                 } else {
-                    let delta = v.delta.clone().unwrap_or(VecDelta::Linear([0; 3]));
+                    let zero = VecDelta::Linear([0; 3]);
+                    let delta = v.delta.as_ref().unwrap_or(&zero);
                     w.varint(i32::from(v.on_ground) | (delta.steps() as i32) << 1);
                     delta.write(w);
                 }
@@ -796,7 +797,7 @@ impl Codec<(i32, Option<(String, Option<f32>)>)> for SoundHolder {
             return Ok((crate::adapter::ids::sound_event(id.wrapping_sub(1)), None));
         }
         let location = r.string(32767)?;
-        let range = if r.bool()? { Some(r.f32()?) } else { None };
+        let range = Opt::<Float>::read(r)?;
         Ok((-1, Some((location, range))))
     }
     fn write(v: &(i32, Option<(String, Option<f32>)>), w: &mut Writer) {
@@ -812,7 +813,7 @@ impl Codec<(i32, Option<(String, Option<f32>)>)> for SoundHolder {
             Some((location, range)) => {
                 w.varint(0);
                 w.string(location);
-                <Opt<Float> as Codec<Option<f32>>>::write(range, w);
+                Opt::<Float>::write(range, w);
             }
         }
     }

@@ -26,7 +26,8 @@ const SECTOR: usize = 4096;
 /// Zero padding for a chunk's last sector: streamed from this instead of a resized Vec.
 const ZERO_PAD: [u8; SECTOR] = [0; SECTOR];
 const HEADER: usize = SECTOR * 2;
-const MAX_COMPRESSED: usize = 64 * 1024 * 1024;
+/// The most stored bytes of one chunk. Vanilla has no cap; this is [`Limits::chunks`]'s byte cap.
+const MAX_COMPRESSED: usize = 1 << 30;
 /// The `.mcc` removals one handle tries before it lists its folder to learn
 /// which of them have a file: a few cost less than a listing.
 const REMOVALS_BEFORE_LISTING: u32 = 16;
@@ -42,24 +43,27 @@ thread_local! {
         RefCell::new(vec![0u8; READ_CHUNK_BYTES]);
 }
 
-/// Whether `sync_data()` calls are skipped in `RegionFile::sync()`.
-/// Set once at server startup from `ServerProperties.sync_chunk_writes`.
-/// When false, `sync_data()` is skipped: writes occur in order but without
-/// durability guarantees (crash may lose recent chunks without header
-/// corruption). When true or unset, keep current two-sync behaviour.
+/// Whether a world's chunk writes are each synced ([`RegionFile::sync_shared`]).
+/// Set from `ServerProperties.sync_chunk_writes` as a dedicated server starts, and from the
+/// player's `syncChunkWrites` option as a single-player world opens. When false, they reach the
+/// disk when the system writes them or at the next flush of the world, as in vanilla: a power
+/// cut before that may lose or damage them.
 static SYNC_CHUNK_WRITES: AtomicBool = AtomicBool::new(true);
 
-/// Set the `sync_chunk_writes` value from server properties.
-/// Must be called once before any `RegionFile::sync()` calls.
+/// Set whether chunk writes are synced; before the world's first write.
 pub fn set_sync_chunk_writes(writes: bool) {
     SYNC_CHUNK_WRITES.store(writes, Ordering::SeqCst);
 }
 
+pub fn sync_chunk_writes() -> bool {
+    SYNC_CHUNK_WRITES.load(Ordering::SeqCst)
+}
+
 /// The most decode buffer a region-reading worker retains between chunks: a
 /// normal chunk decodes to well under this, and a crafted one that expands
-/// toward [`Limits::saved`]'s byte cap must not pin that much per thread for
+/// toward [`Limits::chunks`]'s byte cap must not pin that much per thread for
 /// the thread's life.
-const RETAINED_DECODE_BYTES: usize = 1 << 20;
+pub const RETAINED_DECODE_BYTES: usize = 1 << 20;
 
 #[derive(Clone, Debug)]
 pub struct ChunkRecord {
@@ -75,22 +79,95 @@ impl ChunkRecord {
         limits: Limits,
     ) -> io::Result<Self> {
         let bytes = nbt::write_named(root, limits).map_err(|e| invalid(e.to_string()))?;
+        Self::from_bytes(&bytes, compression, timestamp)
+    }
+    /// The record of a root already written as NBT.
+    pub fn from_bytes(bytes: &[u8], compression: Compression, timestamp: u32) -> io::Result<Self> {
         Ok(Self {
             compression,
-            compressed: compression.encode(&bytes)?,
+            compressed: compression.encode(bytes)?,
             timestamp,
         })
     }
     /// `RegionFileStorage.read`: the root read straight off the decompressing
     /// stream, so bytes after it, and a damaged stream past it, are never read.
     pub fn nbt(&self, limits: Limits) -> io::Result<NamedTag> {
+        self.decoded(limits, |bytes| {
+            nbt::read_named(bytes, limits).map(|(root, _)| root)
+        })
+    }
+    /// [`nbt`](Self::nbt) with only the root's entries named in `keys`; the others are read past
+    /// with the same checks, not built. It reads and refuses the same records.
+    pub fn nbt_entries(&self, limits: Limits, keys: &[&str]) -> io::Result<NamedTag> {
+        self.selected_entries(limits, keys, None)
+    }
+    /// Read the old-chunk fields and, in the same pass, the names under
+    /// `structures.starts`. A missing or ambiguous list is not proof of absence.
+    pub fn structure_probe(&self, limits: Limits) -> io::Result<(NamedTag, Option<Box<[String]>>)> {
+        let mut starts = None;
+        let root =
+            self.selected_entries(limits, &["DataVersion", "blending_data"], Some(&mut starts))?;
+        Ok((root, starts))
+    }
+    fn selected_entries(
+        &self,
+        limits: Limits,
+        keys: &[&str],
+        mut starts: Option<&mut Option<Box<[String]>>>,
+    ) -> io::Result<NamedTag> {
+        self.decoded(limits, |bytes| {
+            let Some(mut file) = nbt::Cursor::file(bytes, limits)? else {
+                return nbt::read_named(bytes, limits).map(|(root, _)| root);
+            };
+            let mut root = nbt::Compound::new();
+            while let Some((key, id)) = file.next_key()? {
+                if let Some(out) = starts.as_deref_mut()
+                    && key.is("structures")
+                {
+                    *out = if id == 10 {
+                        start_names(&mut file)?
+                    } else {
+                        file.skip(id, 1)?;
+                        None
+                    };
+                    continue;
+                }
+                match keys.iter().find(|name| key.is(name)) {
+                    Some(&name) => {
+                        root.insert(name.into(), file.tag(id, 1)?);
+                    }
+                    None => file.skip(id, 1)?,
+                }
+            }
+            Ok(NamedTag {
+                name: Default::default(),
+                tag: nbt::Tag::Compound(root),
+            })
+        })
+    }
+    /// Like `nbt`, retaining Java table order below the named field.
+    pub fn nbt_with_field_order(
+        &self,
+        limits: Limits,
+        field: &[u16],
+    ) -> io::Result<(NamedTag, nbt::SavedOrder)> {
+        self.decoded(limits, |bytes| {
+            nbt::read_named_with_field_order(bytes, limits, field)
+                .map(|(root, order, _)| (root, order))
+        })
+    }
+    fn decoded<T>(
+        &self,
+        limits: Limits,
+        read: impl FnOnce(&[u8]) -> Result<T, nbt::Error>,
+    ) -> io::Result<T> {
         NBT_DECODE_BUFFER.with_borrow_mut(|bytes| {
             bytes.clear();
             let decoded = self
                 .compression
                 .decode_into(&self.compressed, limits.max_bytes, bytes);
-            let result = match nbt::read_named(bytes, limits) {
-                Ok((root, _)) => Ok(root),
+            let result = match read(bytes) {
+                Ok(root) => Ok(root),
                 Err(e) => Err(decoded.err().unwrap_or_else(|| invalid(e.to_string()))),
             };
             // The decoded bytes are no longer needed; do not retain a large
@@ -101,6 +178,45 @@ impl ChunkRecord {
             result
         })
     }
+}
+
+/// Skip the pieces, even for a potential match. Bound retained names per
+/// chunk and fall back to the full reader for unusual or oversized keys.
+fn start_names(file: &mut nbt::Cursor<'_>) -> Result<Option<Box<[String]>>, nbt::Error> {
+    file.compound(1)?;
+    let mut starts = None;
+    while let Some((key, id)) = file.next_key()? {
+        if !key.is("starts") {
+            file.skip(id, 2)?;
+            continue;
+        }
+        if id != 10 {
+            file.skip(id, 2)?;
+            starts = None;
+            continue;
+        }
+        file.compound(2)?;
+        let mut names = Some(Vec::new());
+        let mut budget = 256;
+        while let Some((name, id)) = file.next_key()? {
+            if let Some(keys) = &mut names {
+                if let Some(key) = name.as_ascii()
+                    && key.contains(':')
+                    && !key.starts_with(':')
+                    && keys.len() < 8
+                    && key.len() <= budget
+                {
+                    budget -= key.len();
+                    keys.push(key.to_owned());
+                } else {
+                    names = None;
+                }
+            }
+            file.skip(id, 3)?;
+        }
+        starts = names.map(Vec::into_boxed_slice);
+    }
+    Ok(starts)
 }
 
 /// What a region file's bytes are kept in: the file, or in tests a disk that
@@ -560,6 +676,10 @@ fn read_record(
         let path = external_path(directory, chunk);
         match fs::metadata(&path) {
             Ok(meta) if !meta.is_file() => return Ok(None),
+            // Refused by its size, before any of it is read into memory.
+            Ok(meta) if meta.len() > MAX_COMPRESSED as u64 => {
+                return Err(invalid("external chunk compressed limit exceeded"));
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
             Ok(_) => {}
@@ -872,7 +992,7 @@ impl RegionFile {
             Some(codec) if codec != record.compression => {
                 let bytes = record
                     .compression
-                    .decode(&record.compressed, Limits::saved().max_bytes)?;
+                    .decode(&record.compressed, Limits::chunks().max_bytes)?;
                 converted = ChunkRecord {
                     compression: codec,
                     compressed: codec.encode(&bytes)?,
@@ -1029,10 +1149,6 @@ impl RegionFile {
     /// chunks. Sectors that could not be synced drop the batch
     /// ([`discard_staged`](Self::discard_staged)) rather than being synced
     /// again.
-    ///
-    /// When `sync_chunk_writes` is false, `sync_data()` calls are skipped
-    /// so writes go through the page cache: order is kept but a crash can
-    /// lose recent chunks without corrupting the header's view.
     pub fn sync(&mut self) -> io::Result<()> {
         Self::commit(self, |region| {
             let synced = region.file.sync_data();
@@ -1054,9 +1170,15 @@ impl RegionFile {
     /// first (`SaveDir`'s pending records). For the region's one writer only:
     /// a write, clear or sync by anyone else fails until this returns
     /// (`syncing`).
-    pub fn sync_shared(region: &Mutex<Self>) -> io::Result<()> {
+    ///
+    /// Without `durable` the steps are the same, but nothing waits for the
+    /// disk: the caller syncs the file later.
+    pub fn sync_shared(region: &Mutex<Self>, durable: bool) -> io::Result<()> {
         let lock = || region.lock().unwrap_or_else(PoisonError::into_inner);
         Self::commit(lock(), |mut held| {
+            if !durable {
+                return (held, Ok(()));
+            }
             held.syncing = true;
             let file = held.file.share();
             drop(held);
@@ -1074,18 +1196,11 @@ impl RegionFile {
         sync_data: impl Fn(R) -> (R, io::Result<()>),
     ) -> io::Result<()> {
         region.check_not_syncing()?;
-        let writes = SYNC_CHUNK_WRITES.load(Ordering::SeqCst);
-        let sync_data = |region: R| {
-            if writes {
-                sync_data(region)
-            } else {
-                (region, Ok(()))
-            }
-        };
         let mut synced;
         if !region.header_staged {
             (region, synced) = sync_data(region);
             synced?;
+            region.sectors_written = false;
             region.sync_folder()?;
             return region.remove_unused_externals();
         }
@@ -1172,6 +1287,17 @@ impl RegionFile {
     /// put in the file yet, a failed one included.
     pub fn has_staged_changes(&self) -> bool {
         self.header_staged
+    }
+
+    /// Whether anything is left for the next `sync`, after one that failed: a
+    /// header, sectors or `.mcc` names not on the disk yet, or old `.mcc`
+    /// files to remove. Another handle on the file would not know.
+    pub fn needs_sync(&self) -> bool {
+        self.header_staged
+            || self.sectors_written
+            || self.externals_written
+            || self.commit_unfinished.is_some()
+            || !self.pending_removals.is_empty()
     }
 
     /// A header commit that failed partway finished the way it started,
@@ -1350,6 +1476,9 @@ impl RegionFile {
                     external.display()
                 )));
             }
+            Ok(meta) if meta.len() > MAX_COMPRESSED as u64 => {
+                return Err(invalid("external chunk compressed limit exceeded"));
+            }
             Ok(_) => {
                 bytes.truncate(5);
                 let limit = MAX_COMPRESSED + 1;
@@ -1364,7 +1493,7 @@ impl RegionFile {
 
     pub fn read_nbt(&mut self, chunk: ChunkPos) -> io::Result<Option<NamedTag>> {
         self.read(chunk)?
-            .map(|record| record.nbt(Limits::saved()))
+            .map(|record| record.nbt(Limits::chunks()))
             .transpose()
     }
 

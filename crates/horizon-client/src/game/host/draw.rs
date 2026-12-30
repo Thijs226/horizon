@@ -528,6 +528,13 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
     fn model_frame(&mut self) -> bool {
         self.game.native_draw_model_frame(&mut *self.surface)
     }
+    fn shade_hand(
+        &mut self,
+        pipeline: RenderPipelineRef,
+    ) -> Result<(), mod_api::RenderPipelineError> {
+        self.game
+            .native_draw_shade_hand(&mut *self.surface, pipeline)
+    }
     fn quad(&mut self, sprite: &str, corners: [[f32; 3]; 4], uv: [f32; 4], tint: u32) -> bool {
         self.game
             .native_draw_quad(&mut *self.surface, sprite, corners, uv, tint)
@@ -646,8 +653,17 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
         Ok(self.game.native_draw_text_width(&*self.surface, &text))
     }
     fn model_part(&mut self, part: &ModelPart, sprite: &str, tint: u32) -> bool {
+        self.model_part_with_hurt_overlay(part, sprite, tint, false)
+    }
+    fn model_part_with_hurt_overlay(
+        &mut self,
+        part: &ModelPart,
+        sprite: &str,
+        tint: u32,
+        hurt: bool,
+    ) -> bool {
         self.game
-            .native_draw_model_part(&mut *self.surface, part, sprite, tint)
+            .native_draw_model_part(&mut *self.surface, part, sprite, tint, hurt)
     }
     fn kept_model(
         &mut self,
@@ -656,8 +672,18 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
         sprite: &str,
         tint: u32,
     ) -> bool {
+        self.kept_model_with_hurt_overlay(model, parts, sprite, tint, false)
+    }
+    fn kept_model_with_hurt_overlay(
+        &mut self,
+        model: KeptModel,
+        parts: &[PartOverride],
+        sprite: &str,
+        tint: u32,
+        hurt: bool,
+    ) -> bool {
         self.game
-            .native_draw_kept_model(&mut *self.surface, model, parts, sprite, tint)
+            .native_draw_kept_model(&mut *self.surface, model, parts, sprite, tint, hurt)
     }
     fn fluid_box(
         &mut self,

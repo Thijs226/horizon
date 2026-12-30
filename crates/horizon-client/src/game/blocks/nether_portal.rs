@@ -515,6 +515,12 @@ fn portal_rect_fits_i32(pos: BlockPos) -> bool {
         && pos.z.checked_sub(21).is_some()
 }
 
+impl Portals {
+    pub(super) fn exchange_pending(&self) -> bool {
+        !self.arrivals.is_empty() || !self.carrying.is_empty() || !self.boat_end_contacts.is_empty()
+    }
+}
+
 impl Game<'_> {
     /// Open level `dim` (in place or parked), without opening or reading from save.
     pub(super) fn portal_side(&self, dim: Dim) -> Option<PortalSide<'_>> {
@@ -2554,14 +2560,7 @@ impl Game<'_> {
                 .collect();
             if let Some(item) = arrival {
                 let mut cells = horizon_client::entities::ItemCells::new(&items);
-                horizon_client::entities::merge_with_neighbours(
-                    &mut items,
-                    &mut removed,
-                    &mut cells,
-                    item,
-                    false,
-                    &|stack| self.item_merge_limit(stack),
-                );
+                self.merge_dropped(&mut items, &mut removed, &mut cells, item, false);
             }
             let mut removed = removed.into_iter();
             // A logically removed row belongs to the native removal sweep, not
@@ -2699,7 +2698,10 @@ impl Game<'_> {
     /// those only stay on the list.
     fn place_saved_arrivals(&mut self, list: Vec<Tag>) -> usize {
         let (mut known, mut arrivals, mut unknown) = (Vec::new(), Vec::new(), Vec::new());
-        for saved in list {
+        for mut saved in list {
+            if let Some(tag) = saved.get_mut("entity") {
+                super::persist::repair_legacy_villager_pickup(tag);
+            }
             match arrival_from_tag(&saved) {
                 Some(arrival) => {
                     known.push(saved);
@@ -3943,30 +3945,24 @@ mod tests {
         let sand = registry.default_state("minecraft:sand").unwrap();
         let end_portal = registry.default_state("minecraft:end_portal").unwrap();
 
-        for disable_dupe in [false, true] {
-            game.exploits.disable_gravity_block_duplication = disable_dupe;
-
-            // Case 1: sand hits stone directly under an end_portal block (cannot place into
-            // end_portal, so vanilla drops a sand item in Overworld AND sends one to the End).
-            game.world.set(0, 60, 0, stone).unwrap();
-            game.world.set(0, 61, 0, end_portal).unwrap();
-            game.world.set(0, 62, 0, air).unwrap();
+        let drop_sand = |game: &mut Game<'_>, y, start_y, velocity_y| {
             game.portals.sections = Default::default();
             game.portals.arrivals.clear();
             game.dropped.clear();
             game.falling.clear();
-            let at = Vec3::new(0.5, 61.6, 0.5);
+            let at = Vec3::new(0.5, y, 0.5);
             game.falling.push(Box::new(crate::game::FallingBlock {
+                random: crate::game::FallingBlock::initial_random().0,
                 on_ground: false,
                 attachment_lifetime: Default::default(),
                 rotation: [0.0; 2],
                 join: Default::default(),
                 id: 0,
                 state: sand,
-                start_pos: BlockPos::new(0, 62, 0),
+                start_pos: BlockPos::new(0, start_y, 0),
                 position: at,
                 previous: at,
-                velocity: Vec3::new(0.0, -0.7, 0.0),
+                velocity: Vec3::new(0.0, velocity_y, 0.0),
                 age: 0,
                 no_gravity: false,
                 portal: Default::default(),
@@ -3983,6 +3979,17 @@ mod tests {
             assert!(game.falling.is_empty());
             assert_eq!(game.portals.arrivals.len(), 1);
             assert_eq!(game.portals.arrivals[0].plan.dim, Dim::End);
+        };
+
+        for disable_dupe in [false, true] {
+            game.exploits.disable_gravity_block_duplication = disable_dupe;
+
+            // Case 1: sand hits stone directly under an end_portal block (cannot place into
+            // end_portal, so vanilla drops a sand item in Overworld AND sends one to the End).
+            game.world.set(0, 60, 0, stone).unwrap();
+            game.world.set(0, 61, 0, end_portal).unwrap();
+            game.world.set(0, 62, 0, air).unwrap();
+            drop_sand(&mut game, 61.6, 62, -0.7);
             if !disable_dupe {
                 assert_eq!(
                     game.dropped.len(),
@@ -4001,38 +4008,7 @@ mod tests {
             game.world.set(0, 60, 0, stone).unwrap();
             game.world.set(0, 61, 0, air).unwrap();
             game.world.set(0, 62, 0, end_portal).unwrap();
-            game.portals.sections = Default::default();
-            game.portals.arrivals.clear();
-            game.dropped.clear();
-            game.falling.clear();
-            let at = Vec3::new(0.5, 62.6, 0.5);
-            game.falling.push(Box::new(crate::game::FallingBlock {
-                on_ground: false,
-                attachment_lifetime: Default::default(),
-                rotation: [0.0; 2],
-                join: Default::default(),
-                id: 0,
-                state: sand,
-                start_pos: BlockPos::new(0, 63, 0),
-                position: at,
-                previous: at,
-                velocity: Vec3::new(0.0, -1.7, 0.0),
-                age: 0,
-                no_gravity: false,
-                portal: Default::default(),
-                drop_item: true,
-                fall_distance: 0.0,
-                stuck: Vec3::ZERO,
-                touched_water: false,
-                damage: Default::default(),
-                saved: None,
-                support: Default::default(),
-                size_answer: None,
-            }));
-            game.tick_one_falling(0, &[]).unwrap();
-            assert!(game.falling.is_empty());
-            assert_eq!(game.portals.arrivals.len(), 1);
-            assert_eq!(game.portals.arrivals[0].plan.dim, Dim::End);
+            drop_sand(&mut game, 62.6, 63, -1.7);
             if !disable_dupe {
                 assert_eq!(
                     game.world.block(0, 61, 0),

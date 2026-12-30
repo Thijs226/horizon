@@ -1276,6 +1276,7 @@ pub enum PanelStyle {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 #[derive(horizon_mod_api_macros::Wire)]
+#[wire(before = 3, previous = crate::published_events::PanelEvent)]
 pub enum PanelEvent {
     /// A click on an item of the panel, by its index in
     /// `panel_items`' list.
@@ -1756,24 +1757,9 @@ impl ClientEntityFlags {
 #[cfg(test)]
 mod panel_event_wire_tests {
     use super::PanelEvent;
-    use crate::wire::{Put, Reader, Wire, WireError, Writer, REVISION};
+    use crate::wire::revision_tests::{bytes, read};
+    use crate::wire::{REVISION, WireError};
     use crate::{FluidKey, FluidStack};
-
-    fn bytes<T: Put + ?Sized>(value: &T, revision: u32) -> Result<Vec<u8>, WireError> {
-        let mut out = Writer::for_revision(revision);
-        out.put(value);
-        match out.error() {
-            Some(error) => Err(error),
-            None => Ok(out.into_bytes()),
-        }
-    }
-
-    fn read<T: Wire>(bytes: &[u8], revision: u32) -> Result<T, WireError> {
-        let mut input = Reader::for_revision(bytes, revision);
-        let value = input.take()?;
-        assert!(input.rest().is_empty());
-        Ok(value)
-    }
 
     fn sample_fluid() -> FluidStack {
         let _ = crate::__private::resolve_fluids(&["minecraft:water"], &["minecraft:water"]);
@@ -1788,7 +1774,8 @@ mod panel_event_wire_tests {
             slot: 7,
             fluid: sample_fluid(),
         };
-        let now = bytes(&event, REVISION).expect("revision 6 writes KeyOverFluid");
+        let now = bytes(&event, 6).expect("revision 6 writes KeyOverFluid");
+        assert_eq!(read::<PanelEvent>(&now, 6).unwrap(), event);
         assert_eq!(read::<PanelEvent>(&now, REVISION).unwrap(), event);
 
         assert_eq!(
@@ -1797,10 +1784,9 @@ mod panel_event_wire_tests {
         );
         // Tag 8 is the ninth case: at revision 5 the enum had eight cases, so
         // the new tag is refused rather than read as another event.
-        let mut old = 8u32.to_le_bytes().to_vec();
-        old.extend_from_slice(&now[4..]);
+        assert_eq!(&now[..4], &8u32.to_le_bytes());
         assert!(
-            matches!(read::<PanelEvent>(&old, 5), Err(WireError::Tag(_))),
+            matches!(read::<PanelEvent>(&now, 5), Err(WireError::Tag(_))),
             "older readers must not misread KeyOverFluid"
         );
     }

@@ -135,41 +135,20 @@ impl Game<'_> {
             f64::from(pos.y),
             f64::from(pos.z) + 0.5,
         );
-        // An id from the entity counter at once, so a command can name it.
-        self.next_entity += 1;
-        // Entity: the UUID is the first two draws of the TNT's own random.
-        let uuid =
-            horizon_client::save::insecure_uuid(&mut horizon_client::random_source::entity());
-        self.persist.uuids.insert(self.next_entity, uuid);
+        let (tnt, uuid) = PrimedTnt::new_with_uuid(self.take_entity_id(), position);
+        self.persist.uuids.insert(tnt.id, uuid);
         let primer = self.tnt_player_uuid(owner, guest);
         self.tnts.push(PrimedTnt {
-            ticks: 0,
-            attachment_lifetime: Default::default(),
-            rotation: [0.0, 0.0],
-            join: Default::default(),
-            no_gravity: false,
-            id: self.next_entity,
-            position,
-            previous: position,
             velocity: Vec3::new(
                 -jmath::sin(rot) * 0.02,
                 f64::from(0.2f32),
                 -jmath::cos(rot) * 0.02,
             ),
             fuse,
-            on_ground: false,
-            support: Default::default(),
-            fall_distance: 0.0,
-            stuck: Vec3::ZERO,
-            in_water: false,
             owner,
             guest,
             primer,
-            // PrimedTnt's constructor: 4 when nothing sets it.
-            power: 4.0,
-            used_portal: false,
-            block_state: None,
-            size_answer: None,
+            ..tnt
         });
     }
     /// The end of a piston's `Entity.move(MoverType.PISTON, …)` for primed TNT
@@ -425,13 +404,17 @@ impl Game<'_> {
     /// The attack a player-owned blast's hits land in: its causing player's,
     /// so a mob it kills is that player's kill.
     pub(super) fn blast_owner_attack(&self) -> horizon_client::health::Attack {
-        let id = self
-            .combat
-            .blast_owner
-            .as_ref()
-            .map_or(0, |(id, _)| *id as i32);
-        let mut attack = self.attack_of(id);
-        attack.player_uuid = self.player_uuid_of(self.combat.blast_guest);
+        let id = self.combat.blast_owner.as_ref().map_or(0, |(id, _)| *id);
+        self.player_blast_attack(id, self.combat.blast_guest)
+    }
+    /// The attack of a blast the player `id` caused: the one on `guest`, else the host.
+    pub(super) fn player_blast_attack(
+        &self,
+        id: u32,
+        guest: Option<u32>,
+    ) -> horizon_client::health::Attack {
+        let mut attack = self.attack_of(id as i32);
+        attack.player_uuid = self.player_uuid_of(guest);
         attack
     }
     /// `PrimedTnt.getOwner` for TNT loaded with an `owner`: looked up when
@@ -568,40 +551,15 @@ fn tnt_seat(tnt: Vec3, rider_offset: f64) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use horizon_core::nbt::Tag;
 
     fn primed_tnt(at: Vec3) -> PrimedTnt {
-        PrimedTnt {
-            ticks: 0,
-            attachment_lifetime: Default::default(),
-            rotation: [0.0, 0.0],
-            join: Default::default(),
-            no_gravity: false,
-            id: 0,
-            position: at,
-            previous: at,
-            velocity: Vec3::ZERO,
-            fuse: 80,
-            on_ground: false,
-            support: Default::default(),
-            fall_distance: 0.0,
-            stuck: Vec3::ZERO,
-            in_water: false,
-            owner: None,
-            guest: None,
-            primer: None,
-            power: 4.0,
-            used_portal: false,
-            block_state: None,
-            size_answer: None,
-        }
+        PrimedTnt::new_with_uuid(0, at).0
     }
 
     #[test]
     fn saved_block_state_follows_the_model_instead_of_raw_input() {
-        use {
-            horizon_core::nbt::Tag,
-            horizon_world::registry::{BlockRegistry, BlockStateId},
-        };
+        use horizon_world::registry::{BlockRegistry, BlockStateId};
         let unstable = Tag::compound([
             ("id", Tag::String("minecraft:tnt".into())),
             (
@@ -1233,12 +1191,7 @@ mod tests {
         game.add_primed_tnt(at, 0.0, 80, None, None);
         // Exercise the actual command teleport path rather than setting its flag.
         let id = game.tnts[0].id;
-        game.remember_tags(
-            id,
-            &horizon_core::nbt::Tag::Compound(
-                [("Silent".into(), horizon_core::nbt::Tag::Byte(1))].into(),
-            ),
-        );
+        game.remember_tags(id, &Tag::Compound([("Silent".into(), Tag::Byte(1))].into()));
         game.audio.heard.clear();
         game.teleport_to_in_level(
             Target::Tnt(id),
@@ -1386,7 +1339,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn portal_transfer_ordinary_nbt_cannot_supply_runtime_immunity() {
-        use horizon_core::nbt::Tag;
         let mut resources = None;
         let mut game = server_game(&mut resources).expect("set HORIZON_TEST_RESOURCES");
         for marker in [0, 1] {
@@ -1478,7 +1430,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn loaded_tnt_fuse_uses_numeric_short_and_saves_without_raw() {
-        use horizon_core::nbt::Tag;
         let mut resources = None;
         let Some(mut game) = server_game(&mut resources) else {
             return;
@@ -1563,11 +1514,54 @@ mod tests {
         }
     }
 
+    /// `Entity.load` applies a supplied UUID after construction. The item,
+    /// another TNT, the reloaded copy and a primed block each get one stream.
+    #[test]
+    #[ignore = "daily"]
+    fn a_summoned_tnt_takes_one_entity_stream_even_with_a_saved_uuid() {
+        use horizon_client::{entity_nbt::uuid, random_source::repeat_seeds};
+
+        let mut resources = None;
+        let mut game = server_game(&mut resources).expect("set HORIZON_TEST_RESOURCES");
+        game.build_registries();
+        game.set_allow_commands(true);
+        game.world.random.set_seed(0);
+        // 26.4.1 LegacyRandomSource and Mth.createInsecureUUID, clock omitted.
+        repeat_seeds(0, || {
+            assert!(game.run_command("summon tnt 2.5 80 7.5 {UUID:[I;0,0,0,5],fuse:400s}"));
+            assert_eq!(uuid(&game.tnt_nbt(0)), Some([0, 0, 0, 5]));
+            let command = r#"summon item 4.5 80 7.5 {Item:{id:"minecraft:diamond",count:1}}"#;
+            assert!(game.run_command(command));
+            let item = game.dropped[0].id;
+            assert_eq!(
+                game.uuid_for(item),
+                uuid_ints(0x0175169d_25cf4da4_95cb11b7_26584600)
+            );
+
+            assert!(game.run_command("summon tnt 6.5 80 7.5"));
+            let saved = game.tnt_nbt(1);
+            let generated = uuid_ints(0xd52ca999_6b4f441f_bbeae9d1_28e4f407);
+            assert_eq!(uuid(&saved), Some(generated));
+            let id = game.tnts.remove(1).id;
+            game.forget_entity(id);
+            game.load_tnt(saved, Some(generated));
+            assert_eq!(uuid(&game.tnt_nbt(1)), Some(generated));
+
+            // TntBlock.wasExploded uses the level for the launch angle
+            // and then nextInt(20) + 10, and stream five for the UUID.
+            game.spawn_primed_tnt(BlockPos::new(8, 80, 7), true, None, None);
+            assert_eq!(game.tnts[2].fuse, 19);
+            assert_eq!(
+                uuid(&game.tnt_nbt(2)),
+                Some(uuid_ints(0x8d8d7283_1ae042e6_b097bbb7_fe4607a0))
+            );
+        });
+    }
+
     #[test]
     #[ignore = "daily"]
     fn live_data_commands_adopt_into_the_existing_tnt() {
         use crate::game::commands::Target;
-        use horizon_core::nbt::Tag;
         let mut resources = None;
         let mut game = server_game(&mut resources).expect("prepared Game resources are required");
         game.build_registries();
@@ -1894,7 +1888,6 @@ mod tests {
         // An operator's commands.
         game.ui.registries.permission = 4;
         use crate::game::commands::Target;
-        use horizon_core::nbt::Tag;
         for kind in ["splash_potion", "lingering_potion", "experience_bottle"] {
             let stack = ItemStack::new(&format!("minecraft:{kind}"), 1);
             // The dispenser at (8, 100, 8) facing south.
@@ -1926,13 +1919,10 @@ mod tests {
     fn set_silent(game: &mut Game<'_>, id: u32, silent: bool) {
         game.remember_tags(
             id,
-            &horizon_core::nbt::Tag::Compound(
-                [(
-                    "Silent".into(),
-                    horizon_core::nbt::Tag::Byte(i8::from(silent)),
-                )]
-                .into_iter()
-                .collect(),
+            &Tag::Compound(
+                [("Silent".into(), Tag::Byte(i8::from(silent)))]
+                    .into_iter()
+                    .collect(),
             ),
         );
     }

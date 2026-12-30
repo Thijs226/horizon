@@ -942,7 +942,20 @@ impl Game<'_> {
         // ServerPlayer.onExplosionHit: a wind charge's burst cancels the
         // fall; any other burst ends the grace of the last impulse.
         let at = p.position;
-        p.impulse.set_ignore_fall_damage(src.wind_charge, Some(at));
+        // The moves accepted before a burst are checked after it here.
+        let guest = self.lan_acting.zip(self.lan.as_mut());
+        let waits = guest.and_then(|(conn, host)| {
+            host.hub.update_guest(conn, |g| {
+                let waits = !g.moves.is_empty();
+                if waits {
+                    g.bursts_after_moves.push((src.wind_charge, at));
+                }
+                waits
+            })
+        });
+        if waits != Some(true) {
+            p.impulse.set_ignore_fall_damage(src.wind_charge, Some(at));
+        }
         // The cause is the charge that burst (`ServerExplosion.source`); a mace's
         // burst has none.
         let cause = if src.wind_charge {
@@ -1378,30 +1391,7 @@ mod tests {
         assert!(!push_waits_for_tick(true, 9, Some(7)), "joined after");
         assert!(!push_waits_for_tick(false, 3, Some(7)), "ticks before it");
         assert!(!push_waits_for_tick(true, 3, None), "not a charge's burst");
-        let tnt = crate::game::tnt::PrimedTnt {
-            ticks: 0,
-            attachment_lifetime: Default::default(),
-            rotation: [0.0, 0.0],
-            id: 1,
-            position: Vec3::ZERO,
-            previous: Vec3::ZERO,
-            velocity: Vec3::ZERO,
-            fuse: 80,
-            on_ground: false,
-            support: Default::default(),
-            fall_distance: 0.0,
-            stuck: Vec3::ZERO,
-            in_water: false,
-            owner: None,
-            guest: None,
-            primer: None,
-            no_gravity: false,
-            power: 4.0,
-            used_portal: false,
-            block_state: None,
-            join: Default::default(),
-            size_answer: None,
-        };
+        let (tnt, _) = crate::game::tnt::PrimedTnt::new_with_uuid(1, Vec3::ZERO);
         assert!(Entity::ticks_after_projectiles(&tnt));
         let arrow = Projectile::new(ProjectileKind::Snowball, Vec3::ZERO, None);
         assert!(!Entity::ticks_after_projectiles(&arrow));

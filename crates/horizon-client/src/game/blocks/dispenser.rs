@@ -3,7 +3,7 @@
 //! entities for. A behaviour returns what is left in the slot and the level
 //! event it plays (`DefaultDispenseItemBehavior.dispense` then plays that
 //! event and the smoke animation, event 2000).
-use super::{Game, item_abilities::ability};
+use super::{Game, item_abilities::ability, native_hooks::PlacementReview};
 use super::{entity_sections::section_order, level_sounds::LevelSound};
 use horizon_client::{
     Result,
@@ -1392,9 +1392,7 @@ impl Game<'_> {
         // and then the shot's spread come from that one.
         if item == "minecraft:firework_rocket" {
             self.launch_angled_rocket(at, &one, None, |own| {
-                let mut shot = Projectile::new(ProjectileKind::Snowball, at, None);
-                shot.shoot(own, dir, power, uncertainty);
-                shot.velocity
+                Projectile::movement_to_shoot(own, dir, power, uncertainty)
             });
             return;
         }
@@ -1572,7 +1570,7 @@ impl Game<'_> {
         }
         self.world.mark_dirty((front.0 >> 4, front.2 >> 4));
         let (id, kind, yaw) = (boat.id, boat.entity_type(), boat.yaw);
-        self.boats.push(boat);
+        self.add_placed_boat(boat);
         // BoatDispenseItemBehavior: createDefaultStackConfig with no user,
         // then setYRot(direction.toYRot()).
         self.apply_item_stack_config(super::commands::Target::Boat(id), &kind, &stack, false);
@@ -1615,16 +1613,11 @@ impl Game<'_> {
                 -0.9
             }
         };
-        self.next_entity += 1;
-        let cart = super::minecarts::Minecart::new(
-            self.next_entity,
-            kind,
-            Vec3::new(x, base_y + y_offset, z),
-        );
+        let cart = self.new_minecart(kind, Vec3::new(x, base_y + y_offset, z));
+        let id = cart.id;
         self.world.mark_dirty((front.0 >> 4, front.2 >> 4));
         self.carts.push(cart);
         // AbstractMinecart.createMinecart: createDefaultStackConfig with no user.
-        let id = self.next_entity;
         self.apply_item_stack_config(super::commands::Target::Cart(id), kind.id(), &stack, false);
         if self.serving.is_some() || self.options.dedicated.is_some() {
             let cart = self.carts.last().unwrap();
@@ -2001,10 +1994,16 @@ impl Game<'_> {
             item: stack.item.to_string(),
             can_use_game_master_blocks: false,
         };
-        if mod_api::__private::listened(mod_api::HookId::EntityPlace)
-            && let Some(preview) =
-                self.with_level(|b, level, ticks| b.placement_preview(level, ticks, &ctx))
-        {
+        let mut review = PlacementReview::Unasked;
+        if mod_api::__private::listened(mod_api::HookId::EntityPlace) {
+            review = self
+                .with_placed_stack(&stack, |b, level, ticks| {
+                    b.review_placement(level, ticks, &ctx)
+                })
+                .map_or(PlacementReview::Nothing, PlacementReview::Reviewed);
+        }
+        if let PlacementReview::Reviewed(reviewed) = &review {
+            let preview = reviewed.plan;
             let against = ctx.placed_against_pos(preview.pos);
             let against = self.world.block(against.x, against.y, against.z);
             let mut canceled = false;
@@ -2020,7 +2019,7 @@ impl Game<'_> {
                 return Ok((Some(stack), FAIL));
             }
         }
-        let outcome = self.with_level(|b, level, ticks| b.place_block(level, ticks, &ctx));
+        let outcome = self.place_reviewed(&ctx, &stack, &review);
         let PlaceOutcome::Placed { pos: placed, state } = outcome else {
             self.process_level_events()?;
             return Ok((Some(stack), FAIL));

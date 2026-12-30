@@ -7,6 +7,11 @@ use std::collections::{HashMap, HashSet};
 
 type Uuids = FxHashSet<[i32; 4]>;
 
+fn overlaps(tree: &Tag, written: &Uuids) -> bool {
+    entity_nbt::uuid(tree).is_some_and(|id| written.contains(&id))
+        || entity_nbt::riders(tree).any(|rider| overlaps(rider, written))
+}
+
 /// Merge stored trees into the selected columns. Match held columns against their
 /// own live trees and unloaded columns against the batch. Drop and return unreadable keys.
 ///
@@ -18,6 +23,7 @@ pub(super) fn merge(
     held: &HashSet<ChunkKey>,
     mut read: impl FnMut(ChunkKey) -> Result<Vec<Tag>>,
     skipped: impl Fn(ChunkKey) -> bool,
+    originals: &mut HashMap<ChunkKey, Vec<Tag>>,
 ) -> Vec<ChunkKey> {
     let mut stored: HashMap<ChunkKey, Vec<Tag>> = HashMap::new();
     let mut unread = Vec::new();
@@ -62,6 +68,11 @@ pub(super) fn merge(
                 }
                 without(record, &local)
             } else {
+                for tree in &record {
+                    if overlaps(tree, &written) {
+                        originals.entry(*key).or_default().push(tree.clone());
+                    }
+                }
                 without(record, &written)
             };
             merged.append(tags);
@@ -88,11 +99,7 @@ fn without(stored: Vec<Tag>, elsewhere: &Uuids) -> Vec<Tag> {
 }
 
 /// What is left of `tree` with its root, if that stays. The riders of those who do not are added to `got_off`.
-fn rest_of(
-    mut tree: Tag,
-    elsewhere: &Uuids,
-    got_off: &mut Vec<Tag>,
-) -> Option<Tag> {
+fn rest_of(mut tree: Tag, elsewhere: &Uuids, got_off: &mut Vec<Tag>) -> Option<Tag> {
     let kept = entity_nbt::uuid(&tree).is_none_or(|uuid| !elsewhere.contains(&uuid));
     for &key in entity_nbt::rider_keys(&tree) {
         if let Tag::Compound(c) = &mut tree
@@ -118,13 +125,20 @@ fn rest_of(
 impl Game<'_> {
     /// Whoever is not in the level yet of `tag`, the saved tree of a mod's entity, as [`without`] leaves them. `None`
     /// when nobody of the tree is in the level, or its type is not registered: then it loads as it is.
-    pub(super) fn rest_of_general_tree(&self, tag: &Tag) -> Option<Vec<Tag>> {
+    pub(super) fn rest_of_general_tree(
+        &self,
+        tag: &Tag,
+        data: &mut entity_nbt::EntityData,
+    ) -> Option<Vec<Tag>> {
         let kind = entity_nbt::kind(tag)?;
         crate::game::general::general_type_catalog().slot(&kind)?;
         let mut live = Uuids::default();
         collect_tag_uuids(tag, &mut live);
         live.retain(|&uuid| self.uuid_admission_refused(Some(uuid)));
-        (!live.is_empty()).then(|| without(vec![tag.clone()], &live))
+        (!live.is_empty()).then(|| {
+            data.reorder_anonymous([std::slice::from_ref(tag)], |[trees]| without(trees, &live));
+            without(vec![tag.clone()], &live)
+        })
     }
 }
 
@@ -267,6 +281,7 @@ mod tests {
                 Ok(disk.get(&key).cloned().unwrap_or_default())
             },
             |key| broken == Some(key),
+            &mut HashMap::new(),
         );
         disk.extend(chunks.into_iter().filter(|(key, _)| broken != Some(*key)));
         disk
@@ -283,6 +298,7 @@ mod tests {
             &HashSet::from([B]),
             |key| Ok(if key == A { vec![cow.clone()] } else { vec![] }),
             |_| false,
+            &mut HashMap::new(),
         );
         assert!(failed.is_empty());
         assert_eq!(chunks[0], (A, vec![cow, horse]));

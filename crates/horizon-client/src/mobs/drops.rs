@@ -79,6 +79,10 @@ pub trait DeathRolls {
     fn enchanted_level(&mut self, _enchantment: &str, level: i32) -> i32 {
         level
     }
+    /// The live target of `/loot ... kill` when a copy reads its saved data.
+    fn target_nbt(&mut self) -> Option<horizon_core::nbt::Tag> {
+        None
+    }
 }
 /// A death's randoms and nothing else: no mod is asked.
 pub struct PlainRolls<'a> {
@@ -457,7 +461,7 @@ pub fn loot_entity(m: &Mob, vehicle: Option<LootEntity>) -> LootEntity {
     let s = m.species();
     let mut e = LootEntity::new(&m.kind.id);
     e.position = Some([m.position.x, m.position.y, m.position.z]);
-    e.on_fire = m.fire_ticks > 0 && !m.kind.flags.fire_immune;
+    e.on_fire = m.is_on_fire_by_type();
     e.baby = m.is_baby();
     e.vehicle = vehicle.map(Box::new);
     if matches!(s, S::Slime | S::MagmaCube | S::SulfurCube) {
@@ -522,7 +526,6 @@ pub fn death_state(m: &mut Mob) {
 pub struct Rolled {
     out: Vec<Drop>,
     skulls: bool,
-    this: LootEntity,
     allay_load: Option<(std::sync::Arc<str>, i32)>,
     table_rolled: bool,
 }
@@ -608,12 +611,13 @@ pub fn roll_death(m: &mut Mob, d: &Death, rolls: &mut dyn DeathRolls) -> Rolled 
         })
         .flatten();
     if let Some(table) = death_loot_table(m, d.mob_drops) {
+        let origin = this.position;
         let params = EntityLootParams {
-            this: this.clone(),
+            this,
             damage: d.damage.clone(),
             player: d.player.clone().filter(|_| killed_by_player),
             luck: if killed_by_player { d.luck } else { 0.0 },
-            origin: this.position,
+            origin,
         };
         let items = roll(d, &table, &params, rolls, m.extra.death_table_seed);
         out.extend(items.into_iter().filter(|i| !i.is_empty()).map(Drop::Item));
@@ -622,14 +626,14 @@ pub fn roll_death(m: &mut Mob, d: &Death, rolls: &mut dyn DeathRolls) -> Rolled 
     Rolled {
         out,
         skulls,
-        this,
         allay_load,
         table_rolled,
     }
 }
 /// The second half of `die`: `Mob.dropCustomDeathLoot` (each slot's chance,
 /// roll and clear, in order, with `choose` asked for a slot just before its
-/// roll), the species' extras and the experience.
+/// roll), the species' extras and the experience. Vanilla reads the chances' enchantments
+/// at the attacker, so the loot place around this call is the attacker's.
 pub fn finish_death(
     m: &mut Mob,
     d: &Death,
@@ -639,7 +643,6 @@ pub fn finish_death(
     let Rolled {
         mut out,
         skulls,
-        this,
         allay_load,
         table_rolled,
     } = rolled;
@@ -647,10 +650,10 @@ pub fn finish_death(
     let s = m.species();
     if table_rolled {
         // Mob.dropCustomDeathLoot.
-        let damage_params = damage_context(this.clone(), d);
+        let params = damage_context(d);
         for (index, slot) in SLOTS.iter().enumerate() {
             let stack = slot_item(m, slot);
-            let Some((mut chance, preserve)) = slot_chance(m, d, &damage_params, slot) else {
+            let Some((mut chance, preserve)) = slot_chance(m, d, params.as_ref(), slot) else {
                 continue;
             };
             let Some(mut stack) = stack else { continue };
@@ -749,18 +752,20 @@ pub fn finish_death(
     }
     (out, skulls)
 }
-/// The loot parameters of the damage that killed `m`, as the equipment drop
-/// chance enchantments read them (no luck, no killing player).
-fn damage_context(this: LootEntity, d: &Death) -> EntityLootParams {
-    // `Enchantment.damageContext`: ORIGIN is the victim's position.
-    let origin = this.position;
-    EntityLootParams {
-        this,
-        damage: d.damage.clone(),
+/// The loot parameters the equipment drop chance enchantments read (no luck, no
+/// killing player); none without a living attacker, where vanilla does not ask them.
+/// `Mob.dropCustomDeathLoot` hands `processEquipmentDropChance` the attacker as its
+/// entity, so `this` and ORIGIN are the attacker's, not the dying mob's.
+fn damage_context(d: &Death) -> Option<EntityLootParams> {
+    let damage = d.damage.clone()?;
+    let attacker = damage.source.clone().filter(|a| a.living)?;
+    Some(EntityLootParams {
+        origin: attacker.position,
+        this: attacker,
+        damage: Some(damage),
         player: None,
         luck: 0.0,
-        origin,
-    }
+    })
 }
 /// `Mob.dropCustomDeathLoot`'s chance for `slot` before the roll, and whether
 /// the slot is preserved: none when `dropChances` is 0 (the slot is skipped),
@@ -768,23 +773,16 @@ fn damage_context(this: LootEntity, d: &Death) -> EntityLootParams {
 fn slot_chance(
     m: &mut Mob,
     d: &Death,
-    damage_params: &EntityLootParams,
+    params: Option<&EntityLootParams>,
     slot: &str,
 ) -> Option<(f32, bool)> {
     let chance = drop_chance(m, slot);
     if chance == 0.0 {
         return None;
     }
-    let living_attacker = d
-        .damage
-        .as_ref()
-        .and_then(|x| x.source.as_ref())
-        .is_some_and(|a| a.living);
-    let after = if living_attacker {
-        d.loot
-            .equipment_drop_chance(damage_params, chance, &mut m.random)
-    } else {
-        chance
+    let after = match params {
+        Some(params) => d.loot.equipment_drop_chance(params, chance, &mut m.random),
+        None => chance,
     };
     Some((after, chance > 1.0))
 }
@@ -885,23 +883,31 @@ fn roll(
 /// A roll on a random the game keeps (`home` finds it), with `roll` given the
 /// question to ask at each level it reads. A listener asked in the middle of
 /// the roll can reach that random, so it is back home while the listener runs,
-/// and the roll carries on from wherever the listener left it.
+/// and the roll carries on from wherever the listener left it. The two
+/// callbacks take turns borrowing the game, so a copy sees the listener's edits.
 pub fn roll_asked<R: Clone, T>(
     rolls: &mut dyn DeathRolls,
     home: impl for<'r> Fn(&'r mut dyn DeathRolls) -> &'r mut R,
-    roll: impl FnOnce(&mut R, &mut EnchantedLevel<'_, R>) -> T,
+    roll: impl FnOnce(
+        &mut R,
+        &mut EnchantedLevel<'_, R>,
+        &dyn Fn() -> Option<horizon_core::nbt::Tag>,
+    ) -> T,
 ) -> T {
-    let mut random = home(&mut *rolls).clone();
-    let rolled =
-        roll(&mut random, &mut |random: &mut R,
-                                enchantment: &str,
-                                level| {
-            *home(&mut *rolls) = random.clone();
+    let mut random = home(rolls).clone();
+    let rolls = std::cell::RefCell::new(rolls);
+    let rolled = roll(
+        &mut random,
+        &mut |random: &mut R, enchantment: &str, level| {
+            let mut rolls = rolls.borrow_mut();
+            *home(*rolls) = random.clone();
             let level = rolls.enchanted_level(enchantment, level);
-            *random = home(&mut *rolls).clone();
+            *random = home(*rolls).clone();
             level
-        });
-    *home(rolls) = random;
+        },
+        &|| rolls.borrow_mut().target_nbt(),
+    );
+    *home(rolls.into_inner()) = random;
     rolled
 }
 /// A death's roll on a random the game keeps: asked when a mod listens.
@@ -915,7 +921,7 @@ fn roll_live_table<R: RandomSource + Clone>(
     if !rolls.asks_enchanted_level() {
         return loot.roll_entity(table, home(rolls), params);
     }
-    roll_asked(rolls, home, |random, ask| {
+    roll_asked(rolls, home, |random, ask, _| {
         loot.roll_death_entity(table, random, params, ask)
     })
 }

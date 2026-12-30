@@ -11,7 +11,7 @@ use selector_metadata::hurt_sound_for;
 mod attack_target;
 mod break_prediction;
 mod fall_sound;
-mod general;
+pub(super) mod general;
 mod interaction_actions;
 mod interaction_prediction;
 mod level_format;
@@ -736,6 +736,8 @@ pub(super) struct Remote {
     /// sequence its block updates only replace the remembered state; then the block
     /// takes it.
     predictions: HashMap<[i32; 3], Prediction>,
+    /// Meals waiting on the same acknowledgement as the predicted cake blocks.
+    cake_prediction: Option<CakePrediction>,
     /// The entities the level held when its `LocalPlayer` was added
     /// (`ClientLevel.addEntity` on login or respawn): `ClientLevel.tickEntities`
     /// ticks in the order entities were added, so these tick before the
@@ -927,7 +929,8 @@ pub(super) struct Remote {
     /// Keys whose presses send a packet (swap hands, drop, a mount's
     /// inventory): like the click queue, they wait for the tick's
     /// `handleKeybinds` phase rather than going out between window events.
-    pub(super) pending_keys: InputQueue<KeyCode>,
+    /// Each press, and whether it is `drop all`'s.
+    pub(super) pending_keys: InputQueue<(KeyCode, Option<bool>)>,
     /// Whether the main and off hand still wait for the server's answer to
     /// a SWAP_ITEM_WITH_OFFHAND (`remote_hand_slot_set`).
     swap_answer: [bool; 2],
@@ -1114,7 +1117,7 @@ impl Game<'_> {
         self.hud_disconnected_body()
     }
     pub(super) fn send(&self, packet: S) {
-        self.send_body(packet)
+        self.send_body(packet);
     }
     pub(super) fn send_play(&self, packet: S) -> bool {
         self.send_play_body(packet)
@@ -1745,8 +1748,8 @@ impl Game<'_> {
     pub(super) fn remote_send_carried(&self) {
         self.remote_send_carried_body()
     }
-    fn remote_sweep_event(&mut self, target: &str, living: bool) {
-        self.remote_sweep_event_body(target, living)
+    fn remote_sweep_event(&mut self, target: &str, living: bool, sent: bool) {
+        self.remote_sweep_event_body(target, living, sent)
     }
     fn remote_attacked_object(&self, id: i32) -> Option<(String, bool)> {
         self.remote_attacked_object_body(id)
@@ -1861,6 +1864,12 @@ impl Game<'_> {
     }
     pub(super) fn remote_chest_menu(&self) -> Option<(usize, horizon_client::text::Text)> {
         self.remote_chest_menu_body()
+    }
+    /// The open jukebox menu's data slot, `None` when another menu is open.
+    pub(in crate::game) fn remote_playlist_position(&self) -> Option<i32> {
+        let menu = &self.remote.as_ref()?.menu;
+        (menu.as_ref()?.1 == horizon_client::containers::JUKEBOX_MENU)
+            .then_some(menu.playlist_position)
     }
     pub(super) fn remote_stop_sleeping(&mut self) {
         self.remote_stop_sleeping_body()
@@ -2273,12 +2282,10 @@ fn keep_client_state(old: Option<&BlockEntity>, new: &mut BlockEntity) {
     match (old, new) {
         // The turn of a vault's item and a trial spawner's mob (VaultClientData).
         (Some(BlockEntity::Vault(old)), BlockEntity::Vault(new)) => {
-            new.spin = old.spin;
-            new.o_spin = old.o_spin;
+            (new.spin, new.o_spin) = (old.spin, old.o_spin);
         }
         (Some(BlockEntity::TrialSpawner(old)), BlockEntity::TrialSpawner(new)) => {
-            new.spin = old.spin;
-            new.o_spin = old.o_spin;
+            (new.spin, new.o_spin) = (old.spin, old.o_spin);
         }
         // A beacon's beam (`BeaconBlockEntity.loadAdditional` reads only the
         // powers): a fresh one draws nothing until the next tick walks it again.
@@ -2376,6 +2383,14 @@ impl horizon_client::interaction_input::InteractionWorld for RemoteInputWorld<'_
     fn pick(&mut self) {
         // Minecraft.pickBlockOrEntity: an entity before the block is asked
         // for (`handlePickItemFromEntity`), else the block.
+        let pick_canceled = |game: &mut Game<'_>| {
+            game.native_interaction(
+                InteractionKey::PickBlock,
+                Hand::Main,
+                mod_api::InteractionAttempt::Press,
+            )
+            .canceled
+        };
         let mut block = None;
         let mut entity = None;
         if let Some(hit) = self.0.pick_entity_hit() {
@@ -2387,15 +2402,7 @@ impl horizon_client::interaction_input::InteractionWorld for RemoteInputWorld<'_
                 .map(|epoch| mod_api::EntityRef::new(epoch, id as u32));
             if entity.is_none() {
                 // No epoch to name the entity with: vanilla pick stands.
-                if self
-                    .0
-                    .native_interaction(
-                        InteractionKey::PickBlock,
-                        Hand::Main,
-                        mod_api::InteractionAttempt::Press,
-                    )
-                    .canceled
-                {
+                if pick_canceled(self.0) {
                     return;
                 }
                 self.0.send(S::PickItemFromEntity(play::PickItemFromEntity {
@@ -2409,15 +2416,7 @@ impl horizon_client::interaction_input::InteractionWorld for RemoteInputWorld<'_
         } else {
             return;
         }
-        if self
-            .0
-            .native_interaction(
-                InteractionKey::PickBlock,
-                Hand::Main,
-                mod_api::InteractionAttempt::Press,
-            )
-            .canceled
-        {
+        if pick_canceled(self.0) {
             return;
         }
         // `client_pick`: observe, cancel, or redirect the target. The stack
@@ -2459,6 +2458,9 @@ impl horizon_client::interaction_input::InteractionWorld for RemoteInputWorld<'_
 pub(super) struct ClientMenu {
     current: Option<(i32, String)>,
     pub(super) generation: u64,
+    /// The jukebox menu's data slot (`JukeboxBlockEntity.DATA_PLAYLIST_POS`): the chest slot of the
+    /// disc playing, -1 for none; 0 until the server sends it (`SimpleContainerData`).
+    pub(super) playlist_position: i32,
 }
 
 impl ClientMenu {
@@ -2468,6 +2470,7 @@ impl ClientMenu {
             .checked_add(1)
             .expect("menu generation exhausted");
         self.current = current;
+        self.playlist_position = 0;
     }
 
     pub(super) fn as_ref(&self) -> Option<&(i32, String)> {
@@ -2804,11 +2807,11 @@ fn object_skin_changed(published: &HashMap<String, String>, key: &str, skin: &st
 /// entity whose entry is gone the profile it kept. `kept` first takes, for each
 /// player entity without one, its entry's textures (`AbstractClientPlayer.getPlayerInfo`
 /// looks the PlayerInfo up once and holds it, removed from the list or not).
-fn skin_entries(
+fn skin_entries<'a>(
     level_players: &HashMap<i32, u128>,
-    listed: &HashMap<u128, StoredTextures>,
-    kept: &mut HashMap<i32, StoredTextures>,
-) -> Vec<(u128, StoredTextures)> {
+    listed: &'a HashMap<u128, StoredTextures>,
+    kept: &'a mut HashMap<i32, StoredTextures>,
+) -> Vec<(u128, &'a horizon_client::skins::Textures)> {
     for (id, uuid) in level_players {
         if !kept.contains_key(id)
             && let Some(textures) = listed.get(uuid)
@@ -2816,13 +2819,16 @@ fn skin_entries(
             kept.insert(*id, textures.clone());
         }
     }
-    let mut entries: Vec<_> = listed.iter().map(|(u, t)| (*u, t.clone())).collect();
-    for (id, textures) in kept.iter() {
+    // A frame needs only the textures, never another copy of their signed property.
+    let mut entries: Vec<_> = listed.iter().map(|(u, t)| (*u, &t.textures)).collect();
+    // Several NPCs can share a UUID. Keep the first in the same order as before.
+    let mut unlisted = std::collections::HashSet::new();
+    for (id, stored) in kept.iter() {
         if let Some(uuid) = level_players.get(id)
             && !listed.contains_key(uuid)
-            && !entries.iter().any(|(u, _)| u == uuid)
+            && unlisted.insert(*uuid)
         {
-            entries.push((*uuid, textures.clone()));
+            entries.push((*uuid, &stored.textures));
         }
     }
     entries
@@ -2871,6 +2877,13 @@ fn hold_server_fire(fire_ticks: i32, server_on_fire: bool) -> i32 {
     } else {
         fire_ticks
     }
+}
+
+/// The food before outstanding cake clicks and their expected states in click
+/// order at each position. The server may acknowledge several bites together.
+struct CakePrediction {
+    confirmed: horizon_world::food::FoodData,
+    bites: HashMap<[i32; 3], Vec<BlockStateId>>,
 }
 
 /// `BlockStatePredictionHandler.ServerVerifiedState`: the sequence of the action
@@ -2969,6 +2982,8 @@ mod border_use_tests;
 mod cooldown_use_tests;
 #[cfg(test)]
 mod ghost_block_tests;
+#[cfg(test)]
+mod ghost_target_tests;
 #[cfg(test)]
 mod item_menu_screen_tests;
 #[cfg(test)]

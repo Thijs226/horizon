@@ -320,7 +320,6 @@ pub(super) fn worn_equipment_layers<'a>(
     items: &horizon_client::items::Items,
     assets: &'a ArmorStandAssets,
 ) -> horizon_client::mobs::render::WornArmor<'a> {
-    use horizon_client::mobs::Species;
     use horizon_items::equipment::{ARMOR, BODY, LEGS, SLOT_NAMES};
     if m.extra.equipment.is_empty() {
         return Default::default();
@@ -750,22 +749,21 @@ impl Game<'_> {
             binding: self.collision,
             subject: None,
         };
-        if !scene.unobstructed(bounds).unwrap_or(false)
-            || self
-                .armor_stands
-                .iter()
-                .any(|o| overlaps(o.bounds(), bounds))
-        {
+        // `level.getEntities(null, box).isEmpty()`: no entity in it, the player included.
+        if !scene.unobstructed(bounds).unwrap_or(false) || self.entity_in(b) {
             return None;
         }
         Some((pos, stand))
     }
+    /// `ArmorStandItem.useOn`: a stand where it fits. Under a block, or where anything is in
+    /// the way, is its FAIL, which ends the click, so the off hand gets no turn.
     pub(super) fn place_armor_stand(&mut self, hit: &super::Hit, stack: &ItemStack) -> bool {
         if &*stack.item != "minecraft:armor_stand" {
             return false;
         }
         let Some((pos, mut stand)) = self.armor_stand_spawn(hit, stack) else {
-            return false;
+            self.use_failed = true;
+            return true;
         };
         // EntityType.create(.., tryMoveDown, movedUp): the new stand falls onto what is under it,
         // up to two blocks (a bottom slab, the block under replaced grass).
@@ -1354,6 +1352,7 @@ impl Game<'_> {
         // stand whose saved gravity no map holds yet builds its map before
         // any stand falls, so its first tick already reads it.
         self.build_stand_gravity_maps();
+        self.collect_stand_equipment();
         // ServerLevel.tick: only entities in entity-ticking chunks tick.
         let ticking = self.entity_ticking_area();
         let mut round = self.native_tick_round();
@@ -1524,6 +1523,8 @@ impl Game<'_> {
         {
             return Ok(());
         }
+        #[cfg(feature = "state-digest")]
+        self.trace_dispatch(&self.armor_stands[i], riding);
         // Advance the phase only for a live, uncanceled stand tick. This
         // counter alone does not change the stand's network state.
         self.armor_stands
@@ -1693,8 +1694,7 @@ impl Game<'_> {
                 .get_or_insert_with(|| !self.stand_obstacles_exist());
             self.stand_rest_key(i, free)
         };
-        if !riding && rest_key.is_some() && rest_key == self.armor_stands[i].rest
-        {
+        if !riding && rest_key.is_some() && rest_key == self.armor_stands[i].rest {
             {
                 let a = &self.armor_stands[i];
                 if a.previous != a.position || a.previous_yaw != a.yaw || !a.speed_instance {
@@ -1760,12 +1760,13 @@ impl Game<'_> {
                 a.fall_flying = false;
             }
         }
-        let (world, registry, facts, collision, climbing) = (
+        let (world, registry, facts, collision, climbing, movement) = (
             &self.world,
             self.pack.assets.registry,
             self.res.facts(),
             self.collision,
             world_climbing!(self),
+            world_movement!(self),
         );
         let mut scene = horizon_client::collisions::SceneCollisions {
             world,
@@ -1806,6 +1807,7 @@ impl Game<'_> {
         if let Some(step) = a.tick_move_looking(
             &mut scene,
             facts,
+            Some(movement),
             climbing,
             medium,
             Some(self.border.geometry()),
@@ -1815,6 +1817,7 @@ impl Game<'_> {
         ) {
             // LivingEntity.aiStep: `travel` first, then the blocks' push.
             a.tick_settle(medium, step);
+            a.slime_step_on(world, facts, movement);
             a.push_by_bubble_column_over(world, registry, facts, collision, |pos| tops.push(pos));
         }
         let section_step = (a.id, a.previous, a.position);
@@ -2298,8 +2301,7 @@ impl Game<'_> {
                 .into_iter()
                 .map(|(stack, at)| (stack, at, 0))
                 .collect(),
-            10,
-            |_| None,
+            |_, _| None,
         );
     }
     /// `entity_damaged_detail` for a stand `id` hit by `damage_type` from `causing`.
@@ -2911,7 +2913,16 @@ impl Game<'_> {
             ) else {
                 return;
             };
-            let culling = self.sighted_decision(sight, || self.entity_cull_decision(a, alpha));
+            // Asked before the cull: a mod may light a stand that terrain hides. None for a
+            // stand only the ray scene reaches, which has no outline on screen.
+            let outline = self.stand_outline(a.id).filter(|_| sight.camera);
+            let culling = self.sighted_decision(sight, || {
+                if outline.is_some() {
+                    super::entity_culling::EntityCullDecision::Bypass
+                } else {
+                    self.entity_cull_decision(a, alpha)
+                }
+            });
             if culling.hides_entity() {
                 return;
             }
@@ -2961,6 +2972,9 @@ impl Game<'_> {
             let hidden = hidden
                 .as_ref()
                 .filter(|hidden| hidden.is_empty() || self.stand_has_parts(a, hidden));
+            // Where the body model starts and ends, among the vertices and the posed jobs.
+            let body_start = out.len();
+            let mut body_end = (body_start, 0);
             let skinned = if let Some(hidden) = hidden
                 && let Some(epoch) = &epoch
             {
@@ -2968,11 +2982,21 @@ impl Game<'_> {
                 let mut frame = self.skin_frame.borrow_mut();
                 let mark = frame.mark();
                 let mut skin = horizon_client::mobs::skin::Skin::new(&mut models, &mut frame);
-                self.kept_armor_stand(a, (at, local), packed, far, hidden, epoch, &mut skin, out);
+                body_end = self.kept_armor_stand(
+                    a,
+                    (at, local),
+                    packed,
+                    far,
+                    hidden,
+                    epoch,
+                    &mut skin,
+                    out,
+                );
                 Some((mark, skin.bounds))
             } else {
                 if let Some(hidden) = hidden {
-                    self.armor_stand_vertices(a, frame.model, packed, far, hidden, None, out);
+                    body_end =
+                        self.armor_stand_vertices(a, frame.model, packed, far, hidden, None, out);
                 }
                 None
             };
@@ -2983,17 +3007,99 @@ impl Game<'_> {
                     .flatten();
                 self.mod_stand_post(&hooks, a, parts, frame, out);
             }
+            if let Some(rgb) = outline {
+                let drawn = StandOutline {
+                    entity_start,
+                    body_start,
+                    body_end,
+                    first_job: skinned.map(|((first, _, _), _)| first),
+                };
+                self.mark_stand_outline(a, rgb, drawn, out);
+                // LivingEntityRenderer.getRenderType: an invisible glowing body still draws
+                // its outline, never its picture.
+                if a.invisible
+                    && !a.marker
+                    && let Some(hidden) = hidden
+                {
+                    let mut silhouette = Vec::new();
+                    self.armor_stand_silhouette(a, frame.model, packed, hidden, &mut silhouette);
+                    self.mark_outline(&silhouette, rgb);
+                }
+            }
             if culling.rays_only() {
                 self.ray_only(out, entity_start);
-            } else if !self.tracked_entity_glowing(a.id) {
+            } else if outline.is_none() {
                 self.culled_for_rays(|| self.cull_skinned(out, entity_start, skinned));
             }
         }
     }
+    /// The colour the stand's glowing outline is drawn in (`Entity.isCurrentlyGlowing`, its
+    /// team's colour), then what mods made of it.
+    fn stand_outline(&self, id: u32) -> Option<u32> {
+        let vanilla = self
+            .tracked_entity_glowing(id)
+            .then(|| super::glowing::team_color(self.stand_team(id)));
+        self.entity_outline(id, TYPE_ID, vanilla)
+    }
+
+    /// Copies what stand `a` drew into the outline pass: the vertices in `out` and the
+    /// posed jobs. ArmorStandRenderer.getRenderType: a marker's body model affects no outline,
+    /// its layers do.
+    fn mark_stand_outline(&self, a: &ArmorStand, rgb: u32, drawn: StandOutline, out: &[Vertex]) {
+        let StandOutline {
+            entity_start,
+            body_start,
+            body_end,
+            first_job,
+        } = drawn;
+        if a.marker {
+            self.mark_outline(&out[entity_start..body_start], rgb);
+            self.mark_outline(&out[body_end.0..], rgb);
+        } else {
+            self.mark_outline(&out[entity_start..], rgb);
+        }
+        if let Some(first) = first_job {
+            let first = if a.marker { body_end.1 } else { first };
+            let color = horizon_client::mobs::render::abgr(rgb);
+            self.skin_frame.borrow_mut().outline_since(first, color);
+        }
+    }
+
+    /// The body model of an invisible stand, for its outline.
+    fn armor_stand_silhouette(
+        &self,
+        a: &ArmorStand,
+        base: glam::Mat4,
+        packed: u32,
+        hidden: &HiddenParts,
+        out: &mut Vec<Vertex>,
+    ) {
+        let (Some(model), Some(wood)) = (
+            self.stand_model(a),
+            self.gui.atlas.sprites.get("entity/armorstand/armorstand"),
+        ) else {
+            return;
+        };
+        let (_, drawn) = stand_poses(a, model, hidden);
+        horizon_client::mobs::render::put(
+            &mut None,
+            model,
+            base,
+            &drawn,
+            [wood.u0, wood.v0, wood.u1, wood.v1],
+            0.0,
+            0xFFFF_FFFF,
+            packed,
+            0,
+            out,
+        );
+    }
+
     /// `ArmorStandRenderer.submit` for stand `a` under `base` (its
     /// `setupRotations`): the body, the hand and head items, the armour and
     /// the wings, at packed light `packed`. With `skin`, the stand's own models
     /// (body and armour) are posed on the GPU; items and wings stay here.
+    /// Returns where the body model ends: among `out`'s vertices and `skin`'s jobs.
     fn armor_stand_vertices(
         &self,
         a: &ArmorStand,
@@ -3005,24 +3111,33 @@ impl Game<'_> {
         hidden: &HiddenParts,
         mut skin: Option<&mut horizon_client::mobs::skin::Skin>,
         out: &mut Vec<Vertex>,
-    ) {
+    ) -> (usize, usize) {
         use horizon_client::mobs::render::part_matrix;
         let Some(model) = self.stand_model(a) else {
-            return;
+            return (
+                out.len(),
+                skin.as_ref().map_or(0, |skin| skin.frame.jobs.len()),
+            );
         };
         let (poses, drawn) = stand_poses(a, model, hidden);
         self.armor_stand_body(a, base, &drawn, packed, &mut skin, out);
+        let body_end = (
+            out.len(),
+            skin.as_ref().map_or(0, |skin| skin.frame.jobs.len()),
+        );
         if stand_holds_items(a) {
             self.armor_stand_items(
                 a,
                 &|name| part_matrix(model, base, &poses, name, 0.0),
-                packed, far,
+                packed,
+                far,
                 skin.as_deref_mut(),
                 out,
             );
         }
         self.armor_stand_armor(a, base, packed, &mut skin, out);
         self.armor_stand_wings(a, base, packed, out);
+        body_end
     }
 
     /// The stand's body model, when it and its texture are there to draw.
@@ -3071,6 +3186,7 @@ impl Game<'_> {
     /// `armor_stand_vertices` on the GPU path: the body and the armour are
     /// posed once and pushed again until something they are drawn from changes.
     /// Held and head items, and the wings, are drawn each frame.
+    /// Returns where the body model ends, as `armor_stand_vertices` does.
     fn kept_armor_stand(
         &self,
         a: &ArmorStand,
@@ -3082,10 +3198,10 @@ impl Game<'_> {
         epoch: &StandEpoch,
         skin: &mut horizon_client::mobs::skin::Skin,
         out: &mut Vec<Vertex>,
-    ) {
+    ) -> (usize, usize) {
         let base = glam::Mat4::from_translation(at) * local;
         let Some(model) = self.stand_model(a) else {
-            return;
+            return (out.len(), skin.frame.jobs.len());
         };
         let mut draws = self.stand_draws.borrow_mut();
         let kept = match draws.entry(a.id) {
@@ -3099,10 +3215,10 @@ impl Game<'_> {
         };
         // A model the GPU path cannot take draws into `out`, so is drawn anew each frame.
         let Some((body, armor)) = &kept.draws else {
-            self.armor_stand_vertices(a, base, packed, far, hidden, Some(skin), out);
-            return;
+            return self.armor_stand_vertices(a, base, packed, far, hidden, Some(skin), out);
         };
         skin.replay(body, at);
+        let body_end = (out.len(), skin.frame.jobs.len());
         if stand_holds_items(a) {
             let place = glam::Mat4::from_translation(at);
             let anchor = |name: &str| {
@@ -3115,6 +3231,7 @@ impl Game<'_> {
         if kept.wings {
             self.armor_stand_wings(a, base, packed, out);
         }
+        body_end
     }
 
     fn keep_armor_stand(
@@ -3450,6 +3567,17 @@ impl Game<'_> {
         super::perspective::emit_preview(batch, quads, glints, [x0, y0, x1, y1]);
     }
 }
+/// What one stand drew this frame (`Game::mark_stand_outline`).
+struct StandOutline {
+    /// Its first vertex, its body model's first, and where the body ends: among the vertices
+    /// and the posed jobs.
+    entity_start: usize,
+    body_start: usize,
+    body_end: (usize, usize),
+    /// Its first posed job, on the GPU path.
+    first_job: Option<usize>,
+}
+
 /// A stand's posed body and armour (`Game::kept_armor_stand`).
 pub(in crate::game) struct StandDraw {
     key: StandKey,
@@ -3621,15 +3749,6 @@ fn apply_pose(poses: &mut Poses, pose: &[[f32; 3]; 6]) {
             }
         }
     }
-}
-fn overlaps(a: Aabb, b: Aabb) -> bool {
-    let (a0, a1, b0, b1) = (
-        a.min_position(),
-        a.max_position(),
-        b.min_position(),
-        b.max_position(),
-    );
-    a0.x < b1.x && b0.x < a1.x && a0.y < b1.y && b0.y < a1.y && a0.z < b1.z && b0.z < a1.z
 }
 /// What `Equippable.swapWithEquipmentSlot` leaves once it has passed its
 /// checks: the piece worn in the slot, the hand, and the old piece bound for
@@ -4048,15 +4167,10 @@ impl Game<'_> {
                 tier: 0,
                 core: self.gui.atlas.core_models(),
             };
-            let profile = stack
-                .extra
-                .as_deref()
-                .and_then(|d| d.other.iter().find(|(k, _)| k == "minecraft:profile"))
-                .map(|(_, t)| self.skin_profiles.borrow_mut().head_profile_nbt(t))
-                .unwrap_or_else(|| std::sync::Arc::new(serde_json::Value::Null));
+            let profile = self.worn_head_profile(kind, stack);
             self.pack.item_renderer.submit_special(
                 &special,
-                &profile,
+                profile.as_deref().unwrap_or(&serde_json::Value::Null),
                 false,
                 pose,
                 &self.gui.atlas.sprites,
@@ -4353,8 +4467,9 @@ mod layer_color_tests {
 mod worn_equipment_tests {
     use super::*;
     use horizon_client::items::Items;
-    use horizon_client::mobs::{MobType, Species};
+    use horizon_client::mobs::MobType;
     use horizon_core::nbt::Tag;
+    use horizon_items::equipment::CHEST;
 
     /// The equipment table the tests resolve against, built here: two assets
     /// with the same layers under different names, iron's three layer types
@@ -4516,7 +4631,6 @@ mod worn_equipment_tests {
     #[test]
     fn the_worn_texture_comes_from_the_stacks_equippable_asset() {
         let assets = assets();
-        use horizon_items::equipment::CHEST;
         let mut m = husk();
         let mut red = husk();
         red.extra.equipment.set(
@@ -4549,7 +4663,7 @@ mod worn_equipment_tests {
     /// `humanoid_baby` layers draw none (#20884).
     #[test]
     fn a_mobs_trimmed_armour_draws_the_trim_over_it_except_on_a_baby() {
-        use horizon_items::equipment::{CHEST, LEGS};
+        use horizon_items::equipment::LEGS;
         let assets = assets();
         let mut m = husk();
         let mut chest = worn("minecraft:iron_chestplate", "chest", Some("minecraft:iron"));
@@ -4587,7 +4701,6 @@ mod worn_equipment_tests {
     /// in the gear store: the trim still draws over the armour.
     #[test]
     fn a_spawned_mobs_store_only_trim_still_draws() {
-        use horizon_items::equipment::CHEST;
         let assets = assets();
         let mut m = husk();
         let chest = worn("minecraft:iron_chestplate", "chest", Some("minecraft:iron"));
@@ -4813,7 +4926,6 @@ fn loaded_stand_game<'a>(
     resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>,
 ) -> crate::game::Game<'a> {
     use horizon_client::motion::PlayerMotion;
-    use horizon_core::{geometry::Vec3, position::BlockPos};
 
     let mut game = crate::game::game_tests::tests::server_game(resources);
     game.build_registries();
@@ -5756,6 +5868,127 @@ mod stand_shulker_join_order_tests {
             a.velocity.y
         );
     }
+
+    /// Regression (#29308): a waiting stand joined before a TNT, which joined
+    /// before a later arrow. Vanilla ticks them in that join order, so the
+    /// projectile batch's drain must not tick the TNT ahead of the stand.
+    #[test]
+    #[ignore = "daily"]
+    fn tnt_joining_between_a_waiting_stand_and_a_later_arrow_ticks_after_the_stand() {
+        use mod_api::{EntityTickListenedEvent, EntityTickPreEvent, Flow, Hooks, ServerHost};
+        use std::sync::{Arc, Mutex};
+
+        struct TickOrder(Arc<Mutex<Vec<u32>>>);
+        #[mod_api::__subscriptions]
+        impl Hooks for TickOrder {
+            fn entity_tick_listened(
+                &self,
+                _host: &mut dyn ServerHost,
+                event: &mut EntityTickListenedEvent,
+            ) {
+                event.listened = true;
+            }
+            fn entity_tick_pre(
+                &self,
+                _host: &mut dyn ServerHost,
+                event: &mut EntityTickPreEvent<'_>,
+            ) -> Flow {
+                self.0.lock().unwrap().push(event.entity);
+                Flow::Continue
+            }
+        }
+
+        let ticked = Arc::new(Mutex::new(Vec::new()));
+        let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+            "waiting_stand_tick_order",
+            Box::new(TickOrder(ticked.clone())),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            let mut resources = None;
+            let mut game = super::loaded_stand_game(&mut resources);
+            game.options.dedicated = Some(Vec::new());
+            assert!(game.run_command("fill 0 199 0 15 199 15 stone"));
+            assert!(game.run_command("setblock 8 203 8 stone"));
+            // Join order: shulker, waiting stand A, TNT, waiting stand B, arrow.
+            assert!(
+                game.run_command("summon minecraft:shulker 8.5 202.0 8.5 {AttachFace:1b,NoAI:1b}")
+            );
+            assert!(game.run_command(
+                "summon minecraft:armor_stand 8.25 200.03 8.5 {Health:20f,Motion:[0.0d,-0.026d,0.0d]}"
+            ));
+            assert!(game.run_command("summon minecraft:tnt 4.5 200.0 4.5 {fuse:80,NoGravity:1b}"));
+            assert!(game.run_command(
+                "summon minecraft:armor_stand 8.75 200.03 8.5 {Health:20f,Motion:[0.0d,-0.026d,0.0d]}"
+            ));
+            assert!(game.run_command(
+                "summon minecraft:arrow 12.5 201.0 12.5 {NoGravity:1b,Motion:[0d,0d,0d]}"
+            ));
+            let shulker_join = game
+                .mobs
+                .iter()
+                .find(|m| m.species() == horizon_client::mobs::Species::Shulker)
+                .expect("the shulker")
+                .join;
+            let stand_a_join = game.armor_stands[0].join;
+            let tnt_join = game.tnts[0].join;
+            let stand_b_join = game.armor_stands[1].join;
+            let arrow_join = game.creatures.projectiles[0].join;
+            assert!(
+                shulker_join < stand_a_join
+                    && stand_a_join < tnt_join
+                    && tnt_join < stand_b_join
+                    && stand_b_join < arrow_join,
+                "join order: shulker {shulker_join:?}, stand A {stand_a_join:?}, tnt {tnt_join:?}, stand B {stand_b_join:?}, arrow {arrow_join:?}"
+            );
+            let late = game.late_armor_stand_joins();
+            assert!(
+                late.contains(&stand_a_join) && late.contains(&stand_b_join),
+                "the earlier shulker reaches both stands, so they wait for the mobs"
+            );
+            let (stand_a_id, tnt_id, stand_b_id, arrow_id) = (
+                game.armor_stands[0].id,
+                game.tnts[0].id,
+                game.armor_stands[1].id,
+                game.creatures.projectiles[0].id,
+            );
+            // The first tick has announced nothing yet; mark the summoned
+            // entities announced so the TNT and arrow take the early passes
+            // this test exercises.
+            game.ordered
+                .announce_through(horizon_client::join_seq::JoinSeq::MAX);
+            game.tick_world(true).unwrap();
+            let ticked = ticked.lock().unwrap();
+            let stand_a_at = ticked
+                .iter()
+                .position(|&id| id == stand_a_id)
+                .expect("the first waiting stand ticked");
+            let tnt_at = ticked
+                .iter()
+                .position(|&id| id == tnt_id)
+                .expect("the TNT ticked");
+            let stand_b_at = ticked
+                .iter()
+                .position(|&id| id == stand_b_id)
+                .expect("the second waiting stand ticked");
+            let arrow_at = ticked
+                .iter()
+                .position(|&id| id == arrow_id)
+                .expect("the later arrow ticked in the same tick");
+            assert!(
+                stand_a_at < tnt_at,
+                "the first waiting stand ticks before the TNT that joined after it: {ticked:?}"
+            );
+            assert!(
+                tnt_at < stand_b_at,
+                "the TNT ticks before the second waiting stand that joined after it: {ticked:?}"
+            );
+            assert!(
+                stand_b_at < arrow_at,
+                "the second waiting stand ticks before the arrow that joined after it: {ticked:?}"
+            );
+        });
+    }
 }
 
 #[cfg(test)]
@@ -5765,3 +5998,7 @@ mod dismount_tests;
 #[cfg(test)]
 #[path = "armor_stands/riding_tests.rs"]
 mod riding_tests;
+
+#[cfg(test)]
+#[path = "armor_stands/glow_tests.rs"]
+mod glow_tests;

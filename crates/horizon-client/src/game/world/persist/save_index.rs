@@ -12,6 +12,7 @@ use horizon_core::fast_hash::{FxHashMap, FxHashSet};
 pub(in crate::game) struct SaveIndex {
     /// The lengths of the lists this was built from: a list that changed since makes the index unusable.
     lens: [usize; 6],
+    roots: std::cell::RefCell<super::VehicleRoots>,
     /// The mobs of each mob id.
     mobs: FxHashMap<u32, MobsWithId>,
     /// The first index in `boats`/`carts` of each boat/cart id.
@@ -45,6 +46,7 @@ impl SaveIndex {
     fn of(game: &Game<'_>) -> Self {
         let mut index = Self {
             lens: lens(game),
+            roots: Default::default(),
             mobs: sized(game.mobs.len()),
             boat_first: sized(game.boats.len()),
             cart_first: sized(game.carts.len()),
@@ -159,6 +161,16 @@ impl SaveIndex {
         self.slot_vehicles.get(&rider).map_or(&[], Vec::as_slice)
     }
 
+    /// Candidates for a template's separate rider entries. A mounted mob
+    /// may also occupy a passenger slot, and only live actors are eligible.
+    pub(in crate::game) fn rider_ids(&self) -> impl Iterator<Item = u32> {
+        self.riders_by_mount
+            .values()
+            .flatten()
+            .map(|&(_, id, _)| id)
+            .chain(self.slot_vehicles.keys().copied())
+    }
+
     /// Whether `id` is a general entity row whose save policy is not `GeneralSavePolicy::Save`.
     pub(in crate::game) fn is_no_save_general(&self, id: u32) -> bool {
         self.no_save_general.contains(&id)
@@ -186,20 +198,28 @@ fn lens(game: &Game<'_>) -> [usize; 6] {
 }
 
 impl Game<'_> {
-    /// Builds the index for a save, unless one is in use already (a save inside a save): true when this call
-    /// built it, and must end it ([`Game::end_save_index`]).
-    pub(in crate::game) fn begin_save_index(&mut self) -> bool {
+    pub(in crate::game) fn with_save_index<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         if self.persist.save_index.is_some() {
-            return false;
+            return f(self);
+        }
+        struct Guard<'a, 'b>(&'a mut Game<'b>);
+        impl Drop for Guard<'_, '_> {
+            fn drop(&mut self) {
+                self.0.persist.save_index = None;
+            }
         }
         self.persist.save_index = Some(Box::new(SaveIndex::of(self)));
-        true
+        f(Guard(self).0)
     }
 
-    pub(in crate::game) fn end_save_index(&mut self, built: bool) {
-        if built {
-            self.persist.save_index = None;
+    pub(in crate::game) fn save_root(&self, id: u32) -> u32 {
+        if let Some(index) = self.save_index() {
+            return index
+                .roots
+                .borrow_mut()
+                .root(id, |v| self.save_vehicle_of(v));
         }
+        super::VehicleRoots::default().root(id, |v| self.save_vehicle_of(v))
     }
 
     /// The save's index while it describes the level as it is.

@@ -118,6 +118,53 @@ impl From<bool> for Wait<'_> {
 }
 
 impl Outstanding {
+    /// The source still holds a fallback. A whole snapshot queued during
+    /// the move still wins, but inherits the same recovery data.
+    pub(super) fn defer_transfer(
+        &self,
+        queue: &PendingWrites,
+        (x, z): (i32, i32),
+        sequence: u64,
+        record: &Record,
+        error: &str,
+    ) {
+        let key = (Folder::Entities, x, z);
+        let mut pending = queue.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, newer)) = pending.get_mut(&key)
+            && *at > sequence
+        {
+            if let Record::Limbo(_, old, _) = record {
+                *newer = newer.clone().inherit_originals(old);
+            }
+        } else {
+            pending.insert(key, (sequence, record.clone()));
+        }
+        let mut rejected = self.rejected.lock().unwrap_or_else(|e| e.into_inner());
+        rejected.insert(
+            key,
+            Rejection {
+                sequence,
+                error: error.to_owned(),
+            },
+        );
+    }
+
+    /// Whole snapshots that can still hold the destination of a refused transfer.
+    pub(super) fn pending_destinations(&self, queue: &PendingWrites) -> Vec<((i32, i32), Record)> {
+        let pending = queue.lock().unwrap_or_else(|e| e.into_inner());
+        let rejected = self.rejected.lock().unwrap_or_else(|e| e.into_inner());
+        if !rejected.keys().any(|key| key.0 == Folder::Entities) {
+            return Vec::new();
+        }
+        // Registering a whole destination replaces its failed edit before
+        // the writer has tried that snapshot, so it need not be rejected yet.
+        pending
+            .iter()
+            .filter(|(key, _)| key.0 == Folder::Entities)
+            .map(|(key, (_, record))| ((key.1, key.2), record.clone()))
+            .collect()
+    }
+
     /// The entity records whose write failed and that nothing replaced.
     pub(super) fn refused_entities(&self) -> Vec<(i32, i32)> {
         let rejected = self.rejected.lock().unwrap_or_else(|e| e.into_inner());
@@ -207,6 +254,10 @@ impl SaveDir {
         if fence.is_some_and(|abandoned| abandoned.load(Ordering::Acquire)) {
             return Err(WriteFenced.into());
         }
+        let (mut records, mut poi) = (records, poi);
+        if folder == Folder::Region {
+            self.hold_back_unread(&mut records, &mut poi);
+        }
         let wait = wait.into();
         let barrier = || match wait {
             Wait::Async => Ok(()),
@@ -243,6 +294,39 @@ impl SaveDir {
         } else {
             Err(errors.join("; ").into())
         }
+    }
+    /// Takes out the stand-ins ([`Chunk::stand_in`]) that would go over a record that did not
+    /// read, with their POI.
+    fn hold_back_unread(
+        &self,
+        records: &mut Vec<((i32, i32), Record, Option<PersistCallback>)>,
+        poi: &mut Vec<Record>,
+    ) {
+        let mut snapshots = std::mem::take(poi).into_iter();
+        let mut kept = Vec::new();
+        records.retain(|((x, z), record, _)| {
+            let snapshot = snapshots.next();
+            // It tells for itself: a chunk that was there before a failed read is the player's
+            // own, and a stand-in stays one when a later read gets the record.
+            let keep = match record {
+                Record::Chunk(chunk, ..) => !chunk.stand_in,
+                Record::Proto(proto, _) => !proto.column.stand_in,
+                _ => true,
+            };
+            if keep {
+                poi.extend(snapshot);
+            } else {
+                kept.push((*x, *z));
+            }
+            keep
+        });
+        for (x, z) in kept {
+            self.report_held_back(x, z);
+        }
+    }
+    pub(super) fn report_held_back(&self, x: i32, z: i32) {
+        let why = "its saved record did not read and is kept";
+        crate::chunk_io::report_save_failure(&self.root, x, z, &why);
     }
     #[cfg(test)]
     pub(super) fn register(
@@ -286,9 +370,17 @@ impl SaveDir {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
             });
-            for (key, record, on_persisted) in records {
+            for (key, mut record, on_persisted) in records {
+                // A second stop can have read the pending snapshot, which lacks the
+                // entity still owed to another file. Keep its original until settled.
+                if folder == Folder::Entities
+                    && let Some((_, Record::Limbo(_, prior, _))) =
+                        pending.get(&(folder, key.0, key.1))
+                {
+                    record = record.inherit_originals(prior);
+                }
                 if let Some(records) = entity_records.as_mut()
-                    && !matches!(record, Record::Delete)
+                    && !record.deletes()
                 {
                     records.insert(key);
                 }
@@ -318,11 +410,16 @@ impl SaveDir {
                         Record::Chunk(..) | Record::Tag(_) => {
                             columns.entry(region).or_default()[word] |= mask;
                         }
-                        Record::Poi(..) => unreachable!(),
+                        Record::Poi(..) | Record::Entities(..) | Record::Limbo(..) => {
+                            unreachable!()
+                        }
                     }
                 }
                 let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
                 pending.insert((folder, key.0, key.1), (seq, record.clone()));
+                if folder == Folder::Region {
+                    self.old_chunks.lock().unwrap().forget(key);
+                }
                 if let Some(snapshot) = poi.get(batch.len()) {
                     pending.insert((Folder::Poi, key.0, key.1), (seq, snapshot.clone()));
                 }
@@ -473,13 +570,13 @@ impl SaveDir {
                         let pending = pending
                             .lock()
                             .map_err(|_| "pending writes poisoned".to_owned())?;
-                        for (index, &(key, ref record, seq, _)) in batch.iter().enumerate() {
+                        for (index, (key, record, seq, _)) in batch.iter_mut().enumerate() {
+                            let (key, seq) = (*key, *seq);
                             // Producers can submit out of registration order. A missing entry
                             // means a newer write already finished, including a deletion.
-                            if pending
-                                .get(&(kind, key.0, key.1))
-                                .is_none_or(|p| p.0 != seq)
-                            {
+                            let Some((_, current)) =
+                                pending.get(&(kind, key.0, key.1)).filter(|p| p.0 == seq)
+                            else {
                                 if reply.is_some() {
                                     errors.push(format!(
                                         "{folder} record {},{} superseded",
@@ -487,9 +584,13 @@ impl SaveDir {
                                     ));
                                 }
                                 continue;
+                            };
+                            // An earlier move may have failed since registration.
+                            if matches!(current, Record::Limbo(..)) {
+                                *record = current.clone();
                             }
                             current_seqs.insert(seq);
-                            records.push((key, record));
+                            records.push((key, &*record));
                             if let Some(snapshot) = poi.get(index) {
                                 claims.push((key, snapshot));
                             }
@@ -537,6 +638,17 @@ impl SaveDir {
                             backend.as_deref(),
                             &records,
                             &mut poi_failures,
+                        );
+                    }
+                    if kind == Folder::Entities {
+                        together::restore_transfers(
+                            &around,
+                            backend.as_deref(),
+                            batch.iter().filter_map(|(key, record, seq, _)| {
+                                current_seqs.contains(seq).then_some((*key, record))
+                            }),
+                            std::iter::empty(),
+                            &mut failures,
                         );
                     }
                     Ok::<_, String>(current_seqs)
@@ -594,7 +706,9 @@ impl SaveDir {
                     }
                     if !storage_failed {
                         for (&(x, z), error) in &outcome.records {
-                            crate::chunk_io::report_save_failure(&root, x, z, error);
+                            if !outcome.deferred.contains(&(x, z)) {
+                                crate::chunk_io::report_save_failure(&root, x, z, error);
+                            }
                         }
                     }
                     if let Ok(mut pending) = pending.lock() {
@@ -632,7 +746,7 @@ impl SaveDir {
                                 } else {
                                     pending.remove(&key);
                                     rejected.remove(&key);
-                                    if matches!(record, Record::Delete)
+                                    if record.deletes()
                                         && let Some(records) = entity_records.as_mut()
                                     {
                                         records.remove(k);
@@ -771,7 +885,22 @@ impl SaveDir {
         drop(count);
         // The writes are on disk: their counters are final for this save.
         self.report_final_stats();
-        self.write_result()
+        self.write_result()?;
+        self.sync_behind()
+    }
+
+    /// Put on the disk the chunks saved with `syncChunkWrites` off.
+    fn sync_behind(&self) -> Result<()> {
+        let mut result = Ok(());
+        for (cache, folder) in [
+            (&self.regions, Folder::Region),
+            (&self.entity_regions, Folder::Entities),
+            (&self.poi_regions, Folder::Poi),
+        ] {
+            // Every folder, even after an error, keeping the first one.
+            result = result.and(super::sync_behind(&self.root, cache, folder.name()));
+        }
+        result
     }
     /// Print the save-palette counters for the writes now on disk, and mark
     /// the drain reported so a later [`Self::writes_finished`] poll at no
@@ -858,6 +987,9 @@ impl Drop for SaveDir {
         if let Some(writer) = self.writer.get_mut().ok().and_then(Option::take) {
             drop(writer.send);
             let _ = writer.thread.join();
+        }
+        if let Err(error) = self.sync_behind() {
+            log::warn!("Horizon: a level closed before its chunks reached the disk: {error}");
         }
     }
 }
