@@ -373,10 +373,6 @@ impl TailStop {
         self.wake.notify_all();
     }
 
-    fn is_done(&self) -> bool {
-        *self.done.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     /// Waits up to `timeout` for [`Self::finish`]. Returns `true` once finished.
     fn wait(&self, timeout: Duration) -> bool {
         let done = self.done.lock().unwrap_or_else(|e| e.into_inner());
@@ -474,7 +470,7 @@ impl Read for CaptureTail {
                         continue;
                     }
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        if self.draining || self.stop.is_done() {
+                        if self.draining {
                             return Ok(0);
                         }
                         if self.stop.wait(self.poll_interval) {
