@@ -894,11 +894,10 @@ use overlay::{
 use root_lifetime::prune_roots;
 use worldgen::{
     Addition, BIOME_TAGS, BIOMES, CARVERS, COMMAND_REGISTRIES, DENSITIES, JSON_TABLES, MODIFIERS,
-    NBT_TABLES, NOISES, PLACED_FEATURES, PLACED_FEATURE_TAGS, SavedModifiers, TAG_BUNDLES,
-    TERRAIN_KINDS, TableMask,
-    Terrain, apply_additions, decodable_densities, ignored_worldgen, items_touch_behaviours,
-    mod_layer_entry, modifier_entities, modifier_tags, place_in_biomes, readable_terrain,
-    terrain_owner, worldgen_entry,
+    NBT_TABLES, NOISES, PLACED_FEATURE_TAGS, PLACED_FEATURES, SavedModifiers, TAG_BUNDLES,
+    TERRAIN_KINDS, TableMask, Terrain, apply_additions, decodable_densities, ignored_worldgen,
+    items_touch_behaviours, mod_layer_entry, modifier_entities, modifier_tags, place_in_biomes,
+    readable_terrain, terrain_owner, worldgen_entry,
 };
 
 #[cfg(test)]

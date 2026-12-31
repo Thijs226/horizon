@@ -138,7 +138,7 @@ LocalPlayer.shouldStopRunSprinting	port	crates/horizon-client/src/sprint.rs::Con
 LocalPlayer.shouldStopSwimSprinting	port	crates/horizon-client/src/sprint.rs::Conditions::should_stop
 LocalPlayer.tickDeath	port	crates/horizon-client/src/game/network/remote/tick.rs::Game::local_player_removed	the twentieth dead tick ends local player ticking and state sends; the camera keeps the body until respawn
 LocalPlayer.rideTick	port	crates/horizon-client/src/game/network/remote_vehicles.rs::Game::remote_ride	the keys are latched into the boat's input and the seat follows its turn
-LocalPlayer.isHorizontalCollisionMinor	port	crates/horizon-client/src/motion.rs::EntityMoveWorld::minor_horizontal_collision	the sprint keeps when a move hits a wall at under 8 degrees
+LocalPlayer.isHorizontalCollisionMinor	port	crates/horizon-client/src/motion/world_traits.rs::EntityMoveWorld::minor_horizontal_collision	the sprint keeps when a move hits a wall at under 8 degrees
 LocalPlayer.isMoving	inline	crates/horizon-client/src/auto_jump.rs::can_auto_jump
 LocalPlayer.isSprintingPossible	port	crates/horizon-client/src/sprint.rs::Conditions::possible
 LocalPlayer.canStartSprinting	port	crates/horizon-client/src/sprint.rs::Conditions::can_start	forward, not sprinting, food or may-fly, no slow item in use and not moving slowly unless underwater; `slow_item` is set from the item use (game.rs item_use_slows_sprint), so eating or drinking blocks the start
@@ -146,6 +146,6 @@ LocalPlayer.onGameModeChanged	missing		minor: switching to spectator keeps verti
 LocalPlayer.getRopeHoldPosition	port	crates/horizon-client/src/game/entities/leads.rs::Game::player_rope_hold	the first-person rope point from the look angles and the main arm
 LocalPlayer.raycastHitResult	port	crates/horizon-client/src/game/items/hand.rs::GameHands::hit	gap: minor: block fallback is Game::pick; no separate item attack-range pass
 LocalPlayer.filterHitResult	inline	crates/horizon-client/src/game/loop_split/game_raycast.rs::Game::pick	gap: minor: reach is applied inside the clip; no miss direction is returned
-LocalPlayerResolver.fetchByName	inline	crates/horizon-client-render/src/skins.rs::Resolver::state	a name is fetched by getByName (resolve_profile) after StringUtil.isValidPlayerName; an invalid name caches as no profile
+LocalPlayerResolver.fetchByName	inline	crates/horizon-client-render/src/skins/resolver.rs::Resolver::state	a name is fetched by getByName (resolve_profile) after StringUtil.isValidPlayerName; an invalid name caches as no profile
 LocalPlayerResolver.fetchById	inline	crates/horizon-client/src/game/network/remote/tick_entities.rs::Game::remote_pushes_body	the uuid -> tab entry lookup is inline wherever a player's name, team or skin is needed
 Options.mouseWheelSensitivity	port	crates/horizon-client-render/src/options_ui_wheel.rs::kind	IntRange(-200, 100) through logMouse/unlogMouse: the slider runs over 10^(i/100), 0.01 to 10.0
