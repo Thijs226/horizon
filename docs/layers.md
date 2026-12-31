@@ -191,6 +191,9 @@ tool, is one: it fetches and checks Horizon's signed mod SDK, so it reads `horiz
 
 ## Where a new feature goes
 
+Apply [mod-first design review](design/mod-first.md) before adding a non-vanilla feature or platform
+capability. A library can serve many mods without becoming a permanent SDK contract.
+
 The rule, in order (duckybertduck's):
 
 1. Vanilla has it: **engine**. Hooks in the engine are fine: the platform needs them.
@@ -215,7 +218,7 @@ and Parts registration state; it is not yet a stateless or unsafe-free interface
 
 | I add... | Layer | Where |
 |---|---|---|
-| A vanilla behaviour, block, mob, packet, command or screen | engine | the crate that owns the area ([CLAUDE.md](../CLAUDE.md) crate table) |
+| A vanilla behaviour, block, mob, packet, command or screen | engine | the crate that owns the area ([AGENTS.md](../AGENTS.md) and [architecture.md](architecture.md)) |
 | A speed-up that keeps vanilla's results | engine | next to the code it speeds up |
 | A call to a Mojang or Microsoft service vanilla makes | engine | `auth.rs`, `realms/`, `skins.rs`, `horizon-server-files` |
 | A place mods, ports or Horizon can hook into | engine + platform | an extension point in the engine crate, naming no type from above; its public face in the platform |
@@ -651,7 +654,7 @@ left.
 
 ### The mod API stays put
 
-What the game publishes to mods is part of the mod API ([agent rules](mod-api/agent-rules.md), rule 7): the loops a mod
+What the game publishes to mods is part of the mod API ([agent rules](mod-api/agent-rules.md), rules 6–7): the loops a mod
 can join, the game internals a native mod may declare (`internals.json`), the hook catalog and the guest's generated
 hook dispatch. A change keeps them, or only adds to them.
 

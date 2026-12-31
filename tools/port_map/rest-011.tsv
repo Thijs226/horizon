@@ -1,6 +1,6 @@
-ProtocolSwapHandler.handleInboundTerminalPacket	port	crates/horizon-client/src/net.rs::configure	the configuration phase ends on FinishConfiguration and play starts in run; no Netty handler swap
-ProtocolSwapHandler.handleOutboundTerminalPacket	port	crates/horizon-client/src/net.rs::configure	the client's FinishConfiguration reply is sent inside configure
-RateKickingConnection.tickSecond	inline	crates/horizon-client/src/lan/conn.rs::PacketRate::received	the rate-limit window counts packets per second and the connection is dropped when it is exceeded
+ProtocolSwapHandler.handleInboundTerminalPacket	port	crates/horizon-client/src/net/configure.rs::configure	the configuration phase ends on FinishConfiguration and play starts in run; no Netty handler swap
+ProtocolSwapHandler.handleOutboundTerminalPacket	port	crates/horizon-client/src/net/configure.rs::configure	the client's FinishConfiguration reply is sent inside configure
+RateKickingConnection.tickSecond	inline	crates/horizon-client/src/lan/conn/play_loop.rs::PacketRate::received	the rate-limit window counts packets per second and the connection is dropped when it is exceeded
 UnconfiguredPipelineHandler.Inbound.channelRead	skip:other		Netty guard for packets before a protocol is set; Horizon's connection loops only read their own phase
 UnconfiguredPipelineHandler.Inbound.write	skip:other		Netty guard for configuration tasks on the inbound pipeline; no pipeline in Horizon
 UnconfiguredPipelineHandler.Outbound.write	skip:other		Netty guard for packets sent before a protocol is set; no pipeline in Horizon
@@ -45,7 +45,7 @@ FilterMask.hashCode	skip:java		hashing
 FormattedText.of	skip:java		adapter from a String to FormattedText
 FormattedText.getString	port	crates/horizon-client-core/src/text.rs::Text::plain
 HoverEvent.Action.filterForSerialization	port	crates/horizon-client-core/src/component.rs::object_style	show_text, show_item and show_entity are kept; a show_entity hover draws its tooltip in chat with advanced item tooltips on
-HoverEvent.EntityTooltipInfo.getTooltipLines	port	crates/horizon-client/src/game/interface/chat.rs::Game::entity_tooltip_lines	the name when the event has one, then the entity type and the uuid, for a show_entity hover
+HoverEvent.EntityTooltipInfo.getTooltipLines	port	crates/horizon-client/src/game/interface/chat/screen.rs::Game::entity_tooltip_lines	the name when the event has one, then the entity type and the uuid, for a show_entity hover
 HoverEvent.EntityTooltipInfo.equals	skip:java		value equality
 HoverEvent.EntityTooltipInfo.hashCode	skip:java		hashing
 LastSeenMessages.updateSignature	inline	crates/horizon-protocol/src/secure_chat.rs::signed_payload	the last-seen list written into the signed payload
@@ -116,7 +116,7 @@ KeybindContents.getNestedComponent	port	crates/horizon-client-core/src/key_displ
 KeybindContents.visit	port	crates/horizon-client-core/src/key_display.rs::display_name	visits the nested key text
 KeybindContents.equals	skip:java		value equality
 ObjectContents.resolve	inline	crates/horizon-client-core/src/component.rs::inline_object	the object's own fallback text: '[sprite]' for a sprite and '[name head]' for a player head, replaced by the drawn sprite
-ObjectContents.visit	port	crates/horizon-client-render/src/hud.rs::draw_inline_object	the sprite or player head is drawn at the text's U+FFFC placeholder span, with the hat toggle and the span's tint
+ObjectContents.visit	port	crates/horizon-client-render/src/hud/text.rs::draw_inline_object	the sprite or player head is drawn at the text's U+FFFC placeholder span, with the hat toggle and the span's tint
 PlainTextContents.LiteralContents.visit	skip:java		leaf of the visit walk; Text holds the literal in its spans
 ScoreContents.findTargetName	inline	crates/horizon-client/src/game/administration/commands/text_commands.rs::Game::resolve_score_component	a selector matching one entity is that entity, none is the name, more than one is an error
 ScoreContents.getScore	port	crates/horizon-client/src/game/administration/commands/text_commands.rs::Game::resolve_score_component	the objective's value in the holder's format; empty when there is none

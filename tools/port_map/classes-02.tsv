@@ -3,11 +3,11 @@ ShearsItem.createToolProperties	skip:data		tool rules (cobweb speed, shears brea
 ShearsItem.mineBlock	port	crates/horizon-client/src/game/blocks/block_breaking.rs::Game::mine_block_with_held	shears wear one damage_per_block on any block but fire (the fire tag exempts it), as ShearsItem.mineBlock
 ShearsItem.useOn	port	crates/horizon-client/src/game/blocks/growth.rs::Game::shears_crop	shears crop a growing plant head to age 25 with block.growing_plant.crop, a block_change and one wear; pumpkin carving is PumpkinBlock's own path (game/blocks/pumpkin.rs)
 SnowballItem.asProjectile	port	crates/horizon-client/src/game/blocks/dispenser.rs::Game::shoot_projectile_item	a dispensed snowball or egg is shot with the dispenser's own config
-SnowballItem.use	port	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::throw_item	throw at 1.5 power, throw sound, use cooldown, one consumed
-SplashPotionItem.createPotion	port	crates/horizon-client/src/game/items/potions.rs::thrown_projectile	builds the thrown splash potion projectile from the stack at the launch position; use_potion_item launches it from eye-0.1F and dispensers use the same constructor
-SplashPotionItem.use	port	crates/horizon-client/src/game/items/potions.rs::Game::use_potion_item	splash throw sound, throw at -20 degrees, one consumed
+SnowballItem.use	port	crates/horizon-client/src/game/mobs/creatures/projectile_tick.rs::Game::throw_item	throw at 1.5 power, throw sound, use cooldown, one consumed
+SplashPotionItem.createPotion	port	crates/horizon-client/src/game/items/potions/thrown.rs::thrown_projectile	builds the thrown splash potion projectile from the stack at the launch position; use_potion_item launches it from eye-0.1F and dispensers use the same constructor
+SplashPotionItem.use	port	crates/horizon-client/src/game/items/potions/use_item.rs::Game::use_potion_item	splash throw sound, throw at -20 degrees, one consumed
 ThrowablePotionItem.createDispenseConfig	port	crates/horizon-client/src/game/blocks/dispenser.rs::Game::dispense_projectile	splash, lingering and XP bottle: uncertainty 3.0 and power 1.375
-ThrowablePotionItem.use	port	crates/horizon-client/src/game/items/potions.rs::Game::use_potion_item	throw at -20 degrees, one consumed
+ThrowablePotionItem.use	port	crates/horizon-client/src/game/items/potions/use_item.rs::Game::use_potion_item	throw at -20 degrees, one consumed
 StandingAndWallBlockItem.getPlacementState	port	crates/horizon-world/src/level/place.rs::Sim::placement	standing or wall state by nearest looking direction, with survival and unobstructed checks
 StandingAndWallBlockItem.registerBlocks	skip:data		wall block to item bindings come from the generated item table (level/data.rs)
 SwingAnimationType.byName	skip:data		swing names are data; Horizon hardcodes spear swings (spear.rs) and reads no swing_animation component
@@ -17,7 +17,7 @@ ToolMaterial.applyToolProperties	skip:data		tool properties come from item data 
 ToolMaterial.createSwordAttributes	skip:data		sword attribute modifiers come from item data (items.rs)
 ToolMaterial.createToolAttributes	skip:data		tool attribute modifiers come from item data (items.rs)
 TippedArrowItem.getDefaultInstance	skip:data		creative entries come from the exported creative list (creative.rs), not a default stack built in code
-TippedArrowItem.getName	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::stack_display_name	the hover name takes the potion's name key for a tipped arrow
+TippedArrowItem.getName	port	crates/horizon-client/src/game/administration/commands/item_cmds.rs::Game::stack_display_name	the hover name takes the potion's name key for a tipped arrow
 BlockTransformers.axe	skip:data		axe rules are built in code; Horizon loads block transforms from data (block_transform.rs)
 BlockTransformers.axeStrippables	skip:data		stripping table is data; Horizon loads it from block_transform.rs
 BlockTransformers.bootstrap	skip:data		registry bootstrap; transforms are read from data
@@ -107,11 +107,11 @@ ShapelessCraftingRecipeDisplay.isEnabled	skip:data		feature flags: Horizon's rec
 SlotDisplays.bootstrap	skip:data		registry bootstrap
 ConditionalEffect.codec	skip:java
 ConditionalEffect.matches	inline	crates/horizon-client/src/game/items/enchant_effects.rs::Game::post_attack	the requirements check is repeated per hook: post_attack, post_attack_bursts, thorns_damage, on_projectile_spawned
-ItemEnchantments.addToTooltip	port	crates/horizon-client/src/game/blocks/stations.rs::Game::stack_tooltip_lines	enchantment lines; stored enchantments for books
+ItemEnchantments.addToTooltip	port	crates/horizon-client/src/game/blocks/stations/stack_tooltip.rs::Game::stack_tooltip_lines	enchantment lines; stored enchantments for books
 ItemEnchantments.equals	skip:java
 ItemEnchantments.getTagOrEmpty	skip:java
 TargetedConditionalEffect.equipmentDropsCodec	skip:java
-TargetedConditionalEffect.matches	port	crates/horizon-world/src/loot.rs::Context::equipment_drops	equipment_drops (Looting) checks the requirements per enchanted slot
+TargetedConditionalEffect.matches	port	crates/horizon-world/src/loot/eval.rs::Context::equipment_drops	equipment_drops (Looting) checks the requirements per enchanted slot
 AllOf.codec	skip:java
 AllOf.EntityEffects.apply	inline	crates/horizon-client/src/game/items/enchant_effects.rs::Game::apply_piercing_effect	gap: minor: nested all_of is walked only for the post-piercing hook
 AllOf.LocationBasedEffects.onChangedBlock	inline	crates/horizon-client/src/game/items/enchant_effects.rs::Game::location_changed_effects	gap: minor: only the replace_disk effect is handled; the nested list is not walked
@@ -123,21 +123,21 @@ DamageEntity.apply	port	crates/horizon-client/src/game/items/enchant_effects.rs:
 ExplodeEffect.apply	port	crates/horizon-client/src/game/items/enchant_effects.rs::Game::post_attack_bursts	wind burst at the player's feet
 ExplodeEffect.getDamageSource	inline	crates/horizon-client/src/game/items/enchant_effects.rs::Game::post_attack_bursts	gap: minor: the burst builds no damage source; it knocks back and triggers blocks only
 PlaySoundEffect.apply	port	crates/horizon-client/src/game/items/enchant_effects.rs::Game::apply_piercing_effect	sound by level, heard by all
-RemoveBinomial.process	port	crates/horizon-world/src/loot.rs::apply_value_effect	the binomial drop count for unbreaking
+RemoveBinomial.process	port	crates/horizon-world/src/loot/item_helpers.rs::apply_value_effect	the binomial drop count for unbreaking
 ReplaceBlock.apply	missing		minor: no enchantment in the pinned data uses replace_block
 RunFunction.apply	missing		minor: no enchantment in the pinned data uses run_function
-ScaleExponentially.process	inline	crates/horizon-world/src/loot.rs::apply_value_effect	exponential arm
+ScaleExponentially.process	inline	crates/horizon-world/src/loot/item_helpers.rs::apply_value_effect	exponential arm
 SetBlockProperties.apply	missing		minor: no enchantment in the pinned data uses set_block_properties
 SpawnParticlesEffect.apply	port	crates/horizon-client/src/game/items/enchant_effects.rs::Game::tick_soul_speed	gap: minor: soul speed's particles are hardcoded, not read from the effect data
 SpawnParticlesEffect.PositionSource.getCoordinate	inline	crates/horizon-client/src/game/items/enchant_effects.rs::Game::tick_soul_speed	gap: minor: the particle position is hardcoded
 SpawnParticlesEffect.VelocitySource.getVelocity	inline	crates/horizon-client/src/game/items/enchant_effects.rs::Game::tick_soul_speed	gap: minor: the particle velocity is hardcoded
 SummonEntityEffect.apply	port	crates/horizon-client/src/game/items/trident.rs::Game::channel_lightning	gap: minor: only the lightning bolt of channeling; other summon_entity types are not ported
 EnchantmentProviderTypes.bootstrap	skip:data		registry bootstrap
-EnchantmentsByCost.enchant	port	crates/horizon-world/src/loot.rs::Context::select_enchantments	EnchantmentHelper.selectEnchantment with a cost budget
-SingleEnchantment.enchant	port	crates/horizon-world/src/loot.rs::enchant	one enchantment at a level
+EnchantmentsByCost.enchant	port	crates/horizon-world/src/loot/functions.rs::Context::select_enchantments	EnchantmentHelper.selectEnchantment with a cost budget
+SingleEnchantment.enchant	port	crates/horizon-world/src/loot/functions.rs::enchant	one enchantment at a level
 VanillaEnchantmentProviders.bootstrap	skip:data		registry bootstrap
 ArmorMaterials.makeDefense	skip:data		armour defence values come from item data
-ArmorTrim.addToTooltip	port	crates/horizon-client/src/game/blocks/stations.rs::Game::stack_tooltip_lines	upgrade title, trim pattern and material lines
+ArmorTrim.addToTooltip	port	crates/horizon-client/src/game/blocks/stations/stack_tooltip.rs::Game::stack_tooltip_lines	upgrade title, trim pattern and material lines
 TrimMaterials.bootstrap	skip:data		registry bootstrap
 TrimMaterials.register	skip:data		trim materials are read from data
 TrimPatterns.bootstrap	skip:data		registry bootstrap

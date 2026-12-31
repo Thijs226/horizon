@@ -4,7 +4,7 @@ HugeExplosionSeedParticle.tick	port	crates/horizon-client-render/src/particles.r
 ItemPickupParticle.tick	port	crates/horizon-client/src/game/entities/pickups.rs::Game::tick_pickups	life to LIFE_TIME (3) then removed; follows the collector
 ItemPickupParticle.saveOldPosition	inline	crates/horizon-client/src/game/entities/pickups.rs::Game::tick_pickups	target_old = target, done inside tick_pickups
 ItemPickupParticleGroup.extractRenderState	port	crates/horizon-client/src/game/entities/pickups.rs::position	flight positions for the pickup pass in client_particle_geometry
-ItemPickupParticleGroup.State.submit	port	crates/horizon-client/src/game.rs::Game::client_particle_geometry	pickup items, orbs, arrows and tridents use the same renderers as live entities at the pickup positions
+ItemPickupParticleGroup.State.submit	port	crates/horizon-client/src/game/loop_split/game_entity_geometry.rs::Game::client_particle_geometry	pickup items, orbs, arrows and tridents use the same renderers as live entities at the pickup positions
 LargeSmokeParticle.Provider.createParticle	inline	crates/horizon-client-render/src/particles.rs::ParticleEngine::make	Smoke arm, LargeSmoke branch (scale 2.5)
 LavaParticle.getQuadSize	port	crates/horizon-client-render/src/particles.rs::Particle::quad_size	Size::Lava: size * (1 - t^2)
 LavaParticle.tick	port	crates/horizon-client-render/src/particles.rs::ParticleEngine::tick_particle	Behaviour::Lava: smoke puffs while the random draw beats age/lifetime
@@ -117,7 +117,7 @@ DryFoliageColorReloadListener.prepare	port	crates/horizon-client-render/src/biom
 FoliageColorReloadListener.prepare	port	crates/horizon-client-render/src/biome.rs::colormap	PNG decode of colormap/foliage
 GrassColorReloadListener.prepare	port	crates/horizon-client-render/src/biome.rs::colormap	PNG decode of colormap/grass
 IndexedAssetSource.createIndexFs	skip:data		legacy objects/ asset index; Horizon reads assets/ folders directly
-LegacyStuffWrapper.getPixels	port	crates/horizon-client-render/src/hud.rs::decode	gap: minor: PNG decode to bytes; vanilla returns ARGB ints
+LegacyStuffWrapper.getPixels	port	crates/horizon-client-render/src/hud/image_decode.rs::decode	gap: minor: PNG decode to bytes; vanilla returns ARGB ints
 MapTextureManager.resetData	skip:other		frees GPU map textures on close; Horizon keeps its map atlas slots in Game::maps, no gameplay effect
 MapTextureManager.getOrCreateMapInstance	port	crates/horizon-client/src/game/blocks/maps/mod.rs::Game::map_texture	gives the map its atlas slot, allocated on first use
 MapTextureManager.MapInstance.replaceMapData	port	crates/horizon-client/src/game/blocks/maps/mod.rs::MapData::update_color	gap: minor: vanilla also flags an upload when the saved-data object is swapped; Horizon flags per changed colour

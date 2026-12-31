@@ -41,7 +41,9 @@ def function(source, name):
 
 def gui_pointer_source():
     """Use the game's actual GUI sizing, projection and input adapters in the window fixtures."""
-    game = (ROOT / "crates/horizon-client/src/game.rs").read_text(encoding="utf-8")
+    game = (
+        ROOT / "crates/horizon-client/src/game/loop_split/game_gui_metrics.rs"
+    ).read_text(encoding="utf-8").replace("pub(super) ", "")
     game_hud = (ROOT / "crates/horizon-client/src/game/interface/hud.rs").read_text(
         encoding="utf-8"
     )
@@ -97,7 +99,7 @@ class WorldInputCaptureTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("rustc"), "requires Rust")
     def test_capture_lifecycle(self):
         source = "".join((ROOT / "crates/horizon-client/src" / path).read_text(encoding="utf-8")
-                         for path in ("game.rs", "game/interface/pointer_capture.rs", "game/interface/hud.rs"))
+                         for path in ("game.rs", "game/loop_split/game_window_events.rs", "game/loop_split/game_window_input.rs", "game/interface/pointer_capture.rs", "game/interface/hud.rs"))
         pad_menu = (ROOT / "crates/horizon-client/src/game/interface/pad_menu.rs").read_text(encoding="utf-8")
         mouse = (ROOT / "crates/horizon-client-input/src/mouse.rs").read_text(encoding="utf-8")
         fixture = r'''
@@ -175,6 +177,9 @@ impl Replay { fn playing(&self) -> bool { self.driver.is_some() } }
 struct Options { offscreen: bool, agent_session: Option<()>, paced_by_split: bool }
 #[derive(Default)]
 struct ServerPacks { prompt: Option<()> }
+#[derive(Default)]
+struct SessionJoins { asking: bool }
+impl SessionJoins { fn asking(&self) -> bool { self.asking } }
 struct PadMenu { os_hidden: bool }
 struct Pad { menu: PadMenu }
 struct Game {
@@ -190,7 +195,7 @@ struct Game {
     unclaimed_window: bool, scripted: bool, focus_after_run: Option<bool>, applied_focus: Vec<bool>,
     unclaimed_modifiers: Option<u8>, applied_modifiers: Vec<u8>, native_screen_pointer: ModScreenPointer,
     mouse_grab_hook_active: bool, grab_vetoed: bool, player: Option<()>, over_playing: bool, remote_loading: bool,
-    hand_input: HandInput,
+    hand_input: HandInput, session_joins: SessionJoins,
 }
 impl Default for Game {
     fn default() -> Self {
@@ -206,6 +211,7 @@ impl Default for Game {
             unclaimed_window: false, scripted: false, focus_after_run: None, applied_focus: Vec::new(),
             unclaimed_modifiers: None, applied_modifiers: Vec::new(),
             native_screen_pointer: ModScreenPointer::default(), hand_input: HandInput::default(),
+            session_joins: SessionJoins::default(),
             mouse_grab_hook_active: false, grab_vetoed: false, player: Some(()), over_playing: false, remote_loading: false }
     }
 }
@@ -322,6 +328,16 @@ fn main() {
         game.capture(true);
         assert!(!game.captured);
         game.command_prompt = None;
+        game.capture(true);
+        assert!(game.captured);
+    }
+    // So does a mod's session join question.
+    {
+        let mut game = Game::default();
+        game.session_joins.asking = true;
+        game.capture(true);
+        assert!(!game.captured);
+        game.session_joins.asking = false;
         game.capture(true);
         assert!(game.captured);
     }

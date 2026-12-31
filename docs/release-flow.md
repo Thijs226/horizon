@@ -103,6 +103,10 @@ semantic conflict.
 **Who merges.** The Horizon Team (`@horizon-rust/horizon-team`). A [merge reviewer](#merge-reviewers) merges by comment, inside the folders and until
 the day the council gave them. Risky pull requests require the additional proof described below.
 
+**Design review.** For new platform capabilities, mod APIs and built-in gameplay, follow the
+[mod-first approval process](design/mod-first.md). The required `verify` check reads current approvals on
+the PR and again in the merge queue. A scope change needs another independent decision.
+
 **An ordinary pull request merges on CI.** A Team member:
 
 1. reads the whole diff (for a fork, before adding `run-parity`: that runs the fork's code on a maintainer's machine);
@@ -618,11 +622,11 @@ is out as soon as main's checks and hosted parity pass. Meanwhile a player can p
 Versions page (the last week's `nightly-<date>`, or a `vX.Y.Z`), and `horizon-server update --version <tag>` does
 the same for a server.
 
-## Prebuilt SDK retention design (horizon-rust/horizon, arismoko/horizon#3011)
+## Prebuilt SDK retention design
 
 **Proposed for review, not enabled.** This is an availability policy, not an implementation or an instruction to
 build an SDK. Automated SDK pruning stays removed until this design is reviewed. SDK signing and authentication
-of downloads or caches belong to arismoko/horizon#3009; retaining a release does not authenticate it.
+of downloads or caches are separate; retaining a release does not authenticate it.
 
 ### Current publication contract
 
@@ -869,12 +873,13 @@ reports before proposing a release gate.
 
 ### Published native mod compatibility
 
-Before publication, a read-only job saves the previous Nightly's name and signed SDK index. After a live
-publish, a two-core Blacksmith job checks the signed releases list about every five minutes for up to an
+Before publication, a read-only job saves the previous Nightly's name and signed SDK index. After a successful
+live Nightly on main, the separate `nightly-mod-report.yml` workflow reads that run’s artifacts.
+A two-core Blacksmith job checks the signed releases list about every five minutes for up to an
 hour. The Nightly tag and the SDK tag for its full commit must both pin this run's `sdk.json`. Until then
 the launcher may be unable to check the mods. If the list never catches up, the summary says
 `skipped: not in the signed list yet` and the comparison job is skipped. Publication does not wait.
-The release train still waits for the workflow to finish. Dry runs and standalone smoke checks skip the wait.
+The release train can start another Nightly while the report runs. Failed builds and Nightly dry runs skip the report.
 
 The advisory job uses the original snapshot to compare the previous Nightly's SDK with the candidate's
 Linux x86-64 client SDK. It takes one snapshot of the launcher-verified registry. For each listed native mod it uses the
@@ -889,11 +894,15 @@ The Actions job summary names mods that built on the baseline and then reported 
 refusal on the candidate. If a required dependency failed, the summary includes the dependency chain.
 When a partial build succeeds after the launcher identifies one mod that failed to compile, the report
 includes the compiler error it recorded for that mod.
-The report separates exact-build packages and baseline failures from inconclusive comparisons, including
+The summary is also downloadable as the `native-mod-compatibility-<attempt>` artifact. It lists every
+incomplete comparison, shortening escaped diagnostics to fit GitHub's 1 MiB summary limit.
+When no eligible version of a mod or dependency fits the baseline, the launcher tries a fresh install
+on the candidate. A successful install is only a selection check. It does not establish a successful build.
+The report separates these cases, exact-build packages and baseline failures from inconclusive comparisons, including
 toolchain failures and timeouts. It processes native projects in descending order of registry downloads, with
-ties sorted by mod ID. Live runs install serially and compare up to six projects concurrently in separate
-containers. Each project must build on the baseline first. The report keeps download order and counts the
-projects that fit in the same one-hour budget. A dry run samples
+ties sorted by mod ID. Live runs install serially and compare up to eight projects concurrently in separate
+containers, refilling each slot as it opens. Candidate builds require a successful baseline build.
+The report keeps download order and has a two-hour comparison budget. A standalone smoke check samples
 five projects against the signed public SDK once each and requires at least one successful build.
 Mods that need to compile patches against the game's source also require that source to be pinned in the
 signed releases list. A candidate with no source pin can still be checked for fit, but an attempted patch
@@ -906,16 +915,16 @@ The coordinator installs packages without building them. Every build attempt run
 container on a disposable runner. The Nightly uses `blacksmith-32vcpu-ubuntu-2404` for the worker. Pull requests
 and standalone smoke runs use `blacksmith-16vcpu-ubuntu-2404`. Image preparation installs the launcher's
 verified Rust toolchain and refreshes the signed release records for each workflow attempt. The coordinator
-fetches registry dependencies before each build. Compile published mods without network and with limits.
+fetches registry dependencies before each build, including replacement versions from the SDK lock. Compile published mods without network and with limits.
 Each attempt gets its own writable launcher home and compiler caches. The SDK mirror, staged packages
 and dependency inputs are mounted read only.
 The report is a triage aid because package code can influence logs and results in its own build container.
 Publication waits for the baseline snapshot attempt and the existing release prerequisites. The advisory
-worker's 100-minute timeout includes setup and starts after the signed list is ready.
+worker's 160-minute timeout includes setup and starts after the signed list is ready.
 
 Only the first attempt saves the baseline. When both SDKs have the same commit, the worker reuses the
 baseline result. While the original artifacts are available (three days), retry the compatibility
-job to reuse the snapshot. If the wait expired, retry **Wait for the signed Nightly and SDK** instead
+job in the published mod report to reuse the snapshot. If the wait expired, retry **Wait for the signed Nightly and SDK** instead
 so it checks the list again and starts the comparison when ready. Check the wait logs for verification
 errors first. During a role rotation the list can move to a newer epoch before the checkout includes
 its signed roles file. A retry of that checkout cannot verify the newer epoch. The comparison stays
@@ -924,8 +933,8 @@ skipped until a build with the updated roles can verify the list.
 ### Trusted reviewers
 
 Council members (`.github/council.txt`) and trusted reviewers (`.github/trusted-reviewers.txt`) can use
-`/nightly`, triage by comment and release another contributor's claim. Both groups are exempt from the
-open-claim limit. The first hour of an issue still belongs to its author.
+`/nightly`, triage by comment, release another contributor's claim and make independent
+[design decisions](design/mod-first.md#approval). Both groups are exempt from the open-claim limit. The first hour of an issue still belongs to its author.
 
 ```text
 /close                    closes an issue as completed; a pull request is closed without merging
@@ -943,7 +952,8 @@ open-claim limit. The first hour of an issue still belongs to its author.
   own workflow (`.github/workflows/claim-command.yml`, `tools/ci/claim_command.py`), open to everyone for their own
   claim.
 - **Refused.** Any label with `release` in its name (`release-now`, `release-blocker`, `skip-release`) and
-  `full-parity`, `run-parity`, and removing `needs-proof` (adding it is fine); merged pull requests and
+  `full-parity`, `run-parity`, `architecture-review`, the three [design decision labels](design/mod-first.md#approval), and removing
+  `needs-proof` (adding it is fine); merged pull requests and
   locked threads. Reviewers outside the council cannot triage council members' issues or pull requests and
   are limited to 60 actions per 24 hours (counted from the workflow's own comments).
 - **Safety.** Same as `/nightly`: main's copy of the workflow runs, no pull request's code is checked out or run,
@@ -990,8 +1000,8 @@ After approving the current head commit, put `/merge` on the first line of a com
   This also covers edits that apply to a new path because main moved a file after the pull request branched.
   `/merge` refuses if GitHub's test merge is missing or its parents differ from current main and the head being
   reviewed. The reviewer's own approving review is on the head commit. Nobody's
-  change request is open, `verify` and every other check of the head passed, and it carries neither `needs-proof`
-  nor `release-now` (those stay the Team's, as in a Team member's probation). At most 60 merges per reviewer in 24
+  change request is open, `verify` and every other check of the head passed, and it carries none of `needs-design`,
+  `belongs-in-mod`, `needs-proof` or `release-now` (those stay the Team's, as in a Team member's probation). At most 60 merges per reviewer in 24
   hours, a soft cap counted from the workflow's own answers.
 - **What happens.** The workflow answers with one comment, `🤖 Merge: added to the merge queue at <commit>, on behalf
   of @login`, or with the reason it refused. After reading the quota, the workflow checks that main still matches
@@ -1004,8 +1014,8 @@ After approving the current head commit, put `/merge` on the first line of a com
   If posting the reply fails after retries, the command reports the failure. GitHub's dequeue API targets the
   pull request, so automatic cleanup could remove a maintainer's replacement entry. The required `verify`
   check fails a group containing a delegated entry without its matching receipt. The grant must still be live
-  and cover the paths under the policy at the group's base and the commit's parent. A `needs-proof` or
-  `release-now` label on a delegated entry at verification time fails the group's `verify`. This includes labels
+  and cover the paths under the policy at the group's base and the commit's parent. A `needs-design`, `belongs-in-mod`,
+  `needs-proof` or `release-now` label on a delegated entry at verification time fails the group's `verify`. This includes labels
   added after enqueue. A maintainer's
   own queue entries keep their usual checks. The rules of
   [Merging](#merging) still bind the reviewer: read the whole diff, wait for `parity` on gameplay code, and a "don't
@@ -1169,7 +1179,7 @@ Releases ship often, so nothing they leave behind may grow without bound.
 
 - **Artifacts:** every upload keeps 3 days (nightly parity logs 7); a release's assets live on the release itself.
 
-Guest-stack release note (arismoko/horizon#3232): game and server executables reserve 136 MiB
+Guest-stack release note: game and server executables reserve 136 MiB
 (144 MiB on macOS) for their main stack through MSVC `/STACK` or Apple `-stack_size` linker arguments;
 Linux raises RLIMIT_STACK and re-execs before initialization. Rosetta 2 ignores `-stack_size`, so an
 Intel macOS program there runs its `main` on a stack its main thread allocates (`run_main`).
