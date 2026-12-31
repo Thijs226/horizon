@@ -27,7 +27,7 @@ ChatComponent.DrawingFocusedGraphicsAccess.updatePose	skip:ui		pose bookkeeping;
 ChatComponent.DrawingFocusedGraphicsAccess.handleMessage	port	crates/horizon-client-render/src/chat.rs::Chat::style_at	gap: player: no pointing-hand cursor over clickable chat text; only widgets set the cursor (widgets.rs:28)
 ChatComponent.DrawingFocusedGraphicsAccess.isMouseOver	inline	crates/horizon-client-render/src/chat.rs::Chat::focused_tags	the cursor test of the tag bar and its icons, folded into the tag lookup
 ChatComponent.DrawingFocusedGraphicsAccess.handleTagIcon	port	crates/horizon-client-render/src/chat.rs::Chat::focused_tags	the modified-message tags under the cursor: the tooltip of the bar or icon, and the icons of the message the cursor is over
-ChatComponent.DrawingFocusedGraphicsAccess.showTooltip	port	crates/horizon-client/src/game/interface/chat.rs::Game::draw_chat_screen	gap: minor: every indicator shows the systemSinglePlayer text as its tooltip
+ChatComponent.DrawingFocusedGraphicsAccess.showTooltip	port	crates/horizon-client/src/game/interface/chat/screen.rs::Game::draw_chat_screen	gap: minor: every indicator shows the systemSinglePlayer text as its tooltip
 Checkbox.adjustWidth	port	crates/horizon-client/src/dialog_screen.rs::input	gap: minor: width not capped, label not wrapped
 Checkbox.overflowsRowLimit	missing		minor: no tooltip for a label that wraps past two rows; Horizon dialog labels never wrap
 Checkbox.onPress	port	crates/horizon-client/src/game/interface/dialogs.rs::Game::dialog_click	toggles the boolean input value (dialogs.rs:448)
@@ -133,7 +133,7 @@ ItemDisplayWidget.updateWidgetNarration	inline	crates/horizon-client/src/game/in
 LoadingDotsWidget.extractWidgetRenderState	port	crates/horizon-client/src/multiplayer.rs::Screen::draw	the scanning label and the animated dots under it on the LAN row
 LockIconButton.createNarrationMessage	inline	crates/horizon-client/src/game/network/lan_screen.rs::WorldOptions::narration	gui.narrate.button(narrator.button.difficulty_lock) joined for narration with narrator.button.difficulty_lock.locked or .unlocked (Button::Lock)
 LockIconButton.extractContents	port	crates/horizon-client/src/game/network/lan_screen.rs::Game::draw_options_view	lock or unlock sprite by state
-LogoRenderer.extractRenderState	port	crates/horizon-client/src/title.rs::draw_logo	logo top 44 rows and edition banner; gap: minor: no easter-egg logo variant
+LogoRenderer.extractRenderState	port	crates/horizon-client/src/title/logo.rs::draw_logo	logo top 44 rows and edition banner; gap: minor: no easter-egg logo variant
 MultiLineEditBox.updateWidgetNarration	inline	crates/horizon-client/src/screen_narrator.rs::narrate	narrate's edit-box arm: gui.narrate.editBox(message, value), the two things MultiLineEditBox adds; books and dialogs record their multi-line boxes as Narratable::edit_box
 MultiLineEditBox.onClick	port	crates/horizon-client-render/src/screen_draw.rs::TextField::click	a click places the caret, a double click selects the word (EditBox.onClick's getWordPosition bounds)
 MultiLineEditBox.onDrag	port	crates/horizon-client-render/src/multiline_edit.rs::MultiLineEdit::drag	the selection follows the pointer, or the held scroll bar does
